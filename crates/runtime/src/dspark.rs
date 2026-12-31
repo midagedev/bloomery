@@ -55,6 +55,18 @@ pub struct DsparkShape {
     pub head: HeadKind,
 }
 
+/// Context rows the next append of a prompt call takes of `rest` still to come: a wide append's, at most
+/// `room` (what is left to the draft's ring's end, 0 for layers with no wide append), where both pass the
+/// rows of a captured `group`; else a group's at most.
+#[must_use]
+pub fn append_cut(rest: usize, group: usize, room: usize) -> usize {
+    if rest > group && room > group {
+        rest.min(room)
+    } else {
+        rest.min(group)
+    }
+}
+
 /// What follows the head's projection: how a block's rows become ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadKind {
@@ -608,7 +620,7 @@ mod tests {
 
     use super::{
         BaseHead, Context, DraftVocab, DsparkError, DsparkShape, Fold, HeadKind, HeadMatrix,
-        HeadPlace, RnnCap, RnnOut, RnnRow, RnnStart, TapRow,
+        HeadPlace, RnnCap, RnnOut, RnnRow, RnnStart, TapRow, append_cut,
     };
 
     /// Mistral Large 4's recurrent row: row 0 drafts, no context row, the cap
@@ -1018,5 +1030,56 @@ mod tests {
             row: ANCHOR,
         };
         assert!(matches!(own.check(), Err(DsparkError::Rnn(_))));
+    }
+
+    /// The rows of a wide append: a prompt batch's.
+    const WIDE: usize = crate::stores::PROMPT_BATCH as usize;
+
+    /// The appends a prompt call of `rows` rows makes on a ring of `cap` slots with `count` rows behind it.
+    fn appends(rows: usize, (group, most, cap): (usize, usize, usize), count: usize) -> Vec<usize> {
+        let (mut at, mut out) = (count, Vec::new());
+        while at < count + rows {
+            let n = append_cut(count + rows - at, group, most.min(cap - at % cap));
+            assert!(n > 0, "an append of no rows at {at}");
+            if n > group {
+                assert!(
+                    at % cap + n <= cap,
+                    "a wide append of {n} at {at} runs past {cap}"
+                );
+            }
+            out.push(n);
+            at += n;
+        }
+        assert_eq!(at, count + rows, "every row is appended once");
+        out
+    }
+
+    /// Every row is appended once and in order, and no wide append runs past the ring's end: 2,560 rows into
+    /// the ring of a window of 2,048 behind blocks of 16 are six appends.
+    #[test]
+    fn a_prompts_rows_are_cut_at_the_rings_end() {
+        for cap in [9usize, 31, 39, 520, 2063] {
+            for count in (0..2 * cap).step_by(7) {
+                for rows in [1usize, 8, 9, 17, 512, 513, 2560] {
+                    appends(rows, (8, WIDE.min(cap), cap), count);
+                }
+            }
+        }
+        assert_eq!(
+            appends(2560, (8, WIDE, 2063), 0),
+            [512, 512, 512, 512, 15, 497]
+        );
+        // Few rows left to the ring's end go in a group, which may wrap.
+        assert_eq!(appends(600, (8, WIDE, 2063), 2060), [8, 512, 80]);
+        // No room says the layers have no wide append.
+        assert!(appends(100, (8, 0, 2063), 0).iter().all(|&n| n <= 8));
+    }
+
+    #[test]
+    fn a_step_stays_on_the_captured_graphs() {
+        for rest in 1..=8 {
+            assert_eq!(append_cut(rest, 8, WIDE), rest);
+        }
+        assert_eq!(append_cut(9, 8, WIDE), 9);
     }
 }

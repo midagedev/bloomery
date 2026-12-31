@@ -302,8 +302,9 @@ pub fn reserve(draft: &Split, hp: &Hparams, target_is_dir: bool) -> Result<u64, 
         };
     }
     let layers = Layers::dflash2_card_bytes_for(hp, hp.window, !target_is_dir)?;
+    let wide = Layers::dflash2_wide_rows(hp, hp.window)?;
     let working =
-        DsparkBody::<Layers>::working_bytes(&dflash2::shape(hp), hp.n_embd, target_is_dir);
+        DsparkBody::<Layers>::working_bytes(&dflash2::shape(hp), hp.n_embd, target_is_dir, wide);
     Ok(layers + weights + working + HEAD_SCRATCH + TAP_SLACK)
 }
 
@@ -321,8 +322,12 @@ pub fn reserve_path(path: &Path, target_is_dir: bool) -> Result<(Hparams, u64), 
                 + q8(rank, h)
                 + 2 * q8(vocab, rank);
             let layers = Layers::dflash2_nv4_card_bytes(&hp, hp.window, !target_is_dir)?;
-            let working =
-                DsparkBody::<Layers>::working_bytes(&dflash2::shape(&hp), hp.n_embd, target_is_dir);
+            let working = DsparkBody::<Layers>::working_bytes(
+                &dflash2::shape(&hp),
+                hp.n_embd,
+                target_is_dir,
+                0,
+            );
             layers + weights + working + HEAD_SCRATCH + TAP_SLACK
         }
     };

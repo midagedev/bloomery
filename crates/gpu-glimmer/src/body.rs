@@ -712,6 +712,15 @@ impl ChainBody for GlimmerBody {
         }
     }
 
+    fn prompt_on_card(
+        m: &mut GpuModel<Self>,
+        ids: &[u32],
+        window: usize,
+        sink: &mut bloomery_gpu::draft_taps::CardTapsSink<'_>,
+    ) -> Result<Option<u32>, GpuError> {
+        crate::pass::prompt_on_card(m, ids, window, sink)
+    }
+
     fn arch() -> Arch {
         Arch::MuseGlimmer
     }

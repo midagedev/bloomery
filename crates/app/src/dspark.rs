@@ -33,6 +33,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use bloomery_gpu::draft_taps::CardTapsSink;
 use bloomery_gpu::dspark::ring::CUT_REACH;
 use bloomery_gpu::dspark::{DraftLayers, DraftMark, DsparkBody};
 use bloomery_gpu::model::ChainBody;
@@ -107,6 +108,23 @@ pub struct CardDspark<L: DraftLayers> {
     resident: usize,
     /// [`CardDspark::taken_bytes`].
     taken: usize,
+}
+
+impl<B: ChainBody> Session<B> {
+    /// [`TappedPrompt::prompt_tapped`](runtime::TappedPrompt::prompt_tapped)
+    /// with the tapped rows handed to `sink` on the card
+    /// ([`ChainBody::prompt_on_card`]); `None`, nothing run, for a body that
+    /// hands them over through the host alone.
+    fn prompt_on_card(
+        &mut self,
+        ids: &[u32],
+        window: usize,
+        sink: &mut CardTapsSink<'_>,
+    ) -> Result<Option<u32>, SessionError> {
+        self.idle("prompt_tapped")?;
+        let _busy = self.model.prompt_busy();
+        Ok(B::prompt_on_card(&mut self.model, ids, window, sink)?)
+    }
 }
 
 impl<L: DraftLayers> CardDspark<L> {
@@ -290,16 +308,47 @@ impl<L: DraftLayers> CardDspark<L> {
         // Past the window, the rows a later cut needs before it (`ring::Positions::takes_back`).
         let past = if self.cuts { CUT_REACH } else { 0 };
         let keep = self.shape.window.map(|w| w + past);
-        let (window, width) = (keep.unwrap_or(ids.len()), self.width);
-        let next = t.prompt_tapped(ids, window, &mut |first, rows| {
-            self.skip_to(first)?;
-            rows.chunks_exact(width)
-                .try_for_each(|row| self.feed(row))?;
-            Ok(())
-        })?;
+        let window = keep.unwrap_or(ids.len());
+        let next = match self.prompt_on_card(t, ids, window)? {
+            Some(next) => next,
+            None => t.prompt_tapped(ids, window, &mut |first, rows| {
+                self.skip_to(first)?;
+                Ok(self.feed_rows(rows)?)
+            })?,
+        };
         self.flush()?;
         self.reach.took(ids);
         Ok(next)
+    }
+
+    /// The prompt call with its last `window` positions' rows appended where they lie, behind each unit's walk on the card:
+    /// the host reads none of them and waits for no unit. `None`, and nothing run, for a target on another card or one that
+    /// hands them over through the host.
+    fn prompt_on_card<B: ChainBody>(
+        &mut self,
+        t: &mut Session<B>,
+        ids: &[u32],
+        window: usize,
+    ) -> Result<Option<u32>, SessionError> {
+        if self.gpu.context().cu_ctx() != self.target.cu_ctx() {
+            return Ok(None);
+        }
+        t.prompt_on_card(ids, window, &mut |first, mut taps| {
+            self.skip_to(first)?;
+            self.flush()?;
+            let (rows, _) = taps.shape();
+            let mut at = 0;
+            while at < rows {
+                let n = self.body.next_append(rows - at);
+                let run = taps.run(at, n)?;
+                self.on_card(|gpu, body| {
+                    let first = body.committed();
+                    body.append_card(gpu, first, run).map(|_| ())
+                })?;
+                at += n;
+            }
+            Ok(())
+        })
     }
 
     /// The draft's context on the host where the draft follows its target, to go back to
@@ -443,6 +492,26 @@ impl<L: DraftLayers> CardDspark<L> {
             self.flush()?;
         }
         Ok(())
+    }
+
+    /// Append the rows a prompt call hands over: as many at once as the layers take, or queued a group at a time where they
+    /// take no more ([`DsparkBody::appends_wide`]).
+    fn feed_rows(&mut self, rows: &[f32]) -> Result<(), GpuError> {
+        let width = self.width;
+        if !self.body.appends_wide() {
+            return rows.chunks_exact(width).try_for_each(|row| self.feed(row));
+        }
+        self.flush()?;
+        self.on_card(|gpu, body| {
+            let mut rest = rows;
+            while !rest.is_empty() {
+                let (now, later) = rest.split_at(body.next_append(rest.len() / width) * width);
+                let first = body.committed();
+                body.append_as(gpu, first, now)?;
+                rest = later;
+            }
+            Ok(())
+        })
     }
 
     /// Append the queued fed positions.

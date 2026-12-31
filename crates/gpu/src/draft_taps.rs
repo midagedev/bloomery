@@ -26,6 +26,9 @@ const WHAT: &str = "draft_taps";
 /// then one tapped row a position.
 pub type TapRowsSink<'a> = dyn FnMut(u32, &[f32]) -> Result<(), GpuError> + 'a;
 
+/// [`TapRowsSink`] for a draft on the same card: the first position, then the rows where they lie.
+pub type CardTapsSink<'a> = dyn FnMut(u32, CardTaps<'_>) -> Result<(), GpuError> + 'a;
+
 /// The floats of the taps' buffer for `layers` (`rows_cap` rows of `hidden`
 /// values a layer), once the layers are checked: strictly rising, each below
 /// `n_layer`; and the bytes with [`FIT_RESERVE`] more within `free`. Each
@@ -118,6 +121,22 @@ impl CardTaps<'_> {
             from: self.from + n,
             rows: self.rows - n,
             ..self
+        })
+    }
+
+    /// The `rows` rows from the `from`-th on. Refused by name where these do not hold them, or for no rows.
+    pub fn run(&mut self, from: usize, rows: usize) -> Result<CardTaps<'_>, GpuError> {
+        if rows == 0 || from + rows > self.rows {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("rows {from}..{} of {} tapped rows", from + rows, self.rows),
+            ));
+        }
+        Ok(CardTaps {
+            taps: self.taps,
+            stream: self.stream,
+            from: self.from + from,
+            rows,
         })
     }
 
