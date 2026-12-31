@@ -424,6 +424,12 @@ impl<L: DraftLayers> CardDspark<L> {
         )))
     }
 
+    /// The path a prompt's rows take into the draft, and the most rows one append of it holds ([`DsparkBody::append_path`]).
+    #[must_use]
+    pub fn append_path(&self) -> (&'static str, usize) {
+        self.body.append_path()
+    }
+
     /// The card the draft runs on.
     #[must_use]
     pub fn card(&self) -> &'static str {

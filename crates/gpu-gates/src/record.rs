@@ -606,13 +606,15 @@ pub static HOST_LOCK: Kind = Kind {
 pub static LOAD_DRAFT: Kind = Kind {
     name: "load_draft",
     head: "load",
-    doc: "The DSpark draft's load: its card, width, the target's tapped layers, the draft's own device buffers through the allocator model (the weights then the rings in allocation order, plus the working buffers; never the captured graphs) and the working buffers alone, the reserve the placement made for it on the card it sits on (the stage, a tier card, or a card that joins the plan to hold the draft and no expert), the card's free-bytes loss around the load (another process's allocations land in it), and the draft card's free bytes after.",
+    doc: "The DSpark draft's load: its card, width, the target's tapped layers, the draft's own device buffers through the allocator model (the weights then the rings in allocation order, plus the working buffers; never the captured graphs) and the working buffers alone, the reserve the placement made for it on the card it sits on (the stage, a tier card, or a card that joins the plan to hold the draft and no expert), the card's free-bytes loss around the load (another process's allocations land in it), the draft card's free bytes after, and, for a DFlash 2 draft, the path a prompt's rows take into it and the most rows one append of it holds (append=wide, the tensor cores' products over up to append_rows rows, or append=groups, append_rows at a time on the row kernel).",
     parts: &[
         key("draft", Word, ""),
         key("card", Word, ""),
         key("width", U64, "positions"),
         key("target_layers", List, ""),
         key("feature_width", U64, ""),
+        opt("append", Word, ""),
+        opt("append_rows", U64, "rows"),
         key("resident", U64, "B"),
         opt("working", U64, "B"),
         opt("reserve", U64, "B"),

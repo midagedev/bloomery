@@ -842,8 +842,11 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         name: KV_BESIDE,
         class: Class::A,
         kind: Kind::OnOff,
-        default: Unset::Is("on"),
-        doc: "Whether a verify of 2 to 16 rows runs an attention layer's Q8_0 k and v in the launch of its low-bit q (the               Glimmer seat's published low-bit files; `crates/gpu/src/raw_a16.rs`): `on` is one launch for the three,               `off` one each, the same-binary arm. Both write the same bits. A layer whose q is NVFP4, Q4_K or Q8_0, or               whose k or v is not Q8_0, runs the same launches either way. Read where an attention scratch is built.",
+        default: Unset::Is("off"),
+        doc: "Whether a verify of 2 to 16 rows runs an attention layer's Q8_0 k and v in the launch of its low-bit q (the \
+              Glimmer seat's published low-bit files; `crates/gpu/src/raw_a16.rs`): `on` is one launch for the three, \
+              `off` one each. Both write the same bits. A layer whose q is NVFP4, Q4_K or Q8_0, or whose k or v is not \
+              Q8_0, runs the same launches either way. Read where an attention scratch is built.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

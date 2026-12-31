@@ -598,6 +598,7 @@ impl Glimmer {
                 Some((dpath, hp, mut spark, dt)),
             ) => {
                 let (free, total) = spark.mem_info()?;
+                let (append, append_rows) = spark.append_path();
                 let reserve = a
                     .machine
                     .cards
@@ -619,6 +620,8 @@ impl Glimmer {
                     )
                     .list("target_layers", &hp.target_layers)
                     .u("feature_width", hp.fc_in())
+                    .w("append", append)
+                    .u("append_rows", append_rows)
                     .u("resident", spark.resident_bytes())
                     .u("working", spark.held().working)
                     .u("reserve", reserve)
