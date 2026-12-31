@@ -6,7 +6,7 @@
 #       [--boot 2000] [--placement-differs] [--identical-ok] -- BIN ARGS...
 #
 # A generate_* arm runs with BLOOMERY_RESIDENCY, BLOOMERY_XSTREAM and BLOOMERY_DRAFT off (an arm's own `K=V`
-# overrides), so the placement holds for the whole run; the V4.1 binaries (a name with ds41) refuse BLOOMERY_DRAFT=off
+# overrides, and its `K=` leaves K unset, for a family that refuses the lever), so the placement holds for the whole run; the V4.1 binaries (a name with ds41) refuse BLOOMERY_DRAFT=off
 # and BLOOMERY_XSTREAM, so theirs are unset, which drafts nothing and streams nothing of that lever's. Another binary (a score_* bin) gets none of the three: it refuses a lever it
 # does not act on. An arm whose logs' card_experts records differ from the reference's is
 # refused (rc 65) unless --placement-differs is given: the placement moves the numbers by itself (card against host
@@ -132,6 +132,10 @@ PY
     --arm "ref:bin=$d/generate_fake.py" --arm "b:bin=$d/generate_fake.py" -- "$d/fake.py" >"$d/rows.log" 2>&1 || { cat "$d/rows.log"; rc=1; }
   grep -qx 'draft=off' "$d/rows/ref.rows.log" && grep -qx 'xstream=unset' "$d/rows/ref.rows.log" ||
     { echo "quality: self-test: the rows path's pins are not the draft and the residency alone" >&2; rc=1; }
+  QUALITY_RUN=python3 bash "$me" --out "$d/bare" --docs "$d/docs.tsv" --skip 0 --boot 20 --identical-ok \
+    --arm "ref:bin=$d/generate_fake.py BLOOMERY_XSTREAM=" --arm "b:bin=$d/generate_fake.py" -- "$d/fake.py" >"$d/bare.log" 2>&1 || { cat "$d/bare.log"; rc=1; }
+  grep -qx 'xstream=unset' "$d/bare/ref.decode.log" && grep -qx 'draft=off' "$d/bare/ref.decode.log" && grep -qx 'xstream=off' "$d/bare/b.decode.log" ||
+    { echo "quality: self-test: an arm's K= did not leave that pin alone unset" >&2; rc=1; }
   # A dead switch: other words, the same dump.
   got=0
   run_in dead --arm ref --arm "dead:FAKE_UNREAD=1" >"$d/dead.log" 2>&1 || got=$?
@@ -216,9 +220,9 @@ for p in "${paths[@]}"; do
     name=${arm%%:*}
     words=
     [ "$arm" = "$name" ] || words=${arm#*:}
-    envs=() extra=() arm_bin=$bin
+    envs=() extra=() bare=() arm_bin=$bin
     for w in $words; do
-      case $w in bin=*) arm_bin=${w#bin=} ;; -*) extra+=("$w") ;; *=*) envs+=("$w") ;; *) extra+=("$w") ;; esac
+      case $w in bin=*) arm_bin=${w#bin=} ;; -*) extra+=("$w") ;; *=) bare+=("${w%=}") ;; *=*) envs+=("$w") ;; *) extra+=("$w") ;; esac
     done
     names+=("$name")
     file=$(file_of "$arm_bin")
@@ -252,7 +256,15 @@ for p in "${paths[@]}"; do
         ;;
       *) pins=() ;;
     esac
-    env -u BLOOMERY_DRAFT -u BLOOMERY_XSTREAM ${pins[@]+"${pins[@]}"} ${envs[@]+"${envs[@]}"} \
+    # A pin the arm unsets is not set.
+    off=()
+    for k in ${bare[@]+"${bare[@]}"}; do
+      off+=(-u "$k")
+      kept=()
+      for q in ${pins[@]+"${pins[@]}"}; do [ "${q%%=*}" = "$k" ] || kept+=("$q"); done
+      pins=(${kept[@]+"${kept[@]}"})
+    done
+    env -u BLOOMERY_DRAFT -u BLOOMERY_XSTREAM ${off[@]+"${off[@]}"} ${pins[@]+"${pins[@]}"} ${envs[@]+"${envs[@]}"} \
       ${QUALITY_RUN:-bash tools/gpu-gate.sh} "$arm_bin" "$@" ${extra[@]+"${extra[@]}"} --score-docs "$docs" \
       --score-out "$out/$name.$p.dump" --score-path "$p" >"$out/$name.$p.log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
