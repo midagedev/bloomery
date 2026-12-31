@@ -149,8 +149,11 @@ impl RoutedBatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteForm {
     /// The gate and up GEMMs read the run's rows in the q8_1 or the 32-value
-    /// form and write f32 rows.
+    /// form, one for the whole file, and write f32 rows.
     Rows,
+    /// As [`RouteForm::Rows`] for a file whose gates and ups read both forms:
+    /// the route holds the run's rows in each.
+    BothRows,
     /// One native FP4 launch runs the gate, the up and the SwiGLU over the
     /// run's rows in the native FP4 form alone.
     Native,

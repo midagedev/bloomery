@@ -118,10 +118,9 @@ pub enum Experts {
 /// The Qwen3.8 program, whose card experts read the routed stacks
 /// ([`routed_rule`] of it) by part, each in its card format
 /// ([`leg_card_format`]: NVFP4 in its planes, every other type as the
-/// file stores it): a gate and an up of one type, a Q4_K, Q5_K, IQ3_XXS,
-/// IQ4_XS or NVFP4 ([`qwen38_gate_up`]), and a Q5_1, Q8_0, IQ4_NL or NVFP4
-/// down ([`qwen38_down`]). A layer with a stack of another type, or of one of
-/// these in a part the card leg does not run it in (a Q8_0 gate, a Q4_K
+/// file stores it): a gate and an up of one type of [`qwen38_gate_up`], and a
+/// down of [`qwen38_down`]. A layer with a stack of another type, or of one of
+/// these in a part the card leg does not run it in (a Q8_0 gate, an MXFP4
 /// down), keeps its experts on the host.
 pub const PROGRAM: Program = Program::Qwen38Body;
 
@@ -811,19 +810,29 @@ impl PlanInputs {
     /// [`RouteForm::Native`] where the card reads every routed stack of the
     /// file's layers in NVFP4's planes ([`card_routed`]: a GGUF's NVFP4 or a
     /// checkpoint folder's NVFP4 rows), which the card's experts of any
-    /// layers then read in one native launch; [`RouteForm::Rows`] otherwise.
+    /// layers then read in one native launch; [`RouteForm::BothRows`] where
+    /// the gates and ups a card may run ([`qwen38_gate_up`]) read
+    /// both input forms; [`RouteForm::Rows`] otherwise.
     #[must_use]
     pub fn route_form(&self, native_fp4: bool) -> RouteForm {
-        let nvfp4 = self
-            .model
-            .tensors
-            .iter()
-            .filter(|t| {
+        let routed = || {
+            self.model.tensors.iter().filter(|t| {
                 t.role == Role::RoutedExperts && t.layer.is_some_and(|l| l < self.model.layers)
             })
-            .all(|t| card_routed(t.ty) == Some(CardFormat::Nvfp4Planes));
-        if native_fp4 && nvfp4 {
-            RouteForm::Native
+        };
+        if native_fp4 && routed().all(|t| card_routed(t.ty) == Some(CardFormat::Nvfp4Planes)) {
+            return RouteForm::Native;
+        }
+        let [mut grouped, mut blocks32] = [false; 2];
+        let gate_up = |t: &&ModelTensor| t.layer.is_some_and(|l| t.name != routed_stacks(l)[2]);
+        for t in routed().filter(gate_up) {
+            if let Some(gemm) = qwen38_gate_up(t.ty).and_then(|_| kernels::gemm(t.ty)) {
+                blocks32 |= kernels::gemm_reads_blocks32(gemm);
+                grouped |= !kernels::gemm_reads_blocks32(gemm);
+            }
+        }
+        if grouped && blocks32 {
+            RouteForm::BothRows
         } else {
             RouteForm::Rows
         }
@@ -2266,15 +2275,24 @@ pub const CARD_ROUTE_RUN_TOKEN_BYTES: u64 = 170_360;
 /// [`CARD_ROUTE_RUN_TOKEN_BYTES`].
 pub const NATIVE_ROUTE_RUN_TOKEN_BYTES: u64 = 108_172;
 
+/// Card bytes a ubatch walk's card route holds a run token in
+/// [`RouteForm::BothRows`], an upper bound [derived:
+/// [`CARD_ROUTE_RUN_TOKEN_BYTES`] and the gate·up input's 32-value form beside
+/// the q8_1 one it counts, a `GemmAct32` at K = 2,560 with the native FP4 form
+/// an NVFP4 gate and up adds to it: 3,200 + 1,444 B a column].
+pub const BOTH_ROUTE_RUN_TOKEN_BYTES: u64 = CARD_ROUTE_RUN_TOKEN_BYTES + 4_644;
+
 pub use crate::placement::kernels::ffn::RouteForm;
 
 /// The card bytes a run token of the route holds in `form`
-/// ([`CARD_ROUTE_RUN_TOKEN_BYTES`], [`NATIVE_ROUTE_RUN_TOKEN_BYTES`]), which
+/// ([`CARD_ROUTE_RUN_TOKEN_BYTES`], [`BOTH_ROUTE_RUN_TOKEN_BYTES`],
+/// [`NATIVE_ROUTE_RUN_TOKEN_BYTES`]), which
 /// the plan counts a run token by ([`card_route_scratch_bytes`]); a load
 /// reads its file's form ([`PlanInputs::route_form`]).
 const fn route_token_bytes(form: RouteForm) -> u64 {
     match form {
         RouteForm::Rows => CARD_ROUTE_RUN_TOKEN_BYTES,
+        RouteForm::BothRows => BOTH_ROUTE_RUN_TOKEN_BYTES,
         RouteForm::Native => NATIVE_ROUTE_RUN_TOKEN_BYTES,
     }
 }
@@ -5934,6 +5952,7 @@ mod tests {
                 GgmlType::IQ1_S,
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
+                GgmlType::Q1_0,
                 GgmlType::IQ4_NL,
             ] {
                 assert_eq!(card_routed(ty), Some(CardFormat::KQuant), "{ty}");
@@ -8623,8 +8642,9 @@ mod tests {
         /// A file's card route form ([`PlanInputs::route_form`]): native on a
         /// native FP4 build over a file whose layers' routed stacks are all
         /// NVFP4, a GGUF's or a folder's rows (a stack past its layers, a
-        /// draft's, not read), the rows' form on another build or with one
-        /// stack of another type; and a
+        /// draft's, not read), the rows' form on another build, both rows'
+        /// forms with a gate and up of each GEMM (a 32-value down beside
+        /// grouped gates and ups adds none); and a
         /// card-experts machine counts its route in the form it is given,
         /// 2,048 run tokens of 170,360 − 108,172 B fewer at U 4,096 in the
         /// native one [derived: 127,361,024 B], a host-routed machine none.
@@ -8649,8 +8669,23 @@ mod tests {
             let last = inputs.model.tensors.len() - 2;
             inputs.model.tensors[last].ty = GgmlType::NVFP4_ROWS;
             assert_eq!(inputs.route_form(true), RouteForm::Native);
+            // PIN(2026-12-31): one Q4_K gate beside the NVFP4 ones reads the q8_1 rows beside the
+            // 32-value ones, a mix whose load was refused while the route held one form.
             inputs.model.tensors[last].ty = GgmlType::Q4_K;
-            assert_eq!(inputs.route_form(true), RouteForm::Rows);
+            assert_eq!(inputs.route_form(true), RouteForm::BothRows);
+            let mut types = |gate_up: GgmlType, first: GgmlType, down: GgmlType| {
+                for t in &mut inputs.model.tensors {
+                    if let Some(l) = t.layer.filter(|_| t.role == Role::RoutedExperts) {
+                        let is_down = t.name == crate::arch::names::routed_stacks(l)[2];
+                        t.ty = [if l == 0 { first } else { gate_up }, down][usize::from(is_down)];
+                    }
+                }
+                inputs.route_form(true)
+            };
+            let (q3, q2) = (GgmlType::Q3_K, GgmlType::Q2_0);
+            assert_eq!(types(q3, q3, q2), RouteForm::Rows);
+            assert_eq!(types(q2, q2, q2), RouteForm::Rows);
+            assert_eq!(types(q3, q2, q2), RouteForm::BothRows);
             let scratch = |experts: Experts, form: RouteForm| {
                 super::super::machine_for_route(
                     RTX_3090,
@@ -8665,6 +8700,11 @@ mod tests {
             assert_eq!(
                 scratch(Experts::Card, RouteForm::Rows) - scratch(Experts::Card, RouteForm::Native),
                 127_361_024
+            );
+            assert_eq!(
+                scratch(Experts::Card, RouteForm::BothRows)
+                    - scratch(Experts::Card, RouteForm::Rows),
+                2_048 * 4_644
             );
             assert_eq!(
                 scratch(Experts::Card, RouteForm::Rows),

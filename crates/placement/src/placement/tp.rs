@@ -1048,6 +1048,12 @@ mod tests {
             card_blocks(GgmlType::Q4_K, [256, 1], Role::DenseFfn),
             Ok([256, 1])
         );
+        // Q1_0's block is half the activation's 256 values, so its part is whole pairs of blocks. Mutant:
+        // its `down` column empty, which leaves the block alone (128).
+        assert_eq!(
+            card_blocks(GgmlType::Q1_0, [128, 1], Role::RoutedExperts),
+            Ok([256, 1])
+        );
         assert_eq!(
             card_blocks(GgmlType::MXFP4, [48, 128], Role::RoutedExperts),
             Ok([96, 128])

@@ -733,9 +733,13 @@ fn a_row_names_a_quantized_form_exactly_when_a_kernel_reads_it() {
             supports(row.ty)
         );
         if quantized {
+            // A row is whole weight blocks and its column whole blocks of the form: 256 values in Q8_K's.
+            // PIN(2026-12-31): the right side was the row's block alone, which is 256 on every other Q8_K row; Q1_0's
+            // is 128, two to the column's block, so its contract is the column's 256.
+            let column = if row.host_act == HostAct::Q8K { 256 } else { 1 };
             assert_eq!(
                 k_granularity(row.ty) as u64,
-                row.blck,
+                row.blck.max(column),
                 "{}: block values",
                 row.name
             );

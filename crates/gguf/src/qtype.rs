@@ -89,9 +89,9 @@ pub const QROWS: &[QRow] = &[
     // The K-quants, QK_K = 256 (ggml-common.h:79): block_q2_K :309-314, q3_K :327-332, q4_K :348-353,
     // q5_K :367-373, q6_K :388-393; ggml.c:912/938/998.
     QRow { ty: T::Q2_K, name: "q2_K", blck: 256, bytes: 84, dequant: true, host_act: H::Q8K,
-           card: card!(KQuant        -             -       (Q2k, Q8Act)        Q2k    Q2k     -    -) },
+           card: card!(KQuant        KQuant        Q2k     (Q2k, Q8Act)        Q2k    Q2k     -    -) },
     QRow { ty: T::Q3_K, name: "q3_K", blck: 256, bytes: 110, dequant: true, host_act: H::Q8K,
-           card: card!(KQuant        KQuant        -       (Q3k, Q8Act)        Q3k    Q3k     Q3k  Q3k) },
+           card: card!(KQuant        KQuant        Q3k     (Q3k, Q8Act)        Q3k    Q3k     Q3k  Q3k) },
     QRow { ty: T::Q4_K, name: "q4_K", blck: 256, bytes: 144, dequant: true, host_act: H::Q8_2X4,
            card: card!(KQuant        KQuant        Q4k     (Q4k, Q8Act)        Q4k    Q4k     Q4k  Q4k) },
     QRow { ty: T::Q5_K, name: "q5_K", blck: 256, bytes: 176, dequant: true, host_act: H::Q8_2X4,
@@ -143,13 +143,16 @@ pub const QROWS: &[QRow] = &[
     // leaves the tensor's `.scale` to its caller.
     QRow { ty: T::NVFP4, name: "nvfp4", blck: 64, bytes: 36, dequant: true, host_act: H::Q8_2X4,
            card: card!(Nvfp4Planes   Nvfp4Planes   Nvfp4   (Nvfp4, Q8Blocks32) Nvfp4  Nvfp4   Nvfp4 Nvfp4) },
-    // q1_0: mainline's (llama.cpp 36a73916 ggml-common.h:180-185, ggml.c:677), one f16 d then 16 bytes of 1-bit codes; ik's
-    // q1_0_g128 is the same block at the same id (ggml-common.h:553-558). Its dot takes Q8_0 (ggml-cpu.c:228); sized only here.
-    QRow { ty: T::Q1_0, name: "q1_0", blck: 128, bytes: 18, dequant: false, host_act: H::None, card: Card::NONE },
+    // q1_0: mainline's (llama.cpp 43f93ee ggml-common.h:200-205, ggml.c:686-693), one f16 d then 16 bytes of 1-bit codes; ik's
+    // q1_0_g128 is the same block at the same id (ggml-common.h:553-558). Its values are ±d. Mainline's dot takes Q8_0
+    // (ggml-cpu.c:231-236); the dots here take the K-quants' forms, Q8_K on the host and `Q8Act` on the card, whose
+    // 256 values are two of its blocks, so one column serves a gate, an up and a down of any of the low-bit types.
+    QRow { ty: T::Q1_0, name: "q1_0", blck: 128, bytes: 18, dequant: true, host_act: H::Q8K,
+           card: card!(KQuant        KQuant        Q1_0    (Q1_0, Q8Act)       Q1_0   -       -    -) },
     // q2_0: mainline's (llama.cpp f2cc7282c, ggml.c:685-687, ggml-common.h:187-192), one f16 d then 16 bytes of
     // 2-bit codes; its dot takes Q8_0 (ggml-cpu.c:237).
     QRow { ty: T::Q2_0, name: "q2_0", blck: 64, bytes: 18, dequant: true, host_act: H::Q8_0,
-           card: card!(KQuant        -             -       (Q2_0, Q8Blocks32)  Q2_0   Q2_0    -    -) },
+           card: card!(KQuant        -             Q2_0    (Q2_0, Q8Blocks32)  Q2_0   Q2_0    -    -) },
 ];
 
 /// bloomery's own value types, ids 2000 up, which no ggml table holds: a file holding them

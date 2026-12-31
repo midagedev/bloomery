@@ -3831,7 +3831,7 @@ mod tests {
     /// A stack is card-routed when the common kernel table gives its type the entry this
     /// program's leg launches for its part, and not otherwise, for each body on the common leg
     /// ([`routed_rule`]): a Q6_K down is carded and a Q6_K gate or up is not; the 32-value downs
-    /// other families run (Q8_0 and IQ4_NL) and the types with no row (Q2_K, the floats) keep
+    /// other families run (Q8_0 and IQ4_NL) and the types with no row (the floats) keep
     /// their layer's experts on the host.
     // PIN(2026-10-11): card_runs now runs Q4_K/Q5_K through the common leg.
     // PIN(2026-10-11): the leg also runs IQ2_XS, IQ3_XXS and IQ4_XS (the raw-block entries of
@@ -3839,7 +3839,7 @@ mod tests {
     // PIN(2026-10-12): the leg also runs IQ3_S (`iq3_s_gate_up_sel`, `iq3_s_gemv_sel`), so it is
     // card-routed too.
     // PIN(2026-10-22): each part by its own arm. A Q6_K down (the leg's 128-value `_sel` launch)
-    // is on the card beside a gate and up the gate·up arm runs; Q6_K has no gate·up arm. The
+    // is on the card beside a gate and up the gate·up arm runs; the leg launches no Q6_K gate·up. The
     // 32-value downs (Q8_0, IQ4_NL) stay off: these bodies' leg buffers hold the 128-value form
     // alone. Mutants: the down arm read through `card_runs` (Q6_K's down is `None`); the down arm
     // read through `card_down_runs` (Q8_0's down is carded).
@@ -3869,14 +3869,17 @@ mod tests {
             GgmlType::IQ3_XXS,
             GgmlType::IQ3_S,
             GgmlType::IQ4_XS,
+            GgmlType::Q1_0,
+            // PIN(2026-12-31): Q2_K left the types with no row and Q3_K the downs with no gate·up
+            // (`q2_k_gate_up_sel`, `q2_k_gemv_sel`, `q3k_gate_up_sel`).
+            GgmlType::Q2_K,
+            GgmlType::Q3_K,
         ] {
             assert_eq!(arms(ty), (k, k), "{ty}");
         }
-        // PIN(2026-12-24): Q3_K with Q6_K, a down and no gate·up (`q3k_down_sel`).
-        // PIN(2026-12-31): Q2_K with them (`q2_k_gemv_sel`).
-        for ty in [GgmlType::Q2_K, GgmlType::Q3_K, GgmlType::Q6_K] {
-            assert_eq!(arms(ty), (None, k), "{ty}");
-        }
+        assert_eq!(arms(GgmlType::Q6_K), (None, k), "a down and no gate·up");
+        // PIN(2026-12-31): Q2_0 with a gate·up (`q2_0_gate_up_sel`); its down is a 32-value one.
+        assert_eq!(arms(GgmlType::Q2_0), (k, None), "a gate·up and no down");
         for ty in [
             GgmlType::Q8_0,
             GgmlType::IQ4_NL,

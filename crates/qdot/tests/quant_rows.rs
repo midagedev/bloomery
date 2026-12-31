@@ -16,7 +16,9 @@
 //!   `QuantError::Unsupported`;
 //! - (c) the host activation encoder (`qdot::quantize_col`, and its scalar twin byte for byte) is bit-equal to `from_float`
 //!   of the row's `vec_dot_type` when the row's `host_act` is ggml's; where it is not ggml's, the clause names why and holds
-//!   the encoder to the half-step of its own scale instead;
+//!   the encoder to the half-step of its own scale instead. A row whose `host_act` is a ggml form other than its
+//!   `vec_dot_type` is red unless [`OWN_ACT`] names the pair, and a case whose rows are no whole number of that form's
+//!   blocks is refused by name (`QdotError::UnalignedK`) from every entry, in (c) and in (d);
 //! - (d) qdot's scalar and AVX2 dots (and the dispatching `dot_row`) against `vec_dot`.
 //!
 //! Coverage runs both ways, and neither is a skip. A QROWS row ggml's table does not name is red by name. A type ggml's table
@@ -64,8 +66,8 @@ use std::sync::OnceLock;
 use gguf::quant::{QuantError, dequant_row, half_to_f32, quantize_activations};
 use gguf::{GgmlType, HostAct, QROWS, QRow, activation_format, ggml_type_info};
 use qdot::{
-    QdotError, col_bytes, dot_f32, dot_row, dot_row_avx2, dot_row_scalar, quantize_col,
-    quantize_col_scalar, supports,
+    QdotError, col_bytes, dot_f32, dot_row, dot_row_avx2, dot_row_scalar, k_granularity,
+    quantize_col, quantize_col_scalar, supports,
 };
 use refset::arch::quant::MAINLINE;
 use refset::quant::{Case, Part, QuantSet, TypeRow};
@@ -85,6 +87,51 @@ const CHAIN_EXTRA: usize = 8;
 // PIN(2026-10-24): iq2_xxs leaves the list: its dot takes the signs on the weight side and the column offset out of
 // the lanes (ik's IQ_N form, the host tile's), another sum order than mainline's; the type stays held to the band.
 const BIT_EQUAL: &[&str] = &["q2_K", "iq4_xs"];
+
+/// The rows whose `host_act` is a form of ggml's but not their `vec_dot_type`, each with the form it takes.
+///
+/// - Q1_0: ggml pairs its 128-value block with q8_0's 32-value blocks; `qdot`'s `q1f0` reads two blocks against one
+///   256-value Q8_K block, the column the K-quants and the i-quants of the same layer read.
+// PIN(2026-12-31): Q1_0 listed with its kernel. Derivation: clause (d) already counts two different activations by their gap
+// `G`, so its band is unchanged; clause (c) holds the encoder to Q8_K's own half step, tighter than q8_0's.
+const OWN_ACT: &[(&str, HostAct)] = &[("q1_0", HostAct::Q8K)];
+
+/// Whether `row` takes its `host_act` by [`OWN_ACT`].
+fn own_act(row: &QRow) -> bool {
+    OWN_ACT.contains(&(row.name, row.host_act))
+}
+
+/// Whether the host reads rows of the case's length. Only a row of [`OWN_ACT`] may not: its column block is wider than the
+/// block the oracle's lengths are whole numbers of, and such a length must be refused by name from every entry.
+fn reads_length(row: &QRow, c: &Case, d: &Loaded, reds: &mut Reds) -> bool {
+    let gran = k_granularity(row.ty);
+    if !own_act(row) || c.k.is_multiple_of(gran) {
+        return true;
+    }
+    let want: Result<f32, QdotError> = Err(QdotError::UnalignedK { k: c.k, gran });
+    let w = d.weight_row(0);
+    if dot_row(row.ty, w, &[], c.k) != want
+        || dot_row_scalar(row.ty, w, &[], c.k) != want
+        || dot_row_avx2(row.ty, w, &[], c.k) != want
+    {
+        reds.red(format!(
+            "{}: rows of {} values, no whole number of {gran}, do not give QdotError::UnalignedK from every entry",
+            c.name, c.k
+        ));
+    }
+    false
+}
+
+/// What is wrong with an encoder's decoded values `rt` of `x` by the half step of its own scale (`form`), if anything.
+fn off_half_step(form: Form, rt: &[f64], x: &[f32]) -> Option<String> {
+    let bound = form.bounds(x);
+    rt.iter()
+        .zip(x)
+        .zip(&bound)
+        .enumerate()
+        .find(|(_, ((r, v), b))| !r.is_finite() || (**r - f64::from(**v)).abs() > **b)
+        .map(|(j, ((r, v), b))| format!("element {j} is {r} for {v}, over the half step {b}"))
+}
 
 fn set() -> &'static QuantSet {
     static SET: OnceLock<QuantSet> = OnceLock::new();
@@ -518,6 +565,20 @@ fn refuses_activation(row: &QRow, at: &str, reds: &mut Reds) {
     }
 }
 
+/// The values of an engine Q8_K column (296 bytes a block, [`q8k_gap`]'s layout), each as the f32 product of scale and code.
+fn q8k_values(ours: &[u8]) -> Vec<f64> {
+    ours.as_chunks::<296>()
+        .0
+        .iter()
+        .flat_map(|b| {
+            let d = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            b[8..264]
+                .iter()
+                .map(move |&q| f64::from(d * f32::from(q as i8)))
+        })
+        .collect()
+}
+
 /// (c) The host activation encoder against ggml's `from_float(vec_dot_type)`.
 fn act(row: &QRow) -> Reds {
     let mut reds = Reds::default();
@@ -579,6 +640,9 @@ fn act(row: &QRow) -> Reds {
                     ));
                     continue;
                 }
+                if !reads_length(row, c, &d, &mut reds) {
+                    continue;
+                }
                 let n = col_bytes(row.ty, c.k);
                 let theirs = Form::of_vdt(&c.vdt_name);
                 let mine = Form::ggml_of_host(row.host_act);
@@ -601,6 +665,12 @@ fn act(row: &QRow) -> Reds {
                                 reds.red(format!("{at} act row {a}: not bit-equal to ggml's {}: {g}", f.name()));
                             }
                         }
+                        // The values are read back from the bytes the AVX2 encoder wrote, as the arm below reads its own.
+                        Some(f @ Form::Q8K) if own_act(row) => {
+                            if let Some(off) = off_half_step(f, &q8k_values(&avx), x) {
+                                reds.red(format!("{at} act row {a}: {off}"));
+                            }
+                        }
                         Some(f) => reds.red(format!(
                             "{at}: the row's host_act is ggml's {} but the oracle's vec_dot_type for {} is {}",
                             f.name(), row.name, theirs.name()
@@ -612,12 +682,8 @@ fn act(row: &QRow) -> Reds {
                             // bytes the AVX2 encoder wrote, so a defect both encoders share (the bf16 scale, the multiplier)
                             // is seen here and not only in the round trip they are both checked against in (d).
                             let rt = Form::Q82X4.decode(&avx, c.k);
-                            let bound = Form::Q82X4.bounds(x);
-                            for (j, ((r, v), b)) in rt.iter().zip(x).zip(&bound).enumerate() {
-                                if !r.is_finite() || (r - f64::from(*v)).abs() > *b {
-                                    reds.red(format!("{at} act row {a}: element {j} is {r} for {v}, over the half step {b}"));
-                                    break;
-                                }
+                            if let Some(off) = off_half_step(Form::Q82X4, &rt, x) {
+                                reds.red(format!("{at} act row {a}: {off}"));
                             }
                         }
                     }
@@ -712,6 +778,9 @@ fn dot(row: &QRow) -> Reds {
     }
     for c in cs {
         let d = load(c);
+        if !reads_length(row, c, &d, &mut reds) {
+            continue;
+        }
         let k = c.k;
         let theirs = Form::of_vdt(&c.vdt_name);
         let (terms, r_factor) = if f32_row {

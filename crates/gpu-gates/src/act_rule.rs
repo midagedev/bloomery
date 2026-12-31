@@ -193,8 +193,8 @@ impl SiteRel {
 ///   and the grouped GEMM's `GemmAct`; IQ2_S's is `iq2_s_gate_up_sel`) and q8 blocks of
 ///   [`Q8_32_BLOCK`] under Q8_0, Q5_0, Q5_1 or IQ4_NL (`Q8Blocks32` and `GemmAct32`; a Q5_0 stack the
 ///   host tier reads takes ik's q8_2 blocks of the same 32 values). An IQ2_XS, IQ3_S or Q2_K expert
-///   stack is read by the host tier alone, whose dot takes the q8_K blocks of [`QK_K`] values ik's
-///   takes, so ours is ik's there.
+///   stack is counted at the host tier's dot, which takes the q8_K blocks of [`QK_K`] values ik's
+///   takes, so ours is ik's there. The card's arms of the three read q8_1 blocks of [`Q8_1_BLOCK`].
 ///   Bolt's body adds IQ2_XXS on the expert and the gemv (`iq2_xxs_gemv_sel`, `iq2_xxs_rows`) and
 ///   NVFP4 on the gemv (`nvfp4_gemv`, the ssm_in/ssm_out), every one reading q8_1 blocks of
 ///   [`Q8_1_BLOCK`]. For Q5_K this differs from [`Rule::of`], which names the
@@ -214,8 +214,8 @@ pub fn site_rel(ty: GgmlType, arm: Arm) -> Option<SiteRel> {
         (GgmlType::Q8_0, Arm::Gemm | Arm::Expert)
         | (GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::IQ4_NL, Arm::Expert)
         | (GgmlType::Q5_0, Arm::Gemv) => Some(Q8_32_BLOCK),
-        // No card launch of these bodies reads IQ2_XS, IQ3_S or Q2_K experts; the host tier reads
-        // their q8_K blocks as ik does (the same dot).
+        // IQ2_XS, IQ3_S and Q2_K experts are counted at the host tier, which reads their q8_K blocks
+        // as ik does (the same dot).
         (GgmlType::IQ2_XS | GgmlType::IQ3_S | GgmlType::Q2_K, Arm::Expert) => Some(QK_K),
         // BF16 words are read on the f32 rows, narrow (`bf16_gemv`) and wide (`bf16_tile_gemm`).
         (GgmlType::Q8_0, Arm::Gemv) | (GgmlType::F32 | GgmlType::BF16, Arm::Gemv | Arm::Gemm) => {
@@ -954,7 +954,7 @@ mod site_tests {
                 assert_eq!(site_rel(ty, arm), None, "{ty} {arm:?}");
             }
         }
-        // Their experts are the host tier's alone; no dense site or card launch reads them.
+        // No dense site reads them.
         for ty in [GgmlType::Q2_K, GgmlType::IQ2_XS] {
             for arm in [Arm::Gemv, Arm::Gemm] {
                 assert_eq!(site_rel(ty, arm), None, "{ty} {arm:?}");

@@ -13,7 +13,8 @@
 //!
 //! - `iq2_xxs_gate_up_sel`, `iq2_xs_gate_up_sel`, `iq2_s_gate_up_sel`,
 //!   `iq1_s_gate_up_sel`, `iq1_m_gate_up_sel`, `iq3_xxs_gate_up_sel`,
-//!   `iq3_s_gate_up_sel`, `iq4_xs_gate_up_sel`: the
+//!   `iq3_s_gate_up_sel`, `iq4_xs_gate_up_sel`, `q1_0_gate_up_sel`,
+//!   `q2_k_gate_up_sel`, `q2_0_gate_up_sel`: the
 //!   [`crate::iq`] gate·up
 //!   with its rule as a launch argument ([`crate::kquant::act`]), one warp a
 //!   thread row, eight rows a 256-thread block; thread row `n = slot ·
@@ -25,12 +26,12 @@
 //!   plane kernels — so a row's `g` equals `iq3_xxs_rows` /
 //!   `iq4_xs_rows` over `IqFormat::repack` of the same row, bit for bit;
 //!   only the reading differs (the raw-block windows below). IQ3_S, IQ2_S,
-//!   IQ1_S and IQ1_M have no plane kernels: their rows equal `iq.rs`'s host
+//!   IQ1_S, IQ1_M and Q1_0 have no plane kernels: their rows equal `iq.rs`'s host
 //!   rule (`lane_partial_host`).
 //!   IQ2_XXS's entry fills the block's shared table ([`Iq2XxsTab`]) as its
 //!   `down_tab` entry does, ahead of any return.
 //! - `iq2_xs_gemv_sel`, `iq2_s_gemv_sel`, `iq1_s_gemv_sel`, `iq1_m_gemv_sel`,
-//!   `iq3_xxs_gemv_sel`, `iq3_s_gemv_sel`, `iq4_xs_gemv_sel`:
+//!   `iq3_xxs_gemv_sel`, `iq3_s_gemv_sel`, `iq4_xs_gemv_sel`, `q1_0_gemv_sel`:
 //!   the same
 //!   per-row dot as a down — slot `s` dots the rows of expert `sel[s]` with
 //!   column `s` of a [`Q8Act`] of at least `n_slots` columns (a
@@ -64,7 +65,8 @@
 //! Raw-block windows. A super-block of absolute row `ra` (the expert's row
 //! `sel[slot] · rows_per_expert + r`) starts at byte `ra · bb · n_sb + bb ·
 //! hb`, `bb` the format's block bytes (IQ2_XXS 66, IQ2_XS 74, IQ2_S 82, IQ1_S 50, IQ1_M 56,
-//! IQ3_XXS 98, IQ3_S 110, IQ4_XS 136, Q2_K 84, Q2_0 72: four blocks of 18), and every field is
+//! IQ3_XXS 98, IQ3_S 110, IQ4_XS 136, Q2_K 84, Q2_0 72: four blocks of 18, Q1_0 36: two
+//! blocks of 18), and every field is
 //! read through whole words:
 //! - IQ2_XXS: `x` even; `d` as IQ3_XXS's, sub-block `ib`'s `idx` and `aux`
 //!   words (`x + 2 + 8·ib`) two windows over the words that hold its eight
@@ -110,6 +112,10 @@
 //!   are halfword `ib & 1` of word `x/4 + ib/2`, its codes bits `2(ib & 3) ..` of
 //!   every byte of words `x/4 + 4 + 8·(ib/4) ..+ 8`, and `d | dmin << 16` word
 //!   `x/4 + 20`.
+//! - Q1_0: 36-byte super-blocks of two 18-byte blocks are word-aligned; block
+//!   `h = ib/4` lies in the five words from `x/4 + 4h`, its `d` half `h` of the
+//!   first and sub-block `ib`'s four code bytes the pair of words from `ib & 3`
+//!   shifted by `16 + 16h` bits, a weight `±1` a bit.
 //! - IQ4_NL: block `g` of the stream (`g = ra · k/32 + b`) starts at byte
 //!   `18·g`; five words from word `9·g >> 1` cover it, `d` the half word `g`'s
 //!   parity picks and code word `i < 4` the window `2 + 4i .. 2 + 4i + 4` of
@@ -157,7 +163,7 @@ use crate::flash::half_bits_to_f32;
 use crate::hybrid::HOST;
 use crate::iq::{
     ActCols, Iq2XxsTab, byte_sum_halves, dp4_all, dp4_halves, iq1_group, iq1m_scale_bits,
-    iq2_group, iq2s_group, iq2xxs_sub, iq3_group, iq3s_group, iq4_word, x_words,
+    iq2_group, iq2s_group, iq2xxs_sub, iq3_group, iq3s_group, iq4_word, unit_signs4, x_words,
 };
 use crate::kquant::SelDown;
 use crate::kquant::act::{self, Act};
@@ -744,6 +750,58 @@ impl RawSb for Q2_0 {
             ],
             (),
             d,
+        )
+    }
+
+    #[inline(always)]
+    fn dot(wv: &[u32; 8], _: (), xw: &[u32; 8]) -> i32 {
+        dp4_all(wv, xw)
+    }
+}
+
+/// Q1_0's two blocks of 128 values as a super-block ([`RawSb`]): sub-block
+/// `ib` is four of block `ib >> 2`'s sixteen code bytes, a weight `±1` a bit
+/// under the block's own `d`, so the term takes no factor.
+pub(crate) struct Q1_0;
+
+/// Bytes of one `block_q1_0` (128 values).
+pub const Q1_0_BLOCK_BYTES: usize = 18;
+
+impl RawSb for Q1_0 {
+    const BB: usize = 2 * Q1_0_BLOCK_BYTES;
+    type Fac = ();
+    type Tab = ();
+
+    #[inline(always)]
+    fn sub(w: &[u32], x: usize, ib: usize, _: ()) -> ([u32; 8], (), f32) {
+        let half = ib >> 2;
+        let wb = (x >> 2) + 4 * half;
+        let c = wb + (ib & 3);
+        // SAFETY: the super-block is words x/4 .. x/4 + 9, inside the stream by
+        // this fn's contract (36-byte super-blocks keep x word-aligned): block
+        // `half` lies in the five words from wb, its d half `half` of the first
+        // and the sub-block's four code bytes across c and c + 1.
+        let (dw, lo, hi) = unsafe {
+            (
+                *w.get_unchecked(wb),
+                *w.get_unchecked(c),
+                *w.get_unchecked(c + 1),
+            )
+        };
+        let c = q8_0_code(lo, hi, 16 + 16 * half as u32);
+        (
+            [
+                unit_signs4(c),
+                unit_signs4(c >> 4),
+                unit_signs4(c >> 8),
+                unit_signs4(c >> 12),
+                unit_signs4(c >> 16),
+                unit_signs4(c >> 20),
+                unit_signs4(c >> 24),
+                unit_signs4(c >> 28),
+            ],
+            (),
+            half_bits_to_f32((dw >> (16 * half as u32)) as u16),
         )
     }
 
@@ -1469,8 +1527,8 @@ pub fn q2_0_row_dot32_host(
 
 /// A gate·up launch ([`QuantSelKernels::enqueue_gate_up`]).
 pub struct IqGateUp<'a> {
-    /// The format of both stacks: IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S or
-    /// IQ4_XS.
+    /// The format of both stacks: IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S,
+    /// IQ4_XS, Q1_0, Q2_K or Q2_0.
     pub ty: GgmlType,
     /// The gate stack: `n_experts · rows_per_expert` rows of the file's
     /// super-blocks as the KQuant word stream ([`stream_words`] words a
@@ -1692,8 +1750,8 @@ fn stack_experts(
 }
 
 impl QuantSelKernels {
-    /// Enqueue the i-quant gate·up of `a.ty` (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S,
-    /// IQ1_M, IQ3_XXS, IQ3_S or IQ4_XS):
+    /// Enqueue the raw-block gate·up of `a.ty` (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S,
+    /// IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS, Q1_0, Q2_K or Q2_0):
     /// slot `s` writes `h[s · rows_per_expert ..][..rows_per_expert]` as
     /// `a.rule` over the rows of expert `sel[s]` of both stacks dotted with
     /// column `s / slots_per_col` of `a.act` (module doc for [`HOST`] and ids
@@ -1727,7 +1785,7 @@ impl QuantSelKernels {
     }
 
     /// Enqueue the raw-block down `_sel` of `ty` (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M,
-    /// IQ3_XXS, IQ3_S, IQ4_XS, Q2_K or Q2_0) over a [`Q8Act`]: slot `s` writes `y[s · rows_per_expert
+    /// IQ3_XXS, IQ3_S, IQ4_XS, Q1_0, Q2_K or Q2_0) over a [`Q8Act`]: slot `s` writes `y[s · rows_per_expert
     /// ..][..rows_per_expert]` as the rows of expert `sel[s]` dotted with
     /// column `s` of `a.act` (module doc for [`HOST`] and ids past the stack,
     /// which raise on `fault`). `a.act` may hold more columns than the slots

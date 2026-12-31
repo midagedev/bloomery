@@ -32,6 +32,7 @@ use bloomery_gpu::hybrid::HOST;
 use bloomery_gpu::iq_sel::IqGateUp;
 use bloomery_gpu::kquant::{Act, GateUpAct, SelDown};
 use bloomery_gpu::mxfp4_sel::Mxfp4SelKernels;
+use bloomery_gpu::q3k_sel::Q3kSelKernels;
 use bloomery_gpu::q6k_sel::Q6kSelKernels;
 use bloomery_gpu::quant_sel::QuantSelKernels;
 use bloomery_gpu::weights::{DevWeight, Weights};
@@ -52,6 +53,7 @@ use model::placement::kernels::{self, DownEntry, GateUpEntry};
 struct SelKernels {
     quant: QuantSelKernels,
     mx: Mxfp4SelKernels,
+    q3k: Q3kSelKernels,
     q6k: Q6kSelKernels,
 }
 
@@ -320,6 +322,7 @@ fn gemv_pair(
                 rows_per_expert: rpe,
             };
             match entry {
+                Some(DownEntry::Q3k) => k.q3k.enqueue_down(stream, &a, sink, y)?,
                 Some(DownEntry::Q5k) => k.quant.enqueue_gemv_q5k_sel(stream, &a, sink, y)?,
                 // Q6_K's `_sel` takes the activation itself, the Q4_K
                 // launch's shape, not a `SelDown`.
@@ -332,6 +335,7 @@ fn gemv_pair(
                     | DownEntry::Iq2s
                     | DownEntry::Iq1s
                     | DownEntry::Iq1m
+                    | DownEntry::Q1_0
                     | DownEntry::Iq3xxs
                     | DownEntry::Iq3s
                     | DownEntry::Iq4xs
@@ -379,6 +383,7 @@ fn gate_up_pair(
             rule: Act::SwigluClamp { limit },
         };
         match kernels::gate_up(ty) {
+            Some(GateUpEntry::Q3k) => k.q3k.enqueue_gate_up(stream, &a, sink, h)?,
             Some(GateUpEntry::Q4k) => k.quant.enqueue_gate_up_q4k(stream, &a, sink, h)?,
             Some(GateUpEntry::Q5k) => k.quant.enqueue_gate_up_q5k(stream, &a, sink, h)?,
             Some(GateUpEntry::Mxfp4) => k.mx.enqueue_gate_up(stream, &a, sink, h)?,
@@ -387,6 +392,9 @@ fn gate_up_pair(
                 | GateUpEntry::Iq2s
                 | GateUpEntry::Iq1s
                 | GateUpEntry::Iq1m
+                | GateUpEntry::Q1_0
+                | GateUpEntry::Q2k
+                | GateUpEntry::Q2_0
                 | GateUpEntry::Iq3xxs
                 | GateUpEntry::Iq3s
                 | GateUpEntry::Iq4xs,
@@ -424,6 +432,7 @@ fn check_slots(
     let sk = SelKernels {
         quant: QuantSelKernels::load(ctx, word)?,
         mx: Mxfp4SelKernels::load(ctx, word)?,
+        q3k: Q3kSelKernels::load(ctx)?,
         q6k: Q6kSelKernels::load(ctx, word)?,
     };
     let (mut pairs, mut layers, mut bad) = (0usize, 0usize, Vec::new());

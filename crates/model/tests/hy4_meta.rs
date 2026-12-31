@@ -1052,7 +1052,7 @@ fn rope_sections_that_do_not_fill_the_rope_are_refused() {
 /// The stack types a file may carry are the ones both legs of the body run: a gate, an up and a down
 /// the card's leg has an arm and a prompt GEMM for, on rows the host's fused kernels read at the
 /// stacks' width (1536; a down of 32-value blocks then runs on the host alone, as the plan holds no card format for it), and BF16, which the next-token block's stacks hold and no leg loads. A type
-/// a kernel is added for turns this red until the list takes it. Mutant: Q3_K in the gate's list, or
+/// a kernel is added for turns this red until the list takes it. Mutant: Q6_K in the gate's list, or
 /// IQ4_XS out of the down's.
 #[test]
 fn the_stack_types_are_the_ones_both_legs_run() {
@@ -1080,9 +1080,11 @@ fn the_stack_types_are_the_ones_both_legs_run() {
     assert_eq!(listed(down), both(kernels::card_down_runs), "{down}");
 }
 
-/// Of the other published files' stacks, the IQ2_M's (IQ2_S gate and up, IQ2_S and IQ3_S down) read
-/// and are covered; a Q3_K gate or up, which the card's leg has no arm for, is refused by the tensor's
-/// name and its type. Mutant: IQ2_S out of the table's list; Q3_K put in.
+/// Of the other published files' stacks, the IQ2_M's (IQ2_S gate and up, IQ2_S and IQ3_S down) and
+/// the Q2_K and Q3_K gates, ups and downs of the GSQ-RCO Q2_K_XL and Q3_K_S read and are covered; a
+/// Q6_K gate or up, which the card's leg has no arm for, is refused by the tensor's name and its type.
+/// Mutant: IQ2_S or Q3_K out of the table's list; Q6_K put in.
+// PIN(2026-12-31): the refused type was Q3_K, which gained a gate·up entry (`q3k_gate_up_sel`).
 #[test]
 fn the_published_stacks_open_or_are_refused_by_name() {
     let iq2_m = |part: &str, l: usize| {
@@ -1100,12 +1102,27 @@ fn the_published_stacks_open_or_are_refused_by_name() {
     let read = model::arch::hy4::spec::read(&split).unwrap_or_else(|e| panic!("read: {e}"));
     let missing = model::arch::coverage::check(&read.spec, &read.tensors);
     assert!(missing.is_empty(), "{missing:?}");
-    let q3 = |part: &str, _: usize| (part != "down").then_some("Q3_K");
-    let split =
-        header_tables::header_of("hy41-q3km", &converted_kv(|_| {}), &converted_tensors(q3));
+    let q3_k_s = |part: &str, l: usize| {
+        Some(match (l % 3, part) {
+            (0, _) => "Q2_K",
+            (1, _) => "Q3_K",
+            (_, "down") => "Q4_K",
+            _ => "IQ4_XS",
+        })
+    };
+    let split = header_tables::header_of(
+        "hy41-q3ks",
+        &converted_kv(|_| {}),
+        &converted_tensors(q3_k_s),
+    );
+    let read = model::arch::hy4::spec::read(&split).unwrap_or_else(|e| panic!("read: {e}"));
+    let missing = model::arch::coverage::check(&read.spec, &read.tensors);
+    assert!(missing.is_empty(), "{missing:?}");
+    let q6 = |part: &str, _: usize| (part != "down").then_some("Q6_K");
+    let split = header_tables::header_of("hy41-q6k", &converted_kv(|_| {}), &converted_tensors(q6));
     let got = refusal(&split);
     assert!(
-        got.contains("ffn_gate_exps.weight is q3_K") && got.contains("82 such"),
+        got.contains("ffn_gate_exps.weight is q6_K") && got.contains("82 such"),
         "{got}"
     );
 }

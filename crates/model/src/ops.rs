@@ -4312,6 +4312,9 @@ fn tile_units(ty: GgmlType) -> Option<(u64, u64)> {
         // The IQ1_M tile packs a super-block's grid lookups, its delta signs and its scale vector once
         // (`qdot::iq1m_pack`), then each column runs its `iq1m_block_step` onto its own sum.
         GgmlType::IQ1_M => Some((330, 52)),
+        // The Q1_0 tile (`qdot`'s `q1f0::dot_tile_avx2`): two blocks' set-bit bytes made once, then each
+        // column's eight `maddubs` and its one closing fma.
+        GgmlType::Q1_0 => Some((74, 65)),
         // Per 32-value block (`qdot::k_granularity`): a quarter of an x4 group's instructions.
         GgmlType::Q5_1 => Some((34, 17)),
         GgmlType::Q8_0 => Some((14, 16)),
@@ -8404,7 +8407,7 @@ mod tests {
     #[test]
     fn tile_units_has_a_row_for_exactly_the_types_qdot_tiles() {
         // The types of `qdot::tile_kind`.
-        const TILED: [GgmlType; 18] = [
+        const TILED: [GgmlType; 19] = [
             GgmlType::Q2_K,
             GgmlType::Q3_K,
             GgmlType::Q4_K,
@@ -8417,6 +8420,7 @@ mod tests {
             GgmlType::IQ2_XXS,
             GgmlType::IQ1_S,
             GgmlType::IQ1_M,
+            GgmlType::Q1_0,
             GgmlType::IQ3_XXS,
             GgmlType::IQ3_S,
             GgmlType::IQ4_XS,

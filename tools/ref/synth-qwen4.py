@@ -5,6 +5,8 @@
     python3 tools/ref/synth-qwen4.py --self-test      # the table, the header and one tensor of each type against their pins (<1 s)
     python3 tools/ref/synth-qwen4.py --print-sha      # build under a temporary name, print the SHA-256, keep nothing (to re-pin)
     python3 tools/ref/synth-qwen4.py --shapes OUT_DIR # two headers over holes, for a server's `--plan` (see `shapes`)
+    python3 tools/ref/synth-qwen4.py --routed [OUT_DIR]             # the same layers with the routed types of ROUTED, under NAME_ROUTED
+    python3 tools/ref/synth-qwen4.py --routed --print-sha [OUT_DIR] # its SHA-256, nothing kept (to re-pin)
 
 Writes OUT_DIR/qwen4exp-synth4.gguf (about 2.9 GB) from nothing: the Qwen4-35B-A3B hyperparameters at four layers
 (three gated-delta layers and the one selecting-attention layer, the PLE site on layer 1, the PLE table cut to
@@ -60,10 +62,21 @@ FILE_BYTES = 2900373600
 ALIGN = 32
 N_VOCAB = 248320
 
+# `--routed`: the four layers with the routed gate, up and down types of ISTA-DASLab's Qwen4-35B-A3B-GSQ-RCO Q3_K and
+# Q3_K_XXS files (their headers: gates and ups Q2_K, Q3_K and Q2_0, id 42; downs those and Q4_K), one mix a layer, so one
+# load's prompt GEMM reads a gate and up of 32-value blocks (Q2_0) beside the K-quants' super-blocks. A routed down's
+# weights are ROUTED_DOWN_SCALE times the others', so the routed sum is of the mixer's size in a stream and not a few
+# percent of it: a walk that reads a routed stack wrongly moves the stream by as much.
+NAME_ROUTED = "qwen4exp-synth4-routed.gguf"
+ROUTED = {0: (42, 10), 1: (11, 11), 2: (10, 42), 3: (42, 12)}
+ROUTED_DOWN_SCALE = 16.0
+# (PIN(2026-12-31): measured by `--routed --print-sha` on the first run.)
+EXPECTED_SHA256_ROUTED = "4ee9531580225ae2e5009a5f733f877479ed45fb18d610988dca5cc13caf03d7"
+
 # ggml tensor types used below -> (elements per block, bytes per block).
-F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16 = 0, 1, 8, 12, 13, 14, 20, 30
+F32, F16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16, Q2_0 = 0, 1, 8, 10, 11, 12, 13, 14, 20, 30, 42
 BLOCK = {F32: (1, 4), F16: (1, 2), BF16: (1, 2), Q8_0: (32, 34), Q4_K: (256, 144), Q5_K: (256, 176),
-         Q6_K: (256, 210), IQ4_NL: (32, 18)}
+         Q6_K: (256, 210), IQ4_NL: (32, 18), Q2_K: (256, 84), Q3_K: (256, 110), Q2_0: (64, 18)}
 # GGUF value types.
 U8, I8, U16, I16, U32, I32, F32V, BOOL, STR, ARR, U64 = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 SD = 0.02  # the standard deviation the quantized blocks' scales aim at
@@ -368,14 +381,21 @@ def ssm_a(name, n):
     return b"".join(struct.pack("<f", -(0.5 + 3.5 * (raw[2 * i] | raw[2 * i + 1] << 8) / 65536.0)) for i in range(n))
 
 
-def quant(name, ty, blocks):
-    """Random block payloads, each block's f16 scale fields set to finite values for weights near SD."""
+def quant(name, ty, blocks, wide=1.0):
+    """Random block payloads, each block's f16 scale fields set to finite values for weights near SD (`wide` times it)."""
     el, by = BLOCK[ty]
     out = bytearray(stream(name, blocks * by))
-    if ty == Q8_0:
+    if ty == Q2_K:
+        d = wide * SD / 13.9
+        scales = [(80, d), (82, 1.5 * d)]
+    elif ty == Q3_K:
+        scales = [(108, wide * SD / 43.4)]
+    elif ty == Q2_0:
+        scales = [(0, wide * SD / 1.22)]
+    elif ty == Q8_0:
         scales = [(0, SD / 74.0)]
     elif ty == Q4_K:
-        d = SD / 255.0
+        d = wide * SD / 255.0
         scales = [(0, d), (2, 7.5 * d)]
     elif ty == Q5_K:
         d = SD / 521.0
@@ -393,8 +413,8 @@ def quant(name, ty, blocks):
     return bytes(out)
 
 
-def fill(name, ty, dims):
-    """The tensor's bytes, a chunk at a time."""
+def fill(name, ty, dims, wide=1.0):
+    """The tensor's bytes, a chunk at a time; `wide` scales a quantized tensor's weights."""
     count = 1
     for d in dims:
         count *= d
@@ -411,11 +431,23 @@ def fill(name, ty, dims):
         if ty in (F32, F16, BF16):
             yield ones(tag, n) if ty == F32 and name.endswith("norm.weight") else noise(tag, ty, n)
         else:
-            yield quant(tag, ty, n)
+            yield quant(tag, ty, n, wide)
 
 
-def build(path):
-    rows, end = tensor_table()
+def routed_table():
+    """TENSORS with the routed stacks in ROUTED's types."""
+    out = []
+    for line in TENSORS:
+        name, dims, ty = line.split()
+        stem = name.split(".", 2)[-1]
+        if stem in ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"):
+            ty = ROUTED[int(name.split(".")[1])][stem.startswith("ffn_down")]
+        out.append(f"{name} {dims} {ty}")
+    return out
+
+
+def build(path, tensors=None):
+    rows, end = tensor_table(tensors)
     head = header(rows)
     sha = hashlib.sha256()
     with open(path, "wb") as f:
@@ -428,7 +460,8 @@ def build(path):
                 f.write(b"\0" * pad)
                 sha.update(b"\0" * pad)
             wrote = 0
-            for data in fill(name, ty, dims):
+            wide = ROUTED_DOWN_SCALE if tensors and name.endswith("ffn_down_exps.weight") else 1.0
+            for data in fill(name, ty, dims, wide):
                 f.write(data)
                 sha.update(data)
                 wrote += len(data)
@@ -571,22 +604,27 @@ def main(argv):
     flags = [a for a in argv if a.startswith("--")]
     if flags == ["--shapes"] and len(args) == 1:
         return shapes(args[0])
+    routed = "--routed" in flags
+    flags = [f for f in flags if f != "--routed"]
     if any(f not in ("--print-sha", "--self-test", "--print-probe") for f in flags) or len(args) > 1:
-        die(64, "usage: synth-qwen4.py [--self-test | --print-sha | --print-probe | --shapes] [OUT_DIR]")
+        die(64, "usage: synth-qwen4.py [--self-test | --print-sha | --print-probe | --shapes | --routed [--print-sha]] [OUT_DIR]")
+    if routed and flags not in ([], ["--print-sha"]):
+        die(64, "--routed takes --print-sha alone beside it")
+    tensors, name, pin = (routed_table(), NAME_ROUTED, EXPECTED_SHA256_ROUTED) if routed else (None, NAME, EXPECTED_SHA256)
     if "--self-test" in flags:
         return self_test(False)
     if "--print-probe" in flags:
         return self_test(True)
     root = args[0] if args else os.path.join(os.environ.get("BLOOMERY_FIXTURE_ROOT", "/models/fixtures"), "qwen4exp-synth4")
-    final = os.path.join(root, NAME)
+    final = os.path.join(root, name)
     if "--print-sha" not in flags and os.path.exists(final):
         digest = file_sha256(final)
-        if digest != EXPECTED_SHA256:
-            die(65, f"{final} has sha256 {digest}, not the pinned {EXPECTED_SHA256}: another file under this name; "
+        if digest != pin:
+            die(65, f"{final} has sha256 {digest}, not the pinned {pin}: another file under this name; "
                     "remove it to have this generator make its own")
         print(f"synth-qwen4: {final} is there, sha256 {digest} as pinned")
         return 0
-    rows, end = tensor_table()
+    rows, end = tensor_table(tensors)
     size = len(header(rows)) + end
     os.makedirs(root, exist_ok=True)
     free = shutil.disk_usage(root).free
@@ -594,12 +632,12 @@ def main(argv):
         die(70, f"{root} has {free} bytes free; the file needs {size} and 512 MiB beside it")
     tmp = f"{final}.tmp.{os.getpid()}"
     try:
-        digest, n = build(tmp)
+        digest, n = build(tmp, tensors)
         print(f"synth-qwen4: wrote {n} bytes, sha256 {digest}")
         if "--print-sha" in flags:
             return 0
-        if digest != EXPECTED_SHA256:
-            die(65, f"the file's sha256 is {digest}; this generator pins {EXPECTED_SHA256}: the file is not kept")
+        if digest != pin:
+            die(65, f"the file's sha256 is {digest}; this generator pins {pin}: the file is not kept")
         os.replace(tmp, final)
     finally:
         if os.path.exists(tmp):
