@@ -36,6 +36,7 @@
 //! [`PoolPlan::pump`] names the core the pump is pinned to and why, or why it
 //! floats.
 
+pub mod ahead;
 pub mod helper;
 mod topology;
 

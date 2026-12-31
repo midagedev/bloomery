@@ -413,9 +413,10 @@ pub fn bulk_chunks(rows: usize) -> (usize, usize) {
 
 /// Host bytes a bulk pass of `rows` positions makes and keeps, whose widest routed
 /// expert takes `expert_bytes`: the lane's staging, each chunk's activations and
-/// sums with two layers' picks and weights, and the host union's slabs a chunk
-/// wide. The first two are pinned: made at load where no host expert yields to
-/// them, else with the slabs at the first call that runs the pass.
+/// sums with two layers' picks and weights, the engram rows read beside it
+/// ([`rows_ahead_bytes`]), and the host union's slabs a chunk wide. All but the
+/// slabs and the rows' ids are pinned: made at load where no host expert yields
+/// to them, else with the slabs at the first call that runs the pass.
 #[must_use]
 pub fn bulk_host_bytes(hp: &Hparams, expert_bytes: u64, rows: usize) -> u64 {
     let (n, ff, used) = (hp.n_embd, hp.experts.ff, hp.experts.n_used);
@@ -424,7 +425,24 @@ pub fn bulk_host_bytes(hp: &Hparams, expert_bytes: u64, rows: usize) -> u64 {
     let picks = 2 * 2 * used;
     let shares = 4 * chunks * wide * (2 * n + picks);
     let slots = UnionScratch::tail_slots(wide, BULK_SHARE_SLOTS, used);
-    staging + (shares + UnionScratch::slab_bytes(n, ff, wide, slots)) as u64
+    let ahead = rows_ahead_bytes(hp, rows);
+    staging + (shares + ahead + UnionScratch::slab_bytes(n, ff, wide, slots)) as u64
+}
+
+/// Host bytes of the engram rows a bulk pass of `rows` positions reads beside its
+/// layers, of every site, and of their row ids: the most a load makes, one whose
+/// engram step runs a chunk at a time makes none. 0 where the card's row kernel
+/// takes the tables' type a token at a time, which reads the rows before the pass.
+#[must_use]
+pub fn rows_ahead_bytes(hp: &Hparams, rows: usize) -> usize {
+    let (Some(engram), Some(GgmlType::Q8_0)) = (&hp.engram, hp.rows.engram) else {
+        return 0;
+    };
+    let (block, bytes) = (GgmlType::Q8_0.blck_size(), GgmlType::Q8_0.type_size());
+    let block = usize::try_from(block.unwrap_or(1)).unwrap_or(1);
+    let row = engram.key_length / block * usize::try_from(bytes.unwrap_or(0)).unwrap_or(0);
+    let token = engram.layer_ids.len() * engram.rows_per_token();
+    group_sets(rows.div_ceil(T_MAX)) * T_MAX * token * (row + size_of::<u32>())
 }
 
 /// The buffers a bulk pass of `rows` positions cuts from its span for a call,
@@ -1332,6 +1350,16 @@ mod tests {
         let shares = 4 * 1536 * (2 * 256 + 2 * 2 * 2);
         let slabs = 2 * 1536 * 296 + 1536 * (296 + 4 * 3 * 256);
         assert_eq!(bulk_host_bytes(&hp, 1000, 1024), 24 * 1000 + shares + slabs);
+        // Two sites of 24 rows, each 8 blocks of 34 bytes and an id, for the
+        // three sets' tokens; a table read a token at a time makes none.
+        let mut sites = Hparams::v41_fixture_model();
+        let rows = 1536 * 2 * 24 * (8 * 34 + 4);
+        assert_eq!(rows_ahead_bytes(&sites, 1024), rows);
+        assert_eq!(rows_ahead_bytes(&hp, 1024), 0);
+        let with = bulk_host_bytes(&sites, 1000, 1024);
+        sites.rows.engram = Some(GgmlType::MXFP8);
+        assert_eq!(rows_ahead_bytes(&sites, 1024), 0);
+        assert_eq!(with - bulk_host_bytes(&sites, 1000, 1024), rows as u64);
         assert_eq!(bulk_chunks(1024), (1536, 1));
         assert_eq!(bulk_chunks(4096), (4096, 2));
         assert_eq!(bulk_chunks(16_384), (4096, 5));

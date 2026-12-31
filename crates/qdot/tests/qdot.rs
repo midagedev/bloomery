@@ -6391,6 +6391,65 @@ fn hw_iq1s_wide_matches_dot_row() {
     iq_wide_synthetic(GgmlType::IQ1_S, 50, 256, &[6144, 768, 256], &IQ1S_ENDS);
 }
 
+/// IQ1_S rows clause: a chunk of 1..=17 rows (short of one band of eight, two bands and one row
+/// more) against 1..=WIDE_COLS columns — every `dot_rows_cols` value is `scale` times the scalar
+/// mirror's, bit for bit. The rows are the ends of [`IQ1S_ENDS`] and random ones, so an end row
+/// takes every place of a band as the chunk's first row moves; k = 5120 and 2304 (DeepSeek V4.1's
+/// gate/up and down experts), 768 and 256. The outputs start as NaN, so an unwritten one fails too.
+#[test]
+#[ignore = "hw: needs the box (AVX2)"]
+fn hw_iq1s_rows_match_mirror() {
+    let ty = GgmlType::IQ1_S;
+    assert!(
+        qdot::has_wide(ty),
+        "IQ1_S has no wide kernel on this CPU — the clause would compare dot_row_cols"
+    );
+    let mut rng = Lcg(0x15_BA4D);
+    let scale = -0.75f32;
+    for k in [5120usize, 2304, 768, 256] {
+        let nb = k / 256;
+        let row_bytes = 50 * nb;
+        let mut bytes = legacy_end_rows(&IQ1S_ENDS, nb, |end| end());
+        for _ in 0..11 * nb {
+            bytes.extend_from_slice(&iq_random_block(&mut rng, 50, &[0]));
+        }
+        let nrows = bytes.len() / row_bytes;
+        let owned = legacy_tile_columns(ty, k, vec![]);
+        let n = owned.len();
+        let want: Vec<f32> = bytes
+            .chunks_exact(row_bytes)
+            .flat_map(|row| owned.iter().map(move |a| (row, a)))
+            .map(|(row, a)| dot_row_scalar(ty, row, a, k).unwrap() * scale)
+            .collect();
+        let mut calls = 0;
+        for rows in 1..=17 {
+            for c in 1..=qdot::WIDE_COLS {
+                let first = (rows + c) % (nrows - rows + 1);
+                let cols: Vec<&[u8]> = (0..c).map(|j| owned[(j + rows) % n].as_slice()).collect();
+                let mut out = vec![vec![f32::NAN; rows]; c];
+                let mut slices: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
+                let chunk = &bytes[first * row_bytes..(first + rows) * row_bytes];
+                qdot::dot_rows_cols(ty, chunk, row_bytes, &cols, k, scale, &mut slices).unwrap();
+                for (j, col) in out.iter().enumerate() {
+                    for (r, &got) in col.iter().enumerate() {
+                        let w = want[(first + r) * n + (j + rows) % n];
+                        assert_eq!(
+                            got.to_bits(),
+                            w.to_bits(),
+                            "k = {k}, {rows} rows x {c} columns, row {r}, column {j}: {got:e} vs \
+                             the mirror's {w:e}"
+                        );
+                    }
+                }
+                calls += 1;
+            }
+        }
+        eprintln!(
+            "IQ1_S rows (k = {k}): {calls} calls, 1..=17 rows x 1..=32 columns, bit-identical"
+        );
+    }
+}
+
 /// A wide call's column count outside `1..=WIDE_COLS`, an `out` of another length and a short
 /// column are named refusals, before any kernel runs — on a type with a wide kernel and on one
 /// without.
@@ -9696,12 +9755,13 @@ fn chunked_dot_rows_cols_and_f32_match_single_row_bit_for_bit() {
     let nrows = 12usize;
     let scale = 0.75f32;
 
-    // 1. dot_rows_cols across Q4_K, Q8_0, Q6_K, IQ2_XXS (wide) for 1, 5, 11 cols.
+    // 1. dot_rows_cols across Q4_K, Q8_0, Q6_K, IQ2_XXS (wide), IQ1_S (bands) for 1, 5, 11 cols.
     for (ty, vpb, bb) in [
         (GgmlType::Q4_K, 256usize, 144usize),
         (GgmlType::Q8_0, 32, 34),
         (GgmlType::Q6_K, 256, 210),
         (GgmlType::IQ2_XXS, 256, 66),
+        (GgmlType::IQ1_S, 256, 50),
     ] {
         let nb = k / vpb;
         let row_bytes = nb * bb;

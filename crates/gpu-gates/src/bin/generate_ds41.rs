@@ -2494,11 +2494,12 @@ mod drive {
         if let Some(st) = m.body_parts("generate_ds41")?.2.take_bulk_stats() {
             let (lane, share) = (st.lane, st.share);
             println!(
-                "bulk pass: {} layers, {lane}; {} experts on the host ({} slots), {} idle; the pass's thread waited \
+                "bulk pass: {} layers, {lane}; {} experts on the host ({} slots, {} calls cut), {} idle; the pass's thread waited \
                  {:.1} ms for routes and split {:.1} ms, the unions' ran {:.1} ms; device buffers {:.2} GB",
                 st.layers,
                 share.hosted,
                 share.host_slots,
+                st.cuts,
                 share.idle,
                 share.wait_us as f64 / 1e3,
                 share.split_us as f64 / 1e3,
@@ -2510,6 +2511,14 @@ mod drive {
                 "bulk loans: {loans}; filled again in {:.1} ms, picked in {:.1} ms",
                 loans.fill_us as f64 / 1e3,
                 loans.pick_us as f64 / 1e3
+            );
+            if let Some(t) = st.experts {
+                println!("bulk pass, the card: {t}");
+            }
+            println!(
+                "bulk pass, the engram rows: {} reads beside the layers, waited for {:.1} ms",
+                st.row_reads,
+                st.row_wait_us as f64 / 1e3
             );
         }
         let b = m.body("generate_ds41")?;

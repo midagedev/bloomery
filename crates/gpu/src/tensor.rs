@@ -489,6 +489,22 @@ impl<T: DeviceCopy> PinnedStage<T> {
         Ok(())
     }
 
+    /// The pinned buffer lent out: its elements, for the caller to deal out to other threads,
+    /// and what uploads a part of them handed back. Waits for the uploads before it.
+    pub fn lend(&mut self) -> Result<(&mut [T], LentUploads<'_, T>), GpuError> {
+        self.copied.synchronize()?;
+        let host = self.host.as_mut_slice();
+        let span = host.as_ptr_range();
+        Ok((
+            host,
+            LentUploads {
+                span,
+                copied: &self.copied,
+                _loan: PhantomData,
+            },
+        ))
+    }
+
     /// Enqueue an asynchronous copy of the first `len` elements into `dst`
     /// starting at element `dst_off` on `stream` and record the completion event.
     pub fn upload_at(
@@ -542,6 +558,45 @@ impl<T: DeviceCopy> PinnedStage<T> {
         vals: &[T],
     ) -> Result<(), GpuError> {
         self.write_and_upload_at(stream, dst, 0, vals)
+    }
+}
+
+/// The uploads of a [`PinnedStage`] lent out ([`PinnedStage::lend`]).
+pub struct LentUploads<'a, T> {
+    span: std::ops::Range<*const T>,
+    copied: &'a CudaEvent,
+    /// The loan's own lifetime and no shorter one: a part lent on for less than the loan could be
+    /// written again under its copy.
+    _loan: PhantomData<*mut &'a mut [T]>,
+}
+
+impl<'a, T: DeviceCopy> LentUploads<'a, T> {
+    /// Enqueue an asynchronous copy of `part`, elements of the lent buffer, into `dst` from
+    /// element `dst_off` on `stream`, the one stream of the loan, and record the completion
+    /// event. The part is given up: nobody writes it until the buffer is asked for again.
+    pub fn upload(
+        &self,
+        stream: &CudaStream,
+        part: &'a mut [T],
+        dst: &mut DeviceBuffer<T>,
+        dst_off: usize,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "LentUploads::upload";
+        let at = part.as_ptr_range();
+        if at.start < self.span.start || at.end > self.span.end {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{} elements outside the lent buffer", part.len()),
+            ));
+        }
+        let mut win = WindowMut::of_mut(dst, dst_off * size_of::<T>(), part.len())?;
+        // SAFETY: `part` lies in the stage's pinned buffer (checked above) and is borrowed for
+        // as long as the stage is, so nothing writes it before the stage is free again; and the
+        // stage's `host_mut`, `lend` and `Drop` each wait for `copied`, recorded behind the copy,
+        // before they hand out, write or free it.
+        unsafe { win.copy_from_host_async_unchecked(stream, part)? };
+        self.copied.record(stream)?;
+        Ok(())
     }
 }
 
@@ -757,6 +812,21 @@ pub unsafe fn htod_2d<D>(
     // caller's.
     let rc = unsafe { sys::cuMemcpy2DAsync_v2(&raw const copy, stream.cu_stream()) };
     cu(rc, "cuMemcpy2DAsync_v2 (host to device)")
+}
+
+/// The 2-D copy `shape` from `src` to the front of `dst`, done when this returns: an upload of
+/// rows that leaves out what lies between them.
+pub fn upload_2d<T: DeviceCopy>(
+    stream: &CudaStream,
+    dst: &mut DeviceBuffer<T>,
+    src: &[T],
+    shape: Pitched,
+) -> Result<(), GpuError> {
+    let (host, len) = (src.as_ptr().cast(), size_of_val(src));
+    // SAFETY: `src` is borrowed until this returns, and the stream has done the copy by then.
+    unsafe { htod_2d(stream, dst, 0, host, len, shape)? };
+    stream.synchronize()?;
+    Ok(())
 }
 
 /// The check of a device-to-device 2-D copy ([`dtod_2d`]): `shape` read with
