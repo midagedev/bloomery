@@ -481,10 +481,6 @@ fn roots() -> Vec<(Value, Vec<Value>)> {
             json!({"type": "object", "properties": {"a\\b": text, "c d": text}}),
             vec![json!({"a\\b": "x"}), json!({"c d": "x"})],
         ),
-        (
-            json!({"type": "object", "properties": {"a\"b": text, "c": text}}),
-            vec![json!({"a\"b": "x"}), json!({"c": "x"})],
-        ),
     ]
 }
 
@@ -493,16 +489,11 @@ fn roots() -> Vec<(Value, Vec<Value>)> {
 /// whatever else it admits ([`StringReads`]), an argument the tool does not name
 /// by its `additionalProperties`; Qwen's reads a `type: boolean`
 /// as one of the two alone and an argument the tool does not name as an error
-/// where its schema says it takes none. A name that spells the end of the tag
-/// it stands in is no name.
+/// where its schema says it takes none.
 fn unread(format: ToolFormat, parameters: &Value, args: &Value) -> bool {
     let qwen = matches!(format, ToolFormat::QwenXml(_));
     let raw = qwen || matches!(format, ToolFormat::KvMarkup(_) | ToolFormat::ErnieXml);
-    let quoted = qwen || matches!(format, ToolFormat::Dsml(_) | ToolFormat::ErnieXml);
     args.as_object().expect("arguments").iter().any(|(k, v)| {
-        if quoted && k.contains('"') || raw && k.contains(['<', '>']) {
-            return true;
-        }
         let named = parameters["properties"].get(k);
         let other = super::super::other_arguments(parameters);
         let Some(schema) = named.or(other) else {

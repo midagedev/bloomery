@@ -1553,7 +1553,9 @@ impl Fun<'_> {
     /// order, each at most once and every required one before the close, and
     /// beside them, where the call may write some, any number of `other`, given
     /// the name and the argument whose value it writes. `none` is what the format
-    /// writes for a call that writes none.
+    /// writes for a call that writes none. An argument whose name the markup cannot
+    /// hold is refused, loosened or not: the model writes that name and the scan
+    /// reads it, so a program without it would shut out a call the tool takes.
     pub(crate) fn parameters(
         &self,
         order: Order,
@@ -1568,8 +1570,10 @@ impl Fun<'_> {
             parts.push(text(close));
             return Ok(parts);
         }
-        let named = || self.args.iter().filter(|a| a.tagged);
-        let members = named().map(|a| {
+        if let Some(a) = self.args.iter().find(|a| !a.tagged) {
+            return Err(outside(&a.path, not_markable("the parameter name", a.key)));
+        }
+        let members = self.args.iter().map(|a| {
             Ok(Member {
                 parts: block(a)?,
                 required: a.required,
@@ -1577,7 +1581,7 @@ impl Fun<'_> {
         });
         let other = self.others.as_ref().map(|schema| {
             other(Undeclared {
-                names: Arc::new(Names::beside(named().map(|a| a.key), false)),
+                names: Arc::new(Names::beside(self.args.iter().map(|a| a.key), false)),
                 value: Arg {
                     key: "",
                     schema: Cow::Borrowed(schema),
@@ -1602,11 +1606,12 @@ impl Fun<'_> {
     /// it: its arguments any JSON object, or, in a format that writes each in
     /// markup of its own, each of them left out or held to its one `type`, and
     /// others where it took some. A tool of more arguments than a walk may choose
-    /// among is held to none of them, their names still each written once.
-    fn loosened(self) -> Self {
+    /// among is held to none of them, their names still each written once; it keeps
+    /// those no markup can hold, which [`Fun::parameters`] refuses.
+    fn loosened(mut self) -> Self {
         if self.args.len() > MEMBERS_MAX {
+            self.args.retain(|a| !a.tagged);
             return Fun {
-                args: Vec::new(),
                 others: Some(Cow::Borrowed(&ANY)),
                 loose: true,
                 ..self
@@ -1773,6 +1778,14 @@ fn plain(name: &str) -> bool {
 /// Whether a call's markup may hold `name` as it is and be read back.
 fn markable(name: &str) -> bool {
     !name.is_empty() && !name.contains(|c: char| c.is_control() || "\"<>".contains(c))
+}
+
+/// The refusal of a name that is not [`markable`].
+fn not_markable(what: &str, name: &str) -> String {
+    format!(
+        "{what} {name:?} cannot stand in the chat format's markup (non-empty, none of \" < > or a \
+         control character)"
+    )
 }
 
 /// The refusal of a name that is not [`plain`].
