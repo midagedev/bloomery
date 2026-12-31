@@ -2580,7 +2580,9 @@ mod q8f32_kernels {
     /// 8 rows per 256-thread block, [`f32_lane_partials`]' lane walk and
     /// `gemv_lane_sums`' butterfly: every output bit for bit `f32_gemv`'s on its
     /// row and column, so the F32 tile's (`f32_tile_gemm`) too. `k` a positive
-    /// multiple of 32 (host-checked).
+    /// multiple of 32 (host-checked). A warp asks L2 for its whole row first
+    /// (`l2_prefetch`): the launch is a few rows for as many warps, which leaves
+    /// the card's memory idle between one pass of its walk and the next.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(
@@ -2612,6 +2614,10 @@ mod q8f32_kernels {
             return;
         }
         let lane = warp::lane_id() as usize;
+        // The walk below waits for a trip to DRAM a pass; behind this one, for
+        // the first alone.
+        let row_bytes = k as usize * size_of::<f32>();
+        l2_prefetch(w, row * row_bytes, row_bytes, lane);
         // SAFETY: row < n_rows, so w.len() >= n_rows·k >= (row + 1)·k, and
         // x.len() >= m_cols·k, by the launch contract; the launcher passes k a
         // positive multiple of 32 and m_cols in 1..=8 (`check_gemv_geometry`);

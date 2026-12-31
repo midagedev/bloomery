@@ -5,7 +5,8 @@
 //! new slots. Three entries run the same conv, norm and ring rule: the decay
 //! of each value head (`gdn_conv_prep`, Gated DeltaNet), or of each (value
 //! head, key channel) (`kda_conv_prep`, Kimi Delta Attention as GLM-5.3-Flash
-//! runs it, and `kda_conv_prep_sp2`, as Solar-Open2 runs it).
+//! runs it, and `kda_conv_prep_sp2`, as Solar-Open2 runs it). A call of few
+//! tokens of a Gated DeltaNet layer is [`super::conv_rows`]'s launch.
 //! `gdn_conv_prep_bf16` is `gdn_conv_prep` over channels held as BF16 words
 //! (a ubatch walk's projection stores them so), each value widened as it is
 //! read: its outputs are the F32 entry's rule over the widened values.
@@ -73,6 +74,7 @@
 //! finite. `max(NaN, eps)` would otherwise turn an overflowed norm into a
 //! zero head.
 
+use super::conv_rows::{self, ConvRowsArgs, ConvRowsKernels};
 use super::{BLOCK, CONV_ROWS, CONV_TAPS, HEAD, LinearShape, Q_SCALE, RING_ROWS, ring_input};
 use super::{DECAY_HEAD, DECAY_KEY, KDA_BETA_X1, KDA_BETA_X2, KDA_GATE_SIGMOID, KDA_GATE_SOFTPLUS};
 use super::{expf_ik, sigmoid, silu, softplus};
@@ -1209,6 +1211,7 @@ fn check_rows(
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.
 pub struct ConvKernels {
     module: conv_kernels::LoadedModule,
+    rows: ConvRowsKernels,
 }
 
 impl ConvKernels {
@@ -1217,14 +1220,17 @@ impl ConvKernels {
         // SAFETY: this package owns the embedded device bundle produced for
         // the module above; the launcher checks its launch contract.
         let module = unsafe { crate::shared_module!(conv_kernels, ctx)? };
-        Ok(ConvKernels { module })
+        let rows = ConvRowsKernels::load(ctx)?;
+        Ok(ConvKernels { module, rows })
     }
 
     /// Enqueue the conv and prep of `args.m` tokens: `⌈units(m)·H / 4⌉`
     /// blocks of 128 threads, `H = 2·n_k + n_v`, the ring read and written
-    /// in place; BF16 channels by `gdn_conv_prep_bf16`, bit for bit the F32
-    /// rule over their widened values on that entry's lanes, refused by name
-    /// when `y` is not 8-byte aligned. Asynchronous, allocation-free,
+    /// in place; at most [`conv_rows::ROWS`] tokens of F32 channels by
+    /// `gdn_conv_rows`, the same values from as many blocks
+    /// ([`super::conv_rows`]); BF16 channels by `gdn_conv_prep_bf16`, bit for
+    /// bit the F32 rule over their widened values on that entry's lanes,
+    /// refused by name when `y` is not 8-byte aligned. Asynchronous, allocation-free,
     /// capturable.
     pub fn enqueue_conv_prep(
         &self,
@@ -1280,6 +1286,30 @@ impl ConvKernels {
             ));
         }
         let nv = shape.n_v;
+        if let ConvRows::F32(x) = x
+            && m <= conv_rows::ROWS
+        {
+            let a = ConvRowsArgs {
+                x,
+                w,
+                b_raw,
+                a_raw,
+                dt_bias,
+                ssm_a,
+                pos,
+                eps,
+                n_k: shape.n_k,
+                n_v: nv,
+                ba_pitch,
+                m,
+                fault,
+                y,
+                beta,
+                decay,
+                ring,
+            };
+            return self.rows.enqueue(stream, a);
+        }
         let grid = launch_u32(what, "grid", (units(m) * shape.conv_heads()).div_ceil(4))?;
         let n_k = launch_u32(what, "n_k", shape.n_k)?;
         let n_v = launch_u32(what, "n_v", nv)?;

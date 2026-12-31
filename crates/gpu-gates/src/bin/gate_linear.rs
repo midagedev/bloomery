@@ -801,6 +801,7 @@ mod gate {
         }
         tally(no_local_depot(&[
             "gdn_conv_prep",
+            "gdn_conv_rows",
             "gdn_delta",
             "gdn_norm_gate",
             "kda_conv_prep",
@@ -808,6 +809,7 @@ mod gate {
             "gdn_norm_gate_sigmoid",
             "gdn_delta_lanes",
             "gdn_delta_recovery",
+            "gdn_delta_verify",
             "gdn_chunk_prepare",
             "gdn_delta_prepared",
             "gdn_carry_keep",

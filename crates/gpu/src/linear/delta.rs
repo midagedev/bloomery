@@ -26,7 +26,8 @@
 //! lanes` and copies nothing. Each token's `o` and each state are the bits
 //! `gdn_delta` writes: the loop is its loop, the stores placed per row.
 //!
-//! A GDN verify can instead use [`DeltaKernels::enqueue_delta_recovery`].
+//! A GDN verify can instead use [`DeltaKernels::enqueue_delta_recovery`],
+//! in row mode `gdn_delta_verify` ([`super::delta_verify`]).
 //! Row mode leaves the committed state and stamps untouched and records each
 //! row's key, rounded update scalar and head decay in the store's record, a
 //! buffer beside the state ([`recovery_record_len`]). An accepted prefix is
@@ -139,6 +140,7 @@
 //! call after any other writer of the lane starts a chunk of its own. The
 //! carry moves with the lane wherever a state is copied.
 
+use super::delta_verify::{DeltaVerifyArgs, DeltaVerifyKernels};
 use super::{
     BLOCK, CARRY_HEAD, CARRY_ROWS, CHUNK_ROWS as CHUNK, DECAY_HEAD, DECAY_KEY, HEAD, KHeadMap,
     LinearShape,
@@ -206,7 +208,7 @@ pub fn lane_dot(a: [f32; KEYS_PER_LANE], b: [f32; KEYS_PER_LANE]) -> f32 {
 /// `g` is 16-byte aligned and addresses four f32 of global memory; with
 /// `NC`, memory no thread writes while the kernel runs.
 #[inline(always)]
-unsafe fn ld4<const NC: bool>(g: u64) -> [f32; 4] {
+pub(super) unsafe fn ld4<const NC: bool>(g: u64) -> [f32; 4] {
     let (a, b, c, d): (f32, f32, f32, f32);
     // SAFETY: the caller's contract.
     unsafe {
@@ -273,7 +275,7 @@ pub fn column_sum(x: f32) -> f32 {
 /// `DECAY_HEAD`, else by its own `dk`), then `u = (v − S'ᵀk)·β` and `S =
 /// fma(k, u, S')`.
 #[inline(always)]
-fn rule_row<const DECAY: u32>(
+pub(super) fn rule_row<const DECAY: u32>(
     s: [f32; KEYS_PER_LANE],
     k: [f32; KEYS_PER_LANE],
     dk: [f32; KEYS_PER_LANE],
@@ -284,7 +286,7 @@ fn rule_row<const DECAY: u32>(
 }
 
 #[inline(always)]
-fn rule_update<const DECAY: u32>(
+pub(super) fn rule_update<const DECAY: u32>(
     s: [f32; KEYS_PER_LANE],
     k: [f32; KEYS_PER_LANE],
     dk: [f32; KEYS_PER_LANE],
@@ -484,14 +486,14 @@ const PTILE: usize = CHUNK * PSTRIDE;
 /// Word of carried row `t`'s key heads in a carry of `kv = (n_k + n_v)·HEAD`
 /// words a row (module doc, "Carry"): its value heads follow them.
 #[inline(always)]
-const fn carry_row(t: usize, kv: usize) -> usize {
+pub(super) const fn carry_row(t: usize, kv: usize) -> usize {
     CARRY_HEAD + t * kv
 }
 
 /// Word of carried row `t`'s β of value head `h` in a carry of `kv` words a
 /// row over `nv` value heads; its decay lies [`CARRY_ROWS`]` · nv` words on.
 #[inline(always)]
-const fn carry_beta(t: usize, h: usize, kv: usize, nv: usize) -> usize {
+pub(super) const fn carry_beta(t: usize, h: usize, kv: usize, nv: usize) -> usize {
     carry_row(CARRY_ROWS, kv) + t * nv + h
 }
 
@@ -499,7 +501,7 @@ const fn carry_beta(t: usize, h: usize, kv: usize, nv: usize) -> usize {
 /// `n` rows standing at position `at` (module doc, "Carry"): `n` when the
 /// carry stands at `p0`, else zero. A count past [`CARRY_ROWS`] is invalid.
 #[inline(always)]
-const fn held_rows(n: usize, at: u32, p0: u32) -> Option<usize> {
+pub(super) const fn held_rows(n: usize, at: u32, p0: u32) -> Option<usize> {
     if n > CARRY_ROWS {
         None
     } else {
@@ -1199,7 +1201,8 @@ mod delta_kernels {
         }
     }
 
-    /// A verify's compact records, or their accepted prefix replay.
+    /// The replay of a verify's accepted prefix from its compact records
+    /// (`gdn_delta_verify` writes them, `crate::linear::delta_verify`).
     #[allow(
         clippy::too_many_arguments,
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -1210,13 +1213,8 @@ mod delta_kernels {
         domain = 1,
         block = (128, 1, 1),
         requires = (
-            qkv.len() >= m * (2 * n_k + n_v) * 128,
-            beta.len() >= m * n_v,
-            decay.len() >= m * n_v,
             lane.len() >= lane_at + 1,
             lanes >= 1,
-            pos.len() >= 1,
-            o.len() >= m * n_v * 128,
             state.len() >= lanes * n_v * 16384,
             stamp.len() >= lanes,
             carry.len() >= 4,
@@ -1224,9 +1222,6 @@ mod delta_kernels {
         )
     )]
     pub fn gdn_delta_recovery(
-        qkv: &[f32],
-        beta: &[f32],
-        decay: &[f32],
         lane: &[u32],
         lane_at: u32,
         lanes: u32,
@@ -1234,41 +1229,38 @@ mod delta_kernels {
         n_v: u32,
         grouped: u32,
         m: u32,
-        each: u32,
-        pos: &[u32],
         carry: &[f32],
         carried: u32,
         fault: FaultSink,
-        mut o: DisjointSlice<f32>,
         mut state: DisjointSlice<f32>,
         mut stamp: DisjointSlice<u32>,
         mut record: DisjointSlice<f32>,
     ) {
-        let o = o.as_mut_ptr();
         let state = state.as_mut_ptr();
         let stamp = stamp.as_mut_ptr();
         let record = record.as_mut_ptr();
         // SAFETY: the launch contract bounds every input and output, the
         // record's `m` rows included; the record is a buffer of its own, so
-        // no state write reaches it. Each record word has one writer; block
-        // zero's thread zero alone reads and writes the stamps.
+        // no state write reaches it, and block zero's thread zero alone reads
+        // and writes the stamps. The replay reads no qkv, beta, decay or pos
+        // and writes no o, so empty slices and a null o stand for them.
         unsafe {
             delta_lanes_body::<DECAY_HEAD, true>(
-                qkv,
-                beta,
-                decay,
+                &[],
+                &[],
+                &[],
                 lane,
                 lane_at,
                 lanes,
                 n_k,
                 n_v,
                 grouped,
-                (m, each, 0),
+                (m, 0, 0),
                 thread::blockIdx_x() as usize,
-                pos,
+                &[],
                 (carry, carried),
                 fault,
-                o,
+                core::ptr::null_mut(),
                 state,
                 stamp,
                 record,
@@ -1276,8 +1268,8 @@ mod delta_kernels {
         }
     }
 
-    /// [`gdn_delta_recovery`]'s replay (`each == 0`) of `n_stores` stores in
-    /// one launch ([`DeltaKernels::enqueue_delta_recovery_layers`]): blocks
+    /// [`gdn_delta_recovery`]'s replay of `n_stores` stores in one launch
+    /// ([`DeltaKernels::enqueue_delta_recovery_layers`]): blocks
     /// `s·per .. (s + 1)·per`, `per = 8·n_v`, are store `s`'s launch, block
     /// `b - s·per` of it, on the state, stamps, carry, record and fault layer
     /// of row `s` of `table` ([`RecoveryTable`]). A replay reads no `qkv`, `beta` or
@@ -1368,7 +1360,7 @@ mod delta_kernels {
         }
     }
 
-    /// [`gdn_delta_recovery`]'s verify (`each != 0`) of several sequences'
+    /// `gdn_delta_verify`'s rule (module doc, "Recovery") for several sequences'
     /// rows in one launch ([`lanes_seqs_block`]): each sequence's words are
     /// the lane word, the carry (0 for none), the state, the stamps and the
     /// record, in that order.
@@ -2328,6 +2320,7 @@ pub(crate) struct DeltaSeqsArgs<'a, 's> {
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.
 pub struct DeltaKernels {
     module: delta_kernels::LoadedModule,
+    verify: DeltaVerifyKernels,
 }
 
 impl DeltaKernels {
@@ -2336,7 +2329,8 @@ impl DeltaKernels {
         // SAFETY: this package owns the embedded device bundle produced for
         // the module above; the launcher checks its launch contract.
         let module = unsafe { crate::shared_module!(delta_kernels, ctx)? };
-        Ok(DeltaKernels { module })
+        let verify = DeltaVerifyKernels::load(ctx)?;
+        Ok(DeltaKernels { module, verify })
     }
 
     /// Enqueue the delta step of `args.m` tokens with one decay per value
@@ -3110,7 +3104,7 @@ pub(super) unsafe fn delta_lanes_over<const DECAY: u32, const RECOVERY: bool, S:
 /// lead + m_s` of `qkv`, `beta`, `decay`, `pos` and `o` and its own words:
 /// the lane word, the carry (0 for none), the state, the stamps and the
 /// record. With `RECOVERY` its rows are a verify recorded into its record
-/// after its carry (`gdn_delta_recovery`'s `each != 0`); else its step in
+/// after its carry, `gdn_delta_verify`'s rule; else its step in
 /// place after its carry (`gdn_delta_lanes`' `each == 0`), and the record
 /// word is never read. A block past the table's sequences returns.
 ///
@@ -3767,13 +3761,32 @@ impl DeltaKernels {
         let grid = launch_u32(WHAT, "grid", nv * (HEAD / COLUMNS_PER_BLOCK))?;
         let cfg = LaunchConfig1D::new(grid, BLOCK, 0);
         if let Some(record) = record {
+            if each {
+                let a = DeltaVerifyArgs {
+                    qkv,
+                    beta,
+                    decay,
+                    state,
+                    stamp,
+                    lane,
+                    lane_at,
+                    lanes,
+                    n_k: shape.n_k,
+                    n_v: nv,
+                    grouped: grouped_arg(shape.map),
+                    m,
+                    pos,
+                    carry,
+                    fault,
+                    o,
+                    record,
+                };
+                return self.verify.enqueue(stream, a);
+            }
             let prep = self.module.prepare_gdn_delta_recovery(cfg)?;
             self.module.gdn_delta_recovery(
                 stream,
                 &prep,
-                qkv,
-                beta,
-                decay,
                 lane,
                 launch_u32(WHAT, "lane_at", lane_at)?,
                 launch_u32(WHAT, "lanes", lanes)?,
@@ -3781,12 +3794,9 @@ impl DeltaKernels {
                 launch_u32(WHAT, "n_v", nv)?,
                 grouped_arg(shape.map),
                 launch_u32(WHAT, "m", m)?,
-                u32::from(each),
-                pos,
                 carry.unwrap_or(qkv),
                 u32::from(carry.is_some()),
                 fault,
-                o,
                 state,
                 stamp,
                 record,

@@ -52,6 +52,7 @@ const EARLY: &[Early] = &[
     early("bf16_gemv_mcol_vec", &[0], &[1]),
     early("dense_join_wide_2", &[0, 1], &[2]),
     early("dense_join_wide_4", &[0, 1, 2, 3], &[4]),
+    early("gdn_conv_rows", &[1, 4, 5, 6, 10], &[0, 2, 3]),
     early("hc_narrow_down_4", &[0, 1, 2], &[3, 4]),
     early("hc_narrow_up_mix_4", &[0, 1], &[2, 3, 4]),
     early("iq1_m_cols4", &[0], &[1, 3]),
@@ -114,10 +115,12 @@ const _: () = {
 };
 
 /// Of [`EARLY`], the entries that join paths: each edge into one becomes programmatic where every one comes from a kernel,
-/// and its wait is for all of them. The card sets it up once each has let its dependents start or has ended. Which weights
-/// it asks for is what a launch wrote (the router's places), so that one has to have ended by then: one of the joined
-/// launches is behind ordinary edges alone, started once everything before it had ended, or the join is not set up early.
+/// and its wait is for all of them. The card sets it up once each has let its dependents start or has ended. Ahead of its
+/// wait it reads what a launch wrote before the ones it joins (the router's places that name its weights, a delta layer's
+/// conv ring), so that one has to have ended by then: one of the joined launches is behind ordinary edges alone, started
+/// once everything before it had ended, or the join is not set up early.
 const JOINS: &[&str] = &[
+    "gdn_conv_rows",
     "iq1_m_down_join",
     "iq1_s_down_join",
     "iq2_s_down_join",

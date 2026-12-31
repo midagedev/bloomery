@@ -175,9 +175,11 @@ pub(crate) fn still_written<T>(x: &[T]) {
 /// `byte0` on, one line per lane per pass of the warp. A gemv warp walks its
 /// row with few loads in flight per lane; issuing the row's lines first lets
 /// the walk's loads hit L2. A hint only: it reads nothing into registers and
-/// changes no value. Only entries an integrated device launches call it: the
-/// `_prefetch` gemvs ([`crate::row_prefetch`]) and the fused HC up and mix,
-/// which asks for the normed streams its mix reads while its MMA runs.
+/// changes no value. It pays where a launch leaves the memory idle between its
+/// passes: the entries an integrated device launches (the `_prefetch` gemvs,
+/// [`crate::row_prefetch`], and the fused HC up and mix, which asks for the
+/// normed streams its mix reads while its MMA runs), and `f32_gemv_mcol` of a
+/// few rows.
 ///
 /// The caller keeps the range inside `w`. The first line can start before
 /// `byte0`, and before `w` itself when `w` is a window into a larger buffer;

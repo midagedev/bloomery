@@ -1522,10 +1522,11 @@ fn gdn(
     gdn_out(c, gp, s, m, sink)
 }
 
-/// A delta layer's projections over every row of `s.mixed`: q·k·v, then
-/// `branch` forked, the joined β·α into `ba` in one launch
-/// ([`beta_alpha_rows`]) and `z` on the branch, beside the conv and the
-/// delta step. The fork returned is joined before the gated norm reads `z`.
+/// A delta layer's projections over every row of `s.mixed`: q·k·v, and on
+/// `branch` beside it the joined β·α into `ba` in one launch
+/// ([`beta_alpha_rows`]), which the conv waits for, then `z`, which runs on
+/// beside q·k·v's end, the conv and the delta step. The fork returned is
+/// joined before the gated norm reads `z`.
 fn gdn_in<'b>(
     c: &Ctx38<'_>,
     gp: &GdnPlan,
@@ -1542,12 +1543,11 @@ fn gdn_in<'b>(
         ..
     } = s;
     let mixed = c.mixed_rows(c.gpu.stream(), (packed, gp.narrow.input), mixed, m, sink)?;
-    let ahead = branch.fork()?;
-    let on = (ahead.stream(), &mut *by_fork);
+    let fork = branch.fork()?;
+    let on = (fork.stream(), &mut *by_fork);
     beta_alpha(c, gp, on, mixed, (m, sink), &mut g.ba)?;
     c.project(by, &gp.qkv, mixed, m, sink, Out::whole(&mut g.x))?;
-    ahead.join()?;
-    let fork = branch.fork()?;
+    fork.meet()?;
     c.project_on(
         fork.stream(),
         by_fork,
