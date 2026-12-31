@@ -859,6 +859,44 @@ fn a_shared_down_of_640_values_a_row_plans_as_the_q8_0_planes_of_its_own_values(
     }
 }
 
+/// A mix's bf16 down whose load asked for Q8_0 planes ([`Role::HyperBottleneck`]) plans in them, at
+/// the bytes the upload allocates, and is listed in `requantized()`; the same matrix described as a
+/// hyper-connection keeps the file's words where the program reads them. Qwen3.8-Flash-Next's down, 320
+/// rows of 10,240 values: 6,553,600 B of bf16, 3,276,800 B of codes and 204,800 B of scales on the card.
+/// Mutant: `card_format_of_role`'s bottleneck arm deleted (left `Some(Bf16AsF32)`).
+#[test]
+fn a_bf16_bottleneck_matrix_plans_as_the_q8_0_planes_its_load_asked_for() {
+    use CardFormat::Q8_0Planes;
+    let down = |role: Role| ModelTensor {
+        name: "blk.0.hc_attn_down.weight".into(),
+        shard: 0,
+        layer: Some(0),
+        role,
+        ty: GgmlType::BF16,
+        dims: vec![10_240, 320],
+        file_bytes: 6_553_600,
+        gathered_rows: None,
+    };
+    let mut model = layered(1);
+    model.bf16_words = |t| t.name.contains("hc_");
+    let (words, planes) = (down(Role::HyperConnection), down(Role::HyperBottleneck));
+    model.tensors.extend([words.clone(), planes.clone()]);
+    assert_eq!(model.card_format(&planes), Some(Q8_0Planes));
+    assert_eq!(model.card_format(&words), Some(CardFormat::Bf16Raw));
+    let i = model.tensors.len() - 1;
+    let held = |i: usize| {
+        let row = whole_on_card(i, &model.tensors[i], 0, &model).expect("a whole card row");
+        row.segments[0].resident_bytes
+    };
+    assert_eq!((held(i - 1), held(i)), (6_553_600, 3_481_600));
+    let listed = model.requantized();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(
+        (listed[0].file, listed[0].card),
+        (GgmlType::BF16, Q8_0Planes)
+    );
+}
+
 /// An index pool's f32 projection plans as the Q8_0 planes its kernels read, and is listed in
 /// `requantized()`; an f32 tensor of any other role, a selector's head weights among them, keeps its
 /// values, and a pool projection the file holds as q8_0 is no requantization. The 128 x 128

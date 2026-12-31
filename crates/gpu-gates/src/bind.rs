@@ -1286,7 +1286,7 @@ fn class_of(role: Role) -> &'static str {
         Role::EngramDense | Role::EngramGain | Role::EngramTable | Role::EngramHash => "ngram",
         Role::TokenEmbedding => "embeddings",
         Role::Head => "output",
-        Role::HyperConnection | Role::Unread | Role::Unused => "other",
+        Role::HyperConnection | Role::HyperBottleneck | Role::Unread | Role::Unused => "other",
     }
 }
 

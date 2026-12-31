@@ -56,6 +56,7 @@ pub const ROUTE_TRACE: &str = "BLOOMERY_ROUTE_TRACE";
 pub const WARM_PROFILE: &str = "BLOOMERY_WARM_PROFILE";
 pub const QWEN38_EXPERTS: &str = "BLOOMERY_QWEN38_EXPERTS";
 pub const QWEN38_NARROW: &str = "BLOOMERY_QWEN38_NARROW";
+pub const QWEN38_HC: &str = "BLOOMERY_QWEN38_HC";
 pub const QWEN35_TILE: &str = "BLOOMERY_QWEN35_TILE";
 pub const QWEN3_KV: &str = "BLOOMERY_QWEN3_KV";
 pub const KV_FLOOR: &str = "BLOOMERY_KV_FLOOR";
@@ -1564,6 +1565,22 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               too, unless the lever names one arm for both. The prompt's ubatches run their own GEMMs either \
               way, and a site of another type keeps its launch. `generate_qwen3moe` refuses it \
               set on another family's file by name.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: QWEN38_HC,
+        class: Class::A,
+        kind: Kind::Words(&["q8_0", "file"]),
+        default: Unset::Means("`file`"),
+        doc: "The format a qwen4exp load holds its layers' hyper-connection downs and ups in where the \
+              file stores them in BF16: `q8_0` requantizes them to Q8_0 planes at load, about half the \
+              bytes of matrices every step reads whole, and leaves the card that much more room for \
+              experts; `file` keeps the file's BF16 words. The values differ, so texts can part. The \
+              plan record lists each tensor under `requantized`. Set to `q8_0` on a file with none in \
+              BF16, the load is refused by name.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

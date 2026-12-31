@@ -550,6 +550,7 @@ mod tests {
         ("pin_main", &[bloomery_levers::PIN_MAIN]),
         ("prefill", &[bloomery_levers::PREFILL]),
         ("prompt_yield", &[bloomery_levers::PROMPT_YIELD]),
+        ("qwen38_hc_q8", &[bloomery_levers::QWEN38_HC]),
         ("qwen38_narrow_bf16", &[bloomery_levers::QWEN38_NARROW]),
         ("qwen38_experts", &[bloomery_levers::QWEN38_EXPERTS]),
         ("qwen3_kv_set", &[bloomery_levers::QWEN3_KV]),

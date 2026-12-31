@@ -950,8 +950,8 @@ impl CardFormat {
             // q6_K its own `KQuant`, and `Weights::relayout`'s callers name `KQuant` or
             // `placement::relu2_relayout`'s format, which is none for q6_K. A caller that named the
             // planes for another q6_K tensor would get the requantizing upload, on its ring's
-            // line. An f32 or bf16 tensor's only caller is that function's index-pool and
-            // latent-heads arm, the same way.
+            // line. An f32 or bf16 tensor's only callers are that function's index-pool, latent-heads
+            // and bottleneck arms, the same way.
             || (self == CardFormat::Q8_0Planes
                 && (matches!(ty, GgmlType::Q6_K | GgmlType::F32 | GgmlType::BF16)
                     || crate::requant::q8_0_exact(ty)))
