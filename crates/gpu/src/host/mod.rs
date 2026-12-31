@@ -3247,7 +3247,14 @@ impl<H: HostExperts> HostTier<H> {
     /// ([`tier::Pass`], [`HostTier::serve`]). Once the last layer is served
     /// the host waits for every tier with a layer in the pass to catch up and
     /// reads their fault copies ([`HostTier::settle_tiers`]).
+    ///
+    /// The pool's workers are kept from parking for the pass
+    /// ([`threads::Pool::keep_hot`]) where the port's waits may use the pool:
+    /// this thread waits for each go alone, so a layer with no host expert
+    /// is signaled without any worker's arrival, and a layer with some
+    /// dispatches to workers that spin.
     pub fn serve_captured_of(&mut self, chain: Chain) -> Result<(), GpuError> {
+        let _hot = self.step.parallel_wait.then(|| threads::pool().keep_hot());
         let k = self.tiers.len();
         let mut pass = [Pass::Graph; MAX_TIERS];
         let (mut listed, mut last) = (0u32, None);

@@ -1,0 +1,20 @@
+# [derived] A two-row verify of Mistral 5 waits for 28 goes, each a job over the whole pool that ends with its
+# slowest pinned worker, and serves 4.45 layers with host experts in two dispatches each: 37 arrivals of every
+# worker a verify. With the workers kept from parking and the go waited for alone, 9 are left, 76 % fewer.
+# A cargo build on the box put 1.9 to 2.9 ms on a round of 5.4 to 6.1 ms. If a half to all of that is the workers'
+# late arrival, 0.7 to 2.2 ms of 7.5 to 8.5 ms go.
+kind: ab
+question: Does a busy CPU still slow Mistral 5 Nano's drafted decode (GSQ-RCO IQ3_XXS) when a captured pass waits
+  for its goes on the engine thread alone (this tree against e703b3597)?
+term: drafted decode tok/s @ n=256, MTP width 3, the mean of prose, code, Korean and the 8.4k prompt, RTX 5090, with
+  one busy thread per physical core beside the server
+unit: %
+predict: 10..30
+rounds: 3
+condition: two binaries that differ in this change alone, the arms alternate inside one lease, the same busy
+  threads run from before the first request to after the last in both arms, and both arms give the same ids for a
+  text with BLOOMERY_RESIDENCY=off
+decide-in: keep it, and make the row passes claim their units from a counter, for the 9 arrivals left
+decide-below: keep it only if a quiet pair is not slower; read worker parks and the longest straggle, then look at
+  the engine thread's own wake-ups (the frees gate, the lane's sends)
+decide-above: keep it, and time the other families with a host tier under the same busy threads

@@ -2810,7 +2810,7 @@ gate-arch-registry:
 # hw_ 토폴로지 테스트는 #[ignore]라 --include-ignored로 같이 돈다. The pool's own unit tests (--lib: the L3 size
 # reading, the CCD map's pin condition) run with it.
 gate-threads:
-    ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-threads --lib --test pool --test helper -- --include-ignored --nocapture'
+    ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-threads --lib --test pool --test hot --test helper -- --include-ignored --nocapture'
 
 # The OS-call owner (crates/os, host only): each call's Linux body runs here; its macOS bodies and their named
 # refusals run on a Mac through `just mac-test`.

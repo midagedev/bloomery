@@ -343,6 +343,7 @@ pub(crate) fn hold_frees(quiet: &CudaStream) -> Result<Frees, GpuError> {
             )
         })?;
         let waited = asked.elapsed();
+        crate::waits::frees(waited);
         if waited > FREES_SLOW {
             eprintln!(
                 "[frees gate] cuda-core's retirement thread took {waited:?} to reach a call's \
