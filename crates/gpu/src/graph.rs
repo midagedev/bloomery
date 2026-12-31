@@ -1454,10 +1454,11 @@ pub struct KernelNode {
 /// The shape-chosen and device-chosen variants of one computation, each with the entry it equals bit
 /// for bit: `enqueue_rms_norm` takes `rms_norm_narrow` for a narrow row, `enqueue_gated_join`
 /// `gated_join_narrow`, `Nvfp4Kernels::enqueue_gemv` `nvfp4_gemv1` at one column, and
-/// `enqueue_q8_0_gemv` / `enqueue_gemv_q5_0` their two-warp-per-block variants at mid-size rows. The
+/// `enqueue_q8_0_gemv` / `enqueue_gemv_q5_0` their two-warp-per-block variants at mid-size rows; a one-matrix
+/// FP4 product of many columns runs `gemm_nvfp4_dense` and its kin in the routed tiles' place. The
 /// `_prefetch` entries here are the ones an integrated device launches in their plain entry's place
 /// ([`Gpu::row_prefetch`](crate::Gpu::row_prefetch)); the K-quant gemvs' keep names of their own.
-pub const KERNEL_VARIANTS: [(&str, &str); 11] = [
+pub const KERNEL_VARIANTS: [(&str, &str); 17] = [
     ("rms_norm_narrow", "rms_norm"),
     ("gated_join_narrow", "gated_join"),
     ("nvfp4_gemv1", "nvfp4_gemv"),
@@ -1469,6 +1470,12 @@ pub const KERNEL_VARIANTS: [(&str, &str); 11] = [
     ("kq_gate_up_act_q5k_prefetch", "kq_gate_up_act_q5k"),
     ("kq_gate_up_act_q8_0_prefetch", "kq_gate_up_act_q8_0"),
     ("hc_ident_pre_prefetch", "hc_ident_pre"),
+    ("gemm_nvfp4_dense", "gemm_nvfp4_mma"),
+    ("gemm_nvfp4_dense_bf16", "gemm_nvfp4_mma_bf16"),
+    ("gate_up_nvfp4_dense", "gate_up_nvfp4_mma_dense"),
+    ("gemm_nvfp4_dense_c128", "gemm_nvfp4_mma"),
+    ("gemm_nvfp4_dense_bf16_c128", "gemm_nvfp4_mma_bf16"),
+    ("gate_up_nvfp4_dense_c128", "gate_up_nvfp4_mma_dense"),
 ];
 
 impl KernelNode {

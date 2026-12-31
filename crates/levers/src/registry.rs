@@ -43,6 +43,7 @@ pub const MTP_WINDOWS: &str = "BLOOMERY_MTP_WINDOWS";
 pub const MTP_WIDTH: &str = "BLOOMERY_MTP_WIDTH";
 pub const RESIDENCY: &str = "BLOOMERY_RESIDENCY";
 pub const NODE_LEND: &str = "BLOOMERY_NODE_LEND";
+pub const FP4_DENSE: &str = "BLOOMERY_FP4_DENSE";
 pub const METAL_BREADCRUMB: &str = "BLOOMERY_METAL_BREADCRUMB";
 pub const METAL_MX8: &str = "BLOOMERY_METAL_MX8";
 pub const HOSTSTREAM: &str = "BLOOMERY_HOSTSTREAM";
@@ -1539,6 +1540,22 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               the asked value as an `Option<bool>` in its config, resolves unset when it \
               holds the map, and spawns the read-ahead threads of a lend only when it \
               lends.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: FP4_DENSE,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Is("off"),
+        doc: "Whether a one-matrix NVFP4 product of many columns runs in blocks of 128 rows by 256 columns, \
+              or by 128 in a build whose 256 do not fit the registers (`COLS` in \
+              `crates/gpu/src/gemm/fp4_dense.rs`), on a card with the FP4 tensor-core instruction: `on` takes them \
+              where the matrix has whole 128-row tiles, K is a multiple of 256 and the columns fill the card's \
+              multiprocessors, `off` keeps the routed products' 128 by 64 blocks, the same-binary arm. Both write \
+              the same bits. Read where the product kernels are loaded.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

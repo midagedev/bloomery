@@ -1,0 +1,22 @@
+# The prompt rate of Muse Glimmer 1.5's NVFP4 folder with its one-matrix FP4 products in blocks of 128 by 256 (BLOOMERY_FP4_DENSE=on) against the routed tiles'
+# 128 by 64 (off). Arms, one binary. The two write the same bits, so the texts and logits are equal and only the rate is judged.
+# Decomposition, 4,096 ids, two units of 2,048 over 52 layers [measured, docs/cards/glimc-census.card and glimc-ab.card: 448 ms, 9,140 tok/s; gate and up 185.2 ms,
+#   down 113, q and the out-gate 46.0, o ~22, k and v 5.5, everything else 72]. Products a launch at 2,048 columns: gate and up 544.4 G, down 272.2 G, q and
+#   the out-gate 55.8 G each, o 55.8 G. Blocks on 170 SMs: gate and up 312 x 8 = 2,496, 14.7 waves in 15; down and o 416, 2.45 in 3; q and the out-gate 256, 1.5
+#   in 2; k and v (256 rows) do not fill the card and stay on the routed tiles. At 540 TMAC/s in a full wave (the terms added) the five take 213 ms, at 620
+#   186, at 690 (the model's top) 167. With the 77.5 ms no wider block touches and 4 ms outside the kernels: 295, 268, 249 ms = 13,900, 15,300, 16,400 tok/s.
+# Resources of a unit: the card's SMs all of it, the host one submission a launch under it, PCIe the ids, no NVMe.
+kind: ab
+question: what do the wider FP4 blocks give a whole prompt on the NVFP4 folder, and is a short prompt unchanged?
+term: prompt tok/s @ n=4096 (timings.prompt_per_second), RTX 5090, Muse Glimmer 1.5 NVFP4 folder, greedy, no draft, serving-default ctx; beside it 100, 512,
+  2048 and 8192 ids and the decode rate over 128 tokens
+unit: %
+predict: 50..80
+rounds: 3
+sd: 0.6 % AGENTS.md's ruler, the default; the arms' scatter is read off the rows
+condition: the lease held with this card, the card empty before; the binary started once before the lease so no kernel compile falls in a row; every request
+  answers with prompt_n = D and cache_n 0; both arms answer the same ids; the rounds' order rotates
+decide-in: the unset word of BLOOMERY_FP4_DENSE becomes on (crates/levers/src/registry.rs, one line and its test)
+decide-below: an nsys trace of one prompt: a product still on gemm_nvfp4_mma or gate_up_nvfp4_mma_dense names the shape the rule leaves out (fits), else the rest of
+  the pass is what holds it and its largest launch is the next question
+decide-above: check that both arms walked the whole prompt (prompt_n) before quoting a gain

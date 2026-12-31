@@ -190,6 +190,9 @@ pub struct GemmRoute {
     /// one-expert dense table for `n_cols` on that stream and no graph capture
     /// has ever referenced this table.
     pub(super) dense_ready: Option<(usize, usize)>,
+    /// The last enqueued fill is the dense one of `filled` columns ([`GemmKernels::enqueue_route_dense`]): slot
+    /// `s` reads column `s` and every slot is listed, so a launch over the fill's columns needs no table.
+    pub(super) dense: bool,
     /// Set once any launch against this table runs inside a graph capture, so a
     /// replay can never silently invalidate an eager dense-table cache hit.
     pub(super) captured: bool,
@@ -231,6 +234,7 @@ impl GemmRoute {
             n_experts,
             filled: None,
             dense_ready: None,
+            dense: false,
             captured: false,
         })
     }
@@ -285,6 +289,7 @@ impl GemmRoute {
             self.captured = true;
         }
         self.dense_ready = None;
+        self.dense = false;
         Ok(())
     }
 
@@ -531,6 +536,7 @@ impl GemmKernels {
             .ok_or_else(|| GpuError::state(what, "the one-expert table's zero ids"))?;
         let r = self.route_launch(stream, &zeros, n_cols, route, fault);
         route.zeros = Some(zeros);
+        route.dense = r.is_ok();
         if r.is_ok() && !route.captured {
             route.dense_ready = Some((n_cols, stream_key));
         }

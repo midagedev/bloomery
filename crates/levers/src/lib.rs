@@ -44,9 +44,9 @@ pub use registry::{
 };
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
-    DRAFT_STORE_CAP, ENGRAM_HELPER, EXPERT_RANK, FORCE_IDS, GEN_SLOTS, GEN_SLOTS_MAX, HOST_LANES,
-    HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_FLOOR, KV_HOST,
-    LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH,
+    DRAFT_STORE_CAP, ENGRAM_HELPER, EXPERT_RANK, FORCE_IDS, FP4_DENSE, GEN_SLOTS, GEN_SLOTS_MAX,
+    HOST_LANES, HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_FLOOR,
+    KV_HOST, LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH,
     MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ,
     OVERLAP, PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_DEFAULT,
     PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT,
@@ -1429,6 +1429,9 @@ pub(crate) enum Scope<'a> {
     /// ([`node_lend`]), read where a placed load builds the machine, below
     /// every binary's `main`.
     NodeLend,
+    /// Whether a one-matrix FP4 product runs in the larger blocks ([`fp4_dense`]), read where the product
+    /// kernels are loaded, below every binary's `main`.
+    Fp4Dense,
     /// Where a node tier link's pump runs ([`link_pump`]): its own lever with
     /// the two it needs to know a node link is asked, [`TIER_NODES`] and
     /// [`TIER_LINK`], read where the worker pool is planned and where the
@@ -1484,6 +1487,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
     let behind = |name: &str| name == BEHIND;
     let prompt = |name: &str| name == PROMPT_ATTENTION || name == PROMPT_LAST;
     let lend = |name: &str| name == NODE_LEND;
+    let fp4 = |name: &str| name == FP4_DENSE;
     let hook = |name: &str| name == NEED_HOOK;
     let margin = |name: &str| name == CARD_MARGIN;
     let mut entries = Vec::new();
@@ -1501,6 +1505,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
                     || behind(row.name)
                     || prompt(row.name)
                     || lend(row.name)
+                    || fp4(row.name)
                     || hook(row.name)
                     || margin(row.name)
                     || acts_on.contains(&row.name)
@@ -1525,6 +1530,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
             (Site::Parsed { .. }, Scope::Behind) if behind(row.name) => true,
             (Site::Parsed { .. }, Scope::PromptPass) if prompt(row.name) => true,
             (Site::Parsed { .. }, Scope::NodeLend) if lend(row.name) => true,
+            (Site::Parsed { .. }, Scope::Fp4Dense) if fp4(row.name) => true,
             (Site::Parsed { .. }, Scope::CardBudget)
                 if row.name == CARD_BUDGET || margin(row.name) =>
             {
@@ -5122,6 +5128,24 @@ fn prompt_last_of(levers: &Levers) -> PromptLast {
 pub fn node_lend() -> Result<Option<bool>, LeverError> {
     let env = process_env();
     Ok(read(&env, Scope::NodeLend)?.node_lend())
+}
+
+/// `BLOOMERY_FP4_DENSE` from the process environment ([`FP4_DENSE`]), parsed as
+/// [`at_main`] parses it, and refused when it is set to a value its kind does
+/// not take and when a retired name is set: whether a one-matrix FP4 product
+/// runs in the larger blocks, false when unset. Nothing else.
+pub fn fp4_dense() -> Result<bool, LeverError> {
+    let env = process_env();
+    Ok(fp4_dense_of(&read(&env, Scope::Fp4Dense)?))
+}
+
+/// [`fp4_dense`] of a reading that holds the row.
+fn fp4_dense_of(levers: &Levers) -> bool {
+    match &levers.entry(FP4_DENSE).value {
+        None => false,
+        Some(Value::Flag(on)) => *on,
+        v => panic!("{FP4_DENSE} holds {v:?}, not on or off"),
+    }
 }
 
 /// Whether a tier's explicit listen or connect address is on a trusted local network:

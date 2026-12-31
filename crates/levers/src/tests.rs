@@ -63,12 +63,13 @@ fn retired() -> impl Iterator<Item = &'static LeverSpec> {
 /// The rows read below every binary's `main` (the pool's two, the host's
 /// room, the NVMe tier's four, [`nvtier_levers`], the tier link,
 /// [`tier_link`], the tiers' nodes, [`tier_nodes`], the page words' adds,
-/// [`word_ops`], the kernels set up early, [`overlap`], the residency machine's lend, [`node_lend`], the need hook,
+/// [`word_ops`], the kernels set up early, [`overlap`], the residency machine's lend, [`node_lend`], the larger FP4 blocks, [`fp4_dense`], the need hook,
 /// [`need_levers`], the node link's pump, [`link_pump`], and the cards' margin,
 /// [`card_margin`]), which no `at_main` list refuses.
 fn pool(r: &LeverSpec) -> bool {
     r.name == CARD_MARGIN
         || r.name == NODE_LEND
+        || r.name == FP4_DENSE
         || r.name == THREADS
         || r.name == SPIN
         || r.name == HOST_ROOM
@@ -831,6 +832,7 @@ fn accessors_read_their_rows() {
             R8,
             RESIDENCY,
             NODE_LEND,
+            FP4_DENSE,
             QWEN38_EXPERTS,
             QWEN38_NARROW,
             QWEN38_HC,
@@ -3528,6 +3530,18 @@ fn prompt_last_reads_its_words() {
     let e = of(&[(PROMPT_LAST, "off")]).expect_err("a word the row does not take");
     assert!(e.to_string().contains(PROMPT_LAST), "{e}");
     assert!(read(&env(&[(PROMPT_LAST, "step")]), NO_LEVER).is_ok());
+}
+/// The larger FP4 blocks' reading ([`Scope::Fp4Dense`]): unset is off, `on` and `off` are the two values, anything else
+/// is refused by name, and every binary takes the row.
+#[test]
+fn the_larger_fp4_blocks_are_off_unset() {
+    let of = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Fp4Dense).map(|l| fp4_dense_of(&l));
+    assert!(!of(&[]).unwrap());
+    assert!(of(&[(FP4_DENSE, "on")]).unwrap());
+    assert!(!of(&[(FP4_DENSE, "off")]).unwrap());
+    let e = of(&[(FP4_DENSE, "wide")]).expect_err("a word the row does not take");
+    assert!(e.to_string().contains(FP4_DENSE), "{e}");
+    assert!(read(&env(&[(FP4_DENSE, "on")]), NO_LEVER).is_ok());
 }
 
 /// The residency machine's lend ([`Scope::NodeLend`]): unset is its own state
