@@ -2506,7 +2506,7 @@ impl PromptProgram<'_> {
                 &mut ub.hc,
             )?;
         } else {
-            // An f32 fn (a BF16 one is widened at load): one block a token.
+            // An f32 fn (a BF16 one is widened at load), in the scratch's token groups.
             let params = HcFn::of(
                 w,
                 "glm5next prefill hc",

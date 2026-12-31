@@ -86,7 +86,7 @@ use cuda_host::cuda_module;
 use gguf::quant::GgmlType;
 use std::sync::Arc;
 
-use crate::hc_f32::{HcF32Args, HcF32Kernels, HcF32Params};
+use crate::hc_f32_pieces::{HcF32Args, HcF32Params, HcF32PiecesKernels};
 
 /// Residual streams (the file's `hyper_connection.count`).
 pub const HC_STREAMS: usize = 4;
@@ -795,7 +795,7 @@ fn q8_0_piece_dot(q: &[u32; HC_Q8_STEPS], d: &[f32; HC_Q8_STEPS], v: &[f32; 16])
     reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
 )]
 #[inline(always)]
-unsafe fn hc_pre_finish(
+pub(crate) unsafe fn hc_pre_finish(
     scale: &[f32],
     base: &[f32],
     n_pieces: u32,
@@ -1759,7 +1759,7 @@ pub struct HcQ8PreArgs<'a> {
 
 /// One sub-layer's HC_PRE parameters by the format the file holds
 /// `hc_{attn,ffn}_fn` in: q3_K rows against the q8_1 walk
-/// ([`HcKernels::enqueue_pre`]), or f32 rows ([`crate::hc_f32`]).
+/// ([`HcKernels::enqueue_pre`]), or f32 rows ([`crate::hc_f32_pieces`]).
 pub enum HcFn<'a> {
     Q3K(HcParams<'a>),
     F32(HcF32Params<'a>),
@@ -1829,7 +1829,7 @@ pub struct HcPostArgs<'a> {
 /// capturable.
 pub struct HcKernels {
     module: hc_kernels::LoadedModule,
-    f32: HcF32Kernels,
+    f32: HcF32PiecesKernels,
 }
 
 impl HcKernels {
@@ -1840,16 +1840,16 @@ impl HcKernels {
         let module = unsafe { crate::shared_module!(hc_kernels, ctx)? };
         Ok(HcKernels {
             module,
-            f32: HcF32Kernels::load(ctx)?,
+            f32: HcF32PiecesKernels::load(ctx)?,
         })
     }
 
-    /// [`HcKernels::enqueue_pre_fn`] over any count of tokens: q3_K as
-    /// [`HcKernels::enqueue_pre_groups`]' token groups (a group what
-    /// [`HcKernels::enqueue_pre`] over its tokens writes), f32 its one
-    /// launch — a block a token, no value crossing blocks, so a token is
-    /// the one-token launch on it bit for bit at any count — and the
-    /// scratch unused. Asynchronous, allocation-free, capturable.
+    /// [`HcKernels::enqueue_pre_fn`] over any count of tokens in token
+    /// groups — the first `lead`, then groups of [`HC_MAX_TOKENS`] — for
+    /// either format, a token's bits those of the one-token launch on it:
+    /// q3_K as [`HcKernels::enqueue_pre_groups`], f32 as
+    /// [`HcF32PiecesKernels::enqueue_pre_v4`]. Asynchronous,
+    /// allocation-free, capturable.
     pub fn enqueue_pre_fn_groups(
         &self,
         stream: &CudaStream,
@@ -1874,7 +1874,7 @@ impl HcKernels {
                 mixes,
                 hc,
             ),
-            HcFn::F32(params) => self.f32.enqueue_pre(
+            HcFn::F32(params) => self.f32.enqueue_pre_v4(
                 stream,
                 &HcF32Args {
                     params,
@@ -1883,15 +1883,19 @@ impl HcKernels {
                     rms_eps: a.rms_eps,
                     fault: a.fault,
                 },
+                lead,
+                scratch,
                 mixes,
                 hc,
             ),
         }
     }
 
-    /// [`HcKernels::enqueue_pre`] for the format the file holds the fn in:
-    /// q3_K the split-K walk over `scratch`, f32 `ds41_hc_pre_f32` (a block a
-    /// token, no scratch). Asynchronous, allocation-free, capturable.
+    /// [`HcKernels::enqueue_pre`] for the format the file holds the fn in,
+    /// both the split-K walk over `scratch`: q3_K at most [`HC_MAX_TOKENS`]
+    /// tokens, f32 any count the scratch has groups for, in groups of
+    /// [`HC_MAX_TOKENS`] ([`HcF32PiecesKernels::enqueue_pre_v4`]).
+    /// Asynchronous, allocation-free, capturable.
     pub fn enqueue_pre_fn(
         &self,
         stream: &CudaStream,
@@ -1914,7 +1918,7 @@ impl HcKernels {
                 mixes,
                 hc,
             ),
-            HcFn::F32(params) => self.f32.enqueue_pre(
+            HcFn::F32(params) => self.f32.enqueue_pre_v4(
                 stream,
                 &HcF32Args {
                     params,
@@ -1923,6 +1927,8 @@ impl HcKernels {
                     rms_eps: a.rms_eps,
                     fault: a.fault,
                 },
+                a.tokens.min(HC_MAX_TOKENS),
+                scratch,
                 mixes,
                 hc,
             ),

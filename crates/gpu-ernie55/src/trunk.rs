@@ -32,8 +32,7 @@
 
 use bloomery_gpu::gemm::{Gemm32Kernels, GemmKernels, GemmRoute};
 use bloomery_gpu::hc::{HC_MIX, HC_PIECE, HC_STREAMS, HcKernels, HcPostArgs, HcPreScratch};
-use bloomery_gpu::hc_f32::{HcF32Args, HcF32Params};
-use bloomery_gpu::hc_f32_pieces::{HcF32PiecesKernels, LEAD};
+use bloomery_gpu::hc_f32_pieces::{HcF32Args, HcF32Params, HcF32PiecesKernels, LEAD};
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::kquant::act::SITU_LINEAR_BETA;
 use bloomery_gpu::site::{self, SiteTy, WideIn, WideKernels};

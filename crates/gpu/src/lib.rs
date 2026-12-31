@@ -74,7 +74,6 @@ pub mod gelu;
 pub mod gemm;
 pub(crate) mod graph;
 pub mod hc;
-pub mod hc_f32;
 pub mod hc_f32_pieces;
 pub mod hc_gated;
 pub mod hc_ident;

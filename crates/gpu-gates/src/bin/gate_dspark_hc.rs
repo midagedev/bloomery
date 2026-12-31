@@ -1,10 +1,10 @@
 //! GPU gate for the DSpark draft's two kernels the target lacks
-//! (`bloomery_gpu_deepseek41::hc_f32` and `::markov`) and the common head
-//! chain over the Markov kernel, on one card.
+//! (`bloomery_gpu::hc_f32_pieces` and `bloomery_gpu_deepseek41::markov`) and the
+//! common head chain over the Markov kernel, on one card.
 //!
-//! 1. **HC_PRE, F32 weights** (`ds41_hc_pre_f32`): block 0's `hc_attn_fn` and
-//!    `hc_ffn_fn` against pseudo-random streams in ±2 for m = 1, 3, 5 tokens;
-//!    the kernel's mixes and HC_PRE rows equal the host transcription of the
+//! 1. **HC_PRE, F32 weights** (`hc_pre_f32`): block 0's `hc_attn_fn` and
+//!    `hc_ffn_fn` against pseudo-random streams in ±2 for m = 1, 3, 5 tokens
+//!    in one token group and 13 in two; the kernel's mixes and HC_PRE rows equal the host transcription of the
 //!    module doc's rule bit for bit, and a second launch equals the first. A
 //!    stream value of `1e20` (its square past f32) makes that token's 48
 //!    outputs NaN and raises `FaultSite::F32Product`, the other tokens' bits
@@ -46,9 +46,11 @@ mod gate {
         Head, HeadTail, HeadWeights, MarkovTail, ReducedMarkovWeights,
     };
     use bloomery_gpu::dspark::{HeadSource, Q8Rows};
-    use bloomery_gpu::hc::HC_MIX;
-    use bloomery_gpu::hc_f32::{HcF32Args, HcF32Kernels, HcF32Params};
-    use bloomery_gpu::{DeviceTensor, FAULT_NONE, Fault, FaultSite, Gpu, LAYER_NONE};
+    use bloomery_gpu::hc::{HC_MIX, HcPreScratch};
+    use bloomery_gpu::hc_f32_pieces::{HcF32Args, HcF32Params, HcF32PiecesKernels};
+    use bloomery_gpu::{
+        DeviceTensor, FAULT_NONE, Fault, FaultSite, Gpu, LAYER_NONE, col_group_count,
+    };
     use bloomery_gpu_deepseek41::markov::{
         MARKOV_RANK, MARKOV_ROW_WORDS, MarkovKernels, MarkovWeights,
     };
@@ -65,6 +67,9 @@ mod gate {
     const NAME: &str = "gate_dspark_hc";
     /// Corpus ids the Markov checks take, then the three edge ids.
     const CORPUS_IDS: usize = 64;
+    /// The first token group of an HC_PRE launch past it: 13 tokens are groups of
+    /// 5 and 8.
+    const HC_LEAD: usize = 5;
     /// Rows of the chained Markov check.
     const CHAIN: usize = 3;
     /// The reduced head's synthetic shapes: target rows of `w1`, head rows of
@@ -145,18 +150,6 @@ mod gate {
 
     // ---------------------------------------------- HC_PRE, the host rule
 
-    /// One lane's `f32_gemv` partial: `x[32*it + lane] * w[32*it + lane]` by
-    /// `mul_add` from 0, `it` ascending.
-    fn gemv_lane(w: &[f32], x: &[f32], lane: usize) -> f32 {
-        let mut f = 0.0f32;
-        let mut i = lane;
-        while i < x.len() {
-            f = w[i].mul_add(x[i], f);
-            i += 32;
-        }
-        f
-    }
-
     /// The module doc's rule for `m` tokens: `(mixes, hc)`, [`HC_MIX`] each per token.
     fn hc_pre_f32_host(
         p: &Hc,
@@ -166,30 +159,12 @@ mod gate {
         eps: f32,
         iters: u32,
     ) -> (Vec<f32>, Vec<f32>) {
-        let k = p.k;
         let sc = [p.scale[0], p.scale[1], p.scale[2]];
-        let (mut mixes, mut hc) = (Vec::new(), Vec::new());
-        for t in 0..m {
-            let xt = &x[t * k..(t + 1) * k];
-            let sq = butterfly(std::array::from_fn(|lane| {
-                let mut a = 0.0f32;
-                let mut i = lane;
-                while i < k {
-                    a = xt[i].mul_add(xt[i], a);
-                    i += 32;
-                }
-                a
-            }));
-            let scale = 1.0 / (sq / k as f32 + rms_eps).sqrt();
-            let mix: Vec<f32> = (0..HC_MIX)
-                .map(|r| {
-                    let w = &p.w[r * k..(r + 1) * k];
-                    butterfly(std::array::from_fn(|lane| gemv_lane(w, xt, lane))) * scale
-                })
-                .collect();
-            hc.extend(hc_pre_f32(&mix, sc, &p.base, eps, iters, exp_ours));
-            mixes.extend(mix);
-        }
+        let mixes = hc_host::hc_chain_f32(&p.w, x, p.k, m, rms_eps);
+        let hc = mixes
+            .chunks(HC_MIX)
+            .flat_map(|mix| hc_pre_f32(mix, sc, &p.base, eps, iters, exp_ours))
+            .collect();
         (mixes, hc)
     }
 
@@ -272,7 +247,7 @@ mod gate {
 
     struct Ctx<'a> {
         gpu: &'a Gpu,
-        hck: &'a HcF32Kernels,
+        hck: &'a HcF32PiecesKernels,
         mk: &'a MarkovKernels,
         hp: &'a DraftHparams,
         ok: bool,
@@ -305,14 +280,17 @@ mod gate {
             rms_eps: cx.hp.rms_eps,
             fault: cx.gpu.unlabelled_sink(),
         };
-        cx.hck.enqueue_pre(s, &args, &mut mixes, &mut hc)?;
+        let lead = m.min(HC_LEAD);
+        let mut scratch = HcPreScratch::with_groups(s, p.k, col_group_count(lead, m))?;
+        cx.hck
+            .enqueue_pre_v4(s, &args, lead, &mut scratch, &mut mixes, &mut hc)?;
         s.synchronize()?;
         Ok((mixes.to_host_vec(s)?, hc.to_host_vec(s)?))
     }
 
     fn check_hc(cx: &mut Ctx<'_>, p: &Hc, sub: &str) -> Result<(), GateError> {
         let iters = u32::try_from(cx.hp.hc.sinkhorn_iters)?;
-        for (m, seed) in [(1usize, 11u32), (3, 12), (5, 13)] {
+        for (m, seed) in [(1usize, 11u32), (3, 12), (5, 13), (13, 14)] {
             let x = streams(p.k * m, seed);
             let (km, kh) = run_hc_kernel(cx, p, &x, m)?;
             let (km2, kh2) = run_hc_kernel(cx, p, &x, m)?;
@@ -1000,7 +978,7 @@ mod gate {
             .collect();
 
         let gpu = Gpu::new()?;
-        let hck = HcF32Kernels::load(gpu.context())?;
+        let hck = HcF32PiecesKernels::load(gpu.context())?;
         let mkk = MarkovKernels::load(gpu.context())?;
         let s = gpu.stream();
         let mk = Markov {
@@ -1028,7 +1006,7 @@ mod gate {
 
         if cx.ok {
             println!(
-                "PASSED: {NAME} — ds41_hc_pre_f32 (m 1/3/5, attn and ffn) and ds41_markov (67 ids, \
+                "PASSED: {NAME} — hc_pre_f32 (m 1/3/5/13, attn and ffn) and ds41_markov (67 ids, \
                  3-row chain; reduced head, 8-row chain and its fault; own reduced Head chain) bit-identical \
                  to the host rules"
             );
