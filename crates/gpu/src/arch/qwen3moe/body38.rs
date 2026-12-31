@@ -153,7 +153,7 @@ use crate::checkpoint::{self, Checkpoints};
 use crate::draft::{
     ChainBlock, DraftFeed, DraftHead, Feed, Held, Hidden, Proposal, SlotDraft, WalkMode,
 };
-use crate::draft_taps::{DraftTaps, TapRowsSink};
+use crate::draft_taps::{CardTapsSink, DraftTaps, TapRowsSink};
 use crate::folder::{Folder, Model};
 use crate::head::{Head, HeadNorm};
 use crate::host::costs::ExpertShape;
@@ -6754,22 +6754,52 @@ impl GpuModel<Body38> {
         sink: &mut TapRowsSink<'_>,
     ) -> Result<u32, GpuError> {
         const WHAT_P: &str = "qwen4exp::prefill_tapped";
+        self.prefill_window(WHAT_P, (tokens, path, window), |m, first, skip, rows| {
+            let rows = m.draft_tap_rows(skip, rows - skip)?;
+            sink(first, rows)
+        })
+    }
+
+    /// [`GpuModel::prefill_tapped`] with a unit's rows handed over in one piece where they lie on the card, behind the
+    /// unit's walk and with no wait for it: the host reads none of them.
+    pub fn prefill_tapped_on_card(
+        &mut self,
+        tokens: &[u32],
+        path: Prompt38,
+        window: usize,
+        sink: &mut CardTapsSink<'_>,
+    ) -> Result<u32, GpuError> {
+        const WHAT_P: &str = "qwen4exp::prefill_tapped_on_card";
+        self.prefill_window(WHAT_P, (tokens, path, window), |m, first, skip, rows| {
+            let (gpu, _, body) = m.body_parts(WHAT_P)?;
+            let taps = (body.draft_taps.as_mut())
+                .ok_or(GpuError::state(WHAT_P, "taps set (set_draft_taps)"))?;
+            sink(first, taps.on_card(gpu.stream(), rows)?.past(skip)?)
+        })
+    }
+
+    /// [`GpuModel::prompt38_with`] with `unit` called after each unit that holds any of the call's last `window` positions:
+    /// the first of them it holds, the unit's rows before that one and all its rows. Refused by name with no taps set.
+    fn prefill_window(
+        &mut self,
+        what: &'static str,
+        (tokens, path, window): (&[u32], Prompt38, usize),
+        mut unit: impl FnMut(&mut Self, u32, usize, usize) -> Result<(), GpuError>,
+    ) -> Result<u32, GpuError> {
         if self.draft_tap_width() == 0 {
-            return Err(GpuError::state(WHAT_P, "taps set (set_draft_taps)"));
+            return Err(GpuError::state(what, "taps set (set_draft_taps)"));
         }
-        let end = self.pos() + launch_u32(WHAT_P, "tokens", tokens.len())?;
-        let held = end - launch_u32(WHAT_P, "window", window.min(tokens.len()))?;
-        let mut unit = |m: &mut GpuModel<Body38>, _walk: TargetRows, first: u32, rows: usize| {
-            let past = first + launch_u32(WHAT_P, "rows", rows)?;
+        let end = self.pos() + launch_u32(what, "tokens", tokens.len())?;
+        let held = end - launch_u32(what, "window", window.min(tokens.len()))?;
+        let mut each = |m: &mut GpuModel<Body38>, _walk: TargetRows, first: u32, rows: usize| {
+            let past = first + launch_u32(what, "rows", rows)?;
             if past <= held {
                 return Ok(());
             }
             let from = first.max(held);
-            let skip = (from - first) as usize;
-            let rows = m.draft_tap_rows(skip, rows - skip)?;
-            sink(from, rows)
+            unit(m, from, (from - first) as usize, rows)
         };
-        self.prompt38_with(tokens, path, Some(&mut unit))
+        self.prompt38_with(tokens, path, Some(&mut each))
     }
 }
 
@@ -7661,6 +7691,16 @@ impl ChainBody for Body38 {
             Some(t) => t.on_card(gpu.stream(), rows).map(Some),
             None => Ok(None),
         }
+    }
+
+    fn prompt_on_card(
+        m: &mut GpuModel<Self>,
+        ids: &[u32],
+        window: usize,
+        sink: &mut CardTapsSink<'_>,
+    ) -> Result<Option<u32>, GpuError> {
+        m.prefill_tapped_on_card(ids, Prompt38::Auto, window, sink)
+            .map(Some)
     }
 
     fn arch() -> Arch {

@@ -265,7 +265,8 @@
 //!   `hc_mixed` rows, by the captured step and by the ubatch walk, and the stream mean, the other
 //!   point (`set_draft_tap_point`), is not: that one is bit for bit the mean of the streams the
 //!   layer below left. A ubatch cut into two units leaves every tapped row of one unit's walk bit
-//!   for bit. The captured step holds the nodes and the copies the program counts at either point.
+//!   for bit, and the rows a second stream copies on the card (`ChainBody::prompt_on_card`) are the host path's.
+//!   The captured step holds the nodes and the copies the program counts at either point.
 //! - (kv) the q8_0 cache (`BLOOMERY_QWEN3_KV=q8_0`, the seat's `--cache-type-k q8_0`): the
 //!   model loaded again with its K/V planes and the MTP-less load's every selecting store in
 //!   q8_0's two-plane layout. Its store bytes equal their derivation (each selecting layer's
@@ -451,6 +452,7 @@ mod gate {
         Body38, KvStage38, LayerKind38, Prompt38, Qwen38Model, RouteTap, Seq38, SplitWalk,
         Store38Host, TargetRows, checkpoint_bytes, seq_positional_bytes, seq38_bytes,
     };
+    use bloomery_gpu::draft_taps::CardTaps;
     use bloomery_gpu::head::Head;
     use bloomery_gpu::host::PassKind;
     use bloomery_gpu::host::batch::HOT_COLS;
@@ -7467,6 +7469,7 @@ mod gate {
                 ok &= good;
             }
             ok &= tapped_units(m, toks, point)?;
+            ok &= tapped_on_card(m, toks, point)?;
         }
         // The stream mean (the load's own point) against the streams themselves.
         set_taps(m, true)?;
@@ -7543,6 +7546,60 @@ mod gate {
             one.0.len(),
             verdict(ok)
         );
+        Ok(ok)
+    }
+
+    /// The rows of all the prompt's positions but the first as a second stream copies them on the card
+    /// ([`ChainBody::prompt_on_card`]) against the host path's ([`GpuModel::prefill_tapped`]), by ubatches, by passes and by
+    /// the path the call picks: the same sink calls, rows and argmax. The window opens inside the first unit, so a
+    /// hand-over that ignored the rows before it shows in the calls' first rows.
+    fn tapped_on_card(
+        m: &mut Qwen38Model,
+        toks: &[u32],
+        point: FeatureTap,
+    ) -> Result<bool, GateError> {
+        let window = toks.len() - 1;
+        let width = m.draft_tap_width();
+        let mut ok = true;
+        for path in [Prompt38::Gemm, Prompt38::Pass, Prompt38::Auto] {
+            fresh(m)?;
+            let (mut calls, mut rows) = (Vec::new(), Vec::new());
+            let next = m.prefill_tapped(toks, path, window, &mut |first, got| {
+                calls.push((first, got.len() / width));
+                rows.extend_from_slice(got);
+                Ok(())
+            })?;
+            fresh(m)?;
+            let to = m.body_parts("tapped_on_card")?.0.context().new_stream()?;
+            let mut laid = DeviceBuffer::<u32>::zeroed(&to, toks.len() * width)?;
+            let (mut card_calls, mut card_rows) = (Vec::new(), Vec::new());
+            let mut sink = |first: u32, taps: CardTaps<'_>| {
+                let (n, _) = taps.shape();
+                taps.lay(&to, &mut laid)?;
+                card_calls.push((first, n));
+                let got = laid.to_host_vec(&to)?;
+                card_rows.extend(got[..n * width].iter().map(|&v| f32::from_bits(v)));
+                Ok(())
+            };
+            let card_next = match path {
+                Prompt38::Auto => Body38::prompt_on_card(m, toks, window, &mut sink)?,
+                path => Some(m.prefill_tapped_on_card(toks, path, window, &mut sink)?),
+            };
+            let good = card_next == Some(next)
+                && card_calls == calls
+                && rows.len() == window * width
+                && same_bits(&card_rows, &rows);
+            println!(
+                "(dt) {point:?} of the last {window} rows by {path:?} on the card: {} sink calls (the host path's {}), {} \
+                 values (want {}), bit for bit with the host path's, argmax {card_next:?} (want {next}) {}",
+                card_calls.len(),
+                calls.len(),
+                card_rows.len(),
+                window * width,
+                verdict(good)
+            );
+            ok &= good;
+        }
         Ok(ok)
     }
 
