@@ -1307,7 +1307,9 @@ mod tests {
         let one = DeviceBuffer::from_host(stream, &[0u32]).expect("id");
         let gain = norm();
         let want: Vec<Vec<f32>> = x
-            .chunks_exact(WIDE)
+            .as_chunks::<WIDE>()
+            .0
+            .iter()
             .map(|row| {
                 let row = DeviceBuffer::from_host(stream, row).expect("a row");
                 let mut normed = DeviceBuffer::zeroed(stream, WIDE).expect("normed");
