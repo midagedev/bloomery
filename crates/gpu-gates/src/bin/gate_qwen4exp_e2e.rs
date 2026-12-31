@@ -3149,10 +3149,13 @@ mod gate {
 
     /// The structure of the captured verify of `T` rows: the node count, its
     /// batch mem ops (the layers' `want_memops` and each PLE rows' arrival's
-    /// wait), its copies (each arrival's), its argmax and handoff launches.
+    /// wait), its copies (each arrival's), its argmax and handoff launches: one
+    /// of the routed slots' count a layer, but for the `fused` layers whose
+    /// gate·up reads the router's ids.
     fn verify_structure<const T: usize>(
         m: &mut Qwen38Model,
         (want, want_memops): (usize, usize),
+        fused: usize,
     ) -> Result<bool, GateError> {
         let nodes = m.capture_rows::<T>()?;
         let counted = m.body("verify_structure")?.verify_launches(T);
@@ -3166,9 +3169,9 @@ mod gate {
                 .count()
         };
         let argmax = named(&|n| n.contains("argmax"));
-        let cols = named(&|n| n == "ds41_ffn_handoff_10_cols");
+        let cols = named(&|n| matches!(n, "ds41_ffn_handoff_10_cols" | "ds41_ffn_handoff_8_cols"));
         let one = named(&|n| n == "ds41_ffn_handoff_10");
-        let layers = n_layer();
+        let layers = n_layer() - fused;
         let arrivals = shape().arrivals();
         let want_memops = want_memops + arrivals;
         let ok = nodes == want
@@ -3182,7 +3185,7 @@ mod gate {
             "verify structure T={T}: graph_nodes={nodes} (want {want}; the program counts \
              {counted}) batch_mem_op={b} (want {want_memops}) other={other} (want {arrivals}: \
              the PLE rows' copy); argmax launches {argmax} (want 1: one head of {T} rows); \
-             ds41_ffn_handoff_10_cols {cols} (want {layers}), ds41_ffn_handoff_10 {one} (want 0) \
+             ds41_ffn_handoff_*_cols {cols} (want {layers}), ds41_ffn_handoff_10 {one} (want 0) \
              {}",
             verdict(ok)
         );
@@ -3237,9 +3240,9 @@ mod gate {
     fn verify_clause(m: &mut Qwen38Model, toks: &[u32]) -> Result<bool, GateError> {
         let (rows, next) = verify_rows(toks)?;
         let mut ok = true;
-        ok &= verify_structure::<2>(m, (nodes_verify(), memops()))?;
-        ok &= verify_structure::<3>(m, (nodes_verify(), memops()))?;
-        ok &= verify_structure::<4>(m, (nodes_verify(), memops()))?;
+        ok &= verify_structure::<2>(m, (nodes_verify(), memops()), 0)?;
+        ok &= verify_structure::<3>(m, (nodes_verify(), memops()), 0)?;
+        ok &= verify_structure::<4>(m, (nodes_verify(), memops()), 0)?;
         let refs = (1..=ROWS)
             .map(|k| ref_run(m, Prefix::Steps(&toks[..PREFIX]), &[&rows[..k]], next))
             .collect::<Result<Vec<_>, _>>()?;
@@ -3390,9 +3393,9 @@ mod gate {
         ok &= n.ran("step", &m.step_graph_nodes()?);
         ok &= narrow_launches(m, toks)?;
         let verify = (n.nodes(nodes_verify()), memops());
-        ok &= verify_structure::<2>(m, verify)?;
-        ok &= verify_structure::<3>(m, verify)?;
-        ok &= verify_structure::<4>(m, verify)?;
+        ok &= verify_structure::<2>(m, verify, 0)?;
+        ok &= verify_structure::<3>(m, verify, 0)?;
+        ok &= verify_structure::<4>(m, verify, 0)?;
         let (one, eager) = paths(m, toks)?;
         ok &= one;
         let (rows, next) = verify_rows(toks)?;
@@ -5387,20 +5390,23 @@ mod gate {
     /// steps' — the leg's kernels are independent per slot and column; each
     /// verify's graph holds the header's verify nodes plus the leg's five
     /// launches on each of the plan's card layers, less the go, the wait and [`hostless_saves`]'
-    /// of the layers it runs without the host leg ([`hostless`]), and its
+    /// of the layers it runs without the host leg ([`hostless`]) and the two of
+    /// each of those whose gate·up is fused (`Folds::fused`), and its
     /// replay serves each other layer on the host once.
     fn card_rows(m: &mut Qwen38Model, toks: &[u32], plan: &PlanFacts) -> Result<bool, GateError> {
         let (mut ok, _) = paths(m, toks)?;
         let want_memops = shape().memops_card(hostless(plan));
+        let fused = shape().fused_gate_ups(&hostless_layers(plan), m.gpu().row_prefetch());
         let want = (
             shape().nodes_verify_card(plan.card_layers)
                 - (memops() - want_memops)
-                - hostless_saves(plan),
+                - hostless_saves(plan)
+                - 2 * fused,
             want_memops,
         );
-        ok &= verify_structure::<2>(m, want)?;
-        ok &= verify_structure::<3>(m, want)?;
-        ok &= verify_structure::<4>(m, want)?;
+        ok &= verify_structure::<2>(m, want, fused)?;
+        ok &= verify_structure::<3>(m, want, fused)?;
+        ok &= verify_structure::<4>(m, want, fused)?;
         let (rows, next) = verify_rows(toks)?;
         let refs = (1..=ROWS)
             .map(|k| ref_run(m, Prefix::Steps(&toks[..PREFIX]), &[&rows[..k]], next))

@@ -29,24 +29,33 @@ const EARLY: &[&str] = &[
     "hc_narrow_up_mix_4",
     "iq1_m_cols4",
     "iq1_m_cols4_two",
+    "iq1_m_down_join",
     "iq1_s_cols4",
     "iq1_s_cols4_two",
+    "iq1_s_down_join",
     "iq2_s_cols4",
     "iq2_s_cols4_two",
+    "iq2_s_down_join",
     "iq2_xs_cols4",
     "iq2_xs_cols4_two",
+    "iq2_xs_down_join",
     "iq2_xxs_cols4",
     "iq2_xxs_cols4_two",
+    "iq2_xxs_down_join",
     "iq3_s_cols4",
     "iq3_s_cols4_two",
+    "iq3_s_down_join",
     "iq3_xxs_cols4",
     "iq3_xxs_cols4_two",
+    "iq3_xxs_down_join",
     "iq4_xs_cols4",
     "iq4_xs_cols4_two",
+    "iq4_xs_down_join",
     "q2_0_cols4",
     "q2_0_cols4_two",
     "q2_k_cols4",
     "q2_k_cols4_two",
+    "q2_k_down_join",
     "q5_k_cols4",
     "q5_k_cols4_two",
     "q8_0_w8a16",
@@ -56,10 +65,34 @@ const EARLY: &[&str] = &[
     "qwen35moe_router_pairs_bf16",
 ];
 
+/// Of [`EARLY`], the entries that join paths: each edge into one becomes programmatic where every one comes from a kernel,
+/// and its wait is for all of them. The card sets it up once each has let its dependents start or has ended.
+const JOINS: &[&str] = &[
+    "iq1_m_down_join",
+    "iq1_s_down_join",
+    "iq2_s_down_join",
+    "iq2_xs_down_join",
+    "iq2_xxs_down_join",
+    "iq3_s_down_join",
+    "iq3_xxs_down_join",
+    "iq4_xs_down_join",
+    "q2_k_down_join",
+];
+
 /// The entries that let their dependents start and wait for nothing themselves: they read only what the launch before
-/// them wrote, and the early kernel behind each asks for its weights while they run.
+/// them wrote, or that names the weights they ask for, and the early kernel behind each asks for its own while they run.
 #[cfg(test)]
-const LETS: &[&str] = &["quantize_q8_1_cols4"];
+const LETS: &[&str] = &[
+    "iq1_m_gate_up_q8",
+    "iq1_s_gate_up_q8",
+    "iq2_s_gate_up_q8",
+    "iq2_xs_gate_up_q8",
+    "iq2_xxs_gate_up_q8",
+    "iq3_s_gate_up_q8",
+    "iq3_xxs_gate_up_q8",
+    "iq4_xs_gate_up_q8",
+    "quantize_q8_1_cols4",
+];
 
 /// `BLOOMERY_OVERLAP`, read once a process where the first graph is captured: whether the captured edges become
 /// programmatic. `off` keeps them, over the same module, so the two are arms of one binary.
@@ -138,26 +171,32 @@ pub(crate) fn edges(graph: sys::CUgraph) -> Result<Vec<Edge>, GpuError> {
         .collect())
 }
 
+/// Whether `kernel`, behind `edges` edges from kernels, is set up while those run.
+fn starts_early(kernel: &str, edges: usize) -> bool {
+    EARLY.contains(&kernel) && (edges == 1 || JOINS.contains(&kernel))
+}
+
 /// Make the edge into every [`EARLY`] kernel of the live, not yet instantiated template `graph` programmatic where it is
-/// the kernel's one edge and comes from a kernel. Returns the edges made. A kernel that joins two paths, or follows a
-/// copy or a stream memory operation, starts after them as captured, and so does every kernel of a build below sm_90,
-/// which has no such wait.
+/// the kernel's one edge and comes from a kernel, and every edge into one of [`JOINS`] where all of them do. Returns the
+/// edges made. Any other kernel that joins two paths, or one that follows a copy or a stream memory operation, starts
+/// after them as captured, and so does every kernel of a build below sm_90, which has no such wait.
 pub(crate) fn overlap(graph: sys::CUgraph) -> Result<usize, GpuError> {
     if !cfg!(bloomery_grid_wait) || !asked()? {
         return Ok(0);
     }
     let edges = edges(graph)?;
-    let mut into: HashMap<sys::CUgraphNode, usize> = HashMap::new();
+    // The edges into a node, and whether each is an ordinary one from a kernel.
+    let mut into: HashMap<sys::CUgraphNode, (usize, bool)> = HashMap::new();
     for e in &edges {
-        *into.entry(e.to).or_default() += 1;
+        let plain = !e.programmatic() && entry(e.from)?.is_some();
+        let (n, all) = into.entry(e.to).or_insert((0, true));
+        *n += 1;
+        *all &= plain;
     }
     let (mut from, mut to, mut was) = (Vec::new(), Vec::new(), Vec::new());
     for e in &edges {
-        if into[&e.to] == 1
-            && !e.programmatic()
-            && entry(e.to)?.is_some_and(|k| EARLY.contains(&k.as_str()))
-            && entry(e.from)?.is_some()
-        {
+        let (n, plain) = into[&e.to];
+        if plain && entry(e.to)?.is_some_and(|k| starts_early(&k, n)) {
             from.push(e.from);
             to.push(e.to);
             was.push(e.data);
@@ -187,7 +226,7 @@ pub(crate) fn overlap(graph: sys::CUgraph) -> Result<usize, GpuError> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{EARLY, LETS};
+    use super::{EARLY, JOINS, LETS, starts_early};
     use crate::graph::Graph;
     use crate::q8f32::{Bf16GemvMcolArgs, GemvOut};
     use crate::{DeviceBufferRaw, DeviceTensor, Gpu, GpuError};
@@ -204,36 +243,43 @@ pub(crate) mod tests {
     pub(crate) type Behind<'a> =
         dyn Fn(&CudaStream, &DeviceBuffer<f32>) -> Result<(), GpuError> + 'a;
 
-    /// The early launch `launch` makes over the values a slow early kernel writes, captured behind it and replayed, leaves
-    /// in what `read` returns the bits it leaves when that kernel has ended first. The values are zeros before each
-    /// replay, so a launch that read any of them before its wait parts.
-    pub(crate) fn behind_a_slow_launch(
-        gpu: &Gpu,
-        what: &str,
-        launch: &Behind<'_>,
-        read: &dyn Fn() -> Vec<u32>,
-    ) {
-        let stream = gpu.stream();
-        let words: Vec<u32> = (0..SIDE * SIDE / 2)
-            .map(|i| {
-                let h = (i as u32).wrapping_mul(0x9e37_79b9) ^ (i as u32 >> 7);
-                0x3f80_3f80 | (h.wrapping_mul(0x85eb_ca6b) & 0x8000_8000)
-            })
-            .collect();
-        let w = DeviceTensor::upload(stream, &words, SIDE, SIDE / 2).expect("the slow weight");
-        let x: Vec<f32> = (0..HANDED)
-            .map(|i| {
-                if (i * 7 + i / SIDE) % 5 < 2 {
-                    -1.0
-                } else {
-                    1.0
-                }
-            })
-            .collect();
-        let x = DeviceBuffer::from_host(stream, &x).expect("the slow launch's values");
-        let mut handed = DeviceBuffer::<f32>::zeroed(stream, HANDED).expect("the handed values");
-        let slow = |s: &CudaStream, y: &mut DeviceBuffer<f32>| {
-            let (w, x, out) = (&w, &x, GemvOut::TokenMajor);
+    /// A slow early kernel and what it reads: it leaves [`HANDED`] whole numbers.
+    pub(crate) struct Slow {
+        w: DeviceTensor<u32>,
+        x: DeviceBuffer<f32>,
+    }
+
+    impl Slow {
+        pub(crate) fn new(stream: &CudaStream) -> Slow {
+            let words: Vec<u32> = (0..SIDE * SIDE / 2)
+                .map(|i| {
+                    let h = (i as u32).wrapping_mul(0x9e37_79b9) ^ (i as u32 >> 7);
+                    0x3f80_3f80 | (h.wrapping_mul(0x85eb_ca6b) & 0x8000_8000)
+                })
+                .collect();
+            let x: Vec<f32> = (0..HANDED)
+                .map(|i| {
+                    if (i * 7 + i / SIDE) % 5 < 2 {
+                        -1.0
+                    } else {
+                        1.0
+                    }
+                })
+                .collect();
+            Slow {
+                w: DeviceTensor::upload(stream, &words, SIDE, SIDE / 2).expect("the slow weight"),
+                x: DeviceBuffer::from_host(stream, &x).expect("the slow launch's values"),
+            }
+        }
+
+        /// The launch, into `y`'s [`HANDED`] values.
+        pub(crate) fn launch(
+            &self,
+            gpu: &Gpu,
+            s: &CudaStream,
+            y: &mut DeviceBuffer<f32>,
+        ) -> Result<(), GpuError> {
+            let (w, x, out) = (&self.w, &self.x, GemvOut::TokenMajor);
             gpu.q8f32().enqueue_bf16_gemv_mcol(
                 s,
                 Bf16GemvMcolArgs {
@@ -244,15 +290,30 @@ pub(crate) mod tests {
                     y,
                 },
             )
-        };
-        slow(stream, &mut handed).expect("the slow launch");
+        }
+    }
+
+    /// The early launch `launch` makes over the values a slow early kernel writes, captured behind it and replayed, leaves
+    /// in what `read` returns the bits it leaves when that kernel has ended first. The values are zeros before each
+    /// replay, so a launch that read any of them before its wait parts.
+    pub(crate) fn behind_a_slow_launch(
+        gpu: &Gpu,
+        what: &str,
+        launch: &Behind<'_>,
+        read: &dyn Fn() -> Vec<u32>,
+    ) {
+        let stream = gpu.stream();
+        let slow = Slow::new(stream);
+        let mut handed = DeviceBuffer::<f32>::zeroed(stream, HANDED).expect("the handed values");
+        slow.launch(gpu, stream, &mut handed)
+            .expect("the slow launch");
         stream.synchronize().expect("its end");
         launch(stream, &handed).expect("the launch behind it");
         stream.synchronize().expect("its end");
         let want = read();
         let handed = RefCell::new(handed);
         let graph = Graph::capture(stream, |s| {
-            slow(s, &mut handed.borrow_mut())?;
+            slow.launch(gpu, s, &mut handed.borrow_mut())?;
             launch(s, &handed.borrow())
         })
         .expect("the capture");
@@ -358,6 +419,20 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// A kernel behind one edge starts early where it is in [`EARLY`]; behind several, where it joins paths ([`JOINS`],
+    /// every one an early entry). Mutants: the count left out; a name in [`JOINS`] alone.
+    #[test]
+    fn a_kernel_behind_several_starts_early_where_it_is_a_join() {
+        for k in JOINS {
+            assert!(EARLY.contains(k), "{k} waits for nothing");
+        }
+        for k in EARLY {
+            assert!(starts_early(k, 1), "{k}");
+            assert_eq!(starts_early(k, 2), JOINS.contains(k), "{k}");
+        }
+        assert!(!starts_early("q8_1_quantize_sel", 1));
     }
 
     /// The tables and the compiled code agree both ways: every entry of the crate's PTX that waits is in [`EARLY`], and

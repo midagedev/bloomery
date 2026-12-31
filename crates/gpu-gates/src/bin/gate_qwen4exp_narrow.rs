@@ -376,7 +376,11 @@ mod gate {
             verdict(nodes == n.nodes(own))
         );
         ok &= launches(&mut m, &file)?;
-        let want_verify = n.nodes(own_launches(&shape, shape.nodes_verify_card(shape.n_layer)));
+        // Every layer is without a host leg here.
+        let every: Vec<usize> = (0..shape.n_layer).collect();
+        let fused = shape.fused_gate_ups(&every, m.gpu().row_prefetch());
+        let want_verify =
+            n.nodes(own_launches(&shape, shape.nodes_verify_card(shape.n_layer)) - 2 * fused);
         ok &= verify::<2>(&mut m, (n, want_verify))?;
         ok &= verify::<4>(&mut m, (n, want_verify))?;
         ok &= verify::<ROWS>(&mut m, (n, want_verify))?;

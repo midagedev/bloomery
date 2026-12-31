@@ -30,6 +30,7 @@ use super::walk::SbDecode;
 use crate::card_slots::join_value;
 use crate::cores::{
     funnel16, half_to_f32, ldcs, q4k_acc, q4k_sub_value, q6k_chain, q6k_dequant, q6k_sub_scale,
+    wait_for_last,
 };
 use crate::fault::{FaultSink, FaultSite};
 use crate::hybrid::HOST;
@@ -221,10 +222,17 @@ unsafe fn q6k_rows(
 /// output by one thread: [`crate::card_slots`]' join over the same rows bit
 /// for bit, a place's fault included.
 ///
+/// A warp asks for its rows (`ask`) before it reads the slot's columns (`dot`).
+/// An `EARLY` entry waits between the two for the launches before it
+/// ([`crate::overlap`]), so it may be set up while they run: it has read its
+/// places by then, and none of those launches may be their writer.
+///
 /// # Safety
-/// The lengths of the entries' launch contracts; `dot(slot, row_w, lane)` the
-/// lane's sums of the four rows from weight row `row_w`, each complete on lane
-/// 0; all threads of the block call together and `ws` is the block's own.
+/// The lengths of the entries' launch contracts, `sel` a row of `sel_pitch >=
+/// SLOTS` places a token; `ask(row_w, lane)` reads weights alone and
+/// `dot(asked, slot, row_w, lane)` is the lane's sums of the four rows from
+/// weight row `row_w`, each complete on lane 0; all threads of the block call
+/// together and `ws` is the block's own.
 #[inline(always)]
 #[allow(
     clippy::too_many_arguments,
@@ -234,14 +242,15 @@ unsafe fn q6k_rows(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(crate) unsafe fn join_block(
-    (w, sel, sh): (&[f32], &[u32], &[f32]),
+pub(crate) unsafe fn join_block<A, const EARLY: bool>(
+    (w, (sel, sel_pitch), sh): (&[f32], (&[u32], usize), &[f32]),
     (n, m, n_card): (u32, u32, u32),
     (w_pitch, gate, base): (u32, u32, f32),
     fault: FaultSink,
     ws: *mut f32,
     y: &mut DisjointSlice<f32>,
-    dot: impl Fn(usize, usize, usize) -> [f32; ROWS],
+    ask: impl Fn(usize, usize) -> A,
+    dot: impl Fn(A, usize, usize, usize) -> [f32; ROWS],
 ) {
     let (n, w_pitch) = (n as usize, w_pitch as usize);
     let tid = thread::threadIdx_x() as usize;
@@ -252,10 +261,15 @@ pub(crate) unsafe fn join_block(
         return;
     }
     let slot = SLOTS * t + j;
-    // SAFETY: slot < SLOTS·m <= sel.len().
-    let place = unsafe { *sel.get_unchecked(slot) };
+    // SAFETY: t < m and j < SLOTS <= sel_pitch: below sel_pitch·m <= sel.len().
+    let place = unsafe { *sel.get_unchecked(sel_pitch * t + j) };
     if place < n_card {
-        let f = dot(slot, place as usize * n + r0, lane);
+        let row_w = place as usize * n + r0;
+        let asked = ask(row_w, lane);
+        if EARLY {
+            wait_for_last();
+        }
+        let f = dot(asked, slot, row_w, lane);
         if lane == 0 {
             for r in 0..ROWS {
                 thread::__unroll_config::<0>();
@@ -263,19 +277,24 @@ pub(crate) unsafe fn join_block(
                 unsafe { ws.add(SLOTS * r + j).write(f[r]) };
             }
         }
-    } else if place != HOST && lane == 0 {
-        fault.raise(FaultSite::ExpertId);
+    } else {
+        if EARLY {
+            wait_for_last();
+        }
+        if place != HOST && lane == 0 {
+            fault.raise(FaultSite::ExpertId);
+        }
     }
     thread::sync_threads();
     if tid < ROWS {
         let mut acc = 0.0f32;
         for i in 0..SLOTS {
             thread::__unroll_config::<0>();
-            // SAFETY: SLOTS·t + i < SLOTS·m <= sel.len(), t·w_pitch + i <
-            // w_pitch·m <= w.len(), and the cell of a place below n_card was
+            // SAFETY: sel_pitch·t + i < sel_pitch·m <= sel.len(), t·w_pitch + i
+            // < w_pitch·m <= w.len(), and the cell of a place below n_card was
             // written before the barrier.
             unsafe {
-                let place = *sel.get_unchecked(SLOTS * t + i);
+                let place = *sel.get_unchecked(sel_pitch * t + i);
                 if place < n_card {
                     acc = ws
                         .add(SLOTS * tid + i)
@@ -349,15 +368,17 @@ mod down_join_kernels {
         // SAFETY: the launch contract's lengths; a place below n_card names an
         // expert's n rows, n a multiple of ROWS; WS is this block's.
         unsafe {
-            join_block(
-                (weights, sel, sh),
+            join_block::<_, false>(
+                (weights, (sel, SLOTS), sh),
                 (n, m, n_card),
                 (w_pitch, gate, base),
                 fault,
                 SharedArray::as_raw_mut_ptr(&raw mut WS),
                 &mut y,
                 #[inline(always)]
-                |slot, row_w, lane| q5k_rows(w, row_w, act, slot, lane),
+                |_, _| (),
+                #[inline(always)]
+                |(), slot, row_w, lane| q5k_rows(w, row_w, act, slot, lane),
             )
         }
     }
@@ -405,15 +426,17 @@ mod down_join_kernels {
         // SAFETY: the launch contract's lengths; a place below n_card names an
         // expert's n rows, n a multiple of ROWS; WS is this block's.
         unsafe {
-            join_block(
-                (weights, sel, sh),
+            join_block::<_, false>(
+                (weights, (sel, SLOTS), sh),
                 (n, m, n_card),
                 (w_pitch, gate, base),
                 fault,
                 SharedArray::as_raw_mut_ptr(&raw mut WS),
                 &mut y,
                 #[inline(always)]
-                |slot, row_w, lane| q6k_rows(w, row_w, act, slot, lane),
+                |_, _| (),
+                #[inline(always)]
+                |(), slot, row_w, lane| q6k_rows(w, row_w, act, slot, lane),
             )
         }
     }
@@ -443,6 +466,7 @@ pub(crate) struct JoinScalars {
     pub(crate) w_pitch: u32,
     pub(crate) gate: u32,
     pub(crate) base: f32,
+    pub(crate) sel_pitch: u32,
 }
 
 impl DownJoinKernels {
@@ -462,7 +486,10 @@ impl DownJoinKernels {
     /// `CardSlotKernels::enqueue_card_join` makes of the rows the format's
     /// `_gemv_sel` leaves, bit for bit. `act` holds the slots' quantized rows.
     /// Refused by name: another slot count, rows that are no whole expert of a
-    /// multiple of four rows, a stack or a buffer short of them. One launch.
+    /// multiple of four rows, a stack or a buffer short of them, places at a
+    /// pitch past the slots for Q5_K and Q6_K. One launch. A raw type's is set
+    /// up while the launches before it run ([`crate::overlap`]) and reads
+    /// `a.sel` before their end: an earlier launch than those writes it.
     /// Asynchronous, allocation-free, capturable.
     pub fn enqueue(
         &self,
@@ -493,7 +520,9 @@ impl DownJoinKernels {
             || a.w_pitch < SLOTS
             || a.gate.is_some_and(|g| g < SLOTS || g >= a.w_pitch)
             || a.weights.len() < a.w_pitch * m
-            || a.sel.len() < SLOTS * m
+            || a.sel_pitch < SLOTS
+            || (a.sel_pitch > SLOTS && !matches!(ty, DownJoinTy::Raw(_)))
+            || a.sel.len() < a.sel_pitch * m
             || a.sh.len() < nm
             || y.len() < nm
         {
@@ -501,12 +530,14 @@ impl DownJoinKernels {
                 WHAT,
                 format!(
                     "{ty:?}: {m} tokens of {n} values over {} experts of {} rows: weights {} at \
-                     pitch {} (gate {gate}), places {}, shared {}, output {}, activation held {held}",
+                     pitch {} (gate {gate}), places {} at pitch {}, shared {}, output {}, \
+                     activation held {held}",
                     a.n_card,
                     w.rows(),
                     a.weights.len(),
                     a.w_pitch,
                     a.sel.len(),
+                    a.sel_pitch,
                     a.sh.len(),
                     y.len()
                 ),
@@ -532,6 +563,7 @@ impl DownJoinKernels {
                     w_pitch,
                     gate,
                     base,
+                    sel_pitch: launch_u32(WHAT, "sel_pitch", a.sel_pitch)?,
                 };
                 self.raw.launch(stream, (ty, w), act, (a, s, cfg), y)?;
             }
@@ -578,12 +610,14 @@ impl DownJoinKernels {
 }
 
 /// What [`DownJoinKernels::enqueue`] sums: `m` tokens of `n` values,
-/// eight slots each, a slot's expert the place `sel` names below `n_card`;
-/// `weights` rows of `w_pitch`, the slots' first and the shared expert's at
-/// `gate` (`None`: ungated).
+/// eight slots each, a slot's expert the place `sel` names below `n_card`,
+/// rows of `sel_pitch` places a token, the slots' first; `weights` rows of
+/// `w_pitch`, the slots' first and the shared expert's at `gate` (`None`:
+/// ungated).
 pub struct DownJoin<'a> {
     pub weights: &'a DeviceBuffer<f32>,
     pub sel: &'a DeviceBuffer<u32>,
+    pub sel_pitch: usize,
     pub sh: &'a DeviceBuffer<f32>,
     pub n: usize,
     pub m: usize,

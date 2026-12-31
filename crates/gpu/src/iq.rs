@@ -553,8 +553,36 @@ impl Iq2XxsTab {
     /// once, before any return.
     #[inline(always)]
     pub unsafe fn fill(t: *mut u32) -> Iq2XxsTab {
+        // SAFETY: this fn's contract: a 256-thread block's index is below 256.
+        unsafe { Iq2XxsTab::put(t, thread::threadIdx_x() as usize) };
+        thread::sync_threads();
+        Iq2XxsTab(t)
+    }
+
+    /// [`Iq2XxsTab::fill`] for a block of 256 threads or more: the first 256 write the table.
+    ///
+    /// # Safety
+    ///
+    /// [`Iq2XxsTab::fill`]'s, but for the block's size.
+    #[inline(always)]
+    pub(crate) unsafe fn fill_wide(t: *mut u32) -> Iq2XxsTab {
         let i = thread::threadIdx_x() as usize;
-        // SAFETY: the block has 256 threads, so i < GRID2XXS_SEL.len().
+        if i < 256 {
+            // SAFETY: i < 256, and this fn's contract.
+            unsafe { Iq2XxsTab::put(t, i) };
+        }
+        thread::sync_threads();
+        Iq2XxsTab(t)
+    }
+
+    /// Thread `i`'s words of the table at `t`.
+    ///
+    /// # Safety
+    ///
+    /// `i < 256`, one thread an index, and `t` as [`Iq2XxsTab::fill`]'s.
+    #[inline(always)]
+    unsafe fn put(t: *mut u32, i: usize) {
+        // SAFETY: i < 256 = GRID2XXS_SEL.len() by this fn's contract.
         let grid = unsafe { *GRID2XXS_SEL.get_unchecked(i) };
         // SAFETY: t holds 384 shared words; thread i alone writes word i < 256.
         unsafe { *t.add(i) = grid };
@@ -563,8 +591,6 @@ impl Iq2XxsTab {
             // SAFETY: 256 + i < 384; this thread alone writes this sign word.
             unsafe { *t.add(256 + i) = sign };
         }
-        thread::sync_threads();
-        Iq2XxsTab(t)
     }
 
     /// The table at `t` as it stands, for a launch that decodes no IQ2_XXS row.

@@ -145,6 +145,7 @@ pub mod quant_sel;
 pub mod raw_a16;
 pub mod raw_cols;
 pub(crate) mod raw_down_join;
+pub(crate) mod raw_gate_up_q8;
 pub(crate) mod recur;
 pub mod rel_bias;
 pub mod rel_bias_prefill;

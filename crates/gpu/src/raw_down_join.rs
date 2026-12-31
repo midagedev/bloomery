@@ -8,9 +8,15 @@
 //! 0 and 2, lanes 16..32 rows 1 and 3, lane `l & 15` what lane `l & 15` of the one-row walk holds.
 //! The slot's activation is read once for its four rows.
 //!
+//! The entries are early ones ([`crate::overlap`]): a warp asks for its rows' blocks, then waits for
+//! the launches before it, the gate·up and the shared expert's down, and reads what they wrote. The
+//! places it needs for the first are the router's, or of a launch behind it, which end before the
+//! gate·up starts.
+//!
 //! One entry a type whose down reads 128-value q8_1 columns, declared in one table
 //! ([`raw_down_join_module`]); IQ2_XXS's fills the block's shared table ([`Iq2XxsTab`]) first.
 
+use crate::cores::next_may_start;
 use crate::fault::FaultSink;
 use crate::iq::{ActCols, IQ2XXS_TAB_WORDS, Iq2XxsTab};
 use crate::iq_sel::{Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q2k, RawSb};
@@ -33,23 +39,42 @@ fn half_warp_sum(mut f: f32) -> f32 {
     f + warp::shuffle_xor_f32(f, 1)
 }
 
-/// The [`ROWS`] rows of raw format `D` from weight row `row_w` against slot `slot`'s column: the
-/// `_sel` entry's sum of each, whole on lanes 0..16.
+/// The byte of the lane's super-block in row pair `pair` of the rows from weight row `row_w`: lanes
+/// 0..16 the pair's first row, lanes 16..32 its second.
+#[inline(always)]
+fn block_at<D: RawSb>(row_w: usize, pair: usize, lane: usize) -> usize {
+    ((row_w + 2 * pair + (lane >> 4)) * N_SB + ((lane & 15) >> 3)) * D::BB
+}
+
+/// The lane's words of the [`ROWS`] rows of raw format `D` from weight row `row_w`, a sub-block of
+/// two of them, asked for before anything a launch writes is read.
+///
+/// The caller keeps the four rows of [`N_SB`] super-blocks of `D::BB` bytes inside `w` and `lane <
+/// 32` (rust-quality R28: a crate-internal fn over unchecked reads under a caller-kept boundary).
+#[inline(always)]
+fn raw_ask<D: RawSb>(w: &[u32], row_w: usize, lane: usize) -> (D::Raw, D::Raw) {
+    (
+        D::load(w, block_at::<D>(row_w, 0, lane), lane & 7),
+        D::load(w, block_at::<D>(row_w, 1, lane), lane & 7),
+    )
+}
+
+/// The [`ROWS`] rows of raw format `D` from weight row `row_w`, whose words [`raw_ask`] gave, against
+/// slot `slot`'s column: the `_sel` entry's sum of each, whole on lanes 0..16.
 ///
 /// # Safety
-/// The four rows of [`N_SB`] super-blocks of `D::BB` bytes are inside `w`; `q` and `d8` hold `slot`'s
-/// 256 words and 4 scales; `lane < 32`, all 32 lanes of the warp call together, and `tab` is `D`'s
-/// table, filled.
+/// `asked` is [`raw_ask`]'s for the same row and lane; `q` and `d8` hold `slot`'s 256 words and 4
+/// scales; `lane < 32`, all 32 lanes of the warp call together, and `tab` is `D`'s table, filled.
 #[inline(always)]
 unsafe fn raw_rows<D: RawSb>(
-    w: &[u32],
+    asked: (D::Raw, D::Raw),
     row_w: usize,
     (q, d8): (&[u32], &[f32]),
     slot: usize,
     lane: usize,
     tab: D::Tab,
 ) -> [f32; ROWS] {
-    let (half, b) = (lane >> 4, lane & 15);
+    let b = lane & 15;
     let act = ActCols {
         q,
         d8,
@@ -58,13 +83,10 @@ unsafe fn raw_rows<D: RawSb>(
         d0: 0,
         d_col: 2 * N_SB,
     };
-    let at = |pair: usize| ((row_w + 2 * pair + half) * N_SB + (b >> 3)) * D::BB;
-    // Both rows' blocks and the slot's words are asked for before anything is computed. The
-    // super-block b >> 3 < N_SB of either row is inside the stream by this fn's contract.
-    let (w0, fac0, d0) = D::sub(w, at(0), b & 7, tab);
-    let (w1, fac1, d1) = D::sub(w, at(1), b & 7, tab);
     // SAFETY: b < 8 · N_SB, and the slot's column is inside the planes by this fn's contract.
     let (xw, dx) = unsafe { act.col(slot, b) };
+    let (w0, fac0, d0) = D::decode(asked.0, block_at::<D>(row_w, 0, lane), b & 7, tab);
+    let (w1, fac1, d1) = D::decode(asked.1, block_at::<D>(row_w, 1, lane), b & 7, tab);
     let r0 = half_warp_sum(D::fold(0.0, (&w0, fac0, d0), (&xw, dx)));
     let r2 = half_warp_sum(D::fold(0.0, (&w1, fac1, d1), (&xw, dx)));
     [
@@ -107,11 +129,12 @@ macro_rules! raw_down_join_module {
                     block = (256, 1, 1),
                     requires = (
                         w_pitch >= 8,
+                        sel_pitch >= 8,
                         4 * w.len() >= n_card * n * $bb * 2,
                         q.len() >= 8 * m * 256,
                         d8.len() >= 8 * m * 4,
                         weights.len() >= w_pitch * m,
-                        sel.len() >= 8 * m,
+                        sel.len() >= sel_pitch * m,
                         sh.len() >= n * m,
                         y.len() >= n * m
                     )
@@ -129,23 +152,27 @@ macro_rules! raw_down_join_module {
                     w_pitch: u32,
                     gate: u32,
                     base: f32,
+                    sel_pitch: u32,
                     fault: FaultSink,
                     mut y: DisjointSlice<f32>,
                 ) {
                     static mut WS: SharedArray<f32, { ROWS * SLOTS }> = SharedArray::UNINIT;
+                    next_may_start();
                     // SAFETY: the launch contract's lengths; a place below n_card names an expert's
                     // n rows, n a multiple of ROWS; WS is this block's.
                     unsafe {
-                        join_block(
-                            (weights, sel, sh),
+                        join_block::<_, true>(
+                            (weights, (sel, sel_pitch as usize), sh),
                             (n, m, n_card),
                             (w_pitch, gate, base),
                             fault,
                             SharedArray::as_raw_mut_ptr(&raw mut WS),
                             &mut y,
                             #[inline(always)]
-                            |slot, row_w, lane| {
-                                raw_rows::<$D>(w, row_w, (q, d8), slot, lane, ())
+                            |row_w, lane| raw_ask::<$D>(w, row_w, lane),
+                            #[inline(always)]
+                            |asked, slot, row_w, lane| {
+                                raw_rows::<$D>(asked, row_w, (q, d8), slot, lane, ())
                             },
                         )
                     }
@@ -166,11 +193,12 @@ macro_rules! raw_down_join_module {
                     block = (256, 1, 1),
                     requires = (
                         w_pitch >= 8,
+                        sel_pitch >= 8,
                         4 * w.len() >= n_card * n * $tbb * 2,
                         q.len() >= 8 * m * 256,
                         d8.len() >= 8 * m * 4,
                         weights.len() >= w_pitch * m,
-                        sel.len() >= 8 * m,
+                        sel.len() >= sel_pitch * m,
                         sh.len() >= n * m,
                         y.len() >= n * m
                     )
@@ -188,27 +216,31 @@ macro_rules! raw_down_join_module {
                     w_pitch: u32,
                     gate: u32,
                     base: f32,
+                    sel_pitch: u32,
                     fault: FaultSink,
                     mut y: DisjointSlice<f32>,
                 ) {
                     static mut TAB: SharedArray<u32, IQ2XXS_TAB_WORDS> = SharedArray::UNINIT;
                     static mut WS: SharedArray<f32, { ROWS * SLOTS }> = SharedArray::UNINIT;
+                    next_may_start();
                     // SAFETY: TAB is this block's alone; every thread of the 256-thread block fills
                     // it here, before any return.
                     let tab = unsafe { Iq2XxsTab::fill(SharedArray::as_raw_mut_ptr(&raw mut TAB)) };
                     // SAFETY: the launch contract's lengths; a place below n_card names an expert's
                     // n rows, n a multiple of ROWS; WS is this block's.
                     unsafe {
-                        join_block(
-                            (weights, sel, sh),
+                        join_block::<_, true>(
+                            (weights, (sel, sel_pitch as usize), sh),
                             (n, m, n_card),
                             (w_pitch, gate, base),
                             fault,
                             SharedArray::as_raw_mut_ptr(&raw mut WS),
                             &mut y,
                             #[inline(always)]
-                            |slot, row_w, lane| {
-                                raw_rows::<$TD>(w, row_w, (q, d8), slot, lane, tab)
+                            |row_w, lane| raw_ask::<$TD>(w, row_w, lane),
+                            #[inline(always)]
+                            |asked, slot, row_w, lane| {
+                                raw_rows::<$TD>(asked, row_w, (q, d8), slot, lane, tab)
                             },
                         )
                     }
@@ -243,7 +275,8 @@ macro_rules! raw_down_join_module {
                             let prep = k.$prep(cfg)?;
                             k.$entry(
                                 stream, &prep, w.buf(), &act.q4, &act.d8, a.weights, a.sel, a.sh,
-                                s.n, s.m, s.n_card, s.w_pitch, s.gate, s.base, a.fault, y,
+                                s.n, s.m, s.n_card, s.w_pitch, s.gate, s.base, s.sel_pitch,
+                                a.fault, y,
                             )?;
                         }
                     )*
@@ -252,7 +285,8 @@ macro_rules! raw_down_join_module {
                             let prep = k.$tprep(cfg)?;
                             k.$tentry(
                                 stream, &prep, w.buf(), &act.q4, &act.d8, a.weights, a.sel, a.sh,
-                                s.n, s.m, s.n_card, s.w_pitch, s.gate, s.base, a.fault, y,
+                                s.n, s.m, s.n_card, s.w_pitch, s.gate, s.base, s.sel_pitch,
+                                a.fault, y,
                             )?;
                         }
                     )*
