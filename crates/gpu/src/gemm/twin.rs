@@ -982,8 +982,9 @@ mod tests {
         use crate::weights::{DevWeight, Weights};
         use cuda_core::DeviceBuffer;
         type HostPlanes = fn(&[u32], usize) -> (Vec<u32>, Vec<u32>, f32);
-        // Two widths; rows that end inside a block of 32 half super-blocks.
-        const SHAPES: [(usize, usize); 2] = [(61, 512), (18, 1280)];
+        // Two widths. The first's rows end inside a block of 32 half super-blocks and are no whole tiles
+        // of 16, which every product's are: its planes are read alone.
+        const SHAPES: [(usize, usize); 2] = [(61, 512), (32, 1280)];
         const COLS: usize = 130;
         let types: [(GgmlType, usize, &[usize], Option<HostPlanes>); 14] = [
             (GgmlType::Q2_K, 84, &[80, 82], Some(planes::<Q2k>)),
@@ -1072,6 +1073,9 @@ mod tests {
                     assert_eq!(frame.to_bits(), frames[i].to_bits(), "{ty:?} {name}");
                     assert!(he == e, "{ty:?} {name}: the scale bytes");
                     assert!(unsigned(&hq) == unsigned(&q), "{ty:?} {name}: the codes");
+                }
+                if !rows.is_multiple_of(16) {
+                    continue;
                 }
                 let resident = format!("derived.nvfp4.{i}");
                 let held = DevWeight::Nvfp4 {
