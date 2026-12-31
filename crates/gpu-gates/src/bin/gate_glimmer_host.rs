@@ -208,7 +208,7 @@ mod gate {
         };
         let mut inputs = plan_inputs(&file)?;
         inputs.room = (PLAN_ROOM, HostRead::Given);
-        // What a load of a GGUF serves with nothing set, and the only width a load with host layers takes.
+        // What a load with host layers serves with nothing set, and the only width it takes; the whole one beside it the same.
         let pass = PassShape::SPLIT;
         let inputs = prefill_inputs_shaped(inputs, pass)?;
         let reserve = inputs.prompt_reserve + stream;

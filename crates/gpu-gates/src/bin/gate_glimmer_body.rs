@@ -97,8 +97,10 @@
 //! - `unset_arms`, `gguf_unset_arms`: what a load serves with the pass's levers unset (`set_prompt_arms`, `PassShape::served`): on
 //!   the folder FP4 rows, the joined norm launch and units of [`PASS_ROWS_MAX`] rows through the fused gate and up launch where the
 //!   build has the product and the card is not an integrated one (else 512 rows on the split launches), and the tensor-core
-//!   attention; on the GGUF cut 8-bit rows and split joins, each with its reason, units
-//!   of 512 rows on the split launches, and the tensor-core attention.
+//!   attention; on the GGUF cut 8-bit rows and split joins, each with its reason, over the file's values, and the tensor-core
+//!   attention, the shape of an unset load being NVFP4 made of its Q4_K matrices with the fused launch and units of
+//!   [`PASS_ROWS_MAX`] rows on such a build and card, and units of 512 rows on the split launches over the file's values
+//!   elsewhere and on a load with no room (`PassShape::settled`).
 //!   A body with no prompt pass yet takes neither and refuses a named one, or the load stops.
 //! - `gguf_fp4_refused`: `set_attention_fp4(true)` on the GGUF cut, whose Q4_K projections have no FP4 rows, is refused by name.
 //! - `graph_is_eager`: the captured step (the graph the seat and the timed row replay, taps off) from position 0 over set a's ids,
@@ -1243,19 +1245,34 @@ mod gate {
                 .as_ref()
                 .is_some_and(|e| e.contains("BLOOMERY_PROJ_ACT=fp4")),
         );
+        // The arms of this load, whose pass reads the file's values; and the shape a load with nothing set makes: NVFP4 of the
+        // Q4_K matrices where the build has the product and the card its own memory, else this one.
         let arms = set_prompt_arms(g, None, None, None)?;
         let served = PassShape::served(inputs, None, None)?;
+        let integrated = bloomery_gpu::device_integrated(g.gpu().context().ordinal())?;
+        let want = if bloomery_gpu::NATIVE_FP4 && !integrated {
+            PassShape {
+                rows: PASS_ROWS_MAX,
+                dense: DenseArm::Fused(BlockOrder::Rows),
+                weights: PassWeights::Fp4,
+            }
+        } else {
+            PassShape::SPLIT
+        };
+        let (held, why) = PassShape::settled(inputs, None, (None, None), Some("no-room"))?;
         check(
             ok,
             "gguf_unset_arms",
-            &format!("{arms:?}, {served:?}"),
+            &format!("{arms:?}, {served:?}, held {held:?} {why:?}"),
             !arms.fp4
                 && arms.fp4_fallback.is_some()
                 && arms.tiles
                 && arms.tiles_fallback.is_none()
                 && !arms.join
                 && arms.join_fallback.is_some()
-                && served == PassShape::SPLIT,
+                && served == want
+                && held == PassShape::SPLIT
+                && why.is_some(),
         );
         set_prompt_arms(g, Some(false), Some(false), Some(false))?;
         for set in lcpp_sets::SETS {

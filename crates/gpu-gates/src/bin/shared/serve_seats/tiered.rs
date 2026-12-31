@@ -641,7 +641,11 @@ pub trait Tiered: Seat + Sized + 'static {
     /// the draft's card before it fits the context, so the draft loads into room the plan left
     /// ([`Tiered::machine`]). A seat that serves the DSpark draft ([`Tiered::DRAFTS`]) overrides
     /// it; the default refuses by name.
-    fn dspark_bytes(_path: &Path, _split: &Split) -> Result<DraftCardBytes, GateError> {
+    fn dspark_bytes(
+        _path: &Path,
+        _split: &Split,
+        _flags: &Self::Flags,
+    ) -> Result<DraftCardBytes, GateError> {
         Err(format!("the {} seat serves no DSpark draft", Self::FAMILY).into())
     }
 
@@ -1379,7 +1383,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         Some(Drafting {
             word: Draft::Dspark,
             ..
-        }) => Some(S::dspark_bytes(&path, &split)?),
+        }) => Some(S::dspark_bytes(&path, &split, &flags)?),
         _ => None,
     };
     // A block draft's bytes, from its own file's header: every machine below sets them aside.

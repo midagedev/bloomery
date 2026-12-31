@@ -95,14 +95,14 @@ mod score {
             (inputs, Folder::new(opened.header, opened.source).into())
         };
         inputs.room = (PLAN_ROOM, HostRead::Given);
-        // Unset under --rows-exact: the split launches, whose unit holds the step's gate and up rows.
+        // Unset under --rows-exact: the split launches, whose unit holds the step's gate and up rows, over the file's values.
         let named = levers.pass_rows().is_some()
             || levers.pass_mlp().is_some()
             || levers.pass_weights().is_some();
         let shape = if exact && !named {
             PassShape::SPLIT
         } else {
-            pass_shape(&levers, &inputs)?
+            pass_shape(&levers, &inputs, exact.then_some("rows-exact"))?.0
         };
         let inputs = prefill_inputs_shaped(inputs, shape)?;
         if let Some(d) = docs.iter().find(|d| {

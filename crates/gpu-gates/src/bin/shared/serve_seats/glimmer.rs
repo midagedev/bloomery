@@ -36,7 +36,9 @@
 //!   `generate` reads it: unset or `batch`, the bytes of the pass ([`shape_of`]) are the plan's
 //!   prompt reserve ([`bloomery_gpu_glimmer::prefill_inputs_shaped`]), so the context is chosen on a plan
 //!   that holds them; `steps`, one decode step an id and no reserve. The `prompt_pass` record or the
-//!   line `prompt steps: BLOOMERY_PREFILL=steps` says which.
+//!   line `prompt steps: BLOOMERY_PREFILL=steps` says which. A low-bit file's units read NVFP4 made of its
+//!   matrices on the card where `BLOOMERY_PASS_WEIGHTS` is unset and the card holds all the start asks for beside
+//!   that ([`fits_whole`]); the `load` record says which (`pass_weights`) and why not (`pass_weights_why`).
 //! - A prompt call ends on its last id: the pass (the steps feed alike) leaves the stores and the
 //!   head's row where that id's step would, so [`Seat::prefill_row`] and [`Seat::prefill_next`] are
 //!   one closing call and the row is read after it ([`bloomery_gpu_gates::bind::prefill_closing`]).
@@ -197,6 +199,9 @@ pub struct Flags {
     host: HostSide,
     /// `BLOOMERY_DRAFT` is unset and the DFlash2 draft beside the model is served ([`find_draft`]).
     found: bool,
+    /// The card holds the start's trunk, draft and context only with a prompt pass over the file's values
+    /// ([`fits_whole`]).
+    no_room: bool,
 }
 
 /// The first layers of the trunk the host runs, and what they take.
@@ -229,6 +234,16 @@ impl Flags {
     fn kv_pair(&self) -> Result<KvPair, GateError> {
         KvPair::from_flags(self.cache_type_k.as_deref(), self.cache_type_v.as_deref())
             .map_err(GateError::from)
+    }
+
+    /// What the start has against the NVFP4 an unset `BLOOMERY_PASS_WEIGHTS` makes of a low-bit file's matrices, one word:
+    /// host layers, whose streamed matrices have no twin, or a card with no room beside what is asked for.
+    fn weights_held(&self) -> Option<&'static str> {
+        if self.host.layers > 0 {
+            Some("host-layers")
+        } else {
+            self.no_room.then_some("no-room")
+        }
     }
 }
 
@@ -291,32 +306,55 @@ fn find_draft(whole: &Split, flags: &Flags, to: &Fit<'_>) -> Result<bool, GateEr
 }
 
 /// Whether the card holds `whole` past its first `layers` layers at `ctx` positions, as the start asks
-/// for it, beside a DFlash2 draft of `spark` bytes; `flags` is left with that split's host side.
+/// for it, beside the DFlash2 draft it serves; `flags` is left with that split's host side.
 fn fits(
     whole: &Split,
     flags: &mut Flags,
     to: &Fit<'_>,
-    (place, spark): (Place, Option<&DraftCardBytes>),
+    place: Place,
     (layers, ctx): (usize, usize),
 ) -> Result<bool, GateError> {
     flags.host = HostSide::of(whole, layers, ctx)?;
+    let spark = if flags.found || Draft::check_levers(to.levers)? == Draft::Dspark {
+        Some(Glimmer::dspark_bytes(to.path, whole, flags)?)
+    } else {
+        None
+    };
     let split = Split::open(to.path).map_err(|e| format!("open {}: {e}", to.path.display()))?;
     let mut inputs = Glimmer::read(&tail_of(split, layers)?)?;
     Glimmer::configure_flags(&mut inputs, flags, to.levers.prefill_group())?;
     let plan_levers = inputs.plan_levers(to.levers)?;
-    let draft = Glimmer::draft_seat(place, spark)?;
+    let draft = Glimmer::draft_seat(place, spark.as_ref())?;
     let machine = Glimmer::machine(place, None, draft, inputs.model.layers)?;
     Ok(inputs
         .plan_with_slots(&machine, ctx as u64, &plan_levers, to.slots)
         .is_ok())
 }
 
+/// [`fits`] of the whole trunk, an unset `BLOOMERY_PASS_WEIGHTS` the first to give way: `flags` is left with the file's
+/// values ([`Flags::no_room`]) where the card holds the trunk with them alone, and where it holds it with neither.
+fn fits_whole(
+    whole: &Split,
+    flags: &mut Flags,
+    to: &Fit<'_>,
+    place: Place,
+    ctx: usize,
+) -> Result<bool, GateError> {
+    for no_room in [false, true] {
+        flags.no_room = no_room;
+        if fits(whole, flags, to, place, (0, ctx))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The fewest first layers of the file the host runs for the stage card to hold the rest as the start
 /// asks for it (`to`: its context, slots and placement; `flags`: its K/V formats), left in
-/// `flags.host`; none for a file it holds whole, and none under `--host-layers 0`. A draft no word
-/// asked for ([`find_draft`]) gives way where the card holds the whole trunk only without it, or not
-/// at all. A file no split of which fits is left whole, so the run's own plan refuses it with its
-/// figures.
+/// `flags.host`; none for a file it holds whole, and none under `--host-layers 0`. NVFP4 weights no word
+/// asked for give way first ([`fits_whole`]), then a draft no word asked for ([`find_draft`]), where the card holds the
+/// whole trunk only without it, or not at all, and only then a layer. A file no split of which fits is left whole, so the
+/// run's own plan refuses it with its figures.
 fn fit_host(whole: &Split, flags: &mut Flags, to: &Fit<'_>) -> Result<(), GateError> {
     let layers = whole
         .arch_get_u64("block_count")
@@ -324,14 +362,10 @@ fn fit_host(whole: &Split, flags: &mut Flags, to: &Fit<'_>) -> Result<(), GateEr
         .ok_or_else(|| format!("{}: no block_count", to.path.display()))?;
     let census = bloomery_gpu_gates::gpu_census::census()?;
     let place = Place::choose_untiered(to.place, &census, "glimmer")?.place;
-    let spark = if flags.found || Draft::check_levers(to.levers)? == Draft::Dspark {
-        Some(Glimmer::dspark_bytes(to.path, whole)?)
-    } else {
-        None
-    };
     let whole_ctx = to.ctx.unwrap_or(WHOLE_CTX);
+    let held = fits_whole(whole, flags, to, place, whole_ctx)?;
     if flags.found {
-        if fits(whole, flags, to, (place, spark.as_ref()), (0, whole_ctx))? {
+        if held {
             return Ok(());
         }
         flags.found = false;
@@ -344,16 +378,15 @@ fn fit_host(whole: &Split, flags: &mut Flags, to: &Fit<'_>) -> Result<(), GateEr
         flags.host = HostSide::of(whole, 0, to.ctx.unwrap_or(HOST_CTX))?;
         return Ok(());
     }
-    let seat = (place, spark.as_ref());
     let ctx = to.ctx.unwrap_or(HOST_CTX);
     let mut yes = 0;
-    if !fits(whole, flags, to, seat, (0, whole_ctx))? {
+    if !held {
         // More layers on the host leave the card less: the least that fits, by bisection.
         let mut no = 0;
         yes = layers;
         while yes - no > 1 {
             let mid = no + (yes - no) / 2;
-            if fits(whole, flags, to, seat, (mid, ctx))? {
+            if fits(whole, flags, to, place, (mid, ctx))? {
                 yes = mid;
             } else {
                 no = mid;
@@ -383,11 +416,14 @@ fn rounds_one_pass(flags: &Flags) -> Result<bool, GateError> {
         && Draft::check_levers(&levers)? == Draft::Off)
 }
 
-/// The prompt pass a load of `inputs` serves under the process's levers ([`bloomery_gpu_glimmer::pass_shape`]), read again
-/// where a hook of [`Tiered`] is handed none.
-fn shape_of(inputs: &PlanInputs<<Glimmer as Tiered>::H>) -> Result<PassShape, GateError> {
+/// The prompt pass a load of `inputs` under `flags` serves, and why an unset `BLOOMERY_PASS_WEIGHTS` reads the file's values
+/// ([`bloomery_gpu_glimmer::pass_shape`]): the process's levers, read again where a hook of [`Tiered`] is handed none.
+fn shape_of(
+    inputs: &PlanInputs<<Glimmer as Tiered>::H>,
+    flags: &Flags,
+) -> Result<(PassShape, Option<&'static str>), GateError> {
     let levers = Levers::from_env().map_err(|e| e.to_string())?;
-    Ok(pass_shape(&levers, inputs)?)
+    Ok(pass_shape(&levers, inputs, flags.weights_held())?)
 }
 
 /// Refuse `BLOOMERY_PREFILL=steps` beside a lever that needs the prompt pass: a draft, whose verify pass walks the pass's
@@ -481,7 +517,7 @@ impl Glimmer {
     /// the dispatcher's cpu slot when asked.
     ///
     /// The plan is the run's: the header's inputs read and priced again ([`Tiered::read`],
-    /// [`Tiered::configure`]), planned at `a.ctx` on `a.machine` with the run's levers and slots,
+    /// [`Tiered::configure_flags`]), planned at `a.ctx` on `a.machine` with the run's levers and slots,
     /// the same calls the run's probe made.
     fn open(mut a: Open<Flags>) -> Result<Glimmer, GateError> {
         record::require(record::groups::hybrid::GROUP, "glimmer seat");
@@ -528,7 +564,7 @@ impl Glimmer {
         // The pass before the capture: its buffers are the body's, and a capture records the body
         // as it then stands.
         let passed = feed_of()? == PrefillMode::Batch;
-        let shape = shape_of(&inputs)?;
+        let (shape, weights_why) = shape_of(&inputs, &a.flags)?;
         if passed {
             attach_pass_shaped(&mut m, &inputs, shape)?;
             if host_layers > 0 && !attach_stream(&mut m, &inputs, a.flags.host.ctx)? {
@@ -682,7 +718,11 @@ impl Glimmer {
                 if let Some(why) = arms.join_fallback {
                     r = r.w("pass_join_why", why);
                 }
-                r.w("pass_weights", shape.weights.as_str())
+                r = r.w("pass_weights", shape.weights.as_str());
+                if let Some(why) = weights_why {
+                    r = r.w("pass_weights_why", why);
+                }
+                r
             }
             None => r,
         };
@@ -1106,15 +1146,18 @@ impl Tiered for Glimmer {
 
     /// The DFlash2 draft's card bytes beside `path` ([`dflash2_path`]), reserved on the stage card before the context is fitted, with the
     /// target's taps a prompt unit wider than [`PASS_ROWS`] lays beyond them (`split`: the target).
-    fn dspark_bytes(path: &Path, split: &Split) -> Result<DraftCardBytes, GateError> {
+    fn dspark_bytes(
+        path: &Path,
+        split: &Split,
+        flags: &Flags,
+    ) -> Result<DraftCardBytes, GateError> {
         let dpath = dflash2_path(path)?;
         let (hp, bytes) = dflash2_open::reserve_path(&dpath, path.is_dir())?;
         // The taps' buffer holds a unit's rows of every tapped layer (`set_draft_taps`); the draft's
         // reserve was sized with [`PASS_ROWS`] of them, so the rows past that are counted here, from
         // the pass's asked rows, a load cutting them to its context.
-        let past = shape_of(&Self::read(split)?)?
-            .rows
-            .saturating_sub(PASS_ROWS);
+        let (shape, _) = shape_of(&Self::read(split)?, flags)?;
+        let past = shape.rows.saturating_sub(PASS_ROWS);
         let taps = (past * hp.fc_in() * size_of::<f32>()) as u64;
         Ok(DraftCardBytes {
             weights: bytes + taps,
@@ -1170,33 +1213,25 @@ impl Tiered for Glimmer {
     }
 
     /// The prompt schedule's price, before any context probe: under `batch` the pass's bytes of
-    /// [`shape_of`] are the plan's prompt reserve ([`prefill_inputs_shaped`]), so every plan the run
-    /// makes holds them; under `steps` none (refused beside a draft). The prompt group is not this
-    /// body's: its pass is one walk of a unit.
-    fn configure(inputs: &mut PlanInputs<Self::H>, _group: usize) -> Result<(), GateError> {
-        refuse_beside_steps()?;
-        if feed_of()? == PrefillMode::Batch {
-            let shape = shape_of(inputs)?;
-            *inputs = prefill_inputs_shaped(inputs.clone(), shape)?;
-        }
-        Ok(())
-    }
-
-    /// [`Tiered::configure`]'s price, with the host layers' card side beside the pass's bytes, the
+    /// [`shape_of`] and the host layers' card side are the plan's prompt reserve ([`prefill_inputs_shaped`]), so
+    /// every plan the run makes holds them; under `steps` none (refused beside a draft). Then the
     /// pass of several slots where the load runs one ([`price_slots`], which a plan of one slot does
-    /// not count), and the full-attention layers' K/V formats.
+    /// not count), and the full-attention layers' K/V formats. The prompt group is not this
+    /// body's: its pass is one walk of a unit.
     fn configure_flags(
         inputs: &mut PlanInputs<Self::H>,
         flags: &Self::Flags,
-        group: usize,
+        _group: usize,
     ) -> Result<(), GateError> {
-        Self::configure(inputs, group)?;
+        refuse_beside_steps()?;
+        if feed_of()? == PrefillMode::Batch {
+            let (shape, _) = shape_of(inputs, flags)?;
+            let priced = prefill_inputs_shaped(inputs.clone(), shape)?;
+            let reserve = priced.prompt_reserve + flags.host.stream;
+            *inputs = priced.with_prompt_reserve(reserve);
+        }
         if rounds_one_pass(flags)? {
             price_slots(inputs)?;
-        }
-        if feed_of()? == PrefillMode::Batch {
-            let reserve = inputs.prompt_reserve + flags.host.stream;
-            *inputs = inputs.clone().with_prompt_reserve(reserve);
         }
         let kv = flags.kv_pair()?;
         if !kv.is_f16() {
@@ -1275,7 +1310,7 @@ impl Tiered for Glimmer {
     /// names the rows its units hold at `ctx` positions ([`unit_rows`]: `BLOOMERY_PASS_ROWS`, or the less
     /// a window layer's ring keeps); under `steps` the step's plan, and the run says why.
     fn pass_plan(
-        _flags: &mut Flags,
+        flags: &mut Flags,
         inputs: &PlanInputs<Self::H>,
         _ring: Option<&PlanInputs<Self::H>>,
         _place: Place,
@@ -1289,7 +1324,7 @@ impl Tiered for Glimmer {
         let machine = build(None)?;
         attempt(inputs, &machine)?;
         // The pass has one width; it has no narrower inner run to name beside its rows.
-        let rows = unit_rows(inputs, shape_of(inputs)?.rows, ctx);
+        let rows = unit_rows(inputs, shape_of(inputs, flags)?.0.rows, ctx);
         Ok(Some(Walk::Pass(Box::new(PassPlan {
             inputs: inputs.clone(),
             machine,

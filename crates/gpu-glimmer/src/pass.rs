@@ -82,10 +82,8 @@ impl PassShape {
         weights: PassWeights::File,
     };
 
-    /// The shape a load of `inputs` serves, a named `rows` or `dense` as given. Unset: the fused launch where the build and
-    /// every dense block take it ([`fused_why_not`]) and the card is not an integrated one ([`fused_unset`]), else the split
-    /// ones; and [`PASS_ROWS_MAX`] rows a unit beside a fused arm, which holds no gate and up rows of them, else
-    /// [`PASS_ROWS`], as on an integrated card.
+    /// The shape a load of `inputs` serves with `BLOOMERY_PASS_WEIGHTS` unset and nothing of the load against NVFP4
+    /// ([`PassShape::settled`]), a named `rows` or `dense` as given.
     pub fn served(
         inputs: &PlanInputs,
         rows: Option<usize>,
@@ -94,27 +92,59 @@ impl PassShape {
         PassShape::served_over(inputs, None, rows, dense)
     }
 
-    /// [`PassShape::served`] over the weights a load named (`BLOOMERY_PASS_WEIGHTS`), unset the file's. Under
-    /// [`PassWeights::Fp4`] an unset `dense` is the fused launch on every card, under [`PassWeights::Fp4Weights`] and
-    /// [`PassWeights::Fp4Rows`] the split ones. Refused by name: a word other than the file's the load cannot run
-    /// ([`twin_why_not`], one condition for the three, so that they compare on one load), and one beside the other arm.
+    /// [`PassShape::served`] over the weights a load named.
     pub fn served_over(
         inputs: &PlanInputs,
         weights: Option<PassWeights>,
         rows: Option<usize>,
         dense: Option<DenseArm>,
     ) -> Result<PassShape, GpuError> {
-        let weights = weights.unwrap_or(PassWeights::File);
+        Ok(PassShape::settled(inputs, weights, (rows, dense), None)?.0)
+    }
+
+    /// The shape a load of `inputs` serves under `BLOOMERY_PASS_WEIGHTS`, `BLOOMERY_PASS_ROWS` and `BLOOMERY_PASS_MLP`
+    /// (`weights`, `rows`, `dense`; `None` unset), and why unset weights are the file's, one word. `held` is what the load
+    /// itself, past its description, has against NVFP4: host layers, no room.
+    ///
+    /// Unset weights are [`PassWeights::Fp4`] where the load can run it ([`twin_missing`]) on a card with memory of its own
+    /// ([`fused_unset`]), unless a named `dense` is [`DenseArm::Split`] or `held` says otherwise ([`PassWeights::settle`]).
+    /// Unset `dense` is the fused launch over [`PassWeights::Fp4`] and, over the file's values, where the build and every
+    /// dense block take it ([`fused_why_not`]) on such a card; else the split launches. Unset `rows` is [`PASS_ROWS_MAX`]
+    /// beside a fused arm, which holds no gate and up rows of them, else [`PASS_ROWS`], as on an integrated card.
+    ///
+    /// Refused by name: a named word other than the file's the load cannot run ([`twin_missing`], one condition for the
+    /// three, so that they compare on one load), and one beside the other arm.
+    pub fn settled(
+        inputs: &PlanInputs,
+        weights: Option<PassWeights>,
+        (rows, dense): (Option<usize>, Option<DenseArm>),
+        held: Option<&'static str>,
+    ) -> Result<(PassShape, Option<&'static str>), GpuError> {
+        let on = LoadKind {
+            fused: fused_why_not(inputs)?.is_none(),
+            twin: twin_missing(inputs)?,
+            integrated: device_integrated()?,
+        };
+        PassShape::settled_on(on, weights, (rows, dense), held)
+    }
+
+    /// [`PassShape::settled`]'s rule on a load of kind `on`.
+    fn settled_on(
+        on: LoadKind,
+        weights: Option<PassWeights>,
+        (rows, dense): (Option<usize>, Option<DenseArm>),
+        held: Option<&'static str>,
+    ) -> Result<(PassShape, Option<&'static str>), GpuError> {
+        let held = (on.twin.map(|(word, _)| word))
+            .or((!fused_unset(on.integrated)).then_some("integrated-card"))
+            .or((dense == Some(DenseArm::Split)).then_some("pass-mlp-split"))
+            .or(held);
+        let (weights, why) = PassWeights::settle(weights, held);
         if weights == PassWeights::File {
-            let fits = fused_why_not(inputs)?.is_none();
-            return Ok(PassShape::served_on(
-                fits,
-                device_integrated()?,
-                rows,
-                dense,
-            ));
+            let shape_of = PassShape::served_on(on.fused, on.integrated, rows, dense);
+            return Ok((shape_of, why));
         }
-        if let Some(why) = twin_why_not(inputs)? {
+        if let Some((_, why)) = on.twin {
             return Err(shape(format!(
                 "the prompt pass's low-bit weights as NVFP4 (BLOOMERY_PASS_WEIGHTS={}): {why}; file runs here",
                 weights.as_str()
@@ -134,14 +164,15 @@ impl PassShape {
                 dense.word()
             )));
         }
-        Ok(PassShape {
+        let shape_of = PassShape {
             weights,
-            ..PassShape::served_on(true, device_integrated()?, rows, Some(dense))
-        })
+            ..PassShape::served_on(true, on.integrated, rows, Some(dense))
+        };
+        Ok((shape_of, why))
     }
 
-    /// [`PassShape::served`]'s rule, for a load whose dense blocks all take the fused launch or not (`fits`) on a card that
-    /// is integrated or not.
+    /// [`PassShape::settled`]'s rows and arm over the file's values, for a load whose dense blocks all take the fused launch
+    /// or not (`fits`) on a card that is integrated or not.
     fn served_on(
         fits: bool,
         integrated: bool,
@@ -202,6 +233,17 @@ impl PassShape {
     }
 }
 
+/// What [`PassShape::settled`] reads of a load besides its levers.
+#[derive(Clone, Copy, Debug)]
+struct LoadKind {
+    /// Whether its dense blocks run the fused launch over the file's values ([`fused_why_not`]).
+    fused: bool,
+    /// What it lacks for NVFP4 twins ([`twin_missing`]).
+    twin: Option<(&'static str, &'static str)>,
+    /// Whether its card is an integrated one.
+    integrated: bool,
+}
+
 /// The rows a pass's buffers hold: its unit's, and of those the gate and up rows and the attention's partial rows
 /// ([`PassShape::held`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,8 +267,9 @@ fn wide_held(weights: PassWeights, (rows, ff_rows): (usize, usize)) -> (usize, u
 
 /// Whether an unset prompt-pass lever takes its fused arm on a card of this kind: one with its own memory does. An
 /// integrated one (`CU_DEVICE_ATTRIBUTE_INTEGRATED`, GB10's unified memory) keeps the split launches, [`PASS_ROWS`] rows a
-/// unit and split joins, no fused arm having been run on one. The one rule of the three words: `BLOOMERY_PASS_MLP` and
-/// `BLOOMERY_PASS_ROWS` ([`PassShape::served`]) and `BLOOMERY_PASS_JOIN` ([`crate::body::set_prompt_arms`]).
+/// unit, the file's weights and split joins, no fused arm having been run on one. The one rule of the four words:
+/// `BLOOMERY_PASS_WEIGHTS`, `BLOOMERY_PASS_MLP` and `BLOOMERY_PASS_ROWS` ([`PassShape::settled`]) and
+/// `BLOOMERY_PASS_JOIN` ([`crate::body::set_prompt_arms`]).
 pub(crate) const fn fused_unset(integrated: bool) -> bool {
     !integrated
 }
@@ -253,19 +296,25 @@ fn fused_why_not(inputs: &PlanInputs) -> Result<Option<&'static str>, GpuError> 
     })
 }
 
-/// Why a long unit of a load of `inputs` cannot read its low-bit matrices as NVFP4 ([`PassWeights::Fp4`]), in words: no
-/// native FP4 product, no such matrix, a dense site that is neither NVFP4 nor of a type with a twin
-/// ([`Nvfp4Twin::takes`]), or a width the fused launch does not take. `None` where it can.
-fn twin_why_not(inputs: &PlanInputs) -> Result<Option<&'static str>, GpuError> {
+/// What a load of `inputs` lacks for its long units to read its low-bit matrices as NVFP4 ([`PassWeights::Fp4`]), as one word
+/// and in words: a native FP4 product, such a matrix, a type with a twin at every dense site that is not NVFP4
+/// ([`Nvfp4Twin::takes`]), or a width the fused launch takes. `None` where it can.
+fn twin_missing(inputs: &PlanInputs) -> Result<Option<(&'static str, &'static str)>, GpuError> {
     let g = Geometry::of(inputs)?;
     Ok(if !bloomery_gpu::NATIVE_FP4 {
-        Some("this build has no native FP4 product")
+        Some(("no-fp4-product", "this build has no native FP4 product"))
     } else if g.nvfp4_dense {
-        Some("the dense blocks are NVFP4 as they are")
+        Some(("dense-nvfp4", "the dense blocks are NVFP4 as they are"))
     } else if !g.twin_dense {
-        Some("a dense matrix is of a type with no NVFP4 twin")
+        Some((
+            "dense-type",
+            "a dense matrix is of a type with no NVFP4 twin",
+        ))
     } else if !Gemm32Kernels::gate_up_fused_takes(g.ff, BlockOrder::Rows) {
-        Some("the fused gate and up does not take the dense blocks' width")
+        Some((
+            "ff-width",
+            "the fused gate and up does not take the dense blocks' width",
+        ))
     } else {
         None
     })
@@ -1084,6 +1133,119 @@ mod tests {
             shape(PASS_ROWS_MAX, fused)
         );
         assert!(fused_unset(false) && !fused_unset(true));
+    }
+
+    /// A low-bit GGUF's load on a card with memory of its own and the native FP4 product, which nothing holds from NVFP4.
+    const LOW_BIT: LoadKind = LoadKind {
+        fused: false,
+        twin: None,
+        integrated: false,
+    };
+
+    /// The unset weights of a load ([`PassShape::settled`]): NVFP4 made on the card, the fused launch and the widest unit
+    /// with it, where the load can run them; the file's values, the shape a load without the word made, and the one word why
+    /// where it cannot: each lack of the description, an integrated card, a named split launch, and what the seat holds
+    /// against it, in that order. A named word is not settled: the same lack refuses it.
+    #[test]
+    fn unset_weights_are_nvfp4_where_the_load_can_run_it() {
+        let rows = DenseArm::Fused(BlockOrder::Rows);
+        let unset = |on, dense, held| {
+            PassShape::settled_on(on, None, (None, dense), held)
+                .expect("an unset word is never refused")
+        };
+        let fp4 = PassShape {
+            rows: PASS_ROWS_MAX,
+            dense: rows,
+            weights: PassWeights::Fp4,
+        };
+        assert_eq!(unset(LOW_BIT, None, None), (fp4, None));
+        let tiles = DenseArm::Fused(BlockOrder::Tiles);
+        assert_eq!(
+            unset(LOW_BIT, Some(tiles), None),
+            (
+                PassShape {
+                    dense: tiles,
+                    ..fp4
+                },
+                None
+            )
+        );
+        let lacks = |word| LoadKind {
+            twin: Some((word, "in words")),
+            ..LOW_BIT
+        };
+        for word in ["no-fp4-product", "dense-type", "ff-width"] {
+            assert_eq!(
+                unset(lacks(word), None, Some("no-room")),
+                (PassShape::SPLIT, Some(word))
+            );
+        }
+        let integrated = LoadKind {
+            integrated: true,
+            ..LOW_BIT
+        };
+        for (on, dense, held, why) in [
+            (integrated, None, None, "integrated-card"),
+            (LOW_BIT, Some(DenseArm::Split), None, "pass-mlp-split"),
+            (LOW_BIT, None, Some("host-layers"), "host-layers"),
+            (LOW_BIT, None, Some("no-room"), "no-room"),
+        ] {
+            assert_eq!(unset(on, dense, held), (PassShape::SPLIT, Some(why)));
+        }
+        // NVFP4 as the file holds it: the fused launch and the widest unit, over the file's values.
+        let nvfp4 = LoadKind {
+            fused: true,
+            ..lacks("dense-nvfp4")
+        };
+        let of_the_file = PassShape {
+            weights: PassWeights::File,
+            ..fp4
+        };
+        assert_eq!(unset(nvfp4, None, None), (of_the_file, Some("dense-nvfp4")));
+        let named = |on, word| PassShape::settled_on(on, Some(word), (None, None), Some("no-room"));
+        assert_eq!(
+            named(LOW_BIT, PassWeights::Fp4).expect("fp4 where it runs"),
+            (fp4, None)
+        );
+        assert_eq!(
+            named(LOW_BIT, PassWeights::File).expect("file"),
+            (PassShape::SPLIT, None)
+        );
+        let said = named(lacks("dense-type"), PassWeights::Fp4)
+            .expect_err("a named word the load cannot run")
+            .to_string();
+        assert!(
+            said.contains("BLOOMERY_PASS_WEIGHTS=fp4") && said.contains("in words"),
+            "{said}"
+        );
+    }
+
+    /// The prompt reserve of unset weights is that of the word they settle on: held from NVFP4, to the byte what a load on
+    /// the file's values plans; with the twins, their bytes in it and still under the pass they replace, whose split
+    /// launches hold a whole unit's gate and up rows. So a card with room for the file's pass has it for the twins, a
+    /// DFlash2 draft's taps apart, which follow the unit's rows.
+    #[test]
+    fn the_reserve_of_unset_weights_follows_the_word_they_settle_on() {
+        let g = Geometry {
+            nvfp4_dense: false,
+            ..glimmer()
+        };
+        let reserve = |held| {
+            let (shape_of, _) =
+                PassShape::settled_on(LOW_BIT, None, (None, None), held).expect("unset");
+            let held = shape_of.held(shape_of.rows);
+            let bytes = g.bytes(held).expect("the pass");
+            (bytes, g.twin_bytes(held).expect("the twins"))
+        };
+        let file = g
+            .bytes(PassShape::SPLIT.held(PASS_ROWS))
+            .expect("the pass over the file's values");
+        assert_eq!(reserve(Some("no-room")), (file, 0));
+        let (bytes, twins) = reserve(None);
+        assert!(
+            0 < twins && twins < bytes && bytes < file,
+            "{bytes} bytes with twins of {twins}, {file} without"
+        );
     }
 
     /// A pass over NVFP4 made on the card holds the gate, up and SwiGLU rows of its shorter units alone, whatever its

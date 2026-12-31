@@ -816,7 +816,11 @@ impl Tiered for MistralLarge4 {
     /// The DSpark draft's card bytes beside the target `split` at `path` ([`spark_bytes`] over the
     /// draft file's header), which every plan of the run reserves on the draft's
     /// card.
-    fn dspark_bytes(path: &Path, split: &Split) -> Result<DraftCardBytes, GateError> {
+    fn dspark_bytes(
+        path: &Path,
+        split: &Split,
+        _flags: &Self::Flags,
+    ) -> Result<DraftCardBytes, GateError> {
         spark_bytes(&SparkFile::read(path)?.split, split)
     }
 

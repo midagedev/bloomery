@@ -1726,7 +1726,8 @@ whose experts are not NVFP4 run the same under all three words. A word that is n
 for a card with FP4 tensor cores, `fp4` quantizes the rows that enter the query, key, value, output-gate and output
 projections of a prompt unit to FP4 and runs those products on the card's FP4 cores, as the dense block's products of the
 same unit already run. `q8` keeps those rows in 8 bits on the integer product. Unset, a load runs `fp4` where it can and
-`q8` elsewhere: a file whose attention projections are not NVFP4 (a GGUF) or a build for a card without FP4 tensor cores.
+`q8` elsewhere: a file whose attention projections are not NVFP4 (a GGUF whose prompt reads the file's own values, see
+`BLOOMERY_PASS_WEIGHTS` below) or a build for a card without FP4 tensor cores.
 `fp4` is faster on a long prompt and rounds the rows more coarsely, so a prompt's first token and the cache it leaves
 differ slightly. Only prompt units of more than 8 rows read it: decode steps and a draft's verify rows run the same under
 both words. A named `fp4` stops the start by name where nothing could read it, `BLOOMERY_PREFILL=steps` included. A word
@@ -1745,7 +1746,8 @@ both words. A named `tiles` beside `BLOOMERY_PREFILL=steps` and a word that is n
 the SwiGLU between them as one launch (`BLOOMERY_PASS_MLP=fused`), a unit holds 2,048 rows (`BLOOMERY_PASS_ROWS=2048`), and
 each residual join runs with the next norm and its FP4 rounding as one launch (`BLOOMERY_PASS_JOIN=fused`). `split` runs
 three launches in each place, and 512 rows is the unit of a load on `split`. Unset, a load runs `fused` where it can and
-`split` elsewhere (a GGUF, or a build for another card), and the rows follow the dense block's word. On an integrated card
+`split` elsewhere (a GGUF whose prompt reads the file's own values, or a build for another card), and the rows follow the
+dense block's word. On an integrated card
 (GB10) the three stay `split`, 512 rows and `split` unless named: no fused arm has been run there. Decode steps and a
 draft's verify rows run the same under every word. A named `fused` the load cannot run, and a named word or count beside
 `BLOOMERY_PREFILL=steps`, stop the start by name.
@@ -1765,21 +1767,36 @@ The fused launch keeps no gate and up rows in the card's memory, so its 2,048-ro
 runs every one of these as separate launches over units of 512 rows.
 
 **A low-bit GGUF's prompt over 4-bit products: `BLOOMERY_PASS_WEIGHTS`.** On Muse Glimmer 1.5 and on a dense Qwen3.5 to
-Qwen3.8 file (the Qwen3.8-27B). `file`, the unset word, reads a prompt with the file's own values. `fp4` makes an NVFP4 copy
+Qwen3.8 file (the Qwen3.8-27B). `fp4` makes an NVFP4 copy
 of each low-bit matrix on the card (IQ1 to IQ4, Q2_0, Q2_K to Q6_K), one matrix at a time, for every prompt unit of 128 rows
-or more, and runs that unit on FP4 products, the dense block's gate, up and SwiGLU as one launch. It needs a build for a card
+or more, and runs that unit on FP4 products, the dense block's gate, up and SwiGLU as one launch. `file` reads the prompt with
+the file's own values. `fp4` needs a build for a card
 with FP4 tensor cores and every layer on the card. The weights and the rows of such a unit are rounded to 4 bits, so the
 first token and the cache a prompt leaves differ from `file`'s. Decode steps, a draft's verify rows, prompt units of fewer
 than 128 rows and Q8_0 matrices read the file's values under both words. The copies take turns in a few matrices' room: about
 0.2 GB for the whole load, whatever the layer count. On Glimmer the word brings the FP4 projections, the 2,048-row units and
-the joined norms with it. A named `fp4` the load cannot run (a file that routes experts, a load with layers on the host), and
-one beside `BLOOMERY_PASS_MLP=split` or `BLOOMERY_PREFILL=steps`, stop the start by name. Its speed and quality are not
-measured yet. Two more words measure its two roundings apart and are slower than it: `fp4-weights` reads the NVFP4 copies with
-8-bit rows, `fp4-rows` the file's values with rows rounded to 4 bits.
+the joined norms with it.
+
+Unset, Glimmer runs `fp4` where it can and `file` elsewhere: a build for another card, an integrated card (GB10), a named
+`BLOOMERY_PASS_MLP=split`, layers on the host, or a card that holds the model, its draft and the context asked for only
+without the copies. Its pass of 2,048 rows with the copies takes about 75 MB less of the card than the pass of 512 rows on
+`file`, so only a load with a DFlash draft, which keeps a unit's rows for the draft, or a named `BLOOMERY_PASS_ROWS=512` can
+lack that room. For the exact values set
+`BLOOMERY_PASS_WEIGHTS=file`. A named `fp4` the load cannot run (a file that routes experts, a load with layers on the host),
+and one beside `BLOOMERY_PASS_MLP=split` or `BLOOMERY_PREFILL=steps`, stop the start by name.
+
+What `fp4` costs on Glimmer's `GSQ-RCO IQ3_XXS`, on an RTX 5090: over 30 documents of 512 to 16,384 prompt ids (English,
+Korean and code, 128 scored positions each) the mean KL divergence from the exact rows is 0.0100 ± 0.0008 nat, where `file`
+stands at 0.0014; the perplexity ratio is 1.0037 ± 0.0025 and the top token the same at 95.9 % of the positions. At 65,536
+ids, six documents against `file`, they are 0.0114 ± 0.0022 and 1.0097 ± 0.0050. The files of other types are not scored. On
+Qwen3.8-27B an unset load keeps `file`: its `IQ3_XXS` under `fp4` stands at 0.0104 ± 0.0010 from `file` up to 16,384 ids,
+but at 0.0223 ± 0.0043 and a perplexity ratio of 1.037 ± 0.009 at 65,536. Two more words measure the two roundings apart and are slower: `fp4-weights`
+reads the NVFP4 copies with 8-bit rows, `fp4-rows` the file's values with rows rounded to 4 bits. A cache in host memory
+holds what the running server's word wrote; no server of the two families writes one to a file.
 
 The load line names them (`proj_act=fp4 pass_attn=tiles pass_mlp=fused pass_join=fused`, and `pass_rows=2048`), with the
 reason after a word the load fell back to (`proj_act=q8 proj_act_why=projections-not-nvfp4`,
-`pass_mlp=split pass_mlp_why=integrated-card`).
+`pass_mlp=split pass_mlp_why=integrated-card`, `pass_weights=file pass_weights_why=host-layers`).
 What the first two change in speed and quality is measured, on an RTX 5090 only, in [`numbers.md`](numbers.md#muse-glimmer-15-the-prompt-pass-on-the-tensor-cores-main-after-0413).
 For 8-bit projection rows and the attention a decode step runs, set `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`;
 `BLOOMERY_PROJ_ACT=q8` alone keeps the faster attention, whose rounding the quality check could not see.
