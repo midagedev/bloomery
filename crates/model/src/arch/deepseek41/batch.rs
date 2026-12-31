@@ -411,10 +411,11 @@ pub fn bulk_chunks(rows: usize) -> (usize, usize) {
     )
 }
 
-/// Host bytes a bulk pass of `rows` positions makes at the first call that runs
-/// it and keeps, whose widest routed expert takes `expert_bytes`: the lane's
-/// staging, each chunk's activations and sums with two layers' picks and
-/// weights, and the host union's slabs a chunk wide. The first two are pinned.
+/// Host bytes a bulk pass of `rows` positions makes and keeps, whose widest routed
+/// expert takes `expert_bytes`: the lane's staging, each chunk's activations and
+/// sums with two layers' picks and weights, and the host union's slabs a chunk
+/// wide. The first two are pinned: made at load where no host expert yields to
+/// them, else with the slabs at the first call that runs the pass.
 #[must_use]
 pub fn bulk_host_bytes(hp: &Hparams, expert_bytes: u64, rows: usize) -> u64 {
     let (n, ff, used) = (hp.n_embd, hp.experts.ff, hp.experts.n_used);

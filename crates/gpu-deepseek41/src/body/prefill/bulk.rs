@@ -39,9 +39,17 @@
 //! dropped at the call's end. With the residency machine on, the span is the
 //! tail slots of the experts' stacks, lent for the call ([`Loan`]): their
 //! experts reach the pass as copies, a layer ahead ([`Bulk::ahead`]), and fill
-//! their slots again behind it, and then the machine picks by what the call's
-//! last rows routed. With the machine off, no owner can lend a slot: a lever
+//! their slots again behind it. With the machine off, no owner can lend a slot: a lever
 //! that names the pass has the load keep a span, and an unset one runs none.
+//!
+//! **The pick.** The machine chooses the card's experts again for the decode by
+//! what the call's last rows routed. A fresh load's first long prompt moves
+//! most of them, gigabytes over the link, so the call's last pass starts a
+//! layer's moves as soon as it has read the layer ([`Bulk::pick_under`]): the
+//! copies run under the layers after it. The slots the call borrowed hold its
+//! room until the pass is over, so they take their part of the pick behind the
+//! way back ([`Body::bulk_close`]), and the two leave the experts one pick
+//! would.
 //!
 //! **A K/V that grows.** A call's positions take their pages before its room
 //! opens ([`Body::begin_call`]), from the tail of the same stacks, and a reset
@@ -56,10 +64,11 @@
 //! machine picks behind the last one alone, by the last rows of the whole call:
 //! the sequence keeps those of the parts before ([`super::OpenCall`]).
 //!
-//! **What a load pays.** The card keeps the pass's tables alone; the pinned
-//! host memory ([`Bulk::ready`]) is made at load under a lever that names the
-//! pass, else by the first call that runs one, and again by the first larger
-//! one.
+//! **What a load pays.** The card keeps the pass's tables alone. The pinned
+//! host memory ([`Bulk::ready`]) is made at load for the largest pass the
+//! load's positions hold, where the plan leaves it room beside every host
+//! expert; where the plan pages experts out for it, by the first call that
+//! runs a pass, and again by the first larger one.
 //!
 //! **A copy that fails.** Inside the pass it reaches the layer's sums as other
 //! bytes than its expert's. The next layer's split asks the lane behind its
@@ -85,7 +94,7 @@ use bloomery_gpu::host::bulk::{
     BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, Ring, Rooms, Segment,
 };
 use bloomery_gpu::host::bulk_share::{BulkShare, ShareShape, ShareStats, copy_of};
-use bloomery_gpu::host::reseat::tally;
+use bloomery_gpu::host::reseat::{Reseating, tally};
 use bloomery_gpu::host::slots::{HOST, Slot};
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::host::swap::{Piece, SwapSource, Transform};
@@ -97,7 +106,7 @@ use model::arch::deepseek41::batch::{
 use model::arch::names::routed_stacks;
 use model::placement::accepts;
 use model::r8file::R8Pair;
-use runtime::reseat::ROWS;
+use runtime::reseat::{Policy, ROWS};
 use runtime::xsplit::Constants;
 
 use super::*;
@@ -116,6 +125,12 @@ const CHUNK_ROWS: usize = batch41::BULK_WIDE;
 
 /// Slots a row the union's slabs have room for: the plan's.
 const SHARE_SLOTS: usize = batch41::BULK_SHARE_SLOTS;
+
+/// The copies of a pick under a pass that may wait for their staging at once: a
+/// layer's moves on a card that holds up to this many of its experts, so the
+/// pass's thread enqueues them and goes on to the next layer. The machine's own
+/// bound is for a pick nothing runs beside.
+const PICK_AHEAD: u64 = 96;
 
 /// What the split prices a layer's experts at, whose bytes the lane gives.
 /// [derived] the lane's 27.9 GB/s; a host expert's listing at the 130 GB/s the
@@ -325,16 +340,37 @@ fn chunks(rows: &[usize], cap: usize) -> Vec<Chunk> {
     out
 }
 
-/// The fewest ids of a prompt an unset lever runs in bulk, four times a named one's
-/// ([`least`]): a server read 8,192 ids at 835 and 943 ids/s against 472 and 507 in groups
-/// (`docs/cards/ds41bulk-8k.card`), and at 4,096 the prompt tied and the steps after it lost
-/// (`docs/cards/ds41bulk-1214.card`).
+/// The fewest ids of a prompt an unset lever runs in bulk on a file of routed experts wider than
+/// [`SMALL_EXPERT`], four times a named one's ([`least`]): a server read 8,192 ids at 835 and 943
+/// ids/s against 472 and 507 in groups (`docs/cards/ds41bulk-8k.card`), and at 4,096 the prompt
+/// tied and the steps after it lost (`docs/cards/ds41bulk-1214.card`).
 pub const BULK_FROM: usize = 16 * T_MAX;
+
+/// The widest routed expert, in bytes, of a file whose prompts an unset lever runs in bulk from a
+/// named one's fewest ids on. A pass copies much the same experts however few ids it holds, so its
+/// fixed cost goes with their bytes, while the groups' cost goes with the ids. Between the two
+/// files measured: 9.1 MB an expert (IQ1_M), whose 2,048 ids took 2.55 s against 6.37 in groups and
+/// 4,096 took 3.75 against 10.55, and 16.9 MB (Q3_K_M), which is [`BULK_FROM`]'s.
+const SMALL_EXPERT: usize = 12_000_000;
+
+/// An unset lever's fewest ids on a file whose widest routed expert takes `expert` bytes.
+fn from_of(expert: usize) -> usize {
+    match expert {
+        0..SMALL_EXPERT => 4 * T_MAX,
+        _ => BULK_FROM,
+    }
+}
+
+/// Bytes of the widest expert of `source`'s layers `layers`.
+fn widest(source: &FileExperts, layers: Range<usize>) -> usize {
+    let bytes = |l| source.part_bytes(l).iter().sum();
+    layers.map(bytes).max().unwrap_or(0)
+}
 
 /// The fewest ids of a prompt whose call runs in bulk (or the lever's rows, where they are
 /// fewer) and the fewest rows a longer call's passes are planned at: a pass streams the same
 /// experts however few rows it holds, and a shorter call's groups end first. `from` is an unset
-/// lever's ([`BodyLevers::bulk_from`]).
+/// lever's ([`BodyLevers::bulk_from_ids`]).
 fn least(lever: PrefillBulk, from: usize) -> usize {
     match lever {
         PrefillBulk::Unset => from,
@@ -345,7 +381,7 @@ fn least(lever: PrefillBulk, from: usize) -> usize {
 /// Whether a text call of `n` ids asks for a bulk pass.
 pub(super) fn asked(levers: &BodyLevers, n: usize) -> bool {
     let rows = levers.bulk_rows();
-    rows > 0 && long(least(levers.bulk, levers.bulk_from), rows, n)
+    rows > 0 && long(least(levers.bulk, levers.bulk_from_ids()), rows, n)
 }
 
 /// Whether a call of `n` ids is a prompt's of `least` ids or more ([`least`]), or of
@@ -587,8 +623,8 @@ struct Size {
     reason = "one a body, moved once when the lane is made"
 )]
 enum Room {
-    /// The slots' loan until the first call makes the lane: under an unset
-    /// lever, whose load pins no memory for a pass no prompt may ask for.
+    /// The slots' loan until the lane is made: by the load, or by the first call
+    /// where the plan pages experts out for the pass's host memory.
     Waiting(Loan),
     Made(Span),
     /// The making failed; the load drops the pass.
@@ -596,6 +632,14 @@ enum Room {
 }
 
 impl Room {
+    /// Whether slot `s` of layer `l`'s stacks holds its expert in the open call.
+    fn keeps(&self, l: usize, s: u32) -> bool {
+        match self {
+            Room::Made(span) => span.keeps(l, s),
+            Room::Waiting(_) | Room::Gone => true,
+        }
+    }
+
     fn span(&mut self) -> Result<&mut Span, GpuError> {
         match self {
             Room::Made(s) => Ok(s),
@@ -653,6 +697,12 @@ pub(in crate::body) struct Bulk {
     /// Per layer the picks of the call's last [`ROWS`] rows, over its
     /// passes.
     tails: Vec<Vec<u32>>,
+    /// How the pass under way picks its layers as it leaves them: the call's
+    /// last pass alone ([`Body::bulk_ends`]).
+    picks: Option<Policy>,
+    /// The pick that pass has begun, its residency call open until the prompt
+    /// call's end ([`Body::bulk_close`]).
+    picking: Option<Reseating>,
     /// Layers the last pass ran in bulk.
     layers: usize,
     /// What the calls since the last reading lent, and how long the slots took
@@ -672,18 +722,17 @@ impl Bulk {
     /// where the residency machine holds them (`w`'s stacks), else, under a
     /// lever that names the pass, bytes of the load's own. A named pass has its
     /// room held to what can be lent now.
-    fn new(gpu: &Gpu, w: &Weights, body: &Body) -> Result<Bulk, GpuError> {
+    fn new(
+        gpu: &Gpu,
+        w: &Weights,
+        body: &Body,
+        source: Arc<FileExperts>,
+    ) -> Result<Bulk, GpuError> {
         let hp = &body.hp;
         let (n, ff, n_expert) = (hp.n_embd, hp.experts.ff, hp.experts.n_expert);
         let layers = body.layers.clone();
         let (most, named) = (body.levers.bulk.rows(), body.levers.bulk.named() > 0);
         let lends = body.levers.residency != Residency::Off;
-        let source = Arc::new(FileExperts::open(
-            &body.file,
-            body.levers.host.r8,
-            layers.clone(),
-            n_expert,
-        )?);
         if body.tier.is_some() {
             return Err(GpuError::Shape {
                 what: BULK,
@@ -719,17 +768,13 @@ impl Bulk {
             .map(|l| Segment::bytes_of(source.part_bytes(l), SEGMENT_EXPERTS))
             .max()
             .unwrap_or(0);
-        let expert = layers
-            .clone()
-            .map(|l| source.part_bytes(l).iter().sum::<usize>())
-            .max()
-            .unwrap_or(0);
+        let expert = self::widest(&source, layers.clone());
         let shape = body.batch_shape(body.levers.group, body.tap_width());
         let planned = |rows: usize| {
             bulk_room(&shape, expert as u64, rows).map_err(|e| GpuError::plan(BULK, e))
         };
         let kept = planned(most)?.kept.bytes();
-        let sizes = sizes(most, least(body.levers.bulk, body.levers.bulk_from))
+        let sizes = sizes(most, least(body.levers.bulk, body.levers.bulk_from_ids()))
             .into_iter()
             .map(|rows| {
                 let lens = SetLens::of(body, rows)?;
@@ -812,6 +857,8 @@ impl Bulk {
             ff,
             n_expert,
             tails: vec![Vec::new(); layers.len()],
+            picks: None,
+            picking: None,
             layers: 0,
             loans: LoanStats::default(),
             owed: false,
@@ -1042,21 +1089,13 @@ impl Bulk {
         batch.proj.close_group();
     }
 
-    /// Whether slot `s` of layer `l`'s stacks holds its expert in the open call.
-    fn keeps(&self, l: usize, s: u32) -> bool {
-        match &self.room {
-            Room::Made(span) => span.keeps(l, s),
-            Room::Waiting(_) | Room::Gone => true,
-        }
-    }
-
     /// The slots layer `l` lent with the experts the map says they hold,
     /// ascending: none where the open call left them alone. What its rows
     /// read, not what the give-back fills ([`Bulk::fill`]).
     fn lent(&self, hybrid: &Hybrid<HostRun>, l: usize) -> Vec<(u32, u32)> {
         let mut slots: Vec<(u32, u32)> = (0..self.n_expert as u32)
             .filter_map(|id| match hybrid.slots().slot(l, id) {
-                Some(Slot::Card(s)) if !self.keeps(l, s) => Some((s, id)),
+                Some(Slot::Card(s)) if !self.room.keeps(l, s) => Some((s, id)),
                 _ => None,
             })
             .collect();
@@ -1082,7 +1121,7 @@ impl Bulk {
         };
         let kept: Vec<u32> = (0..self.n_expert as u32)
             .map(|id| match hybrid.slots().slot(l, id) {
-                Some(Slot::Card(s)) if self.keeps(l, s) => s,
+                Some(Slot::Card(s)) if self.room.keeps(l, s) => s,
                 _ => HOST,
             })
             .collect();
@@ -1108,7 +1147,7 @@ impl Bulk {
         let layers = (from..to)
             .map(|l| {
                 let copied = |id: &u32| match hybrid.slots().slot(l, *id) {
-                    Some(Slot::Card(s)) => !self.keeps(l, s),
+                    Some(Slot::Card(s)) => !self.room.keeps(l, s),
                     _ => true,
                 };
                 (l, (0..self.n_expert as u32).filter(copied).collect())
@@ -1137,6 +1176,45 @@ impl Bulk {
         for (ids, _) in lent.copies.iter().take(SEGMENTS) {
             open.ring.push(lane, l, ids)?;
         }
+        Ok(())
+    }
+
+    /// Layer `l`'s part of the pick behind the call, in its last pass, every
+    /// launch that reads the layer's slots enqueued: the experts of the slots the
+    /// call did not borrow chosen by the layer's last rows, their copies under the
+    /// layers that follow. Nothing in another pass, or where the call picks none
+    /// or the layer has no expert on the card (`resident`).
+    fn pick_under(
+        &mut self,
+        gpu: &Gpu,
+        hybrid: &mut Hybrid<HostRun>,
+        (l, resident): (usize, usize),
+    ) -> Result<(), GpuError> {
+        let Some(policy) = self.picks.filter(|_| resident > 0) else {
+            return Ok(());
+        };
+        let t0 = Instant::now();
+        if self.picking.is_none() {
+            // This body's calls keep the heat of the text before them, which the
+            // pick then weighs.
+            hybrid.keep_prior();
+            self.picking = hybrid.reseat_open(gpu.stream(), self.n_expert, policy)?;
+            if self.picking.is_some() {
+                hybrid.call_backlog(PICK_AHEAD)?;
+            }
+        }
+        let Some(open) = self.picking.as_mut() else {
+            return Ok(());
+        };
+        let (room, tail) = (&self.room, &self.tails[l - self.first]);
+        hybrid.reseat_layer(
+            gpu.stream(),
+            open,
+            l,
+            |s| !room.keeps(l, s),
+            |counts| tail_counts(tail, counts),
+        )?;
+        self.loans.under_us += micros(t0);
         Ok(())
     }
 
@@ -1521,21 +1599,34 @@ impl Body {
             self.bulk_off = Some((why.to_string(), true));
             return Ok(());
         }
+        let layers = self.layers.clone();
+        let (r8, n_expert) = (self.levers.host.r8, self.hp.experts.n_expert);
+        let source = FileExperts::open(&self.file, r8, layers.clone(), n_expert).map(Arc::new);
+        if let Ok(source) = &source {
+            let from = from_of(widest(source, layers));
+            self.levers.bulk_from.get_or_insert(from);
+        }
         let (ctx, asks) = (
             self.positions(),
-            least(lever, self.levers.bulk_from).min(lever.rows()),
+            least(lever, self.levers.bulk_from_ids()).min(lever.rows()),
         );
         if ctx < asks {
             let why = format!("the load's {ctx} positions hold no prompt of {asks} ids");
             self.bulk_off = Some((why, true));
             return Ok(());
         }
-        let made = Bulk::new(gpu, w, self).and_then(|mut b| {
+        let made = source.and_then(|source| Bulk::new(gpu, w, self, source));
+        let made = made.and_then(|mut b| {
             let most = bulk_most(lever.rows(), ctx);
             let at = b.sizes.partition_point(|s| s.rows < most);
             self.bulk_counted(&b, at)?;
             if lever.named() > 0 {
                 self.bulk_host(gpu, &mut b, (at, 0))?;
+            } else if self.host_grow.is_none() {
+                // Every host expert the plan holds stays beside it, so nothing
+                // yields and no call waits for it.
+                b.ready(gpu, at)?;
+                b.loans.ready_us = 0;
             }
             Ok(b)
         });
@@ -1604,13 +1695,14 @@ impl Body {
         Ok(())
     }
 
-    /// The host bytes the bulk pass holds and those the plan counts for it;
-    /// `None` without the pass.
+    /// The host bytes the bulk pass holds — before its first call the pinned ones a
+    /// load made, the union's scratch then the decode's — and those the plan counts
+    /// for it; `None` without the pass.
     #[must_use]
     pub fn bulk_host_bytes(&mut self) -> Option<(u64, Option<u64>)> {
         let b = self.bulk.as_deref()?;
         let made = match b.host_made {
-            0 => 0,
+            0 => b.pinned_bytes() as u64,
             _ => (b.pinned_bytes() + self.hybrid.host_mut().union_bytes()) as u64,
         };
         Some((made, self.plan_prompt))
@@ -1734,10 +1826,23 @@ impl Body {
         })
     }
 
+    /// Ahead of a pass: whether the call `ends` with it. That one picks its layers
+    /// as it leaves them ([`Bulk::pick_under`]).
+    pub(super) fn bulk_ends(&mut self, ends: bool) {
+        if let Some(k) = self.bulk.as_deref_mut() {
+            k.picks = self.levers.reseat.filter(|_| ends);
+        }
+    }
+
     /// The end of a call in bulk, or of a part of one: its room given back,
-    /// then, where the call `picks`, the residency machine's pick by the slots
-    /// its last rows routed to each expert, which a call in groups makes as it
-    /// goes. Whether a room was open: nothing after a call that opened none.
+    /// then, where the call `picks`, what is left of the residency machine's pick
+    /// by the slots its last rows routed to each expert, which a call in groups
+    /// makes as it goes: the slots the call had borrowed, or every one where its
+    /// last pass picked none. Whether a room was open: nothing after a call that
+    /// opened none.
+    ///
+    /// A call that failed, or whose room did not come back, keeps no move: each
+    /// layer goes back to the experts it had when the pick began.
     pub(super) fn bulk_close(
         &mut self,
         gpu: &Gpu,
@@ -1750,32 +1855,44 @@ impl Body {
         if !k.is_open() {
             return Ok(false);
         }
-        k.close(gpu, w, batch)?;
+        let given = k.close(gpu, w, batch);
+        k.picks = None;
         let (stream, t0) = (gpu.stream(), Instant::now());
-        let Some(policy) = self.levers.reseat.filter(|_| picks) else {
+        let under = k.picking.take();
+        if given.is_err() || !picks {
+            let ended = under.map(|open| self.hybrid.reseat_close(stream, open, false));
+            given?;
+            ended.transpose()?;
+            return Ok(true);
+        }
+        let open = match (under, self.levers.reseat) {
+            (Some(open), _) => Some(open),
+            (None, Some(policy)) => {
+                // This body's calls keep the heat of the text before them, which the
+                // pick then weighs.
+                self.hybrid.keep_prior();
+                self.hybrid.reseat_open(stream, k.n_expert, policy)?
+            }
+            (None, None) => None,
+        };
+        let Some(mut open) = open else {
             return Ok(true);
         };
-        // This body's calls keep the heat of the text before them, which the pick then weighs.
-        self.hybrid.keep_prior();
-        let mut layers = Vec::with_capacity(k.tails.len());
-        for l in k.first..k.first + k.tails.len() {
-            if self.ffn.bulk_resident(l)? > 0 {
-                layers.push(l);
+        k.loans.under += open.did().moved as u64;
+        let picked = (k.first..).zip(&k.tails).try_for_each(|(l, tail)| {
+            if self.ffn.bulk_resident(l)? == 0 {
+                return Ok(());
             }
-        }
-        let (first, tails) = (k.first, &k.tails);
-        let did = self
-            .hybrid
-            .reseat(stream, (layers, k.n_expert), policy, |l, counts| {
-                let tail = &tails[l - first];
-                tally(tail, counts)?;
-                Ok((tail.len() / N_USED) as u32)
-            })?;
-        if let Some(did) = did {
-            k.loans.picked += did.moved as u64;
-            k.loans.unread += did.unread as u64;
-            k.loans.pick_us += micros(t0);
-        }
+            let count = |counts: &mut [u32]| tail_counts(tail, counts);
+            self.hybrid
+                .reseat_layer(stream, &mut open, l, |_| false, count)
+        });
+        let ended = self.hybrid.reseat_close(stream, open, picked.is_ok());
+        picked?;
+        let did = ended?;
+        k.loans.picked += did.moved as u64;
+        k.loans.unread += did.unread as u64;
+        k.loans.pick_us += micros(t0);
         Ok(true)
     }
 
@@ -1878,9 +1995,10 @@ impl Body {
         Ok(Some(format!(
             "{LINE} up to {top} rows a pass for a text prompt of {} ids or more ({lever}), its room \
              {room}; {host} B of host memory beside it at that size, {}; {front}",
-            least(self.levers.bulk, self.levers.bulk_from).min(top),
-            match b.host_made {
-                0 => "made at the first call that needs it",
+            least(self.levers.bulk, self.levers.bulk_from_ids()).min(top),
+            match (b.host_made, b.pinned_bytes()) {
+                (0, 0) => "made at the first call that needs it",
+                (0, _) => "its pinned part made",
                 _ => "made",
             }
         )))
@@ -1991,11 +2109,16 @@ pub struct LoanStats {
     pub ready_us: u64,
     /// Until every lent slot held its expert again.
     pub fill_us: u64,
-    /// Experts the picks after the calls admitted, how many of those they
-    /// replaced the host set does not hold resident, and their time.
+    /// Experts the calls' picks admitted, how many of those they replaced the
+    /// host set does not hold resident, and the time the calls stood for it behind
+    /// their last pass.
     pub picked: u64,
     pub unread: u64,
     pub pick_us: u64,
+    /// Of the picked, those whose copies the last pass started, and the time its
+    /// thread took to.
+    pub under: u64,
+    pub under_us: u64,
 }
 
 /// Under this a call found its pinned memory made ([`LoanStats::ready_us`]).
@@ -2008,14 +2131,16 @@ impl std::fmt::Display for LoanStats {
         if self.calls > 0 {
             parts.push(format!(
                 "{} calls in bulk ({} passes of up to {} rows, {} slots lent, a residency flip \
-                 landing in {} of them, {} experts picked after, {} of those they replaced \
-                 read from the file if used)",
+                 landing in {} of them, {} experts picked, {} of them under the last pass in {} us \
+                 of its thread, {} of those they replaced read from the file if used)",
                 self.calls,
                 self.passes,
                 self.rows,
                 self.lent,
                 self.landing,
                 self.picked,
+                self.under,
+                self.under_us,
                 self.unread
             ));
         }
@@ -2053,6 +2178,12 @@ impl std::fmt::Display for LoanStats {
         }
         f.write_str(&parts.join("; "))
     }
+}
+
+/// A layer's picks of the call's last rows, `tail`, counted an expert; the rows.
+fn tail_counts(tail: &[u32], counts: &mut [u32]) -> Result<u32, GpuError> {
+    tally(tail, counts)?;
+    Ok((tail.len() / N_USED) as u32)
 }
 
 fn micros(t0: Instant) -> u64 {
@@ -2199,6 +2330,9 @@ impl<'a> GroupCx<'a> {
             } else {
                 self.bulk_joins(&mut walk, None, members, &layer, observe)?
             };
+            // The layer's last read is enqueued, and its unions are over.
+            let resident = self.ffn.bulk_resident(l)?;
+            k.pick_under(self.gpu, held(&mut self.hybrid)?, (l, resident))?;
             now = next;
             routed = after;
         }
@@ -2436,7 +2570,22 @@ impl<'a> GroupCx<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BULK_FROM, Chunk, PrefillBulk, chunks, least, long, size_of_call, sizes};
+    use super::{BULK_FROM, Chunk, PrefillBulk, chunks, from_of, least, long, size_of_call, sizes};
+
+    /// An unset lever's fewest ids by the file's experts, at the two files' that were measured and
+    /// at the bound between them.
+    #[test]
+    fn small_experts_take_a_pass_from_a_named_levers_fewest_ids() {
+        for (expert, ids) in [
+            (9_120_000, 2048),
+            (16_900_000, 8192),
+            (11_999_999, 2048),
+            (12_000_000, 8192),
+        ] {
+            assert_eq!(from_of(expert), ids, "experts of {expert} B");
+            assert_eq!(least(PrefillBulk::Unset, from_of(expert)), ids);
+        }
+    }
 
     /// A prompt of exactly the fewest ids runs in bulk though its call carries
     /// one fewer, one id more does too, and one id less does not: unset, named,

@@ -938,7 +938,8 @@ fn feed(
         let (Some(b), Some(e)) = (rs.first().map(|r| r.start), rs.last().map(|r| r.end)) else {
             break;
         };
-        let headed = head && e == call.end;
+        let ends = e == call.end;
+        let headed = head && ends;
         let ran = m
             .run_rows(e - b, WHAT, |gpu, w, body, head, _| {
                 body.enqueue_group(
@@ -949,6 +950,7 @@ fn feed(
                         ids: &ids[b - at..e - at],
                         runs: rs,
                         batch: g.start - mine.start,
+                        ends,
                         last: headed,
                         media,
                     },
@@ -1484,12 +1486,14 @@ impl Batch {
 }
 
 /// One group of a prompt: its ids, its batches' positions, the index of its
-/// first batch in the call, whether it holds the prompt's last position and
-/// runs the head over it, and the call's media — `None` on a text call.
+/// first batch in the call, whether the call ends with it, whether it runs the
+/// head over the prompt's last position, and the call's media — `None` on a text
+/// call.
 struct GroupRun<'a> {
     ids: &'a [u32],
     runs: &'a [Range<usize>],
     batch: usize,
+    ends: bool,
     last: bool,
     media: Option<&'a CallMedia<'a>>,
 }
@@ -2383,7 +2387,7 @@ impl Body {
     #[must_use]
     pub fn part_ids(&self) -> Option<usize> {
         let ids = match self.levers.bulk.named() {
-            0 => self.levers.bulk_from.max(self.bulk_least()),
+            0 => self.levers.bulk_from_ids().max(self.bulk_least()),
             rows => rows,
         };
         (self.levers.prefill == PrefillMode::Batch).then_some(ids)
@@ -2600,6 +2604,7 @@ impl Body {
             ids,
             runs,
             batch,
+            ends,
             last,
             media,
         } = run;
@@ -2674,6 +2679,7 @@ impl Body {
             tap.pos = [None; PAIR_ROWS];
         }
         let excluded0 = self.hybrid.stats().batch_excluded_slots;
+        self.bulk_ends(ends);
         let t1 = Instant::now();
         let chained = self.enqueue_group_chain(gpu, w, head, &mut members, last, observe);
         let chain = nanos(t1.elapsed());
@@ -3873,7 +3879,7 @@ mod tests {
             prefill: PrefillMode::Batch,
             group: 2,
             bulk: PrefillBulk::Off,
-            bulk_from: BULK_FROM,
+            bulk_from: None,
             cut,
             rows: RowsLevers {
                 helper: true,

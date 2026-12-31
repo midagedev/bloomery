@@ -3835,6 +3835,40 @@ impl fmt::Display for RungCost {
     }
 }
 
+/// What an unset block draft beside a target with experts on the host takes from
+/// them: the routed experts the cards hold with the draft and without it, at one
+/// context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftSeats {
+    pub with: u64,
+    pub without: u64,
+}
+
+impl DraftSeats {
+    /// `Some` where the draft takes any expert's seat, which it yields to: a round
+    /// verifies two rows or more, each of which then reads on the host what a step
+    /// finds on the card. V4.1's drafted rounds read as slow as the steps they
+    /// save at the best acceptance (`docs/perf-tried.md`). A draft on a card that
+    /// holds none of the experts takes no seat, and a set `BLOOMERY_DRAFT` never
+    /// asks.
+    #[must_use]
+    pub fn of(with: u64, without: u64) -> Option<DraftSeats> {
+        (with < without).then_some(DraftSeats { with, without })
+    }
+}
+
+impl fmt::Display for DraftSeats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "beside the draft the cards hold {} experts, without it {}, and what the others cost a \
+             round is more than it saves (BLOOMERY_DRAFT=dspark drafts all the same; a card of its \
+             own for the draft, BLOOMERY_DSPARK_CARD, takes no expert's room)",
+            self.with, self.without
+        )
+    }
+}
+
 /// What the paged rule reads of a plan whose host experts page through the
 /// NVMe tier's RAM arena ([`paged_columns`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
