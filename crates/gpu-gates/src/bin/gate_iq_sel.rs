@@ -95,7 +95,9 @@
 //!     bit-identical. An id past the stack raises `ExpertId` and leaves its
 //!     rows at the sentinel; a NaN `d` block and an inf-`d` row make exactly
 //!     their rows NaN. One 2 × 4,096-row case (GLM's down rows) carries the
-//!     host-rule bits. The IQ2_XS gate·up carries clauses 1-6 at K = 4,096 (GLM's
+//!     host-rule bits. At K = 512, where a warp takes two rows, experts of 82
+//!     rows (the last block part full) and of 81 (a warp a row) carry the first
+//!     sentence's checks. The IQ2_XS gate·up carries clauses 1-6 at K = 4,096 (GLM's
 //!     gate width) and K = 2,304, and IQ3_XXS at K = 4,096 too.
 //! 11. (removed) **Wide activation, gate·up.**
 //!     PIN(2026-10-11): removed. The clause held a launch over a 16-column
@@ -255,6 +257,9 @@ mod gate {
     /// The `Q8Act` downs' widths: GLM's down K and a partial last lane
     /// iteration (nine super-blocks).
     const KS_DOWN: [usize; 2] = [2048, 2304];
+    /// The down width at which a warp takes two rows (`iq_sel`'s `down_warp_rows`:
+    /// two super-blocks a row).
+    const K_PAIRS: usize = 512;
     /// The formats of the gate·ups.
     const GU_FMTS: [IqFormat; 8] = [
         IqFormat::Iq2Xxs,
@@ -3409,6 +3414,13 @@ mod gate {
         for fmt in Q8_FMTS {
             for &k in &KS_DOWN {
                 let st = gu_stack(fmt, k, 4, 80)?;
+                let w = st.upload(s, false)?;
+                ok &= check_q8_down(&c, &st, &w, fmt.has_planes())?;
+            }
+            // Two rows a warp, the last block part full, and an odd expert, whose
+            // rows keep a warp each.
+            for rpe in [82, 81] {
+                let st = gu_stack(fmt, K_PAIRS, 4, rpe)?;
                 let w = st.upload(s, false)?;
                 ok &= check_q8_down(&c, &st, &w, fmt.has_planes())?;
             }

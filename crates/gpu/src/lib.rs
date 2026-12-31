@@ -2560,12 +2560,13 @@ pub(crate) fn row_prefetch(ctx: &CudaContext) -> Result<bool, GpuError> {
     raw_device_integrated(ctx.cu_device())
 }
 
-/// Whether several columns against one weight run, on `ctx`'s device, the
-/// entries that read each weight once where the default is a launch that reads
-/// it a column: true on an integrated device, where a repeated read is DRAM
-/// time (timed on GB10); false on a card with its own memory, whose larger L2
-/// can serve the repeat and on which the two are not timed against each other.
-/// Load-time only.
+/// Whether the launches whose form is a device's choice run, on `ctx`'s device,
+/// the entries that read each weight once: a run of experts whose slots repeat
+/// one (else a read a slot), and a dense Q5_K matrix at one column, for the
+/// entry's prefetch (at more columns every device reads it once). True on an
+/// integrated device, where a repeated read is DRAM time (timed on GB10); false
+/// on a card with its own memory, whose larger L2 can serve an expert's repeat
+/// and on which the two are not timed against each other. Load-time only.
 pub(crate) fn reads_once(ctx: &CudaContext) -> Result<bool, GpuError> {
     raw_device_integrated(ctx.cu_device())
 }

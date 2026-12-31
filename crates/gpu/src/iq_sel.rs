@@ -858,20 +858,36 @@ pub(crate) fn gate_up_sel_body<G: RawSb, U: RawSb>(
     }
 }
 
-/// The body of a down entry over raw format `D` (module doc): thread row `n =
-/// slot · rows_per_expert + r` dots weight row `sel[slot] · rows_per_expert +
-/// r` with activation column `slot / slots_per_col` of a [`Q8Act`] — the
-/// gate·up body's walk and term over one stack — and stores `y[n]` from lane
-/// 0. The downs pass `slots_per_col` 1 (column `slot`).
+/// Rows a warp of a raw down takes. A row of two super-blocks is sixteen
+/// sub-blocks, half a warp's lanes: a warp takes two such rows, a half each,
+/// so that the launch holds half the warps and no lane idles. Every other row
+/// is a warp's own. Both rows are one expert's, so an odd expert keeps one.
+#[inline(always)]
+pub(crate) fn down_warp_rows(n_sb: u32, rows_per_expert: u32) -> u32 {
+    if n_sb == 2 && rows_per_expert & 1 == 0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// The body of a down entry over raw format `D` (module doc): output row `n =
+/// slot · rows_per_expert + r` is weight row `sel[slot] · rows_per_expert +
+/// r` dotted with activation column `slot / slots_per_col` of a [`Q8Act`] — the
+/// gate·up body's walk and term over one stack. Warp `at` takes the
+/// [`down_warp_rows`] rows from `at` times that many, each on its own lanes,
+/// and stores `y[n]` from the row's first lane: the same bits either way, the
+/// second half of a lone row's lanes adding zeros. The downs pass
+/// `slots_per_col` 1 (column `slot`).
 ///
 /// The caller keeps the entry's launch contract over its `n_slots` slots: the
 /// stack holds `D::BB`-byte super-block streams of `n_experts ·
 /// rows_per_expert` rows of `n_sb` super-blocks, `slots_per_col >= 1`, the
 /// activation planes at least `ceil(n_slots / slots_per_col)` columns of `256
 /// · n_grp` q words and `2 · n_sb` scales (`n_grp = ceil(n_sb / 4)`),
-/// `sel.len() >= n_slots`, `y.len() >= n_slots · rows_per_expert`; `row <
-/// n_slots · rows_per_expert` is the calling warp's row (one warp a row), all
-/// 32 lanes of the warp here; `tab` is `D`'s table, filled by the entry
+/// `sel.len() >= n_slots`, `y.len() >= n_slots · rows_per_expert`; the rows of
+/// warp `at` lie below `n_slots · rows_per_expert`, no two warps share an `at`, and
+/// all 32 lanes of the warp are here; `tab` is `D`'s table, filled by the entry
 /// before any return (rust-quality R28: a crate-internal fn over unchecked
 /// reads under a caller-kept boundary).
 #[allow(
@@ -890,10 +906,18 @@ pub(crate) fn down_sel_body<D: RawSb>(
     n_sb: u32,
     n_grp: u32,
     fault: FaultSink,
-    row: usize,
+    at: usize,
     y: &mut DisjointSlice<f32>,
     tab: D::Tab,
 ) {
+    let lane = warp::lane_id() as usize;
+    let two = down_warp_rows(n_sb, rows_per_expert) == 2;
+    // The row's sub-block this lane starts at: its lane of the warp, or of its half.
+    let (row, b0) = if two {
+        (2 * at + (lane >> 4), lane & 15)
+    } else {
+        (at, lane)
+    };
     // In u32: the launchers bound n_slots · rows_per_expert to u32, and a
     // usize division is a 64-bit emulation ahead of the first weight load.
     let (r, slot) = (
@@ -901,10 +925,9 @@ pub(crate) fn down_sel_body<D: RawSb>(
         (row as u32 / rows_per_expert) as usize,
     );
     // SAFETY: slot < n_slots <= sel.len() by this fn's contract; the load is
-    // warp-uniform (the warp's lanes share `row`, hence `slot`), so the
-    // returns below never diverge a warp.
+    // warp-uniform (the warp's rows are one expert's, hence one `slot`), so
+    // the returns below never diverge a warp.
     let id = unsafe { *sel.get_unchecked(slot) };
-    let lane = warp::lane_id() as usize;
     if id >= n_experts {
         if id != HOST && lane == 0 {
             fault.raise(FaultSite::ExpertId);
@@ -924,21 +947,28 @@ pub(crate) fn down_sel_body<D: RawSb>(
     let n_sub = 8 * n_sb as usize;
     let base = row_abs * D::BB * n_sb as usize;
     let mut f = 0.0f32;
-    let mut b = lane;
+    let mut b = b0;
     while b < n_sub {
         let x = base + D::BB * (b >> 3);
         // SAFETY: b < n_sub, so super-block b >> 3 of row row_abs is inside
         // the stack by this fn's contract; column col < ceil(n_slots /
-        // slots_per_col) of the activation; all 32 lanes of the warp are here
-        // (the returns above are warp-uniform).
+        // slots_per_col) of the activation.
         let ((xw, dx), (wv, fac, d)) = unsafe { (a.col(0, b), D::sub(w, x, b & 7, tab)) };
         f = D::fold(f, (&wv, fac, d), (&xw, dx));
         b += 32;
     }
-    let sum = warp::reduce_sum_f32(f);
-    if lane == 0 {
+    // `warp::reduce_sum_f32`'s butterfly, its first step only where the row has all 32 lanes.
+    let mut sum = f;
+    if !two {
+        sum += warp::shuffle_xor_f32(sum, 16);
+    }
+    sum += warp::shuffle_xor_f32(sum, 8);
+    sum += warp::shuffle_xor_f32(sum, 4);
+    sum += warp::shuffle_xor_f32(sum, 2);
+    sum += warp::shuffle_xor_f32(sum, 1);
+    if b0 == 0 {
         // SAFETY: row < n_slots · rows_per_expert <= y.len() by this fn's
-        // contract; only lane 0 of the warp writes y[row].
+        // contract; of the lanes that share a row only its first writes y[row].
         unsafe { *y.get_unchecked_mut(row) = sum };
     }
 }
@@ -1829,18 +1859,23 @@ impl QuantSelKernels {
         let n_grp = n_sb.div_ceil(4);
         // The bodies divide thread rows in u32.
         launch_u32(what, "n_slots · rows_per_expert", n_slots * rpe)?;
-        let grid = launch_u32(what, "grid", (n_slots * rpe).div_ceil(ROWS_PER_BLOCK))?;
+        let (sbs, rows) = (
+            launch_u32(what, "n_sb", n_sb)?,
+            launch_u32(what, "rows_per_expert", rpe)?,
+        );
+        let block_rows = ROWS_PER_BLOCK * down_warp_rows(sbs, rows) as usize;
+        let grid = launch_u32(what, "grid", (n_slots * rpe).div_ceil(block_rows))?;
         let launch = RawDownLaunch {
             w: a.w.buf(),
             q: &a.act.q4,
             d8: &a.act.d8,
             sel: a.sel,
             n_experts: launch_u32(what, "n_experts", n_experts)?,
-            rows_per_expert: launch_u32(what, "rows_per_expert", rpe)?,
+            rows_per_expert: rows,
             n_slots: launch_u32(what, "n_slots", n_slots)?,
             m_cols: launch_u32(what, "m_cols", m)?,
             slots_per_col: launch_u32(what, "slots_per_col", spc)?,
-            n_sb: launch_u32(what, "n_sb", n_sb)?,
+            n_sb: sbs,
             n_grp: launch_u32(what, "n_grp", n_grp)?,
         };
         self.launch_raw_down(stream, ty, grid, &launch, fault, y)

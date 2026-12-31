@@ -3716,8 +3716,8 @@ mod tests {
 
     /// [`super::kgemv_tokens_on`] over several columns is each column's own launch ([`super::kgemv`]
     /// at one column), bit for bit and token-major, for every K-quant a dense site runs: a pass of
-    /// several rows takes a site in one launch and stays the steps it stands for. Q5_K runs both
-    /// forms a device picks from. Rows past the columns stay as they were.
+    /// several rows takes a site in one launch and stays the steps it stands for. Q5_K runs as a
+    /// device of either kind picks its one-column form. Rows past the columns stay as they were.
     ///
     /// Mutants: the token-major copy left out (Q3_K, Q4_K and Q6_K rows land across the columns); a
     /// column's partial taken for another's in `walk::store_token_major` (Q5_K read once).
@@ -3742,7 +3742,10 @@ mod tests {
             kernels.kgemv.kq.read_once = once;
             kernels
         };
-        let forms = [("a slot a column", load(false)), ("read once", load(true))];
+        let forms = [
+            ("one column by the down", load(false)),
+            ("read once", load(true)),
+        ];
         let mut rng = crate::span_test::Lcg(0x5eed_0051);
         for (ty, sb, scales) in types {
             let site = SiteTy::of_ggml(ty).expect("a site's type");
