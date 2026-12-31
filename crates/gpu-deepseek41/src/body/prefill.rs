@@ -108,9 +108,11 @@
 //! A call may run as parts, one a prompt call of the body ([`prompt_part`]):
 //! each is some of the whole call's groups, over the whole call's batches,
 //! needs and hole, so the parts leave what the call leaves where every expert
-//! stands as it did. Between two parts other sequences' rounds may run, which
-//! may move experts between the card and the host. The sequence itself takes
-//! no step until the last part ran ([`super::seq::OpenCall`]).
+//! stands as it did, in the slot it did: a bulk pass borrows the topmost slots,
+//! and its sums take the experts of the slots it leaves alone first. Between two
+//! parts other sequences' rounds may run, which may move experts between the card
+//! and the host. The sequence itself takes no step until the last part ran
+//! ([`super::seq::OpenCall`]).
 //!
 //! A call that fails is taken back ([`GpuModel::rollback`]) to where it
 //! found the model, a part to where its call did, unless a fault poisoned

@@ -229,9 +229,11 @@
 //! the call before the next split reads a pick, and, where the slots are lent,
 //! the last layer's, which only the group's end can find. Under a lever of
 //! fewer rows than the split's second call, that call run a part at a time
-//! ([`bulk_parts_case`]): the bits, the cuts and the card's experts the one call
-//! leaves, a pick behind the last part alone, and an open call that only its
-//! own next part or a cut to its start goes on from (mutants: `call_ended`
+//! ([`bulk_parts_case`]): from the same experts in the same slots, the bits, the
+//! cuts and the card's experts the one call leaves, a pick behind the last part
+//! alone, and an open call that only its own next part or a cut to its start
+//! goes on from (mutants: `lay_seed` without its first reseed, which starts the
+//! parts from other slots; `call_ended`
 //! giving `bulk_close` `kept` alone, which picks behind every part; `call_of`
 //! answering the part's own ids, which plans each part as a call). Last,
 //! where the slots are lent, a give-back with a copy that fails: the call's error,
@@ -3395,6 +3397,52 @@ mod gate {
         Ok(pass)
     }
 
+    /// The slot of each expert on the card, by its layer and id.
+    type Seats = BTreeMap<(usize, u32), u32>;
+
+    fn seats(m: &mut Deepseek41Model) -> Result<Seats, GateError> {
+        let slots = m.body(NAME)?.hybrid().slots();
+        let all = (slots.layers()).flat_map(|l| (0..N_EXPERT as u32).map(move |e| (l, e)));
+        Ok(all
+            .filter_map(|(l, e)| match slots.slot(l, e) {
+                Some(Slot::Card(s)) => Some(((l, e), s)),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// The experts of `want` that `got` has in another slot or off the card.
+    fn elsewhere(got: &Seats, want: &Seats) -> usize {
+        want.iter().filter(|&(e, s)| got.get(e) != Some(s)).count()
+    }
+
+    /// The card at its seed with each layer's experts in slots 0 up, in the seed's order, whatever
+    /// ran before; nothing without a machine. A reset alone brings back the seed's set: it leaves
+    /// a seed expert in the slot it stands in and copies the others into the lowest free ones, so
+    /// two resets can lay one set out in two ways. So the card takes a set with none of those
+    /// experts first, which frees every slot. A layer whose seed is more than half its experts
+    /// keeps some of them where they stand.
+    fn lay_seed(m: &mut Deepseek41Model) -> Result<(), GateError> {
+        if m.residency_reset()?.is_none() {
+            return Ok(());
+        }
+        let rule = m
+            .residency_rule()
+            .ok_or_else(|| format!("{NAME}: the machine that was reset has no rule"))?;
+        let (mut seeds, mut others) = (Vec::new(), Vec::new());
+        for i in 0..rule.layers() {
+            let seed = rule.seed(i).map_err(|e| e.to_string())?;
+            let rest: Vec<u32> = (0..N_EXPERT as u32).filter(|e| !seed.contains(e)).collect();
+            others.push([&rest[..], &seed[..]].concat());
+            seeds.push([seed, rest].concat());
+        }
+        for orders in [&others, &seeds] {
+            let orders: Vec<&[u32]> = orders.iter().map(Vec::as_slice).collect();
+            m.residency_reseed(&orders)?;
+        }
+        Ok(())
+    }
+
     /// What a call of [`bulk_parts_case`] leaves.
     #[derive(PartialEq)]
     struct Parted {
@@ -3403,17 +3451,76 @@ mod gate {
         snap: Snap,
         /// The cuts it grants.
         cuts: Vec<usize>,
-        /// The card's experts, by layer.
-        card: Vec<(usize, u32)>,
+        card: Seats,
         /// The experts picked after it.
         picked: u64,
+    }
+
+    impl Parted {
+        /// Each field that is not `one`'s and how far it is from it, the body's layers counted from
+        /// `first`; empty where the two calls left the same.
+        fn apart(&self, one: &Parted, first: usize) -> String {
+            fn layers<T: PartialEq>(
+                what: &str,
+                (got, want): (&[T], &[T]),
+                first: usize,
+            ) -> Option<String> {
+                let n = got.len().max(want.len());
+                let off: Vec<usize> = (0..n).filter(|&i| got.get(i) != want.get(i)).collect();
+                let from = first + off.first()?;
+                Some(format!(
+                    "{what} of {} of {n} layers from layer {from}",
+                    off.len()
+                ))
+            }
+            let (got, want) = (&self.snap, &one.snap);
+            let logits = got.logits.iter().zip(&want.logits).filter(|(g, w)| g != w);
+            let off = logits.clone().count() + got.logits.len().abs_diff(want.logits.len());
+            let most = logits
+                .map(|(&g, &w)| (f32::from_bits(g) - f32::from_bits(w)).abs())
+                .fold(0.0, f32::max);
+            let seat = (one.card.iter()).find(|&(e, s)| self.card.get(e) != Some(s));
+            let gone = one.card.keys().filter(|e| !self.card.contains_key(e));
+            let gone = gone.count();
+            let fields = [
+                (off > 0).then(|| {
+                    let of = want.logits.len();
+                    format!("{off} of {of} logits by at most {most:.3e}")
+                }),
+                layers("rings", (&got.ring, &want.ring), first),
+                layers("compressor states", (&got.state, &want.state), first),
+                layers("compressed rows", (&got.rows, &want.rows), first),
+                layers("index keys", (&got.keys, &want.keys), first),
+                (self.cuts != one.cuts).then(|| format!("cuts {:?} for {:?}", self.cuts, one.cuts)),
+                seat.map(|((layer, _), _)| {
+                    format!(
+                        "{gone} of {} card experts gone and {} in another slot from layer {layer}",
+                        one.card.len(),
+                        elsewhere(&self.card, &one.card) - gone
+                    )
+                }),
+                (self.card.len() != one.card.len())
+                    .then(|| format!("{} card experts", self.card.len())),
+                (self.picked != one.picked)
+                    .then(|| format!("{} picks for {}", self.picked, one.picked)),
+            ];
+            let fields: Vec<String> = fields.into_iter().flatten().collect();
+            if fields.is_empty() {
+                return String::new();
+            }
+            format!(" (apart: {})", fields.join(", "))
+        }
     }
 
     /// [`BULK_SPLIT`]'s second call run a part at a time ([`body::prompt_part`]),
     /// on a pass that holds fewer rows than it: from the seed's placement every
     /// part runs one pass on slots it borrows and gives back by itself, the
     /// experts are picked behind the last alone, and the parts leave the one
-    /// call's bits, cuts and card ([`Parted`]). A cut behind the first part goes
+    /// call's bits, cuts and card ([`Parted`]). The slots are part of where a call
+    /// starts: a pass borrows the topmost, and a token's sum takes the experts of
+    /// the slots it leaves alone before those of the ones it borrowed, so the same
+    /// experts in other slots give other bits. Every call here starts from the same
+    /// ones ([`lay_seed`]). A cut behind the first part goes
     /// back to the call's start, where the whole call again leaves the same;
     /// a step and a call of the ids left that no part names are refused there.
     fn bulk_parts_case(
@@ -3423,11 +3530,12 @@ mod gate {
         ids: &[u32],
     ) -> Result<bool, GateError> {
         let (t, first, p) = (Instant::now(), BULK_SPLIT.0, ids.len());
-        let lead = |m: &mut Deepseek41Model| -> Result<(), GateError> {
+        // Where the call under test finds the card's experts.
+        let lead = |m: &mut Deepseek41Model| -> Result<Seats, GateError> {
             m.reset()?;
-            m.residency_reset()?;
+            lay_seed(m)?;
             prompt_pass(m, |m| body::prefill(m, &ids[..first]))?;
-            Ok(())
+            seats(m)
         };
         // The next part of the call: its end, its passes and the experts picked after it.
         let part = |m: &mut Deepseek41Model| -> Result<(usize, u64, u64), GateError> {
@@ -3446,15 +3554,12 @@ mod gate {
             let mut snap = live(m)?;
             snap.logits = bits(&m.logits()?);
             written_rows(m, hp, p, &mut snap)?;
+            let card = seats(m)?;
             let body = m.body(NAME)?;
-            let slots = body.hybrid().slots();
-            let all = (slots.layers()).flat_map(|l| (0..N_EXPERT as u32).map(move |e| (l, e)));
             Ok(Parted {
                 snap,
                 cuts: (1..=p).filter(|&k| body.keep_point(k) == k).collect(),
-                card: all
-                    .filter(|&(l, e)| matches!(slots.slot(l, e), Some(Slot::Card(_))))
-                    .collect(),
+                card,
                 picked,
             })
         };
@@ -3464,15 +3569,17 @@ mod gate {
             let (_, picked) = loans(m)?;
             left(m, picked)
         };
-        lead(m)?;
+        let layer = m.body(NAME)?.layers().start;
+        let from = lead(m)?;
         let one = whole(m)?;
-        lead(m)?;
+        let mut moved = vec![elsewhere(&lead(m)?, &from)];
         let mut parts = Vec::new();
         while (m.pos() as usize) < p {
             parts.push(part(m)?);
         }
         let picked = parts.last().map_or(0, |&(_, _, picked)| picked);
-        let same = left(m, picked)? == one;
+        let ended = left(m, picked)?;
+        let same = ended == one;
         let once = parts.len() > 1
             && (parts.iter()).all(|&(end, passes, picked)| {
                 passes == 1 && (picked > 0) == (end == p && file.is_some())
@@ -3482,11 +3589,13 @@ mod gate {
             ok &= live_slots_hold(m, file, "bulk parts")?;
         }
         // Back from the first part.
-        lead(m)?;
+        moved.push(elsewhere(&lead(m)?, &from));
         let (end, ..) = part(m)?;
         let kept = m.body(NAME)?.keep_point(end);
         m.rollback(kept as u32)?;
-        let again = kept == first && whole(m)? == one;
+        let back = (kept == first).then(|| whole(m)).transpose()?;
+        let again = back.as_ref() == Some(&one);
+        let stood = moved.iter().all(|&n| n == 0);
         lead(m)?;
         let (end, ..) = part(m)?;
         let named = |r: Result<u32, GpuError>, why: &str| match r {
@@ -3497,19 +3606,23 @@ mod gate {
         let rest = prompt_pass(m, |m| body::prefill(m, &ids[end..]));
         let call = named(rest, "the call with parts left is");
         m.reset()?;
-        ok &= again && step && call;
+        ok &= stood && again && step && call;
         println!(
-            "{NAME}: case bulk parts {first}+{}: ended, passes, picked {parts:?} {} | the one \
-             call's bits, {} cuts, {} card experts and {} picks {} | a cut behind the first part \
-             keeps {kept} (want {first}) and the call runs again {} | there a step refused {}, a \
+            "{NAME}: case bulk parts {first}+{}: ended, passes, picked {parts:?} {} | the parts and \
+             the call again found {moved:?} card experts elsewhere than the one call {} | the one \
+             call's bits, {} cuts, {} card experts and {} picks {}{} | a cut behind the first part \
+             keeps {kept} (want {first}) and the call runs again {}{} | there a step refused {}, a \
              call refused {} | {:.1} s: {}",
             p - first,
             verdict(once),
+            verdict(stood),
             one.cuts.len(),
             one.card.len(),
             one.picked,
             verdict(same),
+            ended.apart(&one, layer),
             verdict(again),
+            back.map_or_else(String::new, |b| b.apart(&one, layer)),
             verdict(step),
             verdict(call),
             t.elapsed().as_secs_f64(),
