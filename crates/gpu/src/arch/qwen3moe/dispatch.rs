@@ -1516,6 +1516,10 @@ fn slots_down(
             | GateUpEntry::Iq2s
             | GateUpEntry::Iq1s
             | GateUpEntry::Iq1m
+            | GateUpEntry::Q1_0
+            | GateUpEntry::Q2k
+            | GateUpEntry::Q2_0
+            | GateUpEntry::Q3k
             | GateUpEntry::Iq3xxs
             | GateUpEntry::Iq3s
             | GateUpEntry::Iq4xs
@@ -1620,6 +1624,7 @@ fn slots_down(
             | DownEntry::Iq2s
             | DownEntry::Iq1s
             | DownEntry::Iq1m
+            | DownEntry::Q1_0
             | DownEntry::Iq3xxs
             | DownEntry::Iq3s
             | DownEntry::Iq4nl
@@ -1793,6 +1798,10 @@ fn apart_down(
         | GateUpEntry::Iq2s
         | GateUpEntry::Iq1s
         | GateUpEntry::Iq1m
+        | GateUpEntry::Q1_0
+        | GateUpEntry::Q2k
+        | GateUpEntry::Q2_0
+        | GateUpEntry::Q3k
         | GateUpEntry::Iq3xxs
         | GateUpEntry::Iq3s
         | GateUpEntry::Iq4xs
@@ -1847,6 +1856,7 @@ fn apart_down(
         | DownEntry::Iq2s
         | DownEntry::Iq1s
         | DownEntry::Iq1m
+        | DownEntry::Q1_0
         | DownEntry::Iq3xxs
         | DownEntry::Iq3s
         | DownEntry::Iq4nl

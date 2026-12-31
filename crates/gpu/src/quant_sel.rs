@@ -55,7 +55,7 @@ use crate::cores::l2_prefetch;
 use crate::fault::FaultSink;
 use crate::iq::{IQ2XXS_TAB_WORDS, Iq2XxsTab};
 use crate::iq_sel::{
-    Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q2_0, Q2k, RawDown32Launch,
+    Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q1_0, Q2_0, Q2k, RawDown32Launch,
     RawDownLaunch, RawGateUpLaunch, RawSb, blk32_kernels, down_sel_body, down_sel32_body,
     down_warp_rows, gate_up_sel_body,
 };
@@ -1855,6 +1855,10 @@ quant_sel_module! {
             gate_up: iq1_m_gate_up_sel, prepare_iq1_m_gate_up_sel,
             down: iq1_m_gemv_sel, prepare_iq1_m_gemv_sel,
         }
+        Q1_0 Q1_0 bb 36 {
+            gate_up: q1_0_gate_up_sel, prepare_q1_0_gate_up_sel,
+            down: q1_0_gemv_sel, prepare_q1_0_gemv_sel,
+        }
         Iq3Xxs IQ3_XXS bb 98 {
             gate_up: iq3_xxs_gate_up_sel, prepare_iq3_xxs_gate_up_sel,
             down: iq3_xxs_gemv_sel, prepare_iq3_xxs_gemv_sel,
@@ -1868,9 +1872,11 @@ quant_sel_module! {
             down: iq4_xs_gemv_sel, prepare_iq4_xs_gemv_sel,
         }
         Q2k Q2_K bb 84 {
+            gate_up: q2_k_gate_up_sel, prepare_q2_k_gate_up_sel,
             down: q2_k_gemv_sel, prepare_q2_k_gemv_sel,
         }
         Q2_0 Q2_0 bb 72 {
+            gate_up: q2_0_gate_up_sel, prepare_q2_0_gate_up_sel,
             down: q2_0_gemv_sel, prepare_q2_0_gemv_sel,
         }
     }

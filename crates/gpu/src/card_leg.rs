@@ -25,7 +25,8 @@
 //! for every slot that names it: Q8_0, NVFP4 and MXFP8 on every device, Q4_K,
 //! Q5_K, Q6_K and MXFP4 in the file's blocks (`crate::kquant::cols`) on a
 //! device that allocates from host memory ([`CardLeg::read_once`]). The
-//! i-quants, Q5_1, IQ4_NL and Q2_0 stay slot-local at every `m`.
+//! i-quants, Q1_0, Q2_K, Q3_K, Q5_1, IQ4_NL and Q2_0 stay slot-local at every
+//! `m`.
 //!
 //! The relu² form ([`Relu2Leg`]) is the same four launches for an expert with
 //! no gate, `h = relu(up · x)²`, over the types [`kernels::relu2_leg_runs`]
@@ -83,10 +84,9 @@
 //! hold is refused by name before the first launch.
 //! A stack of any other type is refused by name when the stacks are read
 //! ([`LegStacks::of`]), and an entry the table names but the run has no arm
-//! for is refused by name at the launch. A Q3_K or Q6_K down, whose type has
-//! no gate·up entry in [`kernels::card_gate_up_runs`], is in
-//! [`kernels::card_down_runs`] and runs over the 128-value columns
-//! ([`DownAct::Q8Act`]), the form [`LegBufs::new`] holds.
+//! for is refused by name at the launch. A gate and up reads the 128-value
+//! columns whatever its type, a Q2_0 one among them, whose down reads the
+//! 32-value form ([`DownAct`]).
 //!
 //! A prompt walk that runs a unit's card slots through a route table reads
 //! each resident stack by the GEMM entry [`kernels::gemm`] names for its type
@@ -206,7 +206,7 @@ impl LegBufs {
 
     /// The buffers for runs of `shape` whose down entries read [`DownAct::
     /// Q8Act`] (the K-quant, MXFP4 and IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M,
-    /// IQ3_XXS, IQ3_S and IQ4_XS downs).
+    /// IQ3_XXS, IQ3_S, IQ4_XS and Q1_0 downs).
     /// Load-time or first-prompt only.
     pub fn new(stream: &CudaStream, shape: LegShape) -> Result<LegBufs, GpuError> {
         LegBufs::for_down(stream, shape, DownAct::Q8Act)
@@ -1759,6 +1759,7 @@ impl CardLeg {
                 self.q6k.enqueue_gate_up_cols(stream, &words()?, fault, h)?
             }
             Some(GateUpEntry::Q6k) => self.q6k.enqueue_gate_up(stream, &words()?, fault, h)?,
+            Some(GateUpEntry::Q3k) => self.q3k.enqueue_gate_up(stream, &words()?, fault, h)?,
             Some(GateUpEntry::Mxfp4) if shared => {
                 self.mxfp4
                     .enqueue_gate_up_cols(stream, &words()?, fault, h)?
@@ -1796,6 +1797,9 @@ impl CardLeg {
                 | GateUpEntry::Iq2s
                 | GateUpEntry::Iq1s
                 | GateUpEntry::Iq1m
+                | GateUpEntry::Q1_0
+                | GateUpEntry::Q2k
+                | GateUpEntry::Q2_0
                 | GateUpEntry::Iq3xxs
                 | GateUpEntry::Iq3s
                 | GateUpEntry::Iq4xs,
@@ -1988,6 +1992,7 @@ impl CardLeg {
                     | DownEntry::Iq2s
                     | DownEntry::Iq1s
                     | DownEntry::Iq1m
+                    | DownEntry::Q1_0
                     | DownEntry::Iq3xxs
                     | DownEntry::Iq3s
                     | DownEntry::Iq4xs
@@ -3179,13 +3184,16 @@ pub(crate) mod tests {
     /// `rows` rows of `k` values of `ty` in the file's block bytes: every
     /// byte random but each block's scales, which are finite and small, so no
     /// dot is NaN or infinite — the f16 `d` (and `dmin` of Q4_K and Q5_K, `m`
-    /// of Q5_1; Q3_K's and Q6_K's last in the block), IQ1_M's, which [`put_d`] spreads over its scale
+    /// of Q5_1; Q3_K's and Q6_K's last in the block, as Q2_K's pair), IQ1_M's, which [`put_d`] spreads over its scale
     /// halfwords, or MXFP4's E8M0 byte. Every other byte of these types is a valid code, so any
     /// draw is a valid block.
     pub(crate) fn stack_bytes(ty: GgmlType, rows: usize, k: usize, seed: u64) -> Vec<u8> {
         let block = usize::try_from(ty.type_size().expect("a block size")).expect("a size");
         let width = usize::try_from(ty.blck_size().expect("a block width")).expect("a width");
-        let f16s = if matches!(ty, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q5_1) {
+        let f16s = if matches!(
+            ty,
+            GgmlType::Q2_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q5_1
+        ) {
             2
         } else {
             1
@@ -3206,9 +3214,9 @@ pub(crate) mod tests {
                 put_d(ty, b, u16::try_from(exp << 10 | mant).expect("an f16"));
                 continue;
             }
-            // Q3_K's and Q6_K's `d` closes its block; every other type's scales open it.
-            let at = if matches!(ty, GgmlType::Q3_K | GgmlType::Q6_K) {
-                block - 2
+            // Q2_K's, Q3_K's and Q6_K's scales close the block; every other type's open it.
+            let at = if matches!(ty, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q6_K) {
+                block - 2 * f16s
             } else {
                 0
             };
@@ -4138,6 +4146,7 @@ pub(crate) mod tests {
             GgmlType::IQ2_S,
             GgmlType::IQ1_S,
             GgmlType::IQ1_M,
+            GgmlType::Q1_0,
             GgmlType::IQ3_XXS,
             GgmlType::IQ3_S,
             GgmlType::IQ4_XS,
@@ -4410,10 +4419,10 @@ pub(crate) mod tests {
     /// The tokens of the wide test's runs: one, one past a group of eight
     /// columns, and the buffers' cap.
     const WIDE_RUNS: [usize; 3] = [1, 9, WIDE_CAP];
-    /// The wide test's cases, `(gate·up type, down type)`: the eleven types of
+    /// The wide test's cases, `(gate·up type, down type)`: the types of
     /// `kernels::card_gate_up_runs` each as a gate·up beside a down of its own
     /// type, then the 32-value downs and the Q6_K and Q3_K downs
-    /// (`kernels::card_down_runs`) beside a gate·up that ran before.
+    /// (`kernels::card_down_runs`) beside a gate·up of another.
     // PIN(2026-10-22): Q6_K joined `card_down_runs`, so the cases gain a Q5_K
     // gate·up over a Q6_K down. The set was the ten rows without that pair.
     // PIN(2026-10-23): IQ2_XXS joins both sets with its gate·up (`iq2_xxs_gate_up_sel`)
@@ -4426,7 +4435,10 @@ pub(crate) mod tests {
     // set was the fifteen rows without it.
     // PIN(2026-12-24): Q3_K joined `card_down_runs` (`q3k_down_sel`), so the cases gain an IQ2_XXS
     // gate·up over a Q3_K down, the pair of GLM-5.4's experts; the set was the sixteen rows without it.
-    const WIDE_CASES: [(GgmlType, GgmlType); 17] = [
+    // PIN(2026-12-31): Q1_0 and Q2_K join both sets with their `_sel` gate·up and down, and Q3_K
+    // (`q3k_gate_up_sel`) and Q2_0 (`q2_0_gate_up_sel`, over the 128-value form beside its 32-value
+    // down) the gate·up set; the set was the seventeen rows without their own-type pairs.
+    const WIDE_CASES: [(GgmlType, GgmlType); 21] = [
         (GgmlType::Q4_K, GgmlType::Q4_K),
         (GgmlType::Q5_K, GgmlType::Q5_K),
         (GgmlType::MXFP4, GgmlType::MXFP4),
@@ -4435,6 +4447,10 @@ pub(crate) mod tests {
         (GgmlType::IQ2_S, GgmlType::IQ2_S),
         (GgmlType::IQ1_S, GgmlType::IQ1_S),
         (GgmlType::IQ1_M, GgmlType::IQ1_M),
+        (GgmlType::Q1_0, GgmlType::Q1_0),
+        (GgmlType::Q2_K, GgmlType::Q2_K),
+        (GgmlType::Q3_K, GgmlType::Q3_K),
+        (GgmlType::Q2_0, GgmlType::Q2_0),
         (GgmlType::IQ3_XXS, GgmlType::IQ3_XXS),
         (GgmlType::IQ3_S, GgmlType::IQ3_S),
         (GgmlType::IQ4_XS, GgmlType::IQ4_XS),
@@ -4579,7 +4595,7 @@ pub(crate) mod tests {
 
     /// A slot's rows are what a one-token run writes for it, whatever `m`
     /// (the module doc), for every type [`kernels::card_gate_up_runs`] and
-    /// [`kernels::card_down_runs`] admit, in seventeen cases (`WIDE_CASES`), and for
+    /// [`kernels::card_down_runs`] admit, in twenty-one cases (`WIDE_CASES`), and for
     /// NVFP4's planes (`WIDE_PLANES`). Runs of
     /// `m` in `WIDE_RUNS` tokens of eight slots go through fresh buffers of
     /// `WIDE_CAP` tokens, so the run's columns beyond the eighth, and beyond a
@@ -4784,6 +4800,8 @@ pub(crate) mod tests {
         // table's GEMM row for the type (`gemm_iq2xxs`).
         // PIN(2026-10-22): IQ3_S's words join them with its row (`gemm_iq3s`).
         for ty in [
+            GgmlType::Q1_0,
+            GgmlType::Q2_K,
             GgmlType::Q3_K,
             GgmlType::Q4_K,
             GgmlType::Q5_K,

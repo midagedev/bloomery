@@ -3120,6 +3120,156 @@ fn hw_iq1m_tile_matches_dot_row() {
     }
 }
 
+// ---------------------------------------------------------- Q1_0 x Q8_K
+// The weight block is mainline's (18 bytes, 128 values: f16 d, then a sign bit a value), the
+// column the K-quants' Q8_K block of 256, so the oracle is the exact dot of `dequant_row`'s
+// weights and the column's own codes.
+
+/// The d fields of [`q1f0_rows`]'s end rows: one, the smallest subnormal, the largest
+/// finite value of either sign, zero and negative zero.
+const Q1F0_SCALES: [u16; 6] = [0x3c00, 0x0001, 0x7bff, 0xfbff, 0x0000, 0x8000];
+
+/// Q1_0 rows of `k` values: all bits set and all clear under each of [`Q1F0_SCALES`]'s
+/// scales, the two blocks of a pair of opposite signs, then `random` rows of random bits
+/// under finite scales.
+fn q1f0_rows(k: usize, random: usize, rng: &mut Lcg) -> Vec<Vec<u8>> {
+    let blocks = k / 128;
+    let mut rows = Vec::new();
+    for i in 0..Q1F0_SCALES.len() {
+        for fill in [0x00u8, 0xff] {
+            rows.push(
+                (0..blocks)
+                    .flat_map(|b| {
+                        let d = Q1F0_SCALES[(i + b / 2) % Q1F0_SCALES.len()];
+                        let fill = if b % 2 == 0 { fill } else { !fill };
+                        d.to_le_bytes().into_iter().chain([fill; 16])
+                    })
+                    .collect(),
+            );
+        }
+    }
+    for _ in 0..random {
+        rows.push(
+            (0..18 * blocks)
+                .map(|i| {
+                    let b = (rng.next_u32() >> 13) as u8;
+                    if i % 18 == 1 { b & 0xbb } else { b }
+                })
+                .collect(),
+        );
+    }
+    rows
+}
+
+/// Q1_0's k contract: a row is whole pairs of its 128-value blocks, since the column's block
+/// holds 256. One block more is `UnalignedK` by name, before any byte is read.
+#[test]
+fn q1_0_refuses_half_a_column_block() {
+    let k = 1536 + 128;
+    let wrow = vec![0u8; 18 * k / 128];
+    let acol = vec![0u8; col_bytes(GgmlType::Q1_0, 2048)];
+    assert!(matches!(
+        dot_row(GgmlType::Q1_0, &wrow, &acol, k),
+        Err(QdotError::UnalignedK { .. })
+    ));
+}
+
+/// Q1_0 against an exact f64 dot: `dequant_row`'s weights (held to mainline's decode in gguf)
+/// times the column's scaled codes, on [`q1f0_rows`] at one, three, six and 20 column blocks
+/// (6 and 20 are Hy4.1's and V4.1's expert widths), through `dot_row` and `dot_row_scalar`.
+///
+/// A weight is `±d` and a code an i8, so each term is exact in f64. Ours sums one exact
+/// integer a block and lane against the rounded `d · dy`, in one fmadd a Q8_K block, then
+/// the closing three adds; those roundings act on sums bounded by `Σ |w|·|dy·q|`, twice that
+/// where a lane holds `2·Σ_set q − Σ q` before it cancels, which it does in integers. The band
+/// is `gamma_(nb + 10)` of that sum, [`iq1m_dot_is_within_its_f64_bound`]'s rule. A swapped bit
+/// order, block, scale or sign moves whole terms.
+#[test]
+fn q1_0_dot_is_within_its_f64_bound() {
+    let ty = GgmlType::Q1_0;
+    let mut rng = Lcg(0x51F0_0A11);
+    for k in [256usize, 768, 1536, 5120] {
+        let nb = k / 256;
+        let x: Vec<f32> = (0..k).map(|_| rng.unit() * 30.0).collect();
+        let mut acol = vec![0u8; col_bytes(ty, k)];
+        quantize_col(ty, &x, &mut acol);
+        let n_u = (nb + 10) as f64 * 2f64.powi(-24);
+        for (r, row) in q1f0_rows(k, 8, &mut rng).iter().enumerate() {
+            let mut w = vec![0.0f32; k];
+            dequant_row(ty, row, &mut w).unwrap();
+            let (mut exact, mut abs) = (0.0f64, 0.0f64);
+            for (wb, blk) in w.as_chunks::<256>().0.iter().zip(acol.as_chunks::<296>().0) {
+                let dy = f64::from(f32::from_le_bytes(blk[0..4].try_into().unwrap()));
+                for (&wv, &q) in wb.iter().zip(&blk[8..264]) {
+                    let term = f64::from(wv) * (dy * f64::from(q as i8));
+                    exact += term;
+                    abs += term.abs();
+                }
+            }
+            let bound = n_u / (1.0 - n_u) * abs;
+            for (path, got) in [
+                ("dot_row", dot_row(ty, row, &acol, k)),
+                ("dot_row_scalar", dot_row_scalar(ty, row, &acol, k)),
+            ] {
+                let got = f64::from(got.unwrap());
+                assert!(
+                    (got - exact).abs() <= bound,
+                    "{path} k = {k} row {r}: got {got:e}, exact {exact:e}, bound {bound:e}"
+                );
+            }
+        }
+    }
+}
+
+/// Q1_0 kernel vs mirror, bit for bit: [`generated_gate_a`]'s rows and [`q1f0_rows`]'s ends at
+/// V4.1's and Hy4.1's expert widths, three and one column blocks. The extreme columns (every
+/// code ±127 and -128) are the widest the i16 lanes take.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "hw: needs the box (AVX2)"]
+fn hw_q1_0_kernel_matches_mirror() {
+    let ty = GgmlType::Q1_0;
+    generated_gate_a(ty, 18, 128, &[5120, 2304, 1536, 768, 256]);
+    let mut rng = Lcg(0x51F0_0A12);
+    for k in [5120usize, 1536, 256] {
+        for code in [127i8, -127, -128] {
+            let mut acol = vec![0u8; col_bytes(ty, k)];
+            for blk in acol.as_chunks_mut::<296>().0 {
+                blk[..4].copy_from_slice(&0.5f32.to_le_bytes());
+                blk[8..264].fill(code as u8);
+                for sum in blk[264..].as_chunks_mut::<2>().0 {
+                    *sum = (16 * i16::from(code)).to_le_bytes();
+                }
+            }
+            for (r, row) in q1f0_rows(k, 8, &mut rng).iter().enumerate() {
+                let a = dot_row_avx2(ty, row, &acol, k).unwrap();
+                let b = dot_row_scalar(ty, row, &acol, k).unwrap();
+                assert!(
+                    a.to_bits() == b.to_bits(),
+                    "Q1_0 k = {k} code {code} row {r}: kernel {a:e} and mirror {b:e} must be \
+                     bit-identical"
+                );
+            }
+        }
+    }
+}
+
+/// Q1_0 tile clause: [`q1f0_rows`] at V4.1's and Hy4.1's expert widths and at one column block,
+/// tile = `dot_row` per column, bit for bit.
+#[test]
+#[ignore = "hw: needs the box (AVX2)"]
+fn hw_q1_0_tile_matches_dot_row() {
+    let ty = GgmlType::Q1_0;
+    let mut rng = Lcg(0x51F0_0A13);
+    for k in [5120usize, 2304, 1536, 256] {
+        let row_bytes = 18 * k / 128;
+        let cols = legacy_tile_columns(ty, k, vec![]);
+        let rows = q1f0_rows(k, LEGACY_RANDOM_ROWS, &mut rng).concat();
+        let calls = assert_tile_matches(ty, "q1f0 rows", k, row_bytes, &rows, &cols);
+        eprintln!("{ty:?} tile: k = {k}: {calls} calls, c = 1..=8, bit-identical");
+    }
+}
+
 // ------------------------------------------------------- Q8_0 x Q8_2_X4
 // The oracle is a synthetic block set (tools/ref/q8f0_ref.cpp): its generator writes the
 // column's f32 values, ik's q8_2_x4 bytes of it and every weight row into the dump, so this
@@ -4957,6 +5107,8 @@ fn f16_scales_bit_identical_kernel_vs_mirror() {
         ),
         // Q2_0 at k = 256 is four 18-byte blocks.
         (GgmlType::Q2_0, 72, &[0, 18, 36, 54][..]),
+        // Q1_0 at k = 256 is two 18-byte blocks.
+        (GgmlType::Q1_0, 36, &[0, 18][..]),
     ] {
         assert!(supports(w), "{w:?}: this CPU lacks the kernel's ISA");
         let mut row: Vec<u8> = (0..block).map(|_| rng.next_u32() as u8).collect();

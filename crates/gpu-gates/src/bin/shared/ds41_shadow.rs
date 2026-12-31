@@ -5,6 +5,7 @@ use bloomery_gpu_gates::GateError;
 use gguf::{GgmlType, Split};
 use model::arch::deepseek41::hparams::Engram;
 use model::arch::deepseek41::names;
+use model::placement::accepts::ds41_fused;
 
 /// Tensor `name`'s type in `split`.
 fn type_of(split: &Split, name: &str) -> Result<GgmlType, GateError> {
@@ -43,17 +44,21 @@ pub fn hc_pre_kernel(split: &Split, name: &str) -> Result<&'static str, GateErro
     }
 }
 
-/// The kernel that runs layer `l`'s routed gate·up of file type `ty` on the
-/// card: the fused layer's Q3_K entry, or the common leg's entry for the type
+/// The kernel that runs layer `l`'s routed gate·up of file type `ty` beside a
+/// down of type `down` on the card: the fused layer's entry
+/// (`accepts::ds41_fused`), or the common leg's entry for the type
 /// (`kernels::gate_up`).
-fn routed_gate_up(ty: GgmlType, l: usize) -> Result<&'static str, GateError> {
+fn routed_gate_up(ty: GgmlType, down: GgmlType, l: usize) -> Result<&'static str, GateError> {
     Ok(match ty {
-        GgmlType::Q3_K => "ds41_expert_gate_up",
+        GgmlType::Q3_K if ds41_fused([ty, ty, down]) => "ds41_expert_gate_up",
+        GgmlType::Q3_K => "q3k_gate_up_sel",
         GgmlType::IQ2_XXS => "iq2_xxs_gate_up_sel",
         GgmlType::IQ2_XS => "iq2_xs_gate_up_sel",
         GgmlType::IQ2_S => "iq2_s_gate_up_sel",
         GgmlType::IQ1_S => "iq1_s_gate_up_sel",
         GgmlType::IQ1_M => "iq1_m_gate_up_sel",
+        GgmlType::Q1_0 => "q1_0_gate_up_sel",
+        GgmlType::Q2_K => "q2_k_gate_up_sel",
         GgmlType::IQ3_XXS => "iq3_xxs_gate_up_sel",
         GgmlType::IQ3_S => "iq3_s_gate_up_sel",
         GgmlType::IQ4_XS => "iq4_xs_gate_up_sel",
@@ -75,11 +80,15 @@ fn routed_down(ty: GgmlType, prefetch: bool, l: usize) -> Result<&'static str, G
         GgmlType::Q4_K if prefetch => "q4k_gemv_sel_prefetch",
         GgmlType::Q4_K => "q4k_gemv_sel",
         GgmlType::Q5_K => "q5k_gemv_sel",
+        GgmlType::Q2_K => "q2_k_gemv_sel",
+        GgmlType::Q3_K => "q3k_down_sel",
+        GgmlType::Q6_K => "q6k_gemv_sel",
         GgmlType::IQ2_XXS => "iq2_xxs_gemv_sel",
         GgmlType::IQ2_XS => "iq2_xs_gemv_sel",
         GgmlType::IQ2_S => "iq2_s_gemv_sel",
         GgmlType::IQ1_S => "iq1_s_gemv_sel",
         GgmlType::IQ1_M => "iq1_m_gemv_sel",
+        GgmlType::Q1_0 => "q1_0_gemv_sel",
         GgmlType::IQ3_XXS => "iq3_xxs_gemv_sel",
         GgmlType::IQ3_S => "iq3_s_gemv_sel",
         GgmlType::IQ4_XS => "iq4_xs_gemv_sel",
@@ -114,7 +123,7 @@ pub fn shadow_kernels(
         let gate_up = type_of(split, &names::ffn_gate_exps(l))?;
         let down = type_of(split, &names::ffn_down_exps(l))?;
         k.extend([
-            routed_gate_up(gate_up, l)?,
+            routed_gate_up(gate_up, down, l)?,
             "q8_1_quantize_sel",
             routed_down(down, prefetch, l)?,
         ]);

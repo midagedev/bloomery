@@ -57,6 +57,8 @@ generate_ds41 gemm_nvfp4p_bf16 72 40
 # PIN(2026-11-17): gemm_nvfp4p_swiglu JIT local 56 -> 64 B on driver 615.71.09 (the same scan: spill 160 as pinned); the plain 56 stays the pin for driver 595.99.02.
 generate_ds41 gemm_nvfp4p_swiglu 64 56 @615.71.09=32
 generate_ds41 gemm_place_ids 0 0
+# PIN(2026-12-31): gemm_q1_0: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim.
+generate_ds41   gemm_q1_0                                0           0
 # PIN(2026-11-17): gemm_q4k JIT local 8 -> 0 B on driver 615.71.09 (the same scan: spill 0 as pinned); the plain 8 stays the pin for driver 595.99.02.
 generate_ds41 gemm_q4k 0 8 @615.71.09=0
 # PIN(2026-11-01): gemm_q4k_bf16 at gemm_q4k's values, its body with the BF16 store, until a scan on this table's arch and capability.
@@ -87,6 +89,13 @@ generate_ds41 mxfp8_w8a8_gemm_bf16 0 0
 # RTX 5090 driver 595.99.02 JIT local stays 64 B. gate_gemm --case zgate checks both gates.
 # PIN(2026-11-23): mxfp8_w8a8_norm_gate spill 288 -> 336 B, JIT local 64 -> 64 B: +36 B come from the frontend's lowering of the `[0.0f32; 4]` zero fills (4 stores, now 4 insertvalues and one aggregate store) and +12 B from `--nvptx-short-ptr` (#1661); the hoisted allocas (#1682) and the unroll commits do not move it (pinspill round; ptxas 13.3.73 sm_120a, RTX 5090 driver 615.71.09, a plain jit_local provisional for 595.99.02). pp A/B: none (no whole-card model on the A/B runs this kernel's pass; the effect is not measured) (pinab round).
 generate_ds41 mxfp8_w8a8_norm_gate 336 64
+# PIN(2026-12-31): q1_0_gate_up_sel, q1_0_gemv_sel and q2_k_gate_up_sel, the raw-block _sel of Q1_0 and Q2_K: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim.
+generate_ds41   q1_0_gate_up_sel                         0           0
+generate_ds41   q1_0_gemv_sel                            0           0
+generate_ds41   q2_k_gate_up_sel                         0           0
+# PIN(2026-12-31): q3k_gate_up_sel (crates/gpu/src/q3k_sel.rs) and q2_0_gate_up_sel (crates/gpu/src/quant_sel.rs), the Q3_K and Q2_0 routed gate and up: unmeasured on this arch/capability; retain strict 0/0 pins until the scan.
+generate_ds41   q3k_gate_up_sel                          0           0
+generate_ds41   q2_0_gate_up_sel                         0           0
 generate_ds41 q4k_gemv_tiles 696 184
 generate_ds41 q5k_gemv_tiles 420 104
 generate_ds41 softmax_router_norm_m 0 0

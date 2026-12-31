@@ -305,6 +305,68 @@ fn the_shipped_table_parses() {
     assert!(!rows.is_empty(), "the shipped table has no row");
 }
 
+/// The variants `gate-gpu-ds41-bulk-mixed` runs on hold card experts on every layer but the one of three types, and the one-pass
+/// prompt read runs every stack of them. The gate stops at its open without card experts on [`OWNER`]: at no prompt of up to 2,048
+/// positions does another layer's block start inside the second of three batches (`ds41_tier::group_fault_p`).
+///
+/// Mutant: no down entry for Q2_K in `gguf::QROWS`, which leaves `istaq1`'s layer 5 on the host.
+#[test]
+fn a_bulk_mixed_variant_holds_card_experts_where_its_gate_reads_them() {
+    use crate::placement::accepts::{Program, ds41_bulk_refuses, leg_runs};
+    use GgmlType::{Q3_K, Q4_K, Q5_K};
+
+    const GATE: &str = "gate-gpu-ds41-bulk-mixed";
+    /// The V4.1 fixture's last layer that owns index keys, where the prompt triangle begins.
+    const OWNER: usize = 5;
+    /// The layer whose gate, up and down are of three types.
+    const THREE: usize = 6;
+    const ROLES: [&str; 3] = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
+
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/fixture-variants.tsv"
+    ))
+    .expect("tools/fixture-variants.tsv");
+    let rows = parse_table(&text).expect("the shipped table parses");
+    let mut tags = Vec::new();
+    for row in rows.iter().filter(|r| r.recipes.iter().any(|r| r == GATE)) {
+        // The fixture's own stacks: the source's first two layers hold a Q5_K down.
+        let mut stacks: Vec<[GgmlType; 3]> = (0..9)
+            .map(|l| [Q3_K, Q3_K, if l < 2 { Q5_K } else { Q4_K }])
+            .collect();
+        for (role, ty) in &row.map {
+            let (name, only) = super::split_role(role).expect("the shipped table's role");
+            let part = ROLES
+                .iter()
+                .position(|r| *r == name)
+                .expect("a routed stack");
+            for (_, s) in stacks
+                .iter_mut()
+                .enumerate()
+                .filter(|(l, _)| only.as_ref().is_none_or(|o| o.contains(l)))
+            {
+                s[part] = *ty;
+            }
+        }
+        let card: Vec<usize> = (0..stacks.len())
+            .filter(|&l| leg_runs(Program::Deepseek41Chain, stacks[l]) == Some(true))
+            .collect();
+        assert!(
+            card.contains(&OWNER),
+            "{}: layer {OWNER} ({:?}) takes no card expert: {card:?} do",
+            row.tag,
+            stacks[OWNER]
+        );
+        let want: Vec<usize> = (0..stacks.len()).filter(|&l| l != THREE).collect();
+        assert_eq!(card, want, "{}: the layers with card experts", row.tag);
+        for (l, s) in stacks.iter().enumerate() {
+            assert_eq!(ds41_bulk_refuses(*s), None, "{}: layer {l} {s:?}", row.tag);
+        }
+        tags.push(row.tag.as_str());
+    }
+    assert_eq!(tags, ["istamix", "istaq1"], "the variants of {GATE}");
+}
+
 /// A map reaches the trunk layers' tensors of its roles in the source's order, and the NextN layer keeps its types.
 #[test]
 fn a_map_expands_to_the_trunk_tensors() {

@@ -637,8 +637,8 @@ card's; the call's second line prints the bytes and how long the copies still wa
 `BLOOMERY_PREFILL_BULK=<rows>` sets the most rows (a multiple of 512, up to 65,536), takes prompts and passes from 2,048 on, makes that host
 memory at the load, and refuses by name a load that cannot run the pass; `off` turns it off. Unset, a load that cannot lend its slots runs without the pass and says why:
 `BLOOMERY_RESIDENCY=off` or an unset residency that resolves to `off`, an expert tier card (`--place bp`), and routed experts of a type the pass does not
-read, named with the first such tensor. It reads the K-quants from Q3_K to Q6_K and the I-quants (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS), each
-layer's gate, up and down in a type of its own; Q8_0, IQ4_NL, NVFP4 and MXFP4 experts are read in the groups.
+read, named with the first such tensor. It reads the K-quants from Q2_K to Q6_K and the I-quants (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) and Q1_0, each
+layer's gate, up and down in a type of its own; Q8_0, IQ4_NL, Q2_0, NVFP4 and MXFP4 experts are read in the groups.
 
 **How a Hy4 prompt's attention runs.** `BLOOMERY_PROMPT_ATTENTION` takes one of two words, for Hy4-Flash and Hy4.1-Flash prompts only.
 `rows`, the default, is one launch over whole key rows on the tensor cores. `segments` runs the launches a decode step runs, and
@@ -2045,9 +2045,8 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   file, whose dense weights and head are Q4_K, Q5_K and Q6_K
   ([quantize.md](quantize.md#bloomerys-own-hy41-flash-file)); the `IQ2_M` of that converter passes the header checks
   and has not been run. The template of a converted file and of bloomery's own takes the efforts `no_think` and `high`
-  alone: `medium` and `max` go to it as `high`, and `low`, `minimal` and `xhigh` are a 400. A file whose routed gate
-  or up experts are Q3_K, or whose token embedding is
-  BF16 (Tencent's `IQ2_AH`), is refused before anything loads, by the tensor's name. The n-gram table stays in the
+  alone: `medium` and `max` go to it as `high`, and `low`, `minimal` and `xhigh` are a 400. A file whose token embedding is
+  BF16 (Tencent's `IQ2_AH`) is refused before anything loads, by the tensor's name. The n-gram table stays in the
   file: a token reads 64 of its rows (54 or 96 bytes each) from wherever the file is. On an SSD the seat asks the
   drive for those rows alone. On a hard disk, or an array with one in it, it lets the drive read ahead: the first long
   prompt waits while most of the table comes in, and later ones find it in memory for as long as the host keeps it

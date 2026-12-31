@@ -413,6 +413,7 @@ impl Ty {
                     | GgmlType::IQ2_XXS
                     | GgmlType::IQ1_S
                     | GgmlType::IQ1_M
+                    | GgmlType::Q1_0
                     | GgmlType::MXFP4
                     | GgmlType::NVFP4
                     | GgmlType::BF16

@@ -297,6 +297,8 @@ generate_ds41 gemm_nvfp4p_bf16 72 40
 generate_ds41 gemm_nvfp4p_swiglu 64 32
 # PIN(2026-11-25): gemm_place_ids: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim.
 generate_ds41 gemm_place_ids 0 0
+# PIN(2026-12-31): gemm_q1_0: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim.
+generate_ds41   gemm_q1_0                                0           0
 # PIN(2026-11-14): gemm_q2_0 and gemm_q2_0_bf16: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned (the sm_86 cc 8.6 scan reads 0/0), not a measured no-spill claim.
 generate_ds41   gemm_q2_0                                0           0
 generate_ds41   gemm_q2_0_bf16                           0           0
@@ -543,6 +545,13 @@ generate_ds41 rows_f8 0 0
 generate_ds41 rows_q8_0 0 0
 generate_ds41 rows_q5_1 0 0
 generate_ds41 rows_bf16 0 0
+# PIN(2026-12-31): q1_0_gate_up_sel, q1_0_gemv_sel and q2_k_gate_up_sel, the raw-block _sel of Q1_0 and Q2_K: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim.
+generate_ds41   q1_0_gate_up_sel                         0           0
+generate_ds41   q1_0_gemv_sel                            0           0
+generate_ds41   q2_k_gate_up_sel                         0           0
+# PIN(2026-12-31): q3k_gate_up_sel (crates/gpu/src/q3k_sel.rs) and q2_0_gate_up_sel (crates/gpu/src/quant_sel.rs), the Q3_K and Q2_0 routed gate and up: unmeasured on this arch/capability; retain strict 0/0 pins until the scan.
+generate_ds41   q3k_gate_up_sel                          0           0
+generate_ds41   q2_0_gate_up_sel                         0           0
 generate_ds41 q2_k_rows 0 0
 generate_ds41 q38_card_shared_add 0 0
 # PIN(2026-10-28): the BF16 rows' entry's first GB10 scan (sm_121a ptxas 13.3.73, cc 12.1 JIT, driver 595.84).

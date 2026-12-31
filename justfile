@@ -2316,10 +2316,12 @@ gate-gpu-qwen4exp-e2e:
 # the f64 product of its own BF16 operands, a verify of 2, 4 and 8 rows and a pass of two slots' four rows bit for bit the
 # steps', and off again the f32 arm's bits. The file is tools/ref/synth-qwen4.py's four layers (2.9 GB of noise its
 # script pins by SHA-256, made under $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4 when absent); it needs no reference, holds
-# every expert on the card, and carries no fixture key, so the recipe names it under the real tier.
+# every expert on the card, and carries no fixture key, so the recipe names it under the real tier. The second run is the
+# script's `--routed` file (2.1 GB, qwen4exp-synth4-routed.gguf): Q2_0, Q3_K and Q2_K routed gates and ups in one load, so clause
+# (g)'s ubatch walk reads both activation forms of the prompt GEMM against the step's launches.
 [group('solo-real')]
 gate-gpu-qwen4exp-narrow:
-    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow'
+    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py "$S" && python3 tools/ref/synth-qwen4.py --routed "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4-routed.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow'
 
 # Qwen3.8 UD-Q3_K_XL's i-quant routed experts (IQ3_XXS and IQ4_XS gate/up, IQ4_NL down) through the threaded host leg
 # on the 3090's plan (either card, shared/gate_card.rs): the leg's per-expert gate, up, combine and down and its union
@@ -3894,10 +3896,14 @@ gate-gpu-ds41-bulk:
 # card experts, 1,536 under the budget its header records (half a layer's). A room lent at 2,048 rows, the tap's rows in it, is
 # 1.77 GB, the 2 MiB pages of the upper halves of 1,261 experts' stacks: the second arm holds 1,360. At 4,096 rows it is 2.53 GB, which the
 # first arm takes beside 320 experts (0.90 GB) out of the 4.32 GB the budget has for them. A lent room of 4,096 would want 1,802.
-# Fixture-only and of this variant alone: another fixture is refused by name. Any card, gate lock.
+# The variant istaq1 is the same gate over Q1_0 and Q2_K stacks, on the same eight layers. The arms give each 40 and 185 experts, and
+# layer 5 (Q2_K on all three stacks) needs some: no other layer's block starts where the gate's group fault wants it. Its experts are
+# smaller (a mean of 2.70 MB against 2.81), so the second arm's room takes the upper halves of about 1,320 experts' stacks and the arm
+# holds 1,480, 3.99 GB of the 4.14 GB the budget has for them [derived: the planner over a header of the row's types].
+# Fixture-only and of these two variants alone: another fixture is refused by name. Any card, gate lock.
 [group('v41-load')]
 gate-gpu-ds41-bulk-mixed:
-    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ds41-bulk-mixed && if [ "${BLOOMERY_FIXTURE_VARIANT:-}" != istamix ]; then echo "gate-gpu-ds41-bulk-mixed: it runs on the fixture variant istamix, got \"${BLOOMERY_FIXTURE_VARIANT:-}\": set BLOOMERY_FIXTURE_VARIANT=istamix (exit 66)" >&2; exit 66; fi && export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin gate_deepseek41_prefill && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && for a in off:4096:320 mid-p0-s1:2048:1360; do IFS=: read -r res rows n <<< "$a"; BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} env BLOOMERY_CARD_EXPERTS_CAP=$n BLOOMERY_RESIDENCY=$res BLOOMERY_PREFILL_BULK=$rows bash tools/gpu-gate.sh gate_deepseek41_prefill --bulk || exit $?; done'
+    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ds41-bulk-mixed && case "${BLOOMERY_FIXTURE_VARIANT:-}" in istamix) lent=1360 ;; istaq1) lent=1480 ;; *) echo "gate-gpu-ds41-bulk-mixed: it runs on the fixture variants istamix and istaq1, got \"${BLOOMERY_FIXTURE_VARIANT:-}\": set BLOOMERY_FIXTURE_VARIANT to one (exit 66)" >&2; exit 66 ;; esac && export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin gate_deepseek41_prefill && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && for a in off:4096:320 mid-p0-s1:2048:$lent; do IFS=: read -r res rows n <<< "$a"; BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} env BLOOMERY_CARD_EXPERTS_CAP=$n BLOOMERY_RESIDENCY=$res BLOOMERY_PREFILL_BULK=$rows bash tools/gpu-gate.sh gate_deepseek41_prefill --bulk || exit $?; done'
 
 # V4.1 텍스트 쪽 이미지 주입(`body::prefill_media`, `Session::prompt_media`)을 게이트 배치에서: 공식 비전 오라클 세트
 # (deepseek41v, `grad-448`)의 aligner 행과 mmproj 구분자 행으로 스팬을 만들어 세 배치(프롬프트 한가운데, T_MAX 경계를

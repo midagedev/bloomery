@@ -18,8 +18,7 @@
 //!
 //! The routed stacks may carry every type both legs of the body run (the card's gate, up and down
 //! arms with a prompt GEMM, and the host's fused rows; `model::arch::hy4` pins the lists to that
-//! rule). A Q2_K and a Q3_K down are among them; no card arm reads a Q3_K gate or up, so a file that holds one is
-//! refused.
+//! rule). A gate or up of another type, a Q6_K or a Q8_0 one among them, is refused.
 //!
 //! A type outside a stem's list is a file this table was not written for, and the reader refuses it by
 //! name; a type a later quantization of this family writes is added here with the kernel that reads it.
@@ -66,8 +65,12 @@ const COMPRESSOR: &[GgmlType] = &[GgmlType::Q8_0, GgmlType::BF16, GgmlType::F32]
 /// The routed gate and up stacks: the types both legs run (Tencent's file holds Q4_K), and BF16 in
 /// the next-token block.
 const GATE_UP: &[GgmlType] = &[
+    GgmlType::Q2_K,
+    GgmlType::Q3_K,
     GgmlType::Q4_K,
     GgmlType::Q5_K,
+    GgmlType::Q2_0,
+    GgmlType::Q1_0,
     GgmlType::IQ1_S,
     GgmlType::IQ1_M,
     GgmlType::IQ2_XXS,
@@ -88,6 +91,7 @@ const DOWN: &[GgmlType] = &[
     GgmlType::Q5_K,
     GgmlType::Q5_1,
     GgmlType::Q8_0,
+    GgmlType::Q1_0,
     GgmlType::IQ1_S,
     GgmlType::IQ1_M,
     GgmlType::IQ2_XXS,
@@ -213,7 +217,8 @@ pub fn trunk_types(stem: &str) -> Option<&'static [GgmlType]> {
 mod tests {
     use super::{ARCH, ENGRAM_TABLE, STEM_TYPES, allowed_types};
     use crate::GgmlType::{
-        BF16, F8E4M3, F8E4M3_ROWS, F32, IQ2_S, IQ3_S, IQ4_NL, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0,
+        BF16, F8E4M3, F8E4M3_ROWS, F32, IQ2_S, IQ3_S, IQ4_NL, Q1_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
+        Q8_0,
     };
 
     /// The table holds every stem of the Q4_K_M file once, in the types that file carries them in:
@@ -251,11 +256,14 @@ mod tests {
     }
 
     /// The types a llama.cpp-converted Hy4.1-flash file holds where Tencent's differ: the engram
-    /// table IQ4_NL, the pooled compressor's two projections F32, and the stacks of its IQ2_M file;
-    /// a Q3_K gate or up, which no card arm reads, is in no list, and a Q3_K down is in the downs'.
-    /// Mutant: the compressor's stems back on `DENSE`, IQ2_S out of `GATE_UP`, Q3_K out of `DOWN`.
+    /// table IQ4_NL, the pooled compressor's two projections F32, and the stacks of its IQ2_M file.
+    /// Q1_0, Q2_K and Q3_K are gates, ups and downs of the GSQ-RCO files; a Q6_K gate or up, which no
+    /// card arm of the body reads, is in no list.
+    /// Mutant: the compressor's stems back on `DENSE`, IQ2_S out of `GATE_UP`, Q3_K out of `DOWN`,
+    /// Q1_0, Q2_K or Q3_K out of either.
     // PIN(2026-12-25): Q3_K was in no stack's list; derivation: the common card leg launches a Q3_K
     // down (`q3k_down_sel`) beside its prompt GEMM, so both legs run it (`model`'s hy4_meta test).
+    // PIN(2026-12-31): a Q3_K gate or up was in no list; the leg launches one (`q3k_gate_up_sel`).
     #[test]
     fn the_table_holds_the_converted_files_types() {
         let holds = |stem: &str, ty| allowed_types(stem).unwrap().contains(&ty);
@@ -268,10 +276,15 @@ mod tests {
         }
         assert!(!holds("indexer.attn_k.weight", F32));
         for stem in ["ffn_gate_exps.weight", "ffn_up_exps.weight"] {
-            assert!(holds(stem, IQ2_S) && !holds(stem, Q3_K), "{stem}");
+            assert!(holds(stem, IQ2_S) && !holds(stem, Q6_K), "{stem}");
         }
         let down = "ffn_down_exps.weight";
         assert!(holds(down, IQ2_S) && holds(down, IQ3_S) && holds(down, Q3_K));
+        for stem in ["ffn_gate_exps.weight", "ffn_up_exps.weight", down] {
+            for ty in [Q1_0, Q2_K, Q3_K] {
+                assert!(holds(stem, ty), "{stem} {ty}");
+            }
+        }
     }
 
     /// A stem no Hy4-flash file holds is no stem: another family's spelling, a fused projection and a

@@ -787,7 +787,7 @@ pub(super) struct CardRoute38 {
     /// the slot map's layer row.
     sel: DeviceBuffer<u32>,
     /// The run's normed rows (`[run][HIDDEN]`), the gate and up GEMMs'
-    /// input, in the one form the load's card gate and up read ([`RouteX`]).
+    /// input, in each form the load's card gates and ups read ([`RouteX`]).
     x: RouteX,
     /// The gate and up GEMMs' outputs, ten slots a run token of [`geo::FF`]
     /// values, slot-major.
@@ -948,16 +948,24 @@ pub(super) fn down_weight<'a>(
     })
 }
 
-/// The run's normed rows in the gate and up GEMMs' input form, one a load
-/// ([`Card38::blocks32_gate_up`]): the K-quant GEMM's activation form (the
-/// same q8_1 bytes a `Q8Act` of the same values holds), or the 32-value
-/// GEMM's where that GEMM reads the card gate and up, the native FP4 form
-/// alone where one native launch runs the gate and up
-/// (`GemmAct32::new_native_input`). The plan counts a run of the q8_1 form,
-/// the larger, or of the native form (`place::RouteForm`).
-enum RouteX {
-    Q8_1(Box<GemmAct>),
-    Blocks32(Box<GemmAct32>),
+/// The run's normed rows in the gate and up GEMMs' input forms, each held
+/// where a card layer of the load reads it ([`Card38::gate_up_forms`]) and
+/// each layer's quantized at its own run: the K-quant GEMM's activation form
+/// (the same q8_1 bytes a `Q8Act` of the same values holds), and the 32-value
+/// GEMM's, the native FP4 form alone where one native launch runs the gate
+/// and up (`GemmAct32::new_native_input`). The plan counts what the file's
+/// types need (`place::RouteForm`).
+struct RouteX {
+    q8_1: Option<Box<GemmAct>>,
+    blocks32: Option<Box<GemmAct32>>,
+}
+
+impl RouteX {
+    /// Device bytes.
+    fn bytes(&self) -> usize {
+        self.q8_1.as_deref().map_or(0, GemmAct::bytes)
+            + self.blocks32.as_deref().map_or(0, GemmAct32::bytes)
+    }
 }
 
 /// One GEMM batch of a route pass over `map` — the batch's places, a
@@ -1068,10 +1076,12 @@ impl CardRoute38 {
         }
         let slots = run * geo.n_used;
         let kept = if tiered { rows * geo.n_used } else { slots };
-        let all_nvfp4 = card
-            .routed_types()
-            .all(|(gate, down)| gate == GgmlType::NVFP4 && down == GgmlType::NVFP4);
-        let act = if card.blocks32_gate_up() && all_nvfp4 {
+        let forms = card.gate_up_forms();
+        let all_nvfp4 = forms.blocks32
+            && card
+                .routed_types()
+                .all(|(gate, down)| gate == GgmlType::NVFP4 && down == GgmlType::NVFP4);
+        let act = if all_nvfp4 {
             GemmAct32::new_gate_up_output(stream, slots, geo.ff)?
         } else {
             GemmAct32::new_routed_for(
@@ -1082,26 +1092,30 @@ impl CardRoute38 {
             )?
         };
         let bf16_down = card.down_store() == DownStore::Bf16;
-        let fused = act.has_native_form() && card.blocks32_gate_up() && all_nvfp4;
+        let fused = act.has_native_form() && all_nvfp4;
         let product_cells = if fused { 0 } else { slots * geo.ff };
         Ok(CardRoute38 {
             geo,
             run,
             ids: DeviceBuffer::zeroed(stream, slots)?,
             sel: DeviceBuffer::zeroed(stream, kept)?,
-            x: if fused {
-                RouteX::Blocks32(Box::new(GemmAct32::new_native_input(
-                    stream, run, geo.hidden,
-                )?))
-            } else if card.blocks32_gate_up() {
-                RouteX::Blocks32(Box::new(GemmAct32::new_routed_for(
-                    stream,
-                    run,
-                    geo.hidden,
-                    card.routed_types().map(|(gate, _)| gate),
-                )?))
-            } else {
-                RouteX::Q8_1(Box::new(GemmAct::new(stream, run, geo.hidden)?))
+            x: RouteX {
+                q8_1: forms
+                    .grouped
+                    .then(|| GemmAct::new(stream, run, geo.hidden).map(Box::new))
+                    .transpose()?,
+                blocks32: forms
+                    .blocks32
+                    .then(|| {
+                        if fused {
+                            GemmAct32::new_native_input(stream, run, geo.hidden)
+                        } else {
+                            let gates = card.routed_types().map(|(gate, _)| gate);
+                            GemmAct32::new_routed_for(stream, run, geo.hidden, gates)
+                        }
+                        .map(Box::new)
+                    })
+                    .transpose()?,
             },
             g: DeviceBuffer::zeroed(stream, product_cells)?,
             u: DeviceBuffer::zeroed(stream, product_cells)?,
@@ -1163,10 +1177,7 @@ impl CardRoute38 {
     pub(super) fn bytes(&self) -> usize {
         self.ids.num_bytes()
             + self.sel.num_bytes()
-            + match &self.x {
-                RouteX::Q8_1(x) => x.bytes(),
-                RouteX::Blocks32(x) => x.bytes(),
-            }
+            + self.x.bytes()
             + self.g.num_bytes()
             + self.u.num_bytes()
             + self.act.bytes()
@@ -1218,8 +1229,8 @@ impl CardRoute38 {
     /// sum in slot order in one launch. Refused by name: a layer without card
     /// experts, a stream on a tier layer and on a route the load did not arm
     /// ([`CardRoute38::arm_ring`]), a gate and up or a down no route GEMM
-    /// reads ([`StackW::route`]), and a gate and up the 32-value GEMM reads
-    /// on a route made with no 32-value rows. Asynchronous, allocation-free,
+    /// reads ([`StackW::route`]), and a gate and up in a form the route was
+    /// made without. Asynchronous, allocation-free,
     /// capturable.
     #[allow(
         clippy::too_many_arguments,
@@ -1270,17 +1281,17 @@ impl CardRoute38 {
                 ),
             ));
         }
-        let gate_up = match (
-            st.gate.route(st.gate_up_ty),
-            st.up.route(st.gate_up_ty),
-            &self.x,
-        ) {
-            (Some(gate @ RouteW::Grouped(..)), Some(up @ RouteW::Grouped(..)), RouteX::Q8_1(_))
-            | (
-                Some(gate @ RouteW::Blocks32(_)),
-                Some(up @ RouteW::Blocks32(_)),
-                RouteX::Blocks32(_),
-            ) => [gate, up],
+        let gate_up = match (st.gate.route(st.gate_up_ty), st.up.route(st.gate_up_ty)) {
+            (Some(gate @ RouteW::Grouped(..)), Some(up @ RouteW::Grouped(..)))
+                if self.x.q8_1.is_some() =>
+            {
+                [gate, up]
+            }
+            (Some(gate @ RouteW::Blocks32(_)), Some(up @ RouteW::Blocks32(_)))
+                if self.x.blocks32.is_some() =>
+            {
+                [gate, up]
+            }
             _ => {
                 return Err(GpuError::shape(
                     WHAT,
@@ -1345,12 +1356,13 @@ impl CardRoute38 {
                 };
                 places(&self.ids_map, &mut self.ids)?;
                 self.routes.at(WHAT, l, n_card)?;
-                let gate_up = match (gate_up, &mut self.x) {
-                    ([RouteW::Grouped(gty, gate), RouteW::Grouped(uty, up)], RouteX::Q8_1(x)) => {
+                let RouteX { q8_1, blocks32 } = &mut self.x;
+                let gate_up = match (gate_up, q8_1.as_deref_mut(), blocks32.as_deref_mut()) {
+                    ([RouteW::Grouped(gty, gate), RouteW::Grouped(uty, up)], Some(x), _) => {
                         gpu.enqueue_quantize_gemm(&x_w, n, x, sink)?;
                         GateUp::Grouped([gty, uty], [gate, up], x)
                     }
-                    ([RouteW::Blocks32(gate), RouteW::Blocks32(up)], RouteX::Blocks32(x32)) => {
+                    ([RouteW::Blocks32(gate), RouteW::Blocks32(up)], _, Some(x32)) => {
                         c.k.g32
                             .enqueue_quantize_gemm32(stream, &x_w, n, x32, sink)?;
                         GateUp::Blocks32([gate, up], x32)
