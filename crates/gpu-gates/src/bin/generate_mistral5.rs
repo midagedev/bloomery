@@ -705,6 +705,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     };
     let host0 = host_at(&m)?;
     let frees0 = bloomery_gpu::waits::frees_waited();
+    let late0 = threads::pool().stats().unstarted;
     m.body_parts(WHAT)?.2.log_residency(n + 1);
     let t = Instant::now();
     let mut walk = draft_mtp.map(|k| mistral5_mtp::MtpWalk::after_prompt(&m, ids[0], k));
@@ -754,6 +755,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     let steps = t.elapsed();
     let host1 = host_at(&m)?;
     let frees1 = bloomery_gpu::waits::frees_waited();
+    let late1 = threads::pool().stats().unstarted;
     if stats {
         print_stats(&probes, 4);
     }
@@ -806,8 +808,9 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     }
     let gates = frees1.1 - frees0.1;
     println!(
-        "frees gate: {gates} waits, mean {:.1} us",
-        (frees1.0 - frees0.0).as_secs_f64() * 1e6 / gates.max(1) as f64
+        "frees gate: {gates} waits, mean {:.1} us; pool: {} workers a wait that a row pass ended without",
+        (frees1.0 - frees0.0).as_secs_f64() * 1e6 / gates.max(1) as f64,
+        (late1 - late0) / gates.max(1)
     );
     println!(
         "look: prompt of {} ids in {:.1} ms ({:.0} tok/s), {} steps in {:.1} ms ({:.1} tok/s, host \
