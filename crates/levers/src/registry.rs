@@ -940,11 +940,15 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              next-token block is found (`bloomery_gpu_mistral5::body::walk::draft_source`), with \
              a `load draft=mtp` record, else the plain path; the Glimmer seat of `bloomery-serve`: the \
              DFlash2 draft found beside a GGUF file, on one slot beside a trunk the card holds whole, \
-             else the plain path, a `draft unset` record naming why where one was found and not used",
+             else the plain path, a `draft unset` record naming why where one was found and not used; \
+             the V4.1 seat of `bloomery-serve`: the DSpark draft found beside the model file, on one \
+             slot with no image encoder, else the plain path, a `draft unset` or `draft yield` record \
+             naming why",
         ),
         doc: "`generate_ds41` and `bloomery-serve-ds41`: `lookup` serves an n-gram lookup \
-              draft, `dspark` the DSpark draft (`$BLOOMERY_DSPARK_MODEL`), through the skewed \
-              two-row pass; the Mistral Large 4 seat of `bloomery-serve`: `lookup` serves the \
+              draft, `dspark` the DSpark draft (`$BLOOMERY_DSPARK_MODEL`, else the one beside the \
+              model file), through the skewed \
+              two-row pass, `off` the plain path; the Mistral Large 4 seat of `bloomery-serve`: `lookup` serves the \
               n-gram lookup draft, one context a resident slot, and `dspark` the DSpark draft \
               (`$BLOOMERY_DSPARK_MODEL`, the file whose `target_layers` the target taps) on \
               one slot, each through the body's two-row verify pass, the DSpark draft's bytes \
@@ -2595,10 +2599,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               Mistral-Large-4's; ERNIE 5.5's split sigmoid router takes the bias in place). \
               Unset, a V4.1 load takes 0.3 (0.1 beside an expert tier card, the ramp 0.15:0.70 on a \
               pyramid file) when some routed \
-              layer keeps some, not all and not none, of its experts on the stage card and no \
-              draft runs; the picks leave the trained router's, more with λ. Unset resolves to \
+              layer keeps some, not all and not none, of its experts on the stage card, beside a \
+              draft too; the picks leave the trained router's, more with λ. Unset resolves to \
               0, with no launch and no refusal, \
-              beside a draft, on a load whose layers keep every expert or none on the stage card, \
+              on a load whose layers keep every expert or none on the stage card, \
               in every other family (ERNIE 5.5 takes no default: one score only, at one bonus) and in \
               a binary that does not list the lever among those it acts on; the `route bonus` record after the load names λ and why. \
               `0` or `0:0` is off: no launch, today's bias buffer and bits. A decimal or `lo:hi` ramp of at most 3 \

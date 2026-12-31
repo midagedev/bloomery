@@ -680,7 +680,7 @@ fn draft_bytes(target: &Split) -> DraftCardBytes {
     });
     println!("DSpark draft: {path}");
     let draft = Split::open(&path).unwrap_or_else(|e| panic!("open {path}: {e}"));
-    dspark::card_bytes(&draft, target, workstation::GRANULE)
+    dspark::card_bytes(&draft, target, dspark::HeadAt::Own, workstation::GRANULE)
         .unwrap_or_else(|e| panic!("the draft's card bytes of {path}: {e}"))
 }
 

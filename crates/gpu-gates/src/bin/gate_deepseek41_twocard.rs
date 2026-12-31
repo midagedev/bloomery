@@ -128,7 +128,7 @@ mod gate {
     use gguf::Split;
     use model::arch::deepseek41::hparams::Hparams;
     use model::arch::deepseek41::place::{self, PlanInputs};
-    use model::arch::dspark::DraftHparams;
+    use model::arch::dspark::{DraftHparams, HeadAt};
     use model::placement::{self, Device, ExpertList, Machine, Plan, Role, Row, workstation};
     use runtime::{Advance, Speculative, Target};
 
@@ -431,13 +431,18 @@ mod gate {
     ) -> Result<Opened, GateError> {
         let target =
             Arc::new(Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?);
-        let d = open_draft(
-            &mut loaded,
-            &draft.0,
-            &draft.1,
-            target,
-            (workstation::RTX_3090.name, None),
-        )?;
+        // SAFETY: the draft holds its own copy of the head on the 3090 (`HeadAt::Own`), so it reads
+        // nothing of the target's weights.
+        let d = unsafe {
+            open_draft(
+                &mut loaded,
+                &draft.0,
+                &draft.1,
+                target,
+                HeadAt::Own,
+                (workstation::RTX_3090.name, None),
+            )
+        }?;
         let mut s = loaded.ready(&mut Quiet)?;
         let spec = s.with_draft::<_, PAIR_ROWS>(d, &mut Quiet)?;
         Ok(Opened { s, spec })
@@ -691,8 +696,8 @@ mod gate {
         let args = parse_args()?;
         let mut cfg = OpenCfg::from_levers(&levers)?;
         cfg.body.prefill = PrefillMode::Batch;
-        let draft = dspark::draft_hparams()?;
         let path = ref_model_path()?;
+        let draft = dspark::draft_hparams(&path)?;
         let on = dspark::draft_seat(Place::Bp, &draft.0, &path)?;
         let reserve = on.reserve.bytes;
         let head = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;

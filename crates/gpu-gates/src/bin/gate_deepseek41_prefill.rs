@@ -700,9 +700,9 @@ mod gate {
         if !(args.bulk || args.bulk_grow || args.bulk_yield) {
             cfg.body.bulk = PrefillBulk::Off;
         }
-        let (_, dhp) = dspark::draft_hparams()?;
-        let layers = dhp.target_layers.clone();
         let path = crate::ds41_tier::model_path()?;
+        let (_, dhp) = dspark::draft_hparams(std::path::Path::new(&path))?;
+        let layers = dhp.target_layers.clone();
         let head = Split::open(&path).map_err(|e| format!("open {path}: {e}"))?;
         let hp = Hparams::read(&head)?;
         // The draft is read for its header only, so the plan reserves nothing for it.

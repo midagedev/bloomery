@@ -95,7 +95,7 @@ EVENTS = ("cuEventRecord", "cuStreamWaitEvent")
 ATTN = {"ds41_attn_seg", "ds41_attn_seg_sel", "ds41_attn_seg_stage", "ds41_attn_seg_sel_stage",
         "ds41_attn_merge", "ds41_ring_commit", KV_APPEND, "kv_norm_rope_append"}
 SMALL = {NORM, "rms_norm", "q3k_quantize_q8_1", "token_major", "ds41_groups_to_tokens",
-         ROPE, HC_PRE, "ds41_hc_pre_f32", HC_PRE_GROUPS, HC_POST}
+         ROPE, HC_PRE, "hc_pre_f32", HC_PRE_GROUPS, HC_POST}
 SOURCE = {"ds41_comp_pool", "ds41_comp_rows", "ds41_index_key", "ds41_indexer_score", "ds41_indexer_topk"}
 ROUTE_TAIL = {"ds41_router", "ds41_router_scores", "ds41_router_pick", PLACES}
 # The terms of a layer-batch, in print order. `projections` are a unit's four (qkv, q_b, wo_a, wo_b);

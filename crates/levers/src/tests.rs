@@ -4537,7 +4537,7 @@ fn route_dials_take_their_ranges_and_refuse_the_rest() {
 }
 
 /// A family's load runs an unset bonus at the family's default unless it found a reason the default
-/// does not cover (a draft, no hot subset), which resolves to none and never refuses; a set λ and
+/// does not cover (no default of its own, no hot subset), which resolves to none and never refuses; a set λ and
 /// `Off` are what they say whatever the load found, and each `why` has its own record word.
 #[test]
 fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
@@ -4550,11 +4550,7 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
             why: BonusWhy::Default
         }
     );
-    for d in [
-        BonusDeclined::Draft,
-        BonusDeclined::NoDefault,
-        BonusDeclined::NoHotSubset,
-    ] {
+    for d in [BonusDeclined::NoDefault, BonusDeclined::NoHotSubset] {
         assert_eq!(
             BonusAsk::Unset.pick(family, Some(d)),
             BonusPick {
@@ -4591,11 +4587,11 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
         }
     );
     assert_eq!(
-        BonusAsk::Unset.pick_ramp(0.15, 0.70, Some(BonusDeclined::Draft)),
+        BonusAsk::Unset.pick_ramp(0.15, 0.70, Some(BonusDeclined::NoHotSubset)),
         BonusPick {
             lambda: None,
             lambda_hi: None,
-            why: BonusWhy::Declined(BonusDeclined::Draft),
+            why: BonusWhy::Declined(BonusDeclined::NoHotSubset),
         }
     );
     assert_eq!(
@@ -4618,11 +4614,14 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
         BonusWhy::Set,
         BonusWhy::Off,
         BonusWhy::Default,
-        BonusWhy::Declined(BonusDeclined::Draft),
+        BonusWhy::Declined(BonusDeclined::NoDefault),
         BonusWhy::Declined(BonusDeclined::NoHotSubset),
     ]
     .map(BonusWhy::name);
-    assert_eq!(names, ["set", "off", "default", "draft", "no_hot_subset"]);
+    assert_eq!(
+        names,
+        ["set", "off", "default", "no_default", "no_hot_subset"]
+    );
 }
 
 /// Unset runs passes of the default's positions and names none, `off` and 0 run

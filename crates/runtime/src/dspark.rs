@@ -178,12 +178,15 @@ pub enum TapRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadMatrix {
     Q6K,
+    Q5K,
     Q4K,
     Q8_0,
     Bf16,
     Mxfp8,
+    Mxfp6,
+    Fp8B128,
     Nvfp4,
-    /// Q3_K, Q2_K or an I-quant, in the file's own blocks.
+    /// Q3_K, Q2_K, Q2_0 or an I-quant, in the file's own blocks.
     LowBit,
 }
 
@@ -208,21 +211,13 @@ pub struct BaseHead {
 
 impl BaseHead {
     /// The head planned for `matrix` at `place`: a Q6_K matrix copied or in
-    /// place, a Q4_K, Q8_0, BF16, MXFP8, NVFP4 or low-bit matrix in place. A copy of any of
-    /// those is refused by name: the matrix is read where the target holds it, and
-    /// a copy would only take the draft's card its bytes.
+    /// place, a matrix of any other type in place. A copy of any of those is
+    /// refused by name: the matrix is read where it stands, and a copy of the
+    /// head's own would only take the draft's card its bytes.
     pub fn plan(matrix: HeadMatrix, place: HeadPlace) -> Result<BaseHead, DsparkError> {
         match (matrix, place) {
             (HeadMatrix::Q6K, _) | (_, HeadPlace::InPlace) => Ok(BaseHead { matrix, place }),
-            (
-                HeadMatrix::Q4K
-                | HeadMatrix::Q8_0
-                | HeadMatrix::Bf16
-                | HeadMatrix::Mxfp8
-                | HeadMatrix::Nvfp4
-                | HeadMatrix::LowBit,
-                HeadPlace::Copy,
-            ) => Err(DsparkError::HeadCopy(matrix)),
+            (_, HeadPlace::Copy) => Err(DsparkError::HeadCopy(matrix)),
         }
     }
 
@@ -235,10 +230,12 @@ impl BaseHead {
         match (self.place, self.matrix) {
             (HeadPlace::InPlace, _) | (HeadPlace::Copy, HeadMatrix::LowBit) => 0,
             (HeadPlace::Copy, HeadMatrix::Q6K) => values / 256 * 210,
+            (HeadPlace::Copy, HeadMatrix::Q5K) => values / 256 * 176,
             (HeadPlace::Copy, HeadMatrix::Q4K) => values / 256 * 144,
             (HeadPlace::Copy, HeadMatrix::Q8_0) => values / 32 * 34,
             (HeadPlace::Copy, HeadMatrix::Bf16) => values * 2,
-            (HeadPlace::Copy, HeadMatrix::Mxfp8) => values + values / 32,
+            (HeadPlace::Copy, HeadMatrix::Mxfp8 | HeadMatrix::Fp8B128) => values + values / 32,
+            (HeadPlace::Copy, HeadMatrix::Mxfp6) => values / 4 * 3 + values / 32,
             (HeadPlace::Copy, HeadMatrix::Nvfp4) => values / 2 + values / 16,
         }
     }
@@ -953,19 +950,24 @@ mod tests {
         );
     }
 
-    /// The target's Q8_0 or BF16 output matrix is planned in place, none of its
-    /// bytes the draft's, and a copy of either is refused by name. The anchor
+    /// An output matrix of any type is planned in place, none of its bytes the
+    /// draft's, and a copy of one other than Q6_K is refused by name. The anchor
     /// head's correction folds into a Q8_0 W2 of a row a scored id and an f32
     /// constant a scored id; a head on its own `markov_w2` folds nothing.
     #[test]
     fn the_target_head_is_planned_in_place_and_folded() {
-        for matrix in [
-            HeadMatrix::Q6K,
+        let others = [
+            HeadMatrix::Q5K,
             HeadMatrix::Q4K,
             HeadMatrix::Q8_0,
             HeadMatrix::Bf16,
+            HeadMatrix::Mxfp8,
+            HeadMatrix::Mxfp6,
+            HeadMatrix::Fp8B128,
+            HeadMatrix::Nvfp4,
             HeadMatrix::LowBit,
-        ] {
+        ];
+        for matrix in others.into_iter().chain([HeadMatrix::Q6K]) {
             let base = BaseHead::plan(matrix, HeadPlace::InPlace);
             assert_eq!(
                 base,
@@ -980,13 +982,7 @@ mod tests {
             BaseHead::plan(HeadMatrix::Q6K, HeadPlace::Copy).map(|b| b.own_bytes(256, 4)),
             Ok(840)
         );
-        for matrix in [
-            HeadMatrix::Q4K,
-            HeadMatrix::Q8_0,
-            HeadMatrix::Bf16,
-            HeadMatrix::Nvfp4,
-            HeadMatrix::LowBit,
-        ] {
+        for matrix in others {
             assert_eq!(
                 BaseHead::plan(matrix, HeadPlace::Copy),
                 Err(DsparkError::HeadCopy(matrix))

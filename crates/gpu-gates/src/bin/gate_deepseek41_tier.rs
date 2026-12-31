@@ -227,6 +227,7 @@ mod gate {
     use model::arch::deepseek41::hparams::Hparams;
     use model::arch::deepseek41::place::PlanInputs;
     use model::arch::deepseek41::place::tier_batch;
+    use model::arch::dspark::HeadAt;
     use model::placement::workstation::DeviceId;
     use model::placement::{self, Device, ExpertList, Machine, Plan, Role, Row, workstation};
     use runtime::swaprule::KeptRows;
@@ -987,8 +988,8 @@ mod gate {
             node: None,
         };
         let tmachine = tier_machine(&machine, &inputs.hp)?;
-        let draft = dspark::draft_hparams()?;
-        let reserve = dspark::draft_bytes(&draft.0, std::path::Path::new(&path))?;
+        let draft = dspark::draft_hparams(std::path::Path::new(&path))?;
+        let reserve = dspark::draft_bytes(&draft.0, std::path::Path::new(&path), HeadAt::Own)?;
         let k3 = tier_depth(
             &inputs,
             &bloomery_gpu_gates::tier::plan_levers(&split()?, &levers, reserve)?,
@@ -1211,7 +1212,7 @@ mod gate {
             Ok(m)
         };
         if args.bfeat {
-            let (_, dhp) = dspark::draft_hparams()?;
+            let (_, dhp) = dspark::draft_hparams(std::path::Path::new(&path))?;
             let mut f = load()?;
             pass &= batch_feature_case(
                 &mut f,

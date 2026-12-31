@@ -1371,14 +1371,14 @@ const TYPE_PINS: &[TypePin] = &[
         reads: &[GgmlType::BF16],
     },
     // PIN(2026-10-26): widened from `[Q8_0]` with the f32 hyper-connection fn
-    // (`HcFn::F32`, `ds41_hc_pre_f32`): a BF16 fn loads widened to f32 values,
+    // (`HcFn::F32`, `hc_pre_f32`): a BF16 fn loads widened to f32 values,
     // which that launch reads beside the q8_0 planes `hc_pre_q8_0` reads.
     TypePin {
         programs: &[Program::Glm5nextBody],
         role: Role::HyperConnection,
         matrices: true,
         names: None,
-        what: "hyper-connection fn (hc_pre_q8_0 reads q8_0, ds41_hc_pre_f32 f32 values: bf16 widened)",
+        what: "hyper-connection fn (hc_pre_q8_0 reads q8_0, hc_pre_f32 f32 values: bf16 widened)",
         reads: &[GgmlType::Q8_0, GgmlType::BF16],
     },
     TypePin {

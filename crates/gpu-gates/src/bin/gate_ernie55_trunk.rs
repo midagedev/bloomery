@@ -71,8 +71,7 @@ mod gate {
     use bloomery_gpu::hc::{
         HC_MAX_TOKENS, HC_MIX, HC_PIECE, HC_STREAMS, HcKernels, HcPostArgs, HcPreScratch,
     };
-    use bloomery_gpu::hc_f32::{HcF32Args, HcF32Params};
-    use bloomery_gpu::hc_f32_pieces::HcF32PiecesKernels;
+    use bloomery_gpu::hc_f32_pieces::{HcF32Args, HcF32Params, HcF32PiecesKernels};
     use bloomery_gpu::head::Head as OutputHead;
     use bloomery_gpu::multimax::{MULTIMAX, MultiMaxArgs, MultiMaxKernels};
     use bloomery_gpu::weights::Weights;

@@ -34,6 +34,8 @@ use cuda_device::wmma::mma_m16n8k16_f32_bf16;
 use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread};
 use cuda_host::cuda_module;
 use gguf::quant::GgmlType;
+use model::arch::dspark::head_matrix;
+use runtime::dspark::HeadMatrix;
 use std::sync::Arc;
 
 /// The most columns a launch takes: two tiles of eight.
@@ -545,6 +547,18 @@ raw_a16_module! {
     Q2_0 Q2_0 bb 72: q2_0_a16, prepare_q2_0_a16;
     Q3k Q3_K bb 110: q3_k_a16, prepare_q3_k_a16;
 }
+
+// A draft's plan names every type an entry reads as the low-bit head ([`head_matrix`]).
+const _: () = {
+    let mut i = 0;
+    while i < TYPES.len() {
+        assert!(
+            matches!(head_matrix(TYPES[i].0), Some(HeadMatrix::LowBit)),
+            "a type of raw_a16 the draft head's table does not name low-bit"
+        );
+        i += 1;
+    }
+};
 
 /// The module's launcher.
 pub struct RawA16Kernels {

@@ -39,13 +39,21 @@ fn joined(edit: impl Fn(&str) -> String) -> Result<Split, gguf::LoadError> {
     ])
 }
 
-/// The keys no reader of the model takes: the server's sampling defaults.
+/// The keys no reader of the model takes, by name: the server's sampling defaults.
 const SAMPLING: [&str; 4] = [
     "general.sampling.min_p",
     "general.sampling.temp",
     "general.sampling.top_k",
     "general.sampling.top_p",
 ];
+
+/// [`unread_keys`] by name: the checked-in header is a JSON object, whose keys come in the order this
+/// build's `serde_json` keeps them in (the file's under `preserve_order`, else sorted).
+fn unread(split: &Split) -> Vec<String> {
+    let mut keys = unread_keys(split);
+    keys.sort();
+    keys
+}
 
 /// The names the reader gives are the model's: every stem of every kind of block and of the
 /// next-token block, and none besides.
@@ -117,7 +125,7 @@ fn the_files_description_is_the_nanos() {
         (3, false, true)
     );
     assert_eq!(hp.mtp, None);
-    assert_eq!(unread_keys(&alone), SAMPLING);
+    assert_eq!(unread(&alone), SAMPLING);
 
     let both = joined(str::to_string).unwrap();
     let drafted = Hparams::read(&both).unwrap();
@@ -130,7 +138,7 @@ fn the_files_description_is_the_nanos() {
         (mtp.depth, mtp.fp8_kv_cache, mtp.shortcut),
         (3, false, true)
     );
-    assert_eq!(unread_keys(&both), SAMPLING);
+    assert_eq!(unread(&both), SAMPLING);
     // An `M` block's one convolution tensor is three; the block's file repeats the embedding and
     // the head, which stay the trunk's.
     let count = |s: &Split| s.iter_tensors().count();

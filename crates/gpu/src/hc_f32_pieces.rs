@@ -1,17 +1,23 @@
 //! HC over F32 rows in pieces: the split-K geometry of `hc.rs`'s `ds41_hc_pre`
 //! and `hc_pre_q8_0` — a block a [`HC_PIECE`]-value piece of K, the last block of a
-//! token group finishing the group's tokens — for the F32 `hc_fn` a one-block
-//! launch walks too slowly: a target whose every site's `mapping_proj` is F32
-//! `[K, 24]` at K of four streams of a few thousand values. The layouts are
-//! [`crate::hc`]'s: token-major streams, `K = 4n` f32 a token read flat; a token's
-//! result [`HC_MIX`] f32 (`pre[4]`, `post[4]`, `comb[16]`), its scaled mixes as many.
+//! token group finishing the group's tokens — for an F32 `hc_fn` `[K, 24]` at K of
+//! four streams of a few thousand values. One block a token would read the 24 rows
+//! (2 MB at K = 20,480) through one SM's eight warps, a chain of dependent loads a
+//! row; the pieces spread them over the card. The layouts are [`crate::hc`]'s:
+//! token-major streams, `K = 4n` f32 a token read flat; a token's result [`HC_MIX`]
+//! f32 (`pre[4]`, `post[4]`, `comb[16]`), its scaled mixes as many.
 //!
-//! `hc_pre_f32_rmsadd` — [`HcF32PiecesKernels::enqueue_pre`]: the F32 gemv over
-//! pieces, then HC_PRE, with the RMS factor the ERNIE graph puts on it (llama.cpp
+//! `hc_pre_f32` — [`HcF32PiecesKernels::enqueue_pre_v4`]: the F32 gemv over pieces,
+//! then HC_PRE under the V4 rule (`ggml_rms_norm`'s): steps 1-3 below, then
+//! `hc.rs`'s own finish ([`hc_pre_finish`]) — the partials and squares summed in
+//! ascending piece order, `scale = 1 / sqrt(squares / K + rms_eps)`
+//! ([`rms_scale_checked`]), `mix = raw * scale`, step 5.
+//!
+//! `hc_pre_f32_rmsadd` — [`HcF32PiecesKernels::enqueue_pre`]: the same gemv, then
+//! HC_PRE with the RMS factor the ERNIE graph puts on it (llama.cpp
 //! `build_hc_pre_ernie`): the mixes are the raw dots divided by
-//! `sqrt(mean(x²)) + rms_eps`, not multiplied by `rsqrt(mean(x²) + rms_eps)` as every
-//! entry of `hc.rs` and `hc_f32.rs` has it. So this is a second instance beside
-//! `ds41_hc_pre_f32`, never a flag inside it.
+//! `sqrt(mean(x²)) + rms_eps`, not multiplied by `rsqrt(mean(x²) + rms_eps)`. So
+//! this is a second entry beside `hc_pre_f32`, never a flag inside it.
 //! 1. The activations stay f32: no quantization. Lane `l` of a piece block owns the
 //!    values `512p + 4l + 128s .. + 3` (`s` = 0..3) of every weight row and of the
 //!    token, read flat.
@@ -31,7 +37,7 @@
 //!
 //! `hc_head_f32` — [`HcF32PiecesKernels::enqueue_head`]: the head's four-row mix
 //! (`output_hc_fn` `[K, 4]`, `output_hc_scale` `[1]`, `output_hc_base` `[4]`) under
-//! the V4 rule (`ggml_rms_norm`'s; llama.cpp `build_hc_head`): steps 1-4 with one row a warp
+//! the V4 rule (llama.cpp `build_hc_head`): steps 1-4 with one row a warp
 //! (`w < 4`) and `scale = 1 / sqrt(squares / K + rms_eps)` ([`rms_scale_checked`]),
 //! `mix = raw * scale`; then `pre_i = σ(mix_i·s + base_i) + eps` for the four rows,
 //! [`hc_pre_lane`]'s first four lanes, written as lanes 0..3 of a [`HC_MIX`]-wide row
@@ -41,14 +47,14 @@
 //! `F32Product`, its token's squares leaving the denominator no scale; every other
 //! token keeps its bits. One launch serves any count of tokens: token groups as
 //! `ds41_hc_pre_groups` cuts them, each with its own partials, squares and ticket.
+//! No sum crosses tokens, so a token's bits are the same in every grouping.
 
 use crate::elem::rms_scale_checked;
 use crate::hc::{
     HC_MAX_TOKENS, HC_MIX, HC_MIX_SLOTS, HC_PIECE, HC_PRE_THREADS, HC_SS_THREAD, HC_STREAMS,
-    HcPreAt, HcPreScratch, HcPreShared, column_sum, hc_pre_lane, squares16,
+    HcPreAt, HcPreScratch, HcPreShared, column_sum, hc_pre_finish, hc_pre_lane, squares16,
 };
-use crate::hc_f32::HcF32Args;
-use crate::{ColGroups, FaultSink, FaultSite, GpuError, col_group, launch_u32};
+use crate::{ColGroups, DeviceTensor, FaultSink, FaultSite, GpuError, col_group, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
 use cuda_device::{
@@ -201,49 +207,32 @@ unsafe fn last_ticket(
     last != 0
 }
 
-/// One piece block of `hc_pre_f32_rmsadd` (the module doc's steps 1-5): piece
-/// `at.p` of the `m` tokens from `at.t0`, then — for the block that takes the group's
-/// last ticket — the finish of those tokens.
+/// The first half of a [`HC_MIX`]-row piece block (the module doc's steps 1-3):
+/// piece `at.p` of the `m` tokens from `at.t0` dotted with the 24 rows and squared,
+/// into the group's partials and squares.
 ///
 /// # Safety
 ///
-/// Called by every thread of a 256-thread block under `hc_pre_f32_rmsadd`'s launch
-/// contract, for `m` (1..=8) tokens read from token `at.t0` of `x` and written from
-/// `at.t0` of `mixes` and `hc`; the group's partials, squares and ticket at
-/// `at.part0`, `at.ss0` and `at.ticket` of `part`, `ss` and `ctr` (`24 * n_pieces * 8`,
-/// `n_pieces * 8` and one slot); the group has exactly `n_pieces` blocks, no other
-/// group's block touches its scratch or its tokens; and `sh` holds the block's own
-/// shared slots.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
-)]
+/// Called by every thread of a 256-thread block; `w` holds 24 rows of `k = 512 *
+/// n_pieces` values, `x` at least `at.t0 + m` tokens of `k`, `at.p < n_pieces` and
+/// `m` is 1..=8; the group's `24 * n_pieces * m` partials from `at.part0` lie inside
+/// `part` and its `n_pieces * m` squares from `at.ss0` inside `ss`; and no other
+/// block of the launch is piece `at.p` of this group.
 #[inline(always)]
-unsafe fn pre_block(
+unsafe fn pre_partials(
     w: &[f32],
     x: &[f32],
-    scale: &[f32],
-    base: &[f32],
     n_pieces: u32,
     m: u32,
-    rms_eps: f32,
-    hc_eps: f32,
-    iters: u32,
     part: &mut DisjointSlice<f32>,
     ss: &mut DisjointSlice<f32>,
-    ctr: &mut DisjointSlice<u32>,
-    mixes: &mut DisjointSlice<f32>,
-    hc: &mut DisjointSlice<f32>,
-    fault: FaultSink,
     at: HcPreAt,
-    sh: HcPreShared,
 ) {
     let p = at.p;
-    let tid = thread::threadIdx_x() as usize;
     let lane = warp::lane_id() as usize;
-    let wp = tid / 32;
-    let (np, mm) = (n_pieces as usize, m as usize);
-    let k = HC_PIECE * np;
+    let wp = thread::threadIdx_x() as usize / 32;
+    let mm = m as usize;
+    let k = HC_PIECE * n_pieces as usize;
 
     // The warp's three rows, dotted against each token's piece once read.
     // SAFETY: wp + 16 < 24 and 512 * (p + 1) <= k; `w` holds 24 rows of k values by
@@ -286,6 +275,53 @@ unsafe fn pre_block(
         }
         t += 1;
     }
+}
+
+/// One piece block of `hc_pre_f32_rmsadd` (the module doc's steps 1-5): piece
+/// `at.p` of the `m` tokens from `at.t0`, then — for the block that takes the group's
+/// last ticket — the finish of those tokens.
+///
+/// # Safety
+///
+/// Called by every thread of a 256-thread block under `hc_pre_f32_rmsadd`'s launch
+/// contract, for `m` (1..=8) tokens read from token `at.t0` of `x` and written from
+/// `at.t0` of `mixes` and `hc`; the group's partials, squares and ticket at
+/// `at.part0`, `at.ss0` and `at.ticket` of `part`, `ss` and `ctr` (`24 * n_pieces * 8`,
+/// `n_pieces * 8` and one slot); the group has exactly `n_pieces` blocks, no other
+/// group's block touches its scratch or its tokens; and `sh` holds the block's own
+/// shared slots.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
+)]
+#[inline(always)]
+unsafe fn pre_block(
+    w: &[f32],
+    x: &[f32],
+    scale: &[f32],
+    base: &[f32],
+    n_pieces: u32,
+    m: u32,
+    rms_eps: f32,
+    hc_eps: f32,
+    iters: u32,
+    part: &mut DisjointSlice<f32>,
+    ss: &mut DisjointSlice<f32>,
+    ctr: &mut DisjointSlice<u32>,
+    mixes: &mut DisjointSlice<f32>,
+    hc: &mut DisjointSlice<f32>,
+    fault: FaultSink,
+    at: HcPreAt,
+    sh: HcPreShared,
+) {
+    let tid = thread::threadIdx_x() as usize;
+    let lane = warp::lane_id() as usize;
+    let wp = tid / 32;
+    let (np, mm) = (n_pieces as usize, m as usize);
+    let k = HC_PIECE * np;
+
+    // SAFETY: this fn's contract holds the callee's.
+    unsafe { pre_partials(w, x, n_pieces, m, part, ss, at) };
 
     // SAFETY: this fn's contract is the callee's, and every store above to `part`
     // and `ss` is made.
@@ -349,6 +385,48 @@ unsafe fn pre_block(
                 *hc.get_unchecked_mut(o) = y;
             }
         }
+    }
+}
+
+/// One piece block of `hc_pre_f32` (the module doc): [`pre_partials`], then — for
+/// the block that takes the group's last ticket — `hc.rs`'s finish of those tokens
+/// ([`hc_pre_finish`]).
+///
+/// # Safety
+///
+/// [`pre_block`]'s contract under `hc_pre_f32`'s launch contract.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
+)]
+#[inline(always)]
+unsafe fn pre_v4_block(
+    w: &[f32],
+    x: &[f32],
+    scale: &[f32],
+    base: &[f32],
+    n_pieces: u32,
+    m: u32,
+    rms_eps: f32,
+    hc_eps: f32,
+    iters: u32,
+    part: &mut DisjointSlice<f32>,
+    ss: &mut DisjointSlice<f32>,
+    ctr: &mut DisjointSlice<u32>,
+    mixes: &mut DisjointSlice<f32>,
+    hc: &mut DisjointSlice<f32>,
+    fault: FaultSink,
+    at: HcPreAt,
+    sh: HcPreShared,
+) {
+    // SAFETY: this fn's contract holds both callees', and the first makes every
+    // store of this block to `part` and `ss` before the second takes the ticket.
+    unsafe {
+        pre_partials(w, x, n_pieces, m, part, ss, at);
+        hc_pre_finish(
+            scale, base, n_pieces, m, rms_eps, hc_eps, iters, part, ss, ctr, mixes, hc, fault, at,
+            sh,
+        );
     }
 }
 
@@ -501,6 +579,96 @@ unsafe fn head_block(
 #[cuda_module]
 mod hc_f32_pieces_kernels {
     use super::*;
+
+    /// [`hc_pre_f32`]: RMS + split-K F32 gemv + HC_PRE under the V4 rule (the module
+    /// doc) over `tokens` tokens in the token groups of [`hc_pre_f32_rmsadd`], with
+    /// its grid, per-group scratch, tickets, shapes and fault: a token whose squares
+    /// leave the norm no scale raises [`FaultSite::F32Product`] on `fault`, its
+    /// outputs NaN.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            w.len() >= 12288 * n_pieces,
+            x.len() >= 512 * n_pieces * tokens,
+            scale.len() >= 3,
+            base.len() >= 24,
+            part.len() >= 192 * n_pieces * n_groups,
+            ss.len() >= 8 * n_pieces * n_groups,
+            ctr.len() >= n_groups,
+            mixes.len() >= 24 * tokens,
+            hc.len() >= 24 * tokens,
+            lead >= 1,
+            lead <= 8,
+            lead <= tokens,
+            n_pieces >= 1
+        )
+    )]
+    pub fn hc_pre_f32(
+        w: &[f32],
+        x: &[f32],
+        scale: &[f32],
+        base: &[f32],
+        n_pieces: u32,
+        lead: u32,
+        tokens: u32,
+        n_groups: u32,
+        rms_eps: f32,
+        hc_eps: f32,
+        iters: u32,
+        mut part: DisjointSlice<f32>,
+        mut ss: DisjointSlice<f32>,
+        mut ctr: DisjointSlice<u32>,
+        mut mixes: DisjointSlice<f32>,
+        mut hc: DisjointSlice<f32>,
+        fault: FaultSink,
+    ) {
+        static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
+        static mut MIX: SharedArray<f32, HC_MIX_SLOTS> = SharedArray::UNINIT;
+        static mut SCL: SharedArray<f32, HC_MAX_TOKENS> = SharedArray::UNINIT;
+
+        let np = n_pieces as usize;
+        let b = thread::blockIdx_x() as usize;
+        let g = b / np;
+        let (t0, m) = col_group(g, lead as usize, tokens as usize);
+        // Block-uniform: a block past the last group, none by the launch's
+        // geometry, touches nothing.
+        if g >= n_groups as usize || m == 0 {
+            return;
+        }
+        // SAFETY: LAST, MIX and SCL are this block's own shared allocations; the raw
+        // form is the only way to reach them without a reference to a `static mut`.
+        let sh = unsafe {
+            HcPreShared {
+                last: SharedArray::as_raw_mut_ptr(&raw mut LAST),
+                mix: SharedArray::as_raw_mut_ptr(&raw mut MIX),
+                scl: SharedArray::as_raw_mut_ptr(&raw mut SCL),
+            }
+        };
+        let at = HcPreAt {
+            p: b % np,
+            t0,
+            part0: g * HC_MIX * np * HC_MAX_TOKENS,
+            ss0: g * np * HC_MAX_TOKENS,
+            ticket: g,
+        };
+        // SAFETY: group g is m <= 8 tokens from t0 (t0 + m <= tokens), its
+        // n_pieces blocks the consecutive b of g; its scratch regions lie inside
+        // part, ss and ctr (g < n_groups) and no other group's block touches them, by
+        // the launch contract.
+        unsafe {
+            pre_v4_block(
+                w, x, scale, base, n_pieces, m as u32, rms_eps, hc_eps, iters, &mut part, &mut ss,
+                &mut ctr, &mut mixes, &mut hc, fault, at, sh,
+            );
+        }
+    }
 
     /// [`hc_pre_f32_rmsadd`]: RMS + split-K F32 gemv + HC_PRE with the ERNIE RMS
     /// factor (the module doc's rule) over `tokens` tokens in token groups — the
@@ -694,10 +862,39 @@ mod hc_f32_pieces_kernels {
 
 // ------------------------------------------------------------------ host
 
-/// The piece entry a launch runs: the [`HC_MIX`]-row pre with the ERNIE RMS factor,
-/// or the [`HC_STREAMS`]-row head under the V4 rule.
+/// One sub-layer's hyper-connection parameters with F32 fn rows.
+pub struct HcF32Params<'a> {
+    /// The fn: [`HC_MIX`] rows of K values (the head's: [`HC_STREAMS`]).
+    pub w: &'a DeviceTensor<f32>,
+    /// The three affine scales (pre, post, comb; the head's: one).
+    pub scale: &'a DeviceBuffer<f32>,
+    /// The affine offsets, one a row.
+    pub base: &'a DeviceBuffer<f32>,
+    /// `hyper_connection.epsilon`.
+    pub eps: f32,
+    /// `hyper_connection.sinkhorn_iterations`.
+    pub iters: u32,
+}
+
+/// The inputs of one launch of this module.
+pub struct HcF32Args<'a> {
+    /// The sub-layer's parameters.
+    pub params: &'a HcF32Params<'a>,
+    /// The streams the sub-layer reads: `tokens` tokens of the scratch's K values.
+    pub x: &'a DeviceBuffer<f32>,
+    /// Tokens, at least one.
+    pub tokens: usize,
+    /// The RMS norm's epsilon.
+    pub rms_eps: f32,
+    /// Where a stream whose norm has no scale is raised.
+    pub fault: FaultSink,
+}
+
+/// The piece entry a launch runs: the [`HC_MIX`]-row pre under the V4 rule or with
+/// the ERNIE RMS factor, or the [`HC_STREAMS`]-row head under the V4 rule.
 #[derive(Clone, Copy)]
 enum Entry {
+    PreV4,
     Pre,
     Head,
 }
@@ -706,7 +903,7 @@ impl Entry {
     /// The weight rows the entry dots.
     fn rows(self) -> usize {
         match self {
-            Entry::Pre => HC_MIX,
+            Entry::PreV4 | Entry::Pre => HC_MIX,
             Entry::Head => HC_STREAMS,
         }
     }
@@ -714,7 +911,7 @@ impl Entry {
     /// The scale values the entry reads.
     fn scales(self) -> usize {
         match self {
-            Entry::Pre => 3,
+            Entry::PreV4 | Entry::Pre => 3,
             Entry::Head => 1,
         }
     }
@@ -722,6 +919,7 @@ impl Entry {
     /// What its refusals name.
     fn what(self) -> &'static str {
         match self {
+            Entry::PreV4 => "HcF32PiecesKernels::enqueue_pre_v4",
             Entry::Pre => "HcF32PiecesKernels::enqueue_pre",
             Entry::Head => "HcF32PiecesKernels::enqueue_head",
         }
@@ -745,6 +943,21 @@ impl HcF32PiecesKernels {
         // module above; each launcher checks its launch contract.
         let module = unsafe { crate::shared_module!(hc_f32_pieces_kernels, ctx)? };
         Ok(HcF32PiecesKernels { module })
+    }
+
+    /// Enqueue RMS + split-K F32 gemv + HC_PRE under the V4 rule (`hc_pre_f32`, the
+    /// module doc) over `a.tokens` tokens of `a.x`, in the token groups, shapes and
+    /// scratch of [`Self::enqueue_pre`]. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_pre_v4(
+        &self,
+        stream: &CudaStream,
+        a: &HcF32Args<'_>,
+        lead: usize,
+        scratch: &mut HcPreScratch,
+        mixes: &mut DeviceBuffer<f32>,
+        hc: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        self.enqueue(stream, a, lead, scratch, (mixes, hc), Entry::PreV4)
     }
 
     /// Enqueue RMS + split-K F32 gemv + HC_PRE with the ERNIE RMS factor
@@ -785,7 +998,7 @@ impl HcF32PiecesKernels {
         self.enqueue(stream, a, lead, scratch, (mixes, hc), Entry::Head)
     }
 
-    /// The one launcher of both entries.
+    /// The one launcher of the three entries.
     fn enqueue(
         &self,
         stream: &CudaStream,
@@ -838,6 +1051,30 @@ impl HcF32PiecesKernels {
         let cfg = LaunchConfig1D::new(grid, HC_PRE_THREADS as u32, 0);
         let (part, ss, ctr) = (&mut scratch.part, &mut scratch.ss, &mut scratch.ctr);
         match entry {
+            Entry::PreV4 => {
+                let prep = self.module.prepare_hc_pre_f32(cfg)?;
+                self.module.hc_pre_f32(
+                    stream,
+                    &prep,
+                    p.w.buf(),
+                    a.x,
+                    p.scale,
+                    p.base,
+                    n_pieces,
+                    lead,
+                    tokens,
+                    n_groups,
+                    a.rms_eps,
+                    p.eps,
+                    p.iters,
+                    part,
+                    ss,
+                    ctr,
+                    mixes,
+                    hc,
+                    a.fault,
+                )?;
+            }
             Entry::Pre => {
                 let prep = self.module.prepare_hc_pre_f32_rmsadd(cfg)?;
                 self.module.hc_pre_f32_rmsadd(
@@ -888,5 +1125,174 @@ impl HcF32PiecesKernels {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HcF32Args, HcF32Params, HcF32PiecesKernels};
+    use crate::hc::{HC_MIX, HC_PIECE, HC_STREAMS, HcPreScratch};
+    use crate::span_test::Lcg;
+    use crate::{DeviceTensor, Fault, FaultSite, Gpu, LAYER_NONE, col_group_count};
+    use cuda_core::DeviceBuffer;
+
+    /// Forty pieces: V4.1-Flash's four streams of 5,120 values.
+    const K: usize = 40 * HC_PIECE;
+    const RMS_EPS: f32 = 1e-6;
+    const HC_EPS: f32 = 1e-6;
+    /// Tokens of the widest launch: at `lead` 5, groups of 5 and 8.
+    const TOKENS: usize = 13;
+
+    /// Token `x`'s 24 mixes under the V4 rule in f64, and each one's bound: a term
+    /// passes 16 fused adds, 5 butterfly levels and 39 piece adds, and the scale's
+    /// squares as many.
+    fn mixes64(w: &[f32], x: &[f32]) -> Vec<(f64, f64)> {
+        let u = f64::from(f32::EPSILON) / 2.0;
+        let squares: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        let scale = 1.0 / (squares / K as f64 + f64::from(RMS_EPS)).sqrt();
+        (0..HC_MIX)
+            .map(|r| {
+                let (mut dot, mut mag) = (0.0f64, 0.0f64);
+                for (&a, &b) in w[r * K..][..K].iter().zip(x) {
+                    let t = f64::from(a) * f64::from(b);
+                    dot += t;
+                    mag += t.abs();
+                }
+                let mix = dot * scale;
+                (mix, 1.1 * u * (61.0 * mag * scale + 36.0 * mix.abs()))
+            })
+            .collect()
+    }
+
+    /// The V4-rule split entry against the f64 rule on streams of unit size and on
+    /// streams a thousandth of it, where the epsilon weighs as much as the mean
+    /// square; every token of a 13-token launch, in two groupings, bit for bit the
+    /// one-token launch on it; and a token whose squares overflow NaN by name, the
+    /// others untouched.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
+    fn hw_hc_pre_f32_is_the_v4_rule_in_every_grouping() {
+        let gpu = Gpu::new().expect("card");
+        let s = gpu.stream();
+        let kernels = HcF32PiecesKernels::load(gpu.context()).expect("module");
+        let mut rng = Lcg(0x5eed_0041);
+        let mut fill = |len: usize, amp: f32| -> Vec<f32> {
+            (0..len)
+                .map(|_| (rng.half_to_one_and_a_half() - 1.0) * amp)
+                .collect()
+        };
+        let w = fill(HC_MIX * K, 0.05);
+        let base = fill(HC_MIX, 1.0);
+        let scale = [0.45f32, 0.35, 0.3];
+        let (dw, dscale, dbase) = (
+            DeviceTensor::upload(s, &w, HC_MIX, K).expect("fn"),
+            DeviceBuffer::from_host(s, &scale).expect("scale"),
+            DeviceBuffer::from_host(s, &base).expect("base"),
+        );
+        let params = HcF32Params {
+            w: &dw,
+            scale: &dscale,
+            base: &dbase,
+            eps: HC_EPS,
+            iters: 20,
+        };
+        let mut scratch =
+            HcPreScratch::with_groups(s, K, col_group_count(1, TOKENS)).expect("scratch");
+        let mut run = |x: &[f32], lead: usize| -> (Vec<f32>, Vec<f32>) {
+            let tokens = x.len() / K;
+            let dx = DeviceBuffer::from_host(s, x).expect("streams");
+            let out = |len| DeviceBuffer::from_host(s, &vec![7.5f32; len]).expect("out");
+            let (mut mixes, mut hc) = (out(tokens * HC_MIX), out(tokens * HC_MIX));
+            let a = HcF32Args {
+                params: &params,
+                x: &dx,
+                tokens,
+                rms_eps: RMS_EPS,
+                fault: gpu.unlabelled_sink(),
+            };
+            kernels
+                .enqueue_pre_v4(s, &a, lead, &mut scratch, &mut mixes, &mut hc)
+                .expect("launch");
+            s.synchronize().expect("sync");
+            (
+                mixes.to_host_vec(s).expect("mixes"),
+                hc.to_host_vec(s).expect("hc"),
+            )
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for amp in [2.0f32, 2.0e-3] {
+            let x = fill(TOKENS * K, amp);
+            let ones: Vec<(Vec<f32>, Vec<f32>)> = x.chunks(K).map(|t| run(t, 1)).collect();
+            for (t, (mixes, hc)) in ones.iter().enumerate() {
+                for (r, (&got, (want, bound))) in
+                    mixes.iter().zip(mixes64(&w, &x[t * K..][..K])).enumerate()
+                {
+                    assert!(
+                        (f64::from(got) - want).abs() <= bound,
+                        "amp {amp} token {t} mix {r}: {got} for {want}, bound {bound:e}"
+                    );
+                }
+                let gate = |i: usize, s: f32| {
+                    let v = f64::from(mixes[i]) * f64::from(s) + f64::from(base[i]);
+                    1.0 / (1.0 + (-v).exp())
+                };
+                for i in 0..HC_STREAMS {
+                    let post = HC_STREAMS + i;
+                    let (pre, two) = (gate(i, scale[0]) + f64::from(HC_EPS), gate(post, scale[1]));
+                    assert!(
+                        (f64::from(hc[i]) - pre).abs() < 1e-6
+                            && (f64::from(hc[post]) - 2.0 * two).abs() < 2e-6,
+                        "amp {amp} token {t} gates {i}: {} for {pre}, {} for {}",
+                        hc[i],
+                        hc[post],
+                        2.0 * two
+                    );
+                    let column: f32 = (0..HC_STREAMS)
+                        .map(|j| hc[2 * HC_STREAMS + HC_STREAMS * j + i])
+                        .sum();
+                    assert!(
+                        (column - 1.0).abs() < 1e-5,
+                        "amp {amp} token {t} comb column {i} sums to {column}"
+                    );
+                }
+            }
+            for lead in [1usize, 5] {
+                let (mixes, hc) = run(&x, lead);
+                for (t, one) in ones.iter().enumerate() {
+                    let row = |v: &[f32]| bits(&v[t * HC_MIX..][..HC_MIX]);
+                    assert!(
+                        row(&mixes) == bits(&one.0) && row(&hc) == bits(&one.1),
+                        "amp {amp} lead {lead} token {t}: not its one-token launch"
+                    );
+                }
+            }
+            assert!(gpu.take_fault().expect("fault word").is_none(), "a fault");
+        }
+
+        // A value of 1e20 is finite, its square past f32.
+        let mut x = fill(TOKENS * K, 2.0);
+        let clean = run(&x, 5);
+        const BAD: usize = 6;
+        x[BAD * K + 777] = 1.0e20;
+        let got = run(&x, 5);
+        assert_eq!(
+            gpu.take_fault().expect("fault word"),
+            Some(Fault::at(LAYER_NONE, FaultSite::F32Product))
+        );
+        for t in 0..TOKENS {
+            let row = |v: &[f32]| v[t * HC_MIX..][..HC_MIX].to_vec();
+            if t == BAD {
+                assert!(
+                    row(&got.0).iter().chain(&row(&got.1)).all(|v| v.is_nan()),
+                    "token {t}: an overflowed norm left a number"
+                );
+            } else {
+                assert!(
+                    bits(&row(&got.0)) == bits(&row(&clean.0))
+                        && bits(&row(&got.1)) == bits(&row(&clean.1)),
+                    "token {t} moved with token {BAD}'s overflow"
+                );
+            }
+        }
     }
 }

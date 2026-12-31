@@ -17,12 +17,13 @@ use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, DeviceCopy};
 use gguf::GgmlType;
+use model::arch::dspark::head_matrix;
 use runtime::dspark::{
     BaseHead, Context, DraftVocab, DsparkShape, HeadKind, HeadMatrix, HeadPlace,
 };
 use runtime::reach::{Rows, Write};
 
-use crate::q8f32::{GemvOut, Q8_0GemvMcolArgs};
+use crate::q8f32::{E4m3Scales, GemvOut, Q8_0GemvMcolArgs};
 use crate::tensor::fill_u32_async;
 use crate::weights::{DevWeight, Weights};
 use crate::{DeviceTensor, Gpu, GpuError, Graph, WindowMut};
@@ -400,6 +401,12 @@ pub enum TargetHead {
     /// The target's resident Q4_K matrix, read in place: the super-blocks'
     /// words the K-quant gemv takes over the head's q8_1 rows.
     Q4KInPlace(InPlace),
+    /// The target's resident Q5_K matrix, read in place: the file's blocks as words, which the down
+    /// `_sel` takes as one expert over the head's q8_1 rows, as the target's own head reads them
+    /// ([`QuantSelKernels::enqueue_gemv_q5k_dense`]).
+    ///
+    /// [`QuantSelKernels::enqueue_gemv_q5k_dense`]: crate::quant_sel::QuantSelKernels::enqueue_gemv_q5k_dense
+    OneExpertInPlace(InPlace),
     /// The target's resident NVFP4 matrix, read in place: its code and scale
     /// planes (`DevWeight::Nvfp4`) and the tensor's scale, which the NVFP4
     /// gemv takes over the head's q8_1 rows.
@@ -412,10 +419,16 @@ pub enum TargetHead {
     Q8_0InPlace { qs: InPlace, d: InPlace<u16> },
     /// The target's resident BF16 matrix, read in place: two values to a word.
     Bf16InPlace(InPlace),
-    /// The target's resident MXFP8 matrix, read in place: E4M3 quants and E8M0 scales.
-    Mxfp8InPlace { qs: InPlace, e: InPlace },
-    /// The target's resident matrix in one of the types [`crate::raw_a16`] reads (Q3_K, Q2_K and the
-    /// I-quants), read in place: the file's own blocks' words.
+    /// The target's resident MXFP8, MXFP6 or FP8_B128 matrix, read in place: its code plane and
+    /// its block scales, which `scales` names.
+    E4m3InPlace {
+        qs: InPlace,
+        e: InPlace,
+        scales: E4m3Scales,
+    },
+    /// The target's resident matrix in a type [`crate::raw_a16`] reads (Q3_K, Q2_K, Q2_0 and the
+    /// I-quants), read in place: the file's own blocks as words, which one launch takes over up to
+    /// [`Head::MAX_ROWS`] of the head's rows in BF16.
     LowBitInPlace { ty: GgmlType, w: InPlace },
 }
 
@@ -427,36 +440,38 @@ impl TargetHead {
             TargetHead::Q6K(w) => Some(w),
             TargetHead::Q6KInPlace(p) => Some(&p.w),
             TargetHead::Q4KInPlace(_)
+            | TargetHead::OneExpertInPlace(_)
             | TargetHead::Nvfp4InPlace { .. }
             | TargetHead::Q8_0(_)
             | TargetHead::Q8_0InPlace { .. }
             | TargetHead::Bf16InPlace(_)
-            | TargetHead::Mxfp8InPlace { .. }
+            | TargetHead::E4m3InPlace { .. }
             | TargetHead::LowBitInPlace { .. } => None,
         }
     }
 
-    /// The Q4_K words the head's row kernel reads in place; `None` for
-    /// another type.
-    pub(crate) fn q4k(&self) -> Option<&DeviceTensor<u32>> {
+    /// Whether the projection reads the head's rows as q8_1 columns: a Q6_K,
+    /// Q5_K, Q4_K or NVFP4 matrix, whose gemv the quantizer feeds.
+    pub(crate) fn reads_q8_1(&self) -> bool {
         match self {
-            TargetHead::Q4KInPlace(p) => Some(&p.w),
-            _ => None,
+            TargetHead::Q6K(_)
+            | TargetHead::Q6KInPlace(_)
+            | TargetHead::Q4KInPlace(_)
+            | TargetHead::OneExpertInPlace(_)
+            | TargetHead::Nvfp4InPlace { .. } => true,
+            TargetHead::Q8_0(_)
+            | TargetHead::Q8_0InPlace { .. }
+            | TargetHead::Bf16InPlace(_)
+            | TargetHead::E4m3InPlace { .. }
+            | TargetHead::LowBitInPlace { .. } => false,
         }
     }
 
-    /// Whether the projection reads the head's rows as q8_1 columns: a
-    /// K-quant matrix (Q6_K, Q4_K) or an NVFP4 one, whose gemv the quantizer
-    /// feeds.
-    pub(crate) fn reads_q8_1(&self) -> bool {
-        self.q6k().is_some()
-            || self.q4k().is_some()
-            || matches!(self, TargetHead::Nvfp4InPlace { .. })
-    }
-
     /// The target's output matrix `name` of `w`, rows of `k` values, read in place by a head in `ctx`,
-    /// the draft's context on the target's card. A matrix of another width and a type with no in-place
-    /// row kernel are refused by name. Load-time only.
+    /// the draft's context on the card `w` stands on: every type a target's own head opens with
+    /// ([`head_matrix`]). `w` is the target's weights, or a copy of the matrix the caller holds on a
+    /// draft's own card. A matrix of another width and a type with no row kernel are refused by name;
+    /// the rows a block takes over it are [`Head::most_rows`]. Load-time only.
     ///
     /// # Safety
     ///
@@ -471,17 +486,29 @@ impl TargetHead {
             .ok_or_else(|| GpuError::tensor(WHAT, name, "resident on the target's card"))?;
         // SAFETY: the caller holds the matrix's buffers allocated and in place on `ctx`'s card.
         let words = |t: &DeviceTensor<u32>| unsafe { InPlace::new(t, ctx) };
+        let refused = || {
+            GpuError::shape(
+                WHAT,
+                format!(
+                    "the target's {name} is no matrix of rows of {k} values a head reads in place (Q6_K, \
+                     Q5_K, Q4_K, NVFP4, Q8_0, BF16 or E4M3 planes, or a low-bit type over rows of a \
+                     multiple of 256)"
+                ),
+            )
+        };
         match held {
-            DevWeight::KQuant {
-                ty: GgmlType::Q6_K,
-                w,
-                k: n,
-            } if *n == k => Ok(TargetHead::Q6KInPlace(words(w))),
-            DevWeight::KQuant {
-                ty: GgmlType::Q4_K,
-                w,
-                k: n,
-            } if *n == k => Ok(TargetHead::Q4KInPlace(words(w))),
+            DevWeight::KQuant { ty, w, k: n } if *n == k => match head_matrix(*ty) {
+                Some(HeadMatrix::Q6K) => Ok(TargetHead::Q6KInPlace(words(w))),
+                Some(HeadMatrix::Q5K) => Ok(TargetHead::OneExpertInPlace(words(w))),
+                Some(HeadMatrix::Q4K) => Ok(TargetHead::Q4KInPlace(words(w))),
+                Some(HeadMatrix::LowBit) if TargetHead::reads_low_bit(*ty, k) => {
+                    Ok(TargetHead::LowBitInPlace {
+                        ty: *ty,
+                        w: words(w),
+                    })
+                }
+                _ => Err(refused()),
+            },
             DevWeight::Nvfp4 {
                 qs, e, k: n, scale, ..
             } if *n == k => Ok(TargetHead::Nvfp4InPlace {
@@ -495,23 +522,19 @@ impl TargetHead {
                 d: unsafe { InPlace::new(d, ctx) },
             }),
             DevWeight::Bf16 { w, k: n } if *n == k => Ok(TargetHead::Bf16InPlace(words(w))),
-            DevWeight::Mxfp8 { qs, e, k: n } if *n == k => Ok(TargetHead::Mxfp8InPlace {
-                qs: words(qs),
-                e: words(e),
-            }),
-            DevWeight::KQuant { ty, w, k: n } if *n == k && TargetHead::reads_low_bit(*ty, k) => {
-                Ok(TargetHead::LowBitInPlace {
-                    ty: *ty,
-                    w: words(w),
+            DevWeight::Mxfp8 { k: n, .. }
+            | DevWeight::Mxfp6 { k: n, .. }
+            | DevWeight::Fp8B128 { k: n, .. }
+                if *n == k =>
+            {
+                let e4m3 = w.e4m3(WHAT, name)?;
+                Ok(TargetHead::E4m3InPlace {
+                    qs: words(e4m3.qs),
+                    e: words(e4m3.e),
+                    scales: e4m3.scales,
                 })
             }
-            _ => Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "the target's {name} is no matrix of rows of {k} values a head reads in place (Q6_K, \
-                     Q8_0, BF16, MXFP8, Q4_K, NVFP4, or a low-bit type over rows of a multiple of 256)"
-                ),
-            )),
+            _ => Err(refused()),
         }
     }
 
@@ -529,11 +552,19 @@ impl TargetHead {
             TargetHead::Q6K(_) => (HeadMatrix::Q6K, HeadPlace::Copy),
             TargetHead::Q6KInPlace(_) => (HeadMatrix::Q6K, HeadPlace::InPlace),
             TargetHead::Q4KInPlace(_) => (HeadMatrix::Q4K, HeadPlace::InPlace),
+            TargetHead::OneExpertInPlace(_) => (HeadMatrix::Q5K, HeadPlace::InPlace),
             TargetHead::Nvfp4InPlace { .. } => (HeadMatrix::Nvfp4, HeadPlace::InPlace),
             TargetHead::Q8_0(_) => (HeadMatrix::Q8_0, HeadPlace::Copy),
             TargetHead::Q8_0InPlace { .. } => (HeadMatrix::Q8_0, HeadPlace::InPlace),
             TargetHead::Bf16InPlace(_) => (HeadMatrix::Bf16, HeadPlace::InPlace),
-            TargetHead::Mxfp8InPlace { .. } => (HeadMatrix::Mxfp8, HeadPlace::InPlace),
+            TargetHead::E4m3InPlace { scales, .. } => (
+                match scales {
+                    E4m3Scales::Mxfp8 => HeadMatrix::Mxfp8,
+                    E4m3Scales::Mxfp6 => HeadMatrix::Mxfp6,
+                    E4m3Scales::Fp8B128 | E4m3Scales::Fp8Rows => HeadMatrix::Fp8B128,
+                },
+                HeadPlace::InPlace,
+            ),
             TargetHead::LowBitInPlace { .. } => (HeadMatrix::LowBit, HeadPlace::InPlace),
         };
         BaseHead { matrix, place }

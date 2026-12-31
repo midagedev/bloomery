@@ -92,7 +92,12 @@ impl Draft {
 /// are more is refused by name: it would sit in the card's margin. The
 /// card's loss around the load is recorded as `taken` and never refuses:
 /// another process's allocation on the card lands in it.
-pub fn open_dspark(
+///
+/// # Safety
+///
+/// The returned draft runs no call after `loaded`'s model is dropped or its weights are replaced:
+/// on the target's card it reads the model's `output` in place ([`dspark::head_at`]).
+pub unsafe fn open_dspark(
     loaded: &mut Loaded<Body>,
     file: &(Split, DraftHparams),
     target: &Path,
@@ -103,20 +108,24 @@ pub fn open_dspark(
     let t = Instant::now();
     let on = dspark::draft_card(place)?;
     place.check_draft_card(seat, &on)?;
-    let (reserve, card) = (seat.reserve, on.spec);
+    let (reserve, card, head) = (seat.reserve, on.spec, dspark::head_at(&on));
     let (draft_split, hp) = file;
     let target =
         Arc::new(Split::open(target).map_err(|e| format!("open {}: {e}", target.display()))?);
-    let mut d = open_draft(
-        loaded,
-        draft_split,
-        hp,
-        Arc::clone(&target),
-        (card.name, card.device),
-    )?;
+    // SAFETY: this fn's own contract, the draft's.
+    let mut d = unsafe {
+        open_draft(
+            loaded,
+            draft_split,
+            hp,
+            Arc::clone(&target),
+            head,
+            (card.name, card.device),
+        )
+    }?;
     let resident = d.resident_bytes() as u64;
     hold_load(
-        &dspark::plan_bytes(draft_split, &target)?,
+        &dspark::plan_bytes(draft_split, &target, head)?,
         d.held(),
         resident,
         seat,

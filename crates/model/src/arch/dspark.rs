@@ -24,10 +24,11 @@
 use std::num::NonZeroU64;
 
 use gguf::{GgmlType, Split, Value};
-use runtime::dspark::{Context, DraftVocab, DsparkShape, HeadKind};
+use runtime::dspark::{Context, DraftVocab, DsparkShape, HeadKind, HeadMatrix};
 
 use super::deepseek41::hparams::HyperConnections;
-use super::{meta_arr, meta_f32, meta_u64, meta_usize, metadata, n_vocab};
+use super::{meta_arr, meta_f32, meta_u64, meta_usize, metadata, n_vocab, optional_usize};
+use crate::placement::kernels::{self, HeadEntry};
 use crate::placement::{CardFormat, PlacementError};
 
 /// ik's `LLM_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS` (llama-hparams.h:18).
@@ -134,7 +135,8 @@ impl DraftHparams {
             return Err(metadata(split, "rope.dimension_count", detail));
         }
         window_only(split, n_layer)?;
-        let hash = meta_usize(split, "hash_layer_count")?;
+        // A converter states the key only for a file that has such layers.
+        let hash = optional_usize(split, "hash_layer_count")?.unwrap_or(0);
         if hash != 0 {
             let detail = format!("is {hash}; the draft routes every layer by its scores");
             return Err(metadata(split, "hash_layer_count", detail));
@@ -533,13 +535,57 @@ pub fn card_format(t: &DraftTensor) -> Option<CardFormat> {
     }
 }
 
+/// The card format the draft loads `t` in from a file that stores it as `ty`: [`card_format`]'s for
+/// the type [`tensors`] states, and for the two types a converter that keeps the checkpoint's dense
+/// weights writes instead, the layout the same kernel reads. A bf16 matrix stated as Q8_0 is
+/// requantized into the Q8_0 planes at load; the router's gate and the confidence projection, which
+/// the card holds as f32, come from f32 as from bf16. `None` for a type the draft does not take
+/// ([`takes`]) and for a stated type with no card format.
+#[must_use]
+pub fn file_card_format(t: &DraftTensor, ty: GgmlType) -> Option<CardFormat> {
+    match (t.ty, ty) {
+        (stated, ty) if stated == ty => card_format(t),
+        (GgmlType::Q8_0, GgmlType::BF16) => Some(CardFormat::Q8_0Planes),
+        (GgmlType::BF16, GgmlType::F32) if card_format(t) == Some(CardFormat::Bf16AsF32) => {
+            Some(CardFormat::F32)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the draft reads `t` from a file that stores it as `ty`: the type [`tensors`] states, or
+/// one [`file_card_format`] gives a layout.
+#[must_use]
+pub fn takes(t: &DraftTensor, ty: GgmlType) -> bool {
+    ty == t.ty || file_card_format(t, ty).is_some()
+}
+
+/// Whether the GPU loader uploads `t` ([`card_format`] is its own rule's format for the stated
+/// type), not the draft's own upload.
+#[must_use]
+pub fn by_loader(t: &DraftTensor) -> bool {
+    card_format(t).is_some_and(|f| CardFormat::of(t.ty) == Some(f))
+}
+
+/// Where the draft's head reads the target's `output.weight`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadAt {
+    /// Where the target holds it: the draft stands on that card, and none of the matrix's bytes are
+    /// the draft's.
+    Target,
+    /// In a copy of its own: the draft stands on another card.
+    Own,
+}
+
 /// How the draft uses a tensor of the target's file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Borrow {
-    /// Rows are read per step (the block's token ids); nothing is resident.
+    /// Rows are read per step (the block's token ids); the mask token's row alone is resident.
     RowSource,
-    /// Copied whole to the draft's card at load.
+    /// Copied whole to the draft's card at load ([`HeadAt::Own`]).
     Copied,
+    /// Read where the target holds it on the draft's card ([`HeadAt::Target`]); nothing is resident.
+    InPlace,
 }
 
 /// A target tensor the draft borrows.
@@ -553,15 +599,32 @@ pub struct Borrowed {
 }
 
 impl Borrowed {
-    /// The format the draft's card holds this tensor's bytes in: a row
-    /// source's bf16 rows as the file's words ([`CardFormat::Bf16Raw`], one
-    /// row uploaded per use and widened on the card), a copied tensor by the
-    /// loader's rule.
-    #[must_use]
-    pub fn card_format(&self) -> Option<CardFormat> {
-        match (self.borrow, self.ty) {
-            (Borrow::RowSource, GgmlType::BF16) => Some(CardFormat::Bf16Raw),
-            _ => CardFormat::of(self.ty),
+    /// The buffers the draft's card holds of this tensor, in bytes: a copied tensor's by the
+    /// loader's rule, a row source's one resident row (the mask token's) as the file's bytes in
+    /// whole words, none of a tensor read in place. A type or width without them is refused by name.
+    pub fn card_buffers(&self) -> Result<Vec<u64>, PlacementError> {
+        match self.borrow {
+            Borrow::InPlace => Ok(Vec::new()),
+            Borrow::Copied => format_buffers(
+                &self.name,
+                CardFormat::of(self.ty),
+                self.ty,
+                &self.dims,
+                self.dims.iter().skip(1).product(),
+            ),
+            Borrow::RowSource => {
+                let k = self.dims.first().copied().unwrap_or(0);
+                let row = match (self.ty.type_size(), self.ty.blck_size()) {
+                    (Some(size), Some(blck)) if k > 0 && k.is_multiple_of(blck) => k / blck * size,
+                    _ => {
+                        return Err(PlacementError::Tensor {
+                            name: self.name.clone(),
+                            detail: format!("a row of {k} {} values has no file bytes", self.ty),
+                        });
+                    }
+                };
+                Ok(vec![row.next_multiple_of(4)])
+            }
         }
     }
 }
@@ -575,16 +638,18 @@ pub struct Row {
 }
 
 impl Row {
-    /// The file holds the tensor with the stated shape and type.
+    /// The file holds the tensor with the stated shape, in a type the draft reads it from
+    /// ([`takes`]).
     pub fn holds(&self) -> bool {
         self.found
             .as_ref()
-            .is_some_and(|(d, ty, _)| *d == self.want.dims && *ty == self.want.ty)
+            .is_some_and(|(d, ty, _)| *d == self.want.dims && takes(&self.want, *ty))
     }
 
     /// Its bytes on the draft's card, in [`card_format`]'s format: the
     /// Markov weights at the file's bf16 size, the router gate widened to
-    /// f32, the rest at the file's size; MXFP4 counts at its file bytes, which
+    /// f32, a Q8_0 matrix at its planes' size whichever type the file has, the
+    /// rest at the file's size; MXFP4 counts at its file bytes, which
     /// its two-plane card layout keeps. `None` when the file does not hold the
     /// tensor as stated.
     pub fn card_bytes(&self) -> Option<u64> {
@@ -592,7 +657,7 @@ impl Row {
             return None;
         }
         let (dims, ty, bytes) = self.found.as_ref()?;
-        match card_format(&self.want) {
+        match file_card_format(&self.want, *ty) {
             None if *ty == GgmlType::MXFP4 => Some(*bytes),
             None => None,
             Some(f) => f.resident_bytes(*ty, dims[0], dims[1..].iter().product()),
@@ -607,7 +672,7 @@ pub struct DraftInventory {
     pub rows: Vec<Row>,
     /// Tensors in the file that no row names.
     pub unread: Vec<String>,
-    /// `token_embd` (row source) and `output` (copied) from the target.
+    /// `token_embd` (row source) and `output` (copied, or read in place) from the target.
     pub borrowed: Vec<Borrowed>,
 }
 
@@ -627,7 +692,14 @@ impl DraftInventory {
             None => "is not in the file".to_string(),
             Some((d, ty, _)) => format!(
                 "is {ty} {d:?}, the draft reads {} {:?}",
-                bad.want.ty, bad.want.dims
+                [bad.want.ty, GgmlType::BF16, GgmlType::F32]
+                    .into_iter()
+                    .enumerate()
+                    .filter(|&(i, ty)| i == 0 || (ty != bad.want.ty && takes(&bad.want, ty)))
+                    .map(|(_, ty)| ty.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" or "),
+                bad.want.dims
             ),
         };
         Err(PlacementError::Tensor {
@@ -657,12 +729,14 @@ impl DraftInventory {
 }
 
 /// `draft` against [`tensors`] of `hp`, and the target's `token_embd` and
-/// `output` read from `target`'s header. The target's tensors must be as wide
-/// as the draft's stream and its vocabulary.
+/// `output` read from `target`'s header, the latter where `head` puts it. The
+/// target's tensors must be as wide as the draft's stream and its vocabulary,
+/// and its `output` of a type a head reads ([`head_matrix`]).
 pub fn inventory(
     draft: &Split,
     hp: &DraftHparams,
     target: &Split,
+    head: HeadAt,
 ) -> Result<DraftInventory, PlacementError> {
     let want = tensors(hp);
     let unread = draft
@@ -682,7 +756,13 @@ pub fn inventory(
         .collect();
     let target_names = [
         (super::deepseek41::names::token_embd(), Borrow::RowSource),
-        (super::deepseek41::names::output(), Borrow::Copied),
+        (
+            super::deepseek41::names::output(),
+            match head {
+                HeadAt::Target => Borrow::InPlace,
+                HeadAt::Own => Borrow::Copied,
+            },
+        ),
     ];
     let mut borrowed = Vec::with_capacity(target_names.len());
     for (name, borrow) in target_names {
@@ -695,6 +775,14 @@ pub fn inventory(
         let wide = [hp.n_embd as u64, hp.n_vocab as u64];
         if t.dims != wide {
             let detail = format!("is {:?} in the target, the draft needs {wide:?}", t.dims);
+            return Err(PlacementError::Tensor { name, detail });
+        }
+        if borrow != Borrow::RowSource && head_matrix(t.ty).is_none() {
+            let detail = format!(
+                "is {} in the target, a type with no head kernel: the draft proposes through the \
+                 target's own head",
+                t.ty
+            );
             return Err(PlacementError::Tensor { name, detail });
         }
         borrowed.push(Borrowed {
@@ -712,6 +800,39 @@ pub fn inventory(
     })
 }
 
+/// The matrix a draft's head reads of a target whose `output.weight` is `ty`, the one table of them:
+/// every type the target's own head opens with ([`kernels::head`]), the E4M3 planes beside its
+/// entries, and the low-bit blocks a head reads once for all its rows ([`HeadMatrix::LowBit`]; the
+/// card's module holds its list to this one at build). `None` for a type no head has a row kernel for.
+#[must_use]
+pub const fn head_matrix(ty: GgmlType) -> Option<HeadMatrix> {
+    if let Some(entry) = kernels::head(ty) {
+        return Some(match entry {
+            HeadEntry::Q6k => HeadMatrix::Q6K,
+            HeadEntry::Q5k => HeadMatrix::Q5K,
+            HeadEntry::Q4k => HeadMatrix::Q4K,
+            HeadEntry::Q3k | HeadEntry::Iq3s | HeadEntry::Iq4xs => HeadMatrix::LowBit,
+            HeadEntry::Q8_0 => HeadMatrix::Q8_0,
+            HeadEntry::Bf16 => HeadMatrix::Bf16,
+            HeadEntry::Nvfp4 => HeadMatrix::Nvfp4,
+        });
+    }
+    match ty {
+        GgmlType::MXFP8 => Some(HeadMatrix::Mxfp8),
+        GgmlType::MXFP6 => Some(HeadMatrix::Mxfp6),
+        GgmlType::FP8_B128 => Some(HeadMatrix::Fp8B128),
+        GgmlType::Q2_K
+        | GgmlType::Q2_0
+        | GgmlType::IQ1_S
+        | GgmlType::IQ1_M
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ2_S
+        | GgmlType::IQ3_XXS => Some(HeadMatrix::LowBit),
+        _ => None,
+    }
+}
+
 /// The body's device bytes beside its weights and rings — the block pass's
 /// buffers for its widest block, the head's logits, the append's staging and
 /// the kernel modules its context loads — an allowance [assumed].
@@ -722,8 +843,8 @@ pub const SCRATCH_ALLOWANCE: u64 = 64 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DraftCardBytes {
     /// Every weight buffer the load allocates: the draft's tensors in their
-    /// card formats (MXFP4 in its two planes) and, from the target, the head
-    /// and the mask token's embedding row.
+    /// card formats (MXFP4 in its two planes) and, from the target, the mask
+    /// token's embedding row and the head where the draft copies it.
     pub weights: u64,
     /// Every layer's window ring: `window` rows of `head_dim` f16. A ring,
     /// so it does not grow with the serving context.
@@ -890,41 +1011,36 @@ pub(crate) fn format_buffers(
 /// before any load: `draft`'s header checked against [`tensors`] and the
 /// target's borrowed tensors read from `target`'s ([`inventory`]), then the
 /// load's buffers in its allocation order — the GPU loader's tensors in file
-/// order, the target's head, the Markov weights and the MXFP4 stacks in
+/// order, the target's head where the draft copies it ([`HeadAt::Own`]), the
+/// Markov weights and the MXFP4 stacks in
 /// [`tensors`]' order, the mask row, then the rings — through the plan's
 /// allocator model ([`crate::placement::allocator_bytes`]), and the scratch
 /// allowance. A file the inventory refuses is refused.
 pub fn card_bytes(
     draft: &Split,
     target: &Split,
+    head: HeadAt,
     granule: NonZeroU64,
 ) -> Result<DraftCardBytes, PlacementError> {
     let hp = DraftHparams::read(draft)?;
-    let inv = inventory(draft, &hp, target)?;
+    let inv = inventory(draft, &hp, target, head)?;
     inv.check()?;
     let rows_of = |dims: &[u64]| dims.iter().skip(1).product::<u64>();
     let want = tensors(&hp);
-    let by_loader =
-        |t: &DraftTensor| card_format(t).is_some_and(|f| CardFormat::of(t.ty) == Some(f));
     let mut weights = Vec::new();
     for (_, f) in draft.iter_tensors() {
         if let Some(t) = want.iter().find(|w| w.name == f.name && by_loader(w)) {
-            let bufs = format_buffers(&t.name, card_format(t), t.ty, &t.dims, rows_of(&t.dims))?;
+            let format = file_card_format(t, f.ty);
+            let bufs = format_buffers(&t.name, format, f.ty, &t.dims, rows_of(&t.dims))?;
             weights.extend(bufs);
         }
     }
-    let (copied, sources): (Vec<&Borrowed>, Vec<&Borrowed>) = inv
+    let (sources, held): (Vec<&Borrowed>, Vec<&Borrowed>) = inv
         .borrowed
         .iter()
-        .partition(|b| b.borrow == Borrow::Copied);
-    for b in copied {
-        weights.extend(format_buffers(
-            &b.name,
-            b.card_format(),
-            b.ty,
-            &b.dims,
-            rows_of(&b.dims),
-        )?);
+        .partition(|b| b.borrow == Borrow::RowSource);
+    for b in held {
+        weights.extend(b.card_buffers()?);
     }
     for t in want.iter().filter(|t| !by_loader(t)) {
         match card_format(t) {
@@ -945,7 +1061,7 @@ pub fn card_bytes(
         }
     }
     for b in sources {
-        weights.extend(format_buffers(&b.name, b.card_format(), b.ty, &b.dims, 1)?);
+        weights.extend(b.card_buffers()?);
     }
     let ring = (hp.window * hp.head_dim * 2) as u64;
     let rings = vec![ring; hp.n_layer];

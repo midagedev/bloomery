@@ -131,7 +131,6 @@ generate_ds41   ds41_hc_fold                             0           0
 generate_ds41   ds41_hc_mean                             0           0
 generate_ds41   ds41_hc_post                             0           0
 generate_ds41   ds41_hc_pre                              0           0
-generate_ds41   ds41_hc_pre_f32                          0           0
 generate_ds41   ds41_hc_pre_groups                       0           0
 generate_ds41   ds41_index_key                           0           0
 # PIN(2026-10-31): ssmax_rows and ds41_index_key_input (Mistral Large 4's SSMax and index key from the layer input) at the cc 8.6 scan's values (tools/ref/ptx-shapes.tsv, ptxas 13.3.73 sm_86: 0 spill, 0 JIT local), not measured at cc 12.1 (sm_121 PTX) until a GB10 scan runs.
@@ -929,6 +928,8 @@ generate_ds41   q8_0_gate_up_sel_cols                    0           0
 generate_ds41   q8_0_gemv_sel32_cols                     0           0
 # PIN(2026-11-25): ERNIE 5.5's ten common entries at 0/0 [derived: 0/0 on the 5090's sm_120a scan, no local array in any of them], until a scan on this table's arch and capability.
 generate_ds41   hc_head_f32                              0           0
+# PIN(2026-12-31): hc_pre_f32 (crates/gpu/src/hc_f32_pieces.rs), the V4-rule entry over hc_pre_f32_rmsadd's own first half, in ds41_hc_pre_f32's place: 0/0 [derived: this table's 0/0 rows of hc_pre_f32_rmsadd, its gemv half, and hc_pre_q8_0, its finish; the next scan of this arch measures it].
+generate_ds41   hc_pre_f32                               0           0
 generate_ds41   hc_pre_f32_rmsadd                        0           0
 generate_ds41   indexer_score_f32                        0           0
 generate_ds41   indexer_window                           0           0

@@ -39,7 +39,7 @@ fn projection(
 pub fn hc_pre_kernel(split: &Split, name: &str) -> Result<&'static str, GateError> {
     match type_of(split, name)? {
         GgmlType::Q3_K => Ok("ds41_hc_pre"),
-        GgmlType::F32 => Ok("ds41_hc_pre_f32"),
+        GgmlType::F32 => Ok("hc_pre_f32"),
         other => Err(format!("{name}: {other} has no hyper-connection kernel").into()),
     }
 }

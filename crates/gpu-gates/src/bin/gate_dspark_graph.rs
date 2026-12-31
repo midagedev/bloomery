@@ -109,7 +109,7 @@ mod gate {
     use gguf::Split;
     use gguf::quant::{GgmlType, dequant_row, f32_to_f16_bits};
     use model::arch::deepseek41::names as target_names;
-    use model::arch::dspark::DraftHparams;
+    use model::arch::dspark::{DraftHparams, HeadAt};
     use refset::arch::deepseek41::dspark_model;
 
     const NAME: &str = "gate_dspark_graph";
@@ -686,7 +686,7 @@ mod gate {
         let target = Arc::new(Split::open(ref_model_path()?)?);
         let gpu = Gpu::new()?;
         println!("{NAME}: card {}", gpu.device_name()?);
-        let weights = DraftWeights::load(gpu.stream(), &draft, &target)?;
+        let weights = DraftWeights::load(gpu.stream(), &draft, &target, HeadAt::Own)?;
         let hp = weights.hp().clone();
         println!(
             "{NAME}: draft {} layers, block_size {} in the file, widths {BLOCK_WIDTH} (the seeded blocks') and {WIDE} (synthetic) gated, {N_BLOCKS} seeded blocks",

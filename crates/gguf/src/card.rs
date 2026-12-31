@@ -930,8 +930,9 @@ impl CardFormat {
     /// a K-quant (`placement::card_format_of_role`'s engram gain) and for q8_0 (its damp gate),
     /// [`CardFormat::Q8_0Planes`] for q6_K, f32 and bf16 (a hyper-connection matrix, an index pool's
     /// projection and a latent mixer's per-head matrix requantized at load,
-    /// `placement::card_format_of_role`) and for a type whose values a q8_0 block holds exactly
-    /// ([`crate::requant::q8_0_exact`]), [`CardFormat::Bf16Raw`] for bf16, which only a reader that picks it
+    /// `placement::card_format_of_role`; a draft's bf16 matrices, whose row kernels read Q8_0) and for a
+    /// type whose values a q8_0 block holds exactly ([`crate::requant::q8_0_exact`]),
+    /// [`CardFormat::Bf16Raw`] for bf16, which only a reader that picks it
     /// uses, or the layout a routed card entry of `ty` reads a stack in
     /// (`DownEntry::layout`, `GateUpEntry::layout`): the file's blocks
     /// ([`CardFormat::KQuant`]) of q2_K, q5_1, q8_0, iq2_xs, iq2_s, iq1_s, iq1_m, iq3_xxs, iq3_s,
@@ -950,8 +951,8 @@ impl CardFormat {
             // q6_K its own `KQuant`, and `Weights::relayout`'s callers name `KQuant` or
             // `placement::relu2_relayout`'s format, which is none for q6_K. A caller that named the
             // planes for another q6_K tensor would get the requantizing upload, on its ring's
-            // line. An f32 or bf16 tensor's only caller is that function's index-pool and
-            // latent-heads arm, the same way.
+            // line. An f32 or bf16 tensor's callers are that function's index-pool and latent-heads arm
+            // and, for bf16, a DSpark draft's load (`arch::dspark::file_card_format`), the same way.
             || (self == CardFormat::Q8_0Planes
                 && (matches!(ty, GgmlType::Q6_K | GgmlType::F32 | GgmlType::BF16)
                     || crate::requant::q8_0_exact(ty)))
