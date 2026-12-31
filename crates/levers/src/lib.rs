@@ -50,8 +50,8 @@ pub use registry::{
     OVERLAP, PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_DEFAULT,
     PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT,
     PREFILL_GROUP_MAX, PROMPT_ATTENTION, PROMPT_ATTENTION_UNSET, PROMPT_LAST, PROMPT_LAST_UNSET,
-    QWEN3_KV, QWEN35_TILE, QWEN35_TILE_MAX, QWEN38_EXPERTS, QWEN38_HC, QWEN38_NARROW, R8,
-    RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES,
+    QWEN3_KV, QWEN35_FLASH, QWEN35_TILE, QWEN35_TILE_MAX, QWEN38_EXPERTS, QWEN38_HC, QWEN38_NARROW,
+    R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES,
     WARM_PROFILE, WORD_OPS,
 };
 
@@ -701,6 +701,8 @@ pub fn card_budget_value(v: &str) -> Result<CardBudget, Option<String>> {
 pub enum MtpHead<'a> {
     /// `full`: every token of the vocabulary.
     Full,
+    /// `wide`: the shipped list and every id below the model crate's bound.
+    Wide,
     /// The row list at this path.
     List(&'a Path),
 }
@@ -1860,16 +1862,18 @@ impl Levers {
         }
     }
 
-    /// `BLOOMERY_MTP_HEAD_ROWS`: the MTP draft's head, `full` or a row
-    /// list's path; `None` unset (the shipped list for its tokenizer's
-    /// target, the full head for any other: the model crate's rule).
+    /// `BLOOMERY_MTP_HEAD_ROWS`: the MTP draft's head, `full`, `wide` or a
+    /// row list's path; `None` unset (the shipped list or the widened one for
+    /// its tokenizer's target, the full head for any other: the model crate's
+    /// rule).
     #[must_use]
     pub fn mtp_head_rows(&self) -> Option<MtpHead<'_>> {
         match &self.entry(MTP_HEAD_ROWS).value {
             None => None,
             Some(Value::Word("full")) => Some(MtpHead::Full),
+            Some(Value::Word("wide")) => Some(MtpHead::Wide),
             Some(Value::Path(p)) => Some(MtpHead::List(p)),
-            v => panic!("{MTP_HEAD_ROWS} holds {v:?}, not full or a path"),
+            v => panic!("{MTP_HEAD_ROWS} holds {v:?}, not full, wide or a path"),
         }
     }
 
@@ -1951,6 +1955,13 @@ impl Levers {
     #[must_use]
     pub fn qwen38_hc_q8(&self) -> bool {
         self.word(QWEN38_HC) == Some("q8_0")
+    }
+
+    /// `BLOOMERY_QWEN35_FLASH`: whether a load asks for the two-row attention pass of a group of
+    /// six (`rows`); false for `pairs` and unset.
+    #[must_use]
+    pub fn qwen35_row_flash(&self) -> bool {
+        self.word(QWEN35_FLASH) == Some("rows")
     }
 
     /// `BLOOMERY_QWEN35_TILE`: the least rows of a pass whose low-bit sites run on the BF16 tile;

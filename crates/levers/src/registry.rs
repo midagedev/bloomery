@@ -58,6 +58,7 @@ pub const QWEN38_EXPERTS: &str = "BLOOMERY_QWEN38_EXPERTS";
 pub const QWEN38_NARROW: &str = "BLOOMERY_QWEN38_NARROW";
 pub const QWEN38_HC: &str = "BLOOMERY_QWEN38_HC";
 pub const QWEN35_TILE: &str = "BLOOMERY_QWEN35_TILE";
+pub const QWEN35_FLASH: &str = "BLOOMERY_QWEN35_FLASH";
 pub const QWEN3_KV: &str = "BLOOMERY_QWEN3_KV";
 pub const KV_FLOOR: &str = "BLOOMERY_KV_FLOOR";
 pub const KV_HOST: &str = "BLOOMERY_KV_HOST";
@@ -1080,19 +1081,21 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     LeverSpec {
         name: MTP_HEAD_ROWS,
         class: Class::C,
-        kind: Kind::PathOr(&["full"]),
+        kind: Kind::PathOr(&["full", "wide"]),
         default: Unset::Means(
             "the list the model crate ships (Qwen3.8's Korean, Chinese and Japanese list, 76,000 \
              rows) when the target's tokenizer is the one its first line names and a row-list \
-             launch reads its `output`'s type (Q8_0, BF16, MXFP8, Q6_K, Q5_K, Q4_K, IQ4_XS); the \
+             launch reads its `output`'s type (Q8_0, BF16, MXFP8, Q6_K; over Q5_K, Q4_K and \
+             IQ4_XS that list widened to 132,956 rows by every id below 100,000); the \
              full head on any other target, the load's `mtp head` record saying why",
         ),
         doc: "Qwen3.8's MTP draft, a qwen4exp file's or the next-token layer in a qwen35moe or \
               qwen35 file: the head its walks score with. Unset is the shipped row list \
               (`crates/model/data/`, built in, its bytes pinned beside it: a list whose bytes \
               are not the pinned ones is refused by name); `full` is every token of the \
-              vocabulary; any other value is the path of a row list (`tools/ref/draft-vocab.py`; \
-              a file named `full` is `./full`). A list is the vocabulary ids its head scores, \
+              vocabulary; `wide` the shipped list and every id below 100,000 on any target of its \
+              tokenizer; any other value is the path of a row list (`tools/ref/draft-vocab.py`; \
+              a file named `full` or `wide` is `./full`, `./wide`). A list is the vocabulary ids its head scores, \
               read in place from the target's `output` through the head's map; its first line \
               names the list's vocabulary and the target tokenizer's digest. A given list of \
               another tokenizer, unsorted, with an id repeated or past the vocabulary, or of no \
@@ -1605,6 +1608,24 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               step, a shorter pass and the prompt's ubatches keep their launches, as a site of a type \
               the tile does not read and one folded into its neighbour's launch do. Refused by name: \
               a placed load, a file with no site the tile reads, and a qwen3moe file.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: QWEN35_FLASH,
+        class: Class::A,
+        kind: Kind::Words(&["rows", "pairs"]),
+        default: Unset::Means("`pairs`"),
+        doc: "The attention of a qwen35 or qwen35moe file's steps and verifies where the file has six \
+              256-wide query heads a key head (Qwen3.8-27B's 24 over 4): `rows` runs the tensor-core \
+              pass that takes two rows of a pass a block (`flash_gqa_rows`), so a step reads each key \
+              head's K and V once and a verify once for every two rows; `pairs` the scalar pass of two \
+              heads a block, which reads them three times a row. `rows` rounds the queries to f16, as \
+              the prompt's pass does, so texts can part between the two words; a verify's rows are \
+              its steps' bit for bit under either. Refused by name on a file of another head shape \
+              and on a q8_0 cache.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

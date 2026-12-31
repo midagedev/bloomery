@@ -390,10 +390,13 @@ same way: the record names the tensor and the model serves without the draft (`B
 load instead).
 
 **Which rows the draft scores (Qwen3.8 and Qwen4).** The MTP draft borrows the model's own `output` in every type the seat's
-head runs. On a Q8_0, Q6_K or BF16 one it can score a list of the rows instead of all of them (`BLOOMERY_MTP_HEAD_ROWS`),
-which costs a draft less; unset, a model of Qwen3.8's tokenizer takes the list that ships with the engine. On any other type,
-such as the Q5_K `output` of ISTA-DASLab's `IQ2_S` build, the draft scores the whole vocabulary: a list you name is refused
-by name, and unset the load's `mtp head` record says `from=whole-output`. An answer's tokens are the same either way.
+head runs. On a Q8_0, BF16, MXFP8, Q6_K, Q5_K, Q4_K or IQ4_XS one it can score a list of the rows instead of all of them
+(`BLOOMERY_MTP_HEAD_ROWS`), which costs a draft less; unset, a model of Qwen3.8's tokenizer takes the list that ships with
+the engine: 76,000 rows, or that list and every id below 100,000 (132,956 rows, the word `wide`) over a Q5_K, Q4_K or
+IQ4_XS `output`. A draft ends at an id outside its list, and the shorter list leaves out about one id in ten of a technical
+English answer, so try `wide` where a file's drafts stop early. On any other type the draft scores the whole vocabulary: a
+list you name is refused by name, and unset the load's `mtp head` record says `from=whole-output`. An answer's tokens are
+the same either way.
 
 **The draft's store grows with the sequence (Qwen3.8).** The MTP draft keeps its own K/V store, backed with card pages as a
 sequence's positions grow, past what the load backed. A request whose draft store the card cannot give pages for does

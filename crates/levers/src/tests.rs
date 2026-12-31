@@ -601,6 +601,7 @@ fn accessors_read_their_rows() {
     assert!(unset.pin_main());
     assert_eq!(unset.draft(), None);
     assert_eq!(unset.mtp_head_rows(), None);
+    assert!(!unset.qwen35_row_flash());
     assert_eq!(unset.mtp_draft(), None);
     assert_eq!(unset.route_trace(), None);
     assert_eq!(unset.expert_rank(), None);
@@ -673,6 +674,7 @@ fn accessors_read_their_rows() {
             (QWEN38_NARROW, "f32"),
             (QWEN38_HC, "q8_0"),
             (QWEN35_TILE, "3"),
+            (QWEN35_FLASH, "rows"),
             (HOSTSTREAM, "on"),
             (XSTREAM, "split"),
             (SPLIT_WALK, "off"),
@@ -759,6 +761,7 @@ fn accessors_read_their_rows() {
     assert!(!set.qwen38_narrow_bf16(QWEN38_NARROW_MEASURED, true));
     assert!(set.qwen38_hc_q8());
     assert_eq!(set.qwen35_tile(), Some(3));
+    assert!(set.qwen35_row_flash());
     assert!(!set.autotune());
     assert!(set.replay_poison());
     assert_eq!(set.ink2_loopcd().map(f32::to_bits), Some(0.2f32.to_bits()));
@@ -829,6 +832,7 @@ fn accessors_read_their_rows() {
             QWEN38_NARROW,
             QWEN38_HC,
             QWEN35_TILE,
+            QWEN35_FLASH,
             HOSTSTREAM,
             XSTREAM,
             ELASTIC,
@@ -4055,12 +4059,14 @@ fn residency_words_take_any_p_and_s_at_least_1() {
 }
 
 /// `BLOOMERY_MTP_HEAD_ROWS`'s word is never a path, and every other value
-/// is one: `full` is the full head, `./full` a list named `full`.
+/// is one: `full` is the full head, `wide` the widened list, `./full` a list named `full`.
 #[test]
-fn mtp_head_rows_takes_full_or_a_path() {
+fn mtp_head_rows_takes_full_wide_or_a_path() {
     let read_one = |v: &str| read(&env(&[(MTP_HEAD_ROWS, v)]), Scope::Every);
     let full = read_one("full").expect("full is the word");
     assert_eq!(full.mtp_head_rows(), Some(MtpHead::Full));
+    let wide = read_one("wide").expect("wide is a word");
+    assert_eq!(wide.mtp_head_rows(), Some(MtpHead::Wide));
     let named = read_one("./full").expect("a path");
     assert_eq!(
         named.mtp_head_rows(),

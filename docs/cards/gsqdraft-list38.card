@@ -1,18 +1,19 @@
-# gsqdraft-list38: Qwen3.8-Flash-Next IQ3_XXS's MTP draft over the shipped list's rows of its Q5_K `output`.
-# A draft step's whole head is 248,320 x 1,760 B = 437 MB, 0.26 to 0.29 ms at 1.5 to 1.67 TB/s; the list's 76,000 rows
-# are 133.8 MB, 0.08 to 0.10 ms [derived]: 0.18 to 0.19 ms a draft step, 0.36 to 0.57 ms of a 13.5 to 14.3 ms round of
-# two or three steps, +2.6 to +4.2 %. The list's misses take 0.4 % back on Korean, 1.9 % on prose and 3 to 4 % on code
-# [derived]: +2.2 to +3.8 % on Korean, +0.7 to +2.3 % on prose, none on code. The Korean prompt is the one a run can read.
+# gsqdraft-list38: Qwen3.8-Flash-Next IQ3_XXS's MTP draft over the widened list's rows of its Q5_K `output`.
+# A draft step's whole head is 248,320 x 1,760 B = 437 MB, 0.26 to 0.29 ms at 1.5 to 1.67 TB/s; 132,956 rows are
+# 234 MB, 0.14 to 0.15 ms [derived]: 0.11 to 0.14 ms a draft step, 0.33 to 0.42 ms of a 13.5 to 14.3 ms round of three.
+# The widened list misses at most .004 of the ids (gsqdraft-list27.card), 0 to 0.7 % of the tokens: +2.2 to +2.9 % on
+# every prompt. The shipped 76,000 rows would give -5.8 % on prose, +1.4 on code, +3.4 on Korean, -1.3 at 8.4k [derived].
 kind: ab
-question: what is left of the row list's gain on Flash-Next once its misses are paid?
-term: tok/s (timings.predicted_per_second) @ n=256 greedy, the Korean prompt, bloomery-serve on Qwen3.8-Flash-Next
+question: does the widened row list give Flash-Next's draft the 0.35 ms its head reads for nothing?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, the prose prompt, bloomery-serve on Qwen3.8-Flash-Next
   IQ3_XXS with its MTP draft, RTX 5090, BLOOMERY_RESIDENCY=off in both arms; changed arm BLOOMERY_MTP_HEAD_ROWS unset,
   base arm BLOOMERY_MTP_HEAD_ROWS=full, one binary
 unit: %
-predict: 1.5..4.5
+predict: 1.5..4
 rounds: 8
-condition: one lease, the 5090 alone; the changed arm's load prints `mtp head list rows=76000 from=shipped`, the base
-  arm's `mtp head full`; residency off, so the two arms' texts are equal; no row is [cpu-busy], [other-busy] or [cold]
-decide-in: the list stays the default on this file; read the code prompt once, where the misses are to cancel it
-decide-below: the misses cost more than the bytes: `full` for a round this long, the list for the 27B and Qwen4 alone
+condition: one lease, the 5090 alone; the changed arm's load prints `mtp head list rows=132956 from=shipped-wide`, the
+  base arm's `mtp head full`; residency off, so the two arms' texts are equal; no row is [cpu-busy], [other-busy] or
+  [cold]
+decide-in: the widened list stays the default on this file
+decide-below: the draft's walk is under another resource's shadow: time one round's launches before any draft-side term
 decide-above: the head was not under the host leg's shadow at all: read the draft step's launches once
