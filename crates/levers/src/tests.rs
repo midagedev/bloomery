@@ -82,6 +82,7 @@ fn pool(r: &LeverSpec) -> bool {
         || r.name == LINK_PUMP
         || r.name == WORD_OPS
         || r.name == OVERLAP
+        || r.name == BEHIND
         || r.name == PROMPT_ATTENTION
         || r.name == PROMPT_LAST
 }
@@ -801,6 +802,7 @@ fn accessors_read_their_rows() {
             LINK_PUMP,
             WORD_OPS,
             OVERLAP,
+            BEHIND,
             PROMPT_ATTENTION,
             PROMPT_LAST,
             PIN_MAIN,
@@ -3422,6 +3424,19 @@ fn overlap_is_on_unless_told_off() {
     let e = of(&[(OVERLAP, "early")]).expect_err("a word the row does not take");
     assert!(e.to_string().contains(OVERLAP), "{e}");
     assert!(read(&env(&[(OVERLAP, "off")]), NO_LEVER).is_ok());
+}
+
+/// The priority lever's reading ([`Scope::Behind`]): unset is off, `on` and `off` are the two values, anything else is
+/// refused by name, and every binary's `main` acts on it.
+#[test]
+fn products_run_behind_only_when_told() {
+    let of = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Behind).map(|l| behind_of(&l));
+    assert!(!of(&[]).unwrap());
+    assert!(of(&[(BEHIND, "on")]).unwrap());
+    assert!(!of(&[(BEHIND, "off")]).unwrap());
+    let e = of(&[(BEHIND, "least")]).expect_err("a word the row does not take");
+    assert!(e.to_string().contains(BEHIND), "{e}");
+    assert!(read(&env(&[(BEHIND, "on")]), NO_LEVER).is_ok());
 }
 
 /// The prompt attention's reading ([`Scope::PromptPass`]): unset is the registry's word, both words parse to

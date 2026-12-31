@@ -75,6 +75,8 @@ pub const TP_NODES: &str = "BLOOMERY_TP_NODES";
 pub const LINK_PUMP: &str = "BLOOMERY_LINK_PUMP";
 pub const WORD_OPS: &str = "BLOOMERY_WORD_OPS";
 pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
+/// Whether the experts' large products run behind the path beside them ([`crate::behind`]).
+pub const BEHIND: &str = "BLOOMERY_BEHIND";
 pub const PROMPT_ATTENTION: &str = "BLOOMERY_PROMPT_ATTENTION";
 /// The word an unset [`PROMPT_ATTENTION`] stands for.
 pub const PROMPT_ATTENTION_UNSET: &str = "rows";
@@ -832,6 +834,20 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               programmatic where it is its only edge and comes from a kernel, on a build for sm_90 or later; `off` \
               keeps the edges as captured, the same-binary arm. Both write the same bits. Read once, where the first \
               graph is captured.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: BEHIND,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Is("off"),
+        doc: "Whether, in a captured graph, a routed experts' product of more blocks than the card holds takes the least \
+              priority where another path runs beside it (`crates/gpu/src/behind.rs`): `on` lets the other path's \
+              launches have the next free slots, `off` places the blocks in launch order, the same-binary arm. Both \
+              write the same bits. Read once, where the first graph is captured.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

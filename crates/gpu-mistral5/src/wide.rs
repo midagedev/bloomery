@@ -14,10 +14,12 @@
 //! (a MoE block's mixer row and its shortcut row read the same block-start streams). The last
 //! block's read is the model's readout (`wide_residual_readout` and the final norm).
 //!
-//! A step and a verify's few rows at Nano's shape take a second entry of the same arithmetic,
-//! `wide_write_read_3x3072` ([`LANE_ROWS`]): one block of [`WIDE_LANES`] lanes a token, three values
-//! a lane, every load issued before the first use, the row held in registers through its norm, and
-//! the sum of squares kept in pairs of f32 ([`crate::dsum`]) instead of on the card's FP64 units.
+//! A step and a verify's few rows at Nano's width take a second form of the same arithmetic
+//! ([`LANE_ROWS`]), `wide_write_read_3x3072` over the trunk's three streams and
+//! `wide_write_read_1x3072` over the draft block's one: one block of [`WIDE_LANES`] lanes a token,
+//! three values a lane, every load issued before the first use, the row held in registers through
+//! its norm, and the sum of squares kept in pairs of f32 ([`crate::dsum`]) instead of on the card's
+//! FP64 units.
 //!
 //! The per-sublayer factors `f_s` (read), `c_s` (write) and `r_s` (keep) do not depend on the
 //! token: the header holds them (`model::arch::mistral5::wide`'s, made of the checkpoint's logits
@@ -43,17 +45,17 @@ const WIDE_THREADS_U32: u32 = WIDE_THREADS as u32;
 // The entry's `launch_bounds`, contract block and shared arrays are literals.
 const _: () = assert!(WIDE_THREADS == 256);
 
-/// Lanes of a block of `wide_write_read_3x3072`: one block a token, three values a lane.
+/// Lanes of a block of the lane forms: one block a token, three values a lane.
 pub const WIDE_LANES: usize = 1024;
 const WIDE_LANES_U32: u32 = WIDE_LANES as u32;
-/// The one shape `wide_write_read_3x3072` runs: Nano's three streams of 3072 values.
-const LANE_SHAPE: (usize, usize) = (3, 3072);
-/// The most tokens a boundary takes through `wide_write_read_3x3072`: a step's row and a draft
-/// window's. A prompt pass's rows keep the entry of 256 threads, whose blocks share an SM.
+/// The one width the lane forms run: Nano's rows of 3072 values, over one stream or three.
+const LANE_DIM: usize = 3072;
+/// The most tokens a boundary takes through a lane form: a step's row and a draft window's. A prompt
+/// pass's rows keep the entry of 256 threads, whose blocks share an SM.
 pub const LANE_ROWS: usize = 8;
-// The entry's `launch_bounds`, contract block, lane strides and shared arrays are literals.
-const _: () = assert!(WIDE_LANES == 1024 && LANE_SHAPE.1 == 3 * WIDE_LANES);
-/// Every verify's rows run the lane form.
+// The entries' `launch_bounds`, contract blocks, lane strides and shared arrays are literals.
+const _: () = assert!(WIDE_LANES == 1024 && LANE_DIM == 3 * WIDE_LANES);
+/// Every verify's rows run a lane form.
 const _: () = assert!(LANE_ROWS >= crate::body::VERIFY_ROWS);
 
 /// The most streams a launch takes: the factors of one sublayer are this many values at most.
@@ -122,14 +124,20 @@ unsafe fn put3(p: *mut f32, i: usize, v: [f32; 3]) {
     }
 }
 
-/// Three consecutive factors at `p`.
+/// The factors of `S` streams at `p`, 0 past them.
 ///
 /// # Safety
-/// `p .. p + 3` is readable.
+/// `p .. p + S` is readable; `S` is 1 or 3.
 #[inline(always)]
-unsafe fn factors3(p: *const f32) -> [f32; 3] {
+unsafe fn factors<const S: usize>(p: *const f32) -> [f32; 3] {
     // SAFETY: the caller's contract.
-    unsafe { [*p, *p.add(1), *p.add(2)] }
+    unsafe {
+        if S == 3 {
+            [*p, *p.add(1), *p.add(2)]
+        } else {
+            [*p, 0.0, 0.0]
+        }
+    }
 }
 
 /// One stream's three values after the write: `fma(u, c, x·r)`, rounded under `bf16`.
@@ -142,22 +150,29 @@ fn write3(u: [f32; 3], x: [f32; 3], c: f32, r: f32, bf16: bool) -> [f32; 3] {
     ]
 }
 
-/// The read's mix of one value over the three streams: the FMA chain in stream order from 0.
+/// The read's mix of one value over `S` streams: the FMA chain in stream order from 0.
 #[inline(always)]
-fn mix1(f: [f32; 3], x0: f32, x1: f32, x2: f32, bf16: bool) -> f32 {
-    rnd(
-        f[2].mul_add(x2, f[1].mul_add(x1, f[0].mul_add(x0, 0.0))),
-        bf16,
-    )
+fn mix1<const S: usize>(f: [f32; 3], x0: f32, x1: f32, x2: f32, bf16: bool) -> f32 {
+    let mut v = f[0].mul_add(x0, 0.0);
+    if S == 3 {
+        v = f[2].mul_add(x2, f[1].mul_add(x1, v));
+    }
+    rnd(v, bf16)
 }
 
 /// [`mix1`] of a lane's three values.
 #[inline(always)]
-fn mix3(f: [f32; 3], x0: [f32; 3], x1: [f32; 3], x2: [f32; 3], bf16: bool) -> [f32; 3] {
+fn mix3<const S: usize>(
+    f: [f32; 3],
+    x0: [f32; 3],
+    x1: [f32; 3],
+    x2: [f32; 3],
+    bf16: bool,
+) -> [f32; 3] {
     [
-        mix1(f, x0[0], x1[0], x2[0], bf16),
-        mix1(f, x0[1], x1[1], x2[1], bf16),
-        mix1(f, x0[2], x1[2], x2[2], bf16),
+        mix1::<S>(f, x0[0], x1[0], x2[0], bf16),
+        mix1::<S>(f, x0[1], x1[1], x2[1], bf16),
+        mix1::<S>(f, x0[2], x1[2], x2[2], bf16),
     ]
 }
 
@@ -179,6 +194,169 @@ fn norm3(v: [f32; 3], k: f32, g: [f32; 3], bf16: bool) -> [f32; 3] {
         rnd(mul_rn_f32(mul_rn_f32(v[1], k), g[1]), bf16),
         rnd(mul_rn_f32(mul_rn_f32(v[2], k), g[2]), bf16),
     ]
+}
+
+/// Where a lane form's block reads and writes: the launch's buffers.
+#[derive(Clone, Copy)]
+struct LaneBufs {
+    upd: *const f32,
+    extra: *const f32,
+    coef: *const f32,
+    norm_a: *const f32,
+    norm_b: *const f32,
+    streams: *mut f32,
+    out_a: *mut f32,
+    out_b: *mut f32,
+}
+
+/// Token `blockIdx.x` of a lane form over `S` streams of [`LANE_DIM`] values: the values of
+/// `wide_write_read`, each lane the three at `tid + 1024·v`. Its sums of squares are [`Pair`]s,
+/// joined in f64 by one lane, so a normed row is the other entry's bit for bit unless the mean
+/// stands on a rounding boundary of f32 ([`crate::dsum`]). `at` holds the places of the write's
+/// factors and the two reads'.
+///
+/// # Safety
+///
+/// A launch of blocks of 1024 threads under the entry's contract at `S` streams (1 or 3), `b` its
+/// buffers, `shared` the block's own arrays of 64, 64 and 2 values.
+#[inline(always)]
+unsafe fn lane_block<const S: usize>(
+    b: LaneBufs,
+    (flags, m, eps): (u32, u32, f32),
+    at: [u32; 3],
+    shared: (*mut f32, *mut f32, *mut f32),
+    fault: FaultSink,
+) {
+    let t = thread::blockIdx_x() as usize;
+    // Block-uniform: no barrier below is skipped by part of a block.
+    if t >= m as usize {
+        return;
+    }
+    let tid = thread::threadIdx_x() as usize;
+    let write = flags & flag::WRITE != 0;
+    let has_extra = flags & flag::EXTRA != 0;
+    let read_b = flags & flag::READ_B != 0;
+    let bf16 = flags & flag::BF16 != 0;
+    let row = t * LANE_DIM;
+    // SAFETY: t < m, so each row's 3072 values (and the token's S·3072 of the streams) lie in
+    // their buffers by the launch contract, the factors' S and 2·S values too. Lane `tid` (< 1024)
+    // alone reaches the values tid + 1024·v of this token's rows.
+    let (xs, u, e, wc, wr, fa, fb, ga, gb) = unsafe {
+        let w = b.coef.add(at[0] as usize);
+        (
+            b.streams.add(row * S),
+            lane3(b.upd.add(row), tid),
+            if has_extra {
+                lane3(b.extra.add(row), tid)
+            } else {
+                [0.0; 3]
+            },
+            factors::<S>(w),
+            factors::<S>(w.add(S)),
+            factors::<S>(b.coef.add(at[1] as usize)),
+            factors::<S>(b.coef.add(at[2] as usize)),
+            lane3(b.norm_a, tid),
+            lane3(b.norm_b, tid),
+        )
+    };
+    let (x0, x1, x2) = if write {
+        // SAFETY: as above; the streams are 3072 values apart.
+        let (x0, x1, x2) = unsafe {
+            (
+                lane3(xs, tid),
+                if S == 3 {
+                    lane3(xs.add(3072), tid)
+                } else {
+                    [0.0; 3]
+                },
+                if S == 3 {
+                    lane3(xs.add(6144), tid)
+                } else {
+                    [0.0; 3]
+                },
+            )
+        };
+        let one = |v: f32, w: f32| {
+            let v = rnd(v, bf16);
+            if has_extra { v + rnd(w, bf16) } else { v }
+        };
+        let u = [one(u[0], e[0]), one(u[1], e[1]), one(u[2], e[2])];
+        (
+            write3(u, x0, wc[0], wr[0], bf16),
+            write3(u, x1, wc[1], wr[1], bf16),
+            write3(u, x2, wc[2], wr[2], bf16),
+        )
+    } else {
+        // The embedding's start: every stream is the token's row as it stands.
+        (u, u, u)
+    };
+    // SAFETY: as the loads above; no lane reads another's values.
+    unsafe {
+        put3(xs, tid, x0);
+        if S == 3 {
+            put3(xs.add(3072), tid, x1);
+            put3(xs.add(6144), tid, x2);
+        }
+    }
+    let ma = mix3::<S>(fa, x0, x1, x2, bf16);
+    let mb = if read_b {
+        mix3::<S>(fb, x0, x1, x2, bf16)
+    } else {
+        [0.0; 3]
+    };
+    let sa = squares3(ma).warp_sum();
+    let sb = squares3(mb).warp_sum();
+    let (pa, pb, ps) = shared;
+    let (warp, lane) = (tid / 32, tid % 32);
+    if lane == 0 {
+        // SAFETY: warp < 32, two values a warp in 64 slots; its lane 0 alone writes them before
+        // the barrier that publishes them.
+        unsafe {
+            *pa.add(2 * warp) = sa.hi;
+            *pa.add(2 * warp + 1) = sa.lo;
+            *pb.add(2 * warp) = sb.hi;
+            *pb.add(2 * warp + 1) = sb.lo;
+        }
+    }
+    thread::sync_threads();
+    if warp == 0 {
+        // SAFETY: lane < 32; every warp's pair was written before the barrier above.
+        let (a, b) = unsafe {
+            (
+                Pair {
+                    hi: *pa.add(2 * lane),
+                    lo: *pa.add(2 * lane + 1),
+                },
+                Pair {
+                    hi: *pb.add(2 * lane),
+                    lo: *pb.add(2 * lane + 1),
+                },
+            )
+        };
+        let (a, b) = (a.warp_sum(), b.warp_sum());
+        if lane == 0 {
+            let (ta, tb) = (a.wide(), b.wide());
+            if !ta.is_finite() || (read_b && !tb.is_finite()) {
+                fault.raise(FaultSite::HcMix);
+            }
+            // SAFETY: two slots, thread 0 alone writes them before the barrier below.
+            unsafe {
+                *ps = norm_scale(ta, 3072, eps);
+                *ps.add(1) = norm_scale(tb, 3072, eps);
+            }
+        }
+    }
+    thread::sync_threads();
+    // SAFETY: thread 0 wrote both slots before the barrier above.
+    let (ka, kb) = unsafe { (*ps, *ps.add(1)) };
+    // SAFETY: t < m, so the token's 3072 values lie in each output by the launch contract; lane
+    // `tid` alone writes its three.
+    unsafe {
+        put3(b.out_a.add(row), tid, norm3(ma, ka, ga, bf16));
+        if read_b {
+            put3(b.out_b.add(row), tid, norm3(mb, kb, gb, bf16));
+        }
+    }
 }
 
 #[cuda_module]
@@ -353,10 +531,7 @@ mod wide_kernels {
         }
     }
 
-    /// [`wide_write_read`] of token `blockIdx.x` at three streams of 3072 values, a write (never
-    /// the embedding's start): the same values, each lane the three at `tid + 1024·v`. Its sums of
-    /// squares are [`Pair`]s, joined in f64 by one lane, so a normed row is the other entry's bit for
-    /// bit unless the mean stands on a rounding boundary of f32 ([`crate::dsum`]).
+    /// [`wide_write_read`] at three streams of 3072 values, a lane a third of a stride ([`lane_block`]).
     #[allow(
         clippy::too_many_arguments,
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -399,133 +574,90 @@ mod wide_kernels {
         static mut SA: SharedArray<f32, 64> = SharedArray::UNINIT;
         static mut SB: SharedArray<f32, 64> = SharedArray::UNINIT;
         static mut SCALE: SharedArray<f32, 2> = SharedArray::UNINIT;
-        let t = thread::blockIdx_x() as usize;
-        // Block-uniform: no barrier below is skipped by part of a block.
-        if t >= m as usize {
-            return;
-        }
-        let tid = thread::threadIdx_x() as usize;
-        let has_extra = flags & flag::EXTRA != 0;
-        let read_b = flags & flag::READ_B != 0;
-        let bf16 = flags & flag::BF16 != 0;
-        // SAFETY: t < m, so each row's 3072 values (and the token's 9216 of the streams) lie in
-        // their buffers by the launch contract, the factors' three and six values too. Lane `tid`
-        // (< 1024) alone reaches the values tid + 1024·v of this token's rows.
-        let (xs, u, e, wc, wr, fa, fb, ga, gb) = unsafe {
-            let xs = streams.as_mut_ptr().add(t * 9216);
-            let c = coef.as_ptr();
-            (
-                xs,
-                lane3(upd.as_ptr().add(t * 3072), tid),
-                if has_extra {
-                    lane3(extra.as_ptr().add(t * 3072), tid)
-                } else {
-                    [0.0; 3]
-                },
-                factors3(c.add(w_at as usize)),
-                factors3(c.add(w_at as usize + 3)),
-                factors3(c.add(a_at as usize)),
-                factors3(c.add(b_at as usize)),
-                lane3(norm_a.as_ptr(), tid),
-                lane3(norm_b.as_ptr(), tid),
-            )
+        let bufs = LaneBufs {
+            upd: upd.as_ptr(),
+            extra: extra.as_ptr(),
+            coef: coef.as_ptr(),
+            norm_a: norm_a.as_ptr(),
+            norm_b: norm_b.as_ptr(),
+            streams: streams.as_mut_ptr(),
+            out_a: out_a.as_mut_ptr(),
+            out_b: out_b.as_mut_ptr(),
         };
-        // SAFETY: as above; the three streams are 3072 values apart.
-        let (x0, x1, x2) = unsafe {
-            (
-                lane3(xs, tid),
-                lane3(xs.add(3072), tid),
-                lane3(xs.add(6144), tid),
-            )
-        };
-        let one = |v: f32, w: f32| {
-            let v = rnd(v, bf16);
-            if has_extra { v + rnd(w, bf16) } else { v }
-        };
-        let u = [one(u[0], e[0]), one(u[1], e[1]), one(u[2], e[2])];
-        let x0 = write3(u, x0, wc[0], wr[0], bf16);
-        let x1 = write3(u, x1, wc[1], wr[1], bf16);
-        let x2 = write3(u, x2, wc[2], wr[2], bf16);
-        // SAFETY: as the loads above; no lane reads another's values.
+        // SAFETY: the launch contract's lengths and block, forwarded; SA, SB and SCALE are this block's
+        // own shared arrays, and the raw form reaches each `static mut` without a reference.
         unsafe {
-            put3(xs, tid, x0);
-            put3(xs.add(3072), tid, x1);
-            put3(xs.add(6144), tid, x2);
-        }
-        let ma = mix3(fa, x0, x1, x2, bf16);
-        let mb = if read_b {
-            mix3(fb, x0, x1, x2, bf16)
-        } else {
-            [0.0; 3]
-        };
-        let sa = squares3(ma).warp_sum();
-        let sb = squares3(mb).warp_sum();
-        // SAFETY: SA, SB and SCALE are this block's own shared arrays; the raw form reaches each
-        // `static mut` without a reference.
-        let (pa, pb, ps) = unsafe {
-            (
+            let shared = (
                 SharedArray::as_raw_mut_ptr(&raw mut SA),
                 SharedArray::as_raw_mut_ptr(&raw mut SB),
                 SharedArray::as_raw_mut_ptr(&raw mut SCALE),
-            )
-        };
-        let (warp, lane) = (tid / 32, tid % 32);
-        if lane == 0 {
-            // SAFETY: warp < 32, two values a warp in 64 slots; its lane 0 alone writes them before
-            // the barrier that publishes them.
-            unsafe {
-                *pa.add(2 * warp) = sa.hi;
-                *pa.add(2 * warp + 1) = sa.lo;
-                *pb.add(2 * warp) = sb.hi;
-                *pb.add(2 * warp + 1) = sb.lo;
-            }
-        }
-        thread::sync_threads();
-        if warp == 0 {
-            // SAFETY: lane < 32; every warp's pair was written before the barrier above.
-            let (a, b) = unsafe {
-                (
-                    Pair {
-                        hi: *pa.add(2 * lane),
-                        lo: *pa.add(2 * lane + 1),
-                    },
-                    Pair {
-                        hi: *pb.add(2 * lane),
-                        lo: *pb.add(2 * lane + 1),
-                    },
-                )
-            };
-            let (a, b) = (a.warp_sum(), b.warp_sum());
-            if lane == 0 {
-                let (ta, tb) = (a.wide(), b.wide());
-                if !ta.is_finite() || (read_b && !tb.is_finite()) {
-                    fault.raise(FaultSite::HcMix);
-                }
-                // SAFETY: two slots, thread 0 alone writes them before the barrier below.
-                unsafe {
-                    *ps = norm_scale(ta, 3072, eps);
-                    *ps.add(1) = norm_scale(tb, 3072, eps);
-                }
-            }
-        }
-        thread::sync_threads();
-        // SAFETY: thread 0 wrote both slots before the barrier above.
-        let (ka, kb) = unsafe { (*ps, *ps.add(1)) };
-        // SAFETY: t < m, so the token's 3072 values lie in each output by the launch contract; lane
-        // `tid` alone writes its three.
-        unsafe {
-            put3(
-                out_a.as_mut_ptr().add(t * 3072),
-                tid,
-                norm3(ma, ka, ga, bf16),
             );
-            if read_b {
-                put3(
-                    out_b.as_mut_ptr().add(t * 3072),
-                    tid,
-                    norm3(mb, kb, gb, bf16),
-                );
-            }
+            lane_block::<3>(bufs, (flags, m, eps), [w_at, a_at, b_at], shared, fault);
+        }
+    }
+
+    /// [`wide_write_read`] at one stream of 3072 values, a lane a third of a stride ([`lane_block`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(1024)]
+    #[launch_contract(
+        domain = 1,
+        block = (1024, 1, 1),
+        requires = (
+            streams.len() >= m * 3072,
+            upd.len() >= m * 3072,
+            extra.len() >= m * 3072,
+            coef.len() >= w_at + 2,
+            coef.len() >= a_at + 1,
+            coef.len() >= b_at + 1,
+            norm_a.len() >= 3072,
+            norm_b.len() >= 3072,
+            out_a.len() >= m * 3072,
+            out_b.len() >= m * 3072
+        )
+    )]
+    pub fn wide_write_read_1x3072(
+        upd: &[f32],
+        extra: &[f32],
+        coef: &[f32],
+        norm_a: &[f32],
+        norm_b: &[f32],
+        flags: u32,
+        m: u32,
+        eps: f32,
+        w_at: u32,
+        a_at: u32,
+        b_at: u32,
+        mut streams: DisjointSlice<f32>,
+        mut out_a: DisjointSlice<f32>,
+        mut out_b: DisjointSlice<f32>,
+        fault: FaultSink,
+    ) {
+        static mut SA: SharedArray<f32, 64> = SharedArray::UNINIT;
+        static mut SB: SharedArray<f32, 64> = SharedArray::UNINIT;
+        static mut SCALE: SharedArray<f32, 2> = SharedArray::UNINIT;
+        let bufs = LaneBufs {
+            upd: upd.as_ptr(),
+            extra: extra.as_ptr(),
+            coef: coef.as_ptr(),
+            norm_a: norm_a.as_ptr(),
+            norm_b: norm_b.as_ptr(),
+            streams: streams.as_mut_ptr(),
+            out_a: out_a.as_mut_ptr(),
+            out_b: out_b.as_mut_ptr(),
+        };
+        // SAFETY: the launch contract's lengths and block, forwarded; SA, SB and SCALE are this block's
+        // own shared arrays, and the raw form reaches each `static mut` without a reference.
+        unsafe {
+            let shared = (
+                SharedArray::as_raw_mut_ptr(&raw mut SA),
+                SharedArray::as_raw_mut_ptr(&raw mut SB),
+                SharedArray::as_raw_mut_ptr(&raw mut SCALE),
+            );
+            lane_block::<1>(bufs, (flags, m, eps), [w_at, a_at, b_at], shared, fault);
         }
     }
 }
@@ -704,11 +836,37 @@ impl WideKernels {
             ));
         }
         let grid = launch_u32(WHAT, "m", m)?;
-        if (ns, d) == LANE_SHAPE && m <= LANE_ROWS && flags & flag::WRITE != 0 {
+        let lanes = d == LANE_DIM && m <= LANE_ROWS;
+        if lanes && ns == 3 {
             let prep = self
                 .module
                 .prepare_wide_write_read_3x3072(LaunchConfig1D::new(grid, WIDE_LANES_U32, 0))?;
             self.module.wide_write_read_3x3072(
+                stream,
+                &prep,
+                upd,
+                extra,
+                coef,
+                a.norm,
+                norm_b,
+                flags,
+                grid,
+                spec.eps,
+                launch_u32(WHAT, "w_at", w_at)?,
+                launch_u32(WHAT, "a_at", a.at)?,
+                launch_u32(WHAT, "b_at", b_at)?,
+                streams,
+                out_a,
+                out_b,
+                fault,
+            )?;
+            return Ok(());
+        }
+        if lanes && ns == 1 {
+            let prep = self
+                .module
+                .prepare_wide_write_read_1x3072(LaunchConfig1D::new(grid, WIDE_LANES_U32, 0))?;
+            self.module.wide_write_read_1x3072(
                 stream,
                 &prep,
                 upd,

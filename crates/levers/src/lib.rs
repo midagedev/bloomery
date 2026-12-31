@@ -33,7 +33,7 @@ use std::sync::OnceLock;
 mod registry;
 use registry::REGISTRY;
 pub use registry::{
-    AUTOTUNE, BULK_PROMPT, BULK_SHARE, BULK_SHARE_MAX, ELASTIC, INK2_DENSE, INK2_LOOPCD,
+    AUTOTUNE, BEHIND, BULK_PROMPT, BULK_SHARE, BULK_SHARE_MAX, ELASTIC, INK2_DENSE, INK2_LOOPCD,
     INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES, INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES,
     INK2_PASSES_MAX, METAL_MX8, MXFP6, NL_WEIGHTS, NL_WEIGHTS_MAX, NL_WEIGHTS_MIN,
     NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS, PREPARE_Q8, PROJ_ACT,
@@ -1373,6 +1373,10 @@ pub(crate) enum Scope<'a> {
     /// Whether captured kernels are set up early ([`overlap`]), read where the
     /// first graph is captured, below every binary's `main`.
     Overlap,
+    /// Whether captured experts' products run behind the path beside them
+    /// ([`behind`]), read where the first graph is captured, below every
+    /// binary's `main`.
+    Behind,
     /// How a Hy4 prompt pass runs ([`prompt_attention`], [`prompt_last`]), read
     /// where the pass's shape is picked, below every binary's `main`.
     PromptPass,
@@ -1432,6 +1436,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
     let pump = |name: &str| name == LINK_PUMP;
     let words = |name: &str| name == WORD_OPS;
     let early = |name: &str| name == OVERLAP;
+    let behind = |name: &str| name == BEHIND;
     let prompt = |name: &str| name == PROMPT_ATTENTION || name == PROMPT_LAST;
     let lend = |name: &str| name == NODE_LEND;
     let hook = |name: &str| name == NEED_HOOK;
@@ -1448,6 +1453,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
                     || pump(row.name)
                     || words(row.name)
                     || early(row.name)
+                    || behind(row.name)
                     || prompt(row.name)
                     || lend(row.name)
                     || hook(row.name)
@@ -1471,6 +1477,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
             }
             (Site::Parsed { .. }, Scope::WordOps) if words(row.name) => true,
             (Site::Parsed { .. }, Scope::Overlap) if early(row.name) => true,
+            (Site::Parsed { .. }, Scope::Behind) if behind(row.name) => true,
             (Site::Parsed { .. }, Scope::PromptPass) if prompt(row.name) => true,
             (Site::Parsed { .. }, Scope::NodeLend) if lend(row.name) => true,
             (Site::Parsed { .. }, Scope::CardBudget)
@@ -4877,6 +4884,25 @@ fn overlap_of(levers: &Levers) -> bool {
         None => true,
         Some(Value::Flag(on)) => *on,
         v => panic!("{OVERLAP} holds {v:?}, not on or off"),
+    }
+}
+
+/// `BLOOMERY_BEHIND` from the process environment ([`BEHIND`]), parsed as
+/// [`at_main`] parses it, and refused when it is set to a value its kind does
+/// not take and when a retired name is set: whether a captured graph's experts'
+/// products larger than the card run behind the path beside them, false when
+/// unset. Nothing else.
+pub fn behind() -> Result<bool, LeverError> {
+    let env = process_env();
+    Ok(behind_of(&read(&env, Scope::Behind)?))
+}
+
+/// [`behind`] of a reading that holds the row.
+fn behind_of(levers: &Levers) -> bool {
+    match &levers.entry(BEHIND).value {
+        None => false,
+        Some(Value::Flag(on)) => *on,
+        v => panic!("{BEHIND} holds {v:?}, not on or off"),
     }
 }
 

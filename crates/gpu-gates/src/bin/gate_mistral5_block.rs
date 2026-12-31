@@ -44,10 +44,11 @@
 //! - `flash_noshortcut_m<rows>_*`: block 1 without its shortcut (the Flash's next-token block): its routed inputs refused before
 //!   the back, and read off the FFN's normed row after it; the block-start row must be red against them;
 //! - `wide_<dim>_m<rows>_<precision>`: the boundary at Nano's and Flash's widths (3072, 5632) with
-//!   three streams, a write with the extra update and two reads, bit for bit; at 3072 four rows run
-//!   the lane form (`wide::LANE_ROWS`) and twelve the 256-thread form. `_noextra` writes the one
+//!   three streams, a write with the extra update and two reads, bit for bit; at 3072 up to eight
+//!   rows run a lane form (`wide::LANE_ROWS`) and twelve the 256-thread form. `_noextra` writes the one
 //!   update, `_noreadb` takes the one read and must leave the second's rows as they were, `_neither`
-//!   both: the blocks above are 512 wide, so these are the lane form's clauses;
+//!   both, and `_start` starts every stream from its token's row; `wide_3072_s1_…` is the draft
+//!   block's one stream: the blocks above are 512 wide, so these are the lane forms' clauses;
 //! - `hosted_join_m<rows>`: the placed join at Nano's latent width (768) over a mix of card and host
 //!   slots, the sum and the normed row bit for bit, in its lane form (four rows) and its 256-thread
 //!   form (twelve);
@@ -1142,33 +1143,44 @@ mod gate {
         Ok(())
     }
 
-    /// The wide boundary at a real width: a write with and without the extra update, with one read
-    /// and with two, over random streams, against the host's write and reads, bit for bit.
+    /// The wide boundary at a real width: a write with and without the extra update and the streams'
+    /// start, with one read and with two, over random streams, against the host's write and reads,
+    /// bit for bit.
     fn wide_dims(gpu: &Gpu, k: &WideKernels, ck: &mut Checks) -> Result<(), GateError> {
         /// What the second read's rows hold before a boundary that takes one read.
         const LEFT: f32 = -7.25;
-        /// The boundary's second update and second read, and the clause's suffix.
-        const FORMS: [(bool, bool, &str); 4] = [
-            (true, true, ""),
-            (false, true, "_noextra"),
-            (true, false, "_noreadb"),
-            (false, false, "_neither"),
+        /// Whether the boundary writes an update (or starts the streams from its rows), its second
+        /// update and second read, and the clause's suffix.
+        const FORMS: [(bool, bool, bool, &str); 6] = [
+            (true, true, true, ""),
+            (true, false, true, "_noextra"),
+            (true, true, false, "_noreadb"),
+            (true, false, false, "_neither"),
+            (false, false, true, "_start"),
+            (false, false, false, "_start_noreadb"),
         ];
         let mut rng = GateRng(0x7769_6465);
-        for (dim, m) in [(3072usize, 4usize), (3072, 12), (5632, 4)] {
-            for (bf, (two, both, form)) in [true, false]
+        for (dim, m, ns) in [
+            (3072usize, 4usize, S),
+            (3072, 12, S),
+            (5632, 4, S),
+            (3072, 1, 1usize),
+            (3072, 4, 1),
+            (3072, 12, 1),
+        ] {
+            for (bf, (update, two, both, form)) in [true, false]
                 .into_iter()
                 .flat_map(|bf| FORMS.map(|f| (bf, f)))
             {
                 let c = CardWide {
                     dim,
-                    streams: S,
+                    streams: ns,
                     eps: EPS,
                     bf16: bf,
                 };
                 let hw = WideSpec {
                     dim,
-                    streams: S,
+                    streams: ns,
                     norm_eps: EPS,
                     precision: if bf {
                         Precision::Bf16Served
@@ -1183,11 +1195,13 @@ mod gate {
                         v
                     }
                 };
-                let streams = r(uni(&mut rng, m * S * dim, -2.0, 2.0));
+                let streams = r(uni(&mut rng, m * ns * dim, -2.0, 2.0));
                 let upd = uni(&mut rng, m * dim, -2.0, 2.0);
+                // A start's rows are the embedding's, in the streams' own precision.
+                let upd = if update { upd } else { r(upd) };
                 let extra = uni(&mut rng, m * dim, -2.0, 2.0);
                 let mut factors = |of: fn(f32) -> f32| -> Vec<f32> {
-                    uni(&mut rng, S, -2.0, 2.0).into_iter().map(of).collect()
+                    uni(&mut rng, ns, -2.0, 2.0).into_iter().map(of).collect()
                 };
                 let write = factors(write_factor);
                 let keep = factors(|l| keep_factor(l, MAX_FORGET));
@@ -1210,10 +1224,14 @@ mod gate {
                     st,
                     &c,
                     (m, &d_coef),
-                    Write::Update {
-                        upd: &d_upd,
-                        extra: two.then_some(&d_extra),
-                        at: 0,
+                    if update {
+                        Write::Update {
+                            upd: &d_upd,
+                            extra: two.then_some(&d_extra),
+                            at: 0,
+                        }
+                    } else {
+                        Write::Init(&d_upd)
                     },
                     &mut d_streams,
                     (
@@ -1233,13 +1251,17 @@ mod gate {
                     gpu.layer_sink(0)?,
                 )?;
                 let mut hs = streams.clone();
-                let row = S * dim;
+                let row = ns * dim;
                 for ((x, u), e) in hs
                     .chunks_exact_mut(row)
                     .zip(upd.chunks_exact(dim))
                     .zip(extra.chunks_exact(dim))
                 {
-                    hw.write(x, writer(&write, &keep), u, two.then_some(e))?;
+                    if update {
+                        hw.write(x, writer(&write, &keep), u, two.then_some(e))?;
+                    } else {
+                        x.copy_from_slice(&hw.embed(u)?);
+                    }
                 }
                 let mut ha = Vec::new();
                 let mut hb = Vec::new();
@@ -1251,7 +1273,11 @@ mod gate {
                         hb.extend(std::iter::repeat_n(LEFT, dim));
                     }
                 }
-                let tag = format!("wide_{dim}_m{m}_{}{form}", if bf { "bf16" } else { "f32" });
+                let one = if ns == 1 { "_s1" } else { "" };
+                let tag = format!(
+                    "wide_{dim}{one}_m{m}_{}{form}",
+                    if bf { "bf16" } else { "f32" }
+                );
                 ck.exact(&format!("{tag}_streams"), &d_streams.to_host_vec(st)?, &hs);
                 ck.exact(&format!("{tag}_read_a"), &out_a.to_host_vec(st)?, &ha);
                 ck.exact(&format!("{tag}_read_b"), &out_b.to_host_vec(st)?, &hb);
