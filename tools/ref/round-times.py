@@ -4,10 +4,12 @@
   round-times.py LOG [--bin B] [--from R]
   round-times.py --self-test
 
-One table a number of drafts: each part's mean, median and 90th percentile, us, the card's parts (events on the
+One table a number of draft walks and of the ids proposed from them (the verify runs one row more than those): each
+part's mean, median and 90th percentile, us, the card's parts (events on the
 engine's stream: launch latencies and waits for the host included) and then the engine thread's, each set with its
 sum, which is one round. A round with no gap to the one before it (a request's first, a round after other work) is
-left out of the table and counted. --from leaves out the first R records. Read-only.
+left out of the table and counted. Then the first draft by the rows it runs, the ids the round before accepted and
+one: it replays them. --from leaves out the first R records. Read-only.
 """
 import argparse
 import statistics
@@ -36,25 +38,29 @@ def parts(f):
 
 
 def tables(recs):
-    by, apart = {}, 0
+    by, replay, apart, before = {}, {}, 0, None
     for f in recs:
-        p = parts(f)
+        p, last, before = parts(f), before, f
         if p is None:
             apart += 1
             continue
-        by.setdefault(len(f["card_draft_us"]), []).append((f, *p))
-    return by, apart
+        by.setdefault((len(f["card_draft_us"]), f["proposed"]), []).append((f, *p))
+        if last is not None and "draft 1" in p[0]:
+            replay.setdefault(last["accepted"] + 1, []).append(p[0]["draft 1"])
+    return by, replay, apart
 
 
-def show(by, apart, left_out):
-    for n, rows in sorted(by.items()):
+def show(by, replay, apart, left_out):
+    for (n, proposed), rows in sorted(by.items()):
         accepted = sum(f["accepted"] for f, _, _ in rows) / len(rows)
-        print(f"{n} drafts: {len(rows)} rounds, {accepted:.2f} accepted a round")
+        print(f"{n} drafts, {proposed} proposed: {len(rows)} rounds, {accepted:.2f} accepted a round")
         for title, at in (("card", 1), ("host", 2)):
             for name in [*rows[0][at], "sum"]:
                 v = sorted(sum(r[at].values()) if name == "sum" else r[at][name] for r in rows)
                 print(f"  {title} {name:<11}{statistics.fmean(v):9.1f} {statistics.median(v):9.1f} "
                       f"{v[min(len(v) - 1, len(v) * 9 // 10)]:9.1f}")
+    for m, v in sorted(replay.items()):
+        print(f"draft 1 over {m} rows: {statistics.fmean(v):.1f} {statistics.median(v):.1f}, {len(v)} rounds")
     print(f"mean, median, p90 in us; {apart} rounds with no gap before them, {left_out} no drafted round")
 
 
@@ -71,21 +77,24 @@ def read(path, bin_name):
 def self_test():
     host = "host_propose_us=1.0 host_queue_us=2.0 host_draft_wait_us=3.0 host_plan_us=4.0 host_launch_us=5.0 " \
            "host_serve_us=6.0 host_read_wait_us=7.0 host_keep_us={k}"
-    line = "stat round proposed=2 accepted={a} card_to_draft_us={g} card_draft_us=[20.0,30.5] card_to_verify_us=4.0 " \
-           "card_verify_us=100.0 host_turn_us=9.0 " + host + " left_out={l}"
+    line = "stat round proposed={p} accepted={a} card_to_draft_us={g} card_draft_us=[20.0,30.5] " \
+           "card_to_verify_us=4.0 card_verify_us=100.0 host_turn_us=9.0 " + host + " left_out={l}"
     first = "stat round proposed=2 accepted=0 card_draft_us=[1.0,1.0] card_to_verify_us=1.0 card_verify_us=1.0 " \
             + host.format(k="1.0") + " left_out=0"
     with tempfile.TemporaryDirectory() as d:
         log = Path(d) / "log"
-        log.write_text("\n".join(["a server's own line", first, line.format(a=1, g="10.0", k="8.0", l=0),
-                                  line.format(a=2, g="30.0", k="10.0", l=3),
-                                  line.format(a=2, g="30.0", k="10.0", l=3)[:90]]) + "\n")
+        log.write_text("\n".join(["a server's own line", first, line.format(p=2, a=1, g="10.0", k="8.0", l=0),
+                                  line.format(p=2, a=2, g="30.0", k="10.0", l=3),
+                                  line.format(p=1, a=1, g="30.0", k="10.0", l=0),
+                                  line.format(p=2, a=2, g="30.0", k="10.0", l=3)[:90]]) + "\n")
         recs = read(log, BIN)
-    by, apart = tables(recs)
-    rows = by.get(2, [])
-    got = {"rounds": (len(recs), len(rows), apart), "drafts": [r[1]["draft 2"] for r in rows],
+    by, replay, apart = tables(recs)
+    rows = by.get((2, 2), [])
+    got = {"rounds": (len(recs), apart), "tables": {k: len(v) for k, v in by.items()}, "replay": replay,
+           "drafts": [r[1]["draft 2"] for r in rows],
            "card": [sum(r[1].values()) for r in rows], "host": [sum(r[2].values()) for r in rows]}
-    want = {"rounds": (3, 2, 1), "drafts": [30.5, 30.5], "card": [164.5, 184.5], "host": [45.0, 47.0]}
+    want = {"rounds": (4, 1), "tables": {(2, 2): 2, (2, 1): 1}, "replay": {1: [20.0], 2: [20.0], 3: [20.0]},
+            "drafts": [30.5, 30.5], "card": [164.5, 184.5], "host": [45.0, 47.0]}
     bad = {k: (got[k], w) for k, w in want.items() if got[k] != w}
     print(f"round-times self-test: {len(want) - len(bad)} of {len(want)} as built" + (f", not {bad}" if bad else ""))
     sys.exit(bool(bad))
@@ -105,5 +114,5 @@ if __name__ == "__main__":
     recs = read(a.log, a.bin)[a.start:]
     if not recs:
         sys.exit(f"round-times.py: no record from {a.start} on")
-    by, apart = tables(recs)
-    show(by, apart, sum(f["left_out"] for f in recs))
+    by, replay, apart = tables(recs)
+    show(by, replay, apart, sum(f["left_out"] for f in recs))
