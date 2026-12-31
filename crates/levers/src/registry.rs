@@ -2388,7 +2388,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     LeverSpec {
         name: PASS_WEIGHTS,
         class: Class::A,
-        kind: Kind::Words(&["file", "fp4"]),
+        kind: Kind::Words(&["file", "fp4", "fp4-weights", "fp4-rows"]),
         default: Unset::Means("`file`"),
         doc: "What the matrix products of a long prompt unit read where a site is a low-bit K- or I-quant or \
               Q2_0 (the Glimmer seat reads it, and a dense Qwen3.5 to Qwen3.8 load). `file` reads the file's \
@@ -2401,7 +2401,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               is about two dense matrices at 4.5 bits a value. A named `fp4` stops the load by name where the build \
               has no native FP4 product, where a dense site has no such type, beside `BLOOMERY_PASS_MLP=split`, \
               beside host layers, and beside `BLOOMERY_PREFILL=steps`. The seat's load line prints the word \
-              (`pass_weights`).",
+              (`pass_weights`). Two words measure `fp4`'s two roundings apart and are slower than it, on the \
+              split launches and 512-row units: `fp4-weights` reads the NVFP4 matrices with 8-bit rows, `fp4-rows` the \
+              file's values with rows rounded to FP4.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

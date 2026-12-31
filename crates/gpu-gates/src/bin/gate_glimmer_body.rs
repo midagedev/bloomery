@@ -132,6 +132,9 @@
 //!   output gate and O of every layer on FP4 rows beside its Q8_0 k and v. `mixed_twin_joined_norm`: the unit's logits with its
 //!   joins fused bit for bit those of the split joins, one joined launch a sub-layer but the last. `mixed_twin_short_is_file`: a
 //!   prompt of fewer rows than a twin is made for, and the steps after it, bit for bit the load on the file's values.
+//!   `mixed_twin_apart`: the two words that round one side alone (`fp4-weights`, `fp4-rows`), each on a load of its own,
+//!   between `ROUNDED_LEAST` and [`TWIN_BAND`] on the split launches with no projection on FP4 rows; a word whose rounding never
+//!   ran (`WideActs::read_as_fp4` without its call) is under the first.
 //!   `mixed_twin_bytes`: the pass holds no more than its plan. On a build with no native FP4 product the word is refused by name
 //!   (`mixed_twin_refused`). Mutants: the down's planes never written (`gated_twin` without its second `write_held`: refused by
 //!   name, the load's first prompt stops); the up's site in the gate's slot (`over_twin` zipping `[0, 0, 0]`: the same); the
@@ -362,6 +365,10 @@ mod gate {
     /// NVFP4. [derived, no reading yet] A simulation of a block of random low-bit matrices with E2M1 values under a UE4M3 scale a
     /// sixteen on both sides gives 0.23 to 0.28; a block that reads another matrix is past 1.
     const TWIN_BAND: f64 = 0.4;
+    /// What the worst block of an arm that rounds one side to four bits is past, and one on 8-bit rows over the file's
+    /// values is not: a q8_1 row's rounding is under 0.01 relative and a block's two products and gate carry it to under
+    /// 0.02, where four bits of either side alone are 0.06 to 0.1. [derived, no reading yet]
+    const ROUNDED_LEAST: f64 = 0.03;
 
     /// The distance of the variant's rows from a load whose first [`MIXED_HOST`] layers the host's kernels run. [derived, no
     /// reading yet] The card rounds an activation in blocks of 128 and the host's kernels of these types in blocks of 256
@@ -2804,6 +2811,37 @@ mod gate {
         set_rows_exact(g, true)?;
         let clean = m.poisoned().is_none() && m.body_parts(NAME)?.0.fault()?.is_none();
         check(ok, "mixed_twin_clean", &format!("clean {clean}"), clean);
+        drop(m);
+        for word in [PassWeights::Fp4Weights, PassWeights::Fp4Rows] {
+            let header = file()?;
+            let shape =
+                PassShape::served_over(&plan_inputs(&header)?, Some(word), Some(LONG), None)?;
+            let (mut m, _) = load(plan_of(&header, shape)?, header, (shape, CTX))?;
+            let (held, planned) =
+                (m.body(NAME)?.pass()).map_or((0, 0), |p| (p.bytes() as u64, p.planned()));
+            pass_take_arm_sites(&mut m)?;
+            let fed = feed_served(&mut m, health, &long, (false, shape.dense), (vocab, hidden))?;
+            let (fused, sites) = (pass_take_ffn_fused(&mut m)?, pass_take_arm_sites(&mut m)?);
+            let (worst, rows) = blocks_distance(split, &layers, &[(word.as_str(), &fed)], &at)?;
+            check(
+                ok,
+                "mixed_twin_apart",
+                &format!(
+                    "{}: {rows} rows against dequant_row's products, worst {:.3e} at {} (above {ROUNDED_LEAST:.1e}, band \
+                     {TWIN_BAND:.1e}), fused launches {fused}, {sites:?}, {held} bytes of {planned} planned",
+                    word.as_str(),
+                    worst.0,
+                    worst.1
+                ),
+                rows == at.len() * layers.len()
+                    && worst.0 > ROUNDED_LEAST
+                    && worst.0 < TWIN_BAND
+                    && fused == 0
+                    && sites.wide == 5 * n
+                    && sites.fp4 == 0
+                    && held <= planned,
+            );
+        }
         Ok(())
     }
 

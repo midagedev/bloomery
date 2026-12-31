@@ -2289,6 +2289,12 @@ impl WideActs {
         }
     }
 
+    /// From here on the q8_1 rows of a unit of `gemm::TWIN_ROWS` columns or more hold FP4 values
+    /// ([`GemmAct::read_as_fp4`]); nothing on a unit with no such rows. Load-time only.
+    pub fn read_as_fp4(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        self.q128.as_mut().map_or(Ok(()), |a| a.read_as_fp4(gpu))
+    }
+
     /// The forms as views.
     pub(crate) fn views_mut(&mut self) -> WideActsMut<'_> {
         WideActsMut {
@@ -2352,6 +2358,7 @@ impl WideActsMut<'_> {
                 "the unit's q8_1 blocks of 128 (a K-quant site reads them)",
             ))?;
             gpu.enqueue_quantize_gemm(x, m, a, sink)?;
+            a.round_fp4(gpu.stream(), m)?;
         }
         if want.q32 {
             let a = self.q32.as_deref_mut().ok_or(GpuError::state(
@@ -2870,7 +2877,8 @@ pub(crate) fn resident_gemm_norm_gate(
             let stream = gpu.stream();
             match (wants.q128, wants.q32, q128, out.as_deref_mut()) {
                 (true, false, Some(a), _) if !mma => {
-                    norm.enqueue_norm_gate_into(stream, args, NormOut::Q128(a))?;
+                    norm.enqueue_norm_gate_into(stream, args, NormOut::Q128(&mut *a))?;
+                    a.round_fp4(stream, m)?;
                 }
                 (false, true, _, Some(o)) if !mma && !o.has_native_form() => {
                     norm.enqueue_norm_gate_into(stream, args, NormOut::Q32(&mut *o))?;
@@ -3601,7 +3609,8 @@ fn swiglu(
                 .as_deref_mut()
                 .ok_or_else(|| lacks("q8_1 blocks of 128"))?;
             k.gemm
-                .enqueue_swiglu_act_quant(stream, g, u, blk.rule, cols, a, fault)
+                .enqueue_swiglu_act_quant(stream, g, u, blk.rule, cols, a, fault)?;
+            a.round_fp4(stream, cols)
         }
         SwigluLaunch::Q32Plain => {
             let a = rows

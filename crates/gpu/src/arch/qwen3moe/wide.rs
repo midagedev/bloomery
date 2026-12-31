@@ -83,6 +83,7 @@ use crate::site::{
 use crate::tensor::WindowMut;
 use crate::weights::Weights;
 use crate::{FaultSink, Gpu, GpuError};
+use bloomery_levers::PassWeights;
 use chain::arch::qwen3moe::walk;
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::placement::kernels::gate_up_fp4_col_bytes;
@@ -123,8 +124,10 @@ pub(super) struct Wide {
     /// What a layer that keeps its shared expert apart reads
     /// (`Forms::apart`); `None` on a chain whose every layer joins it.
     apart: Option<WideApart>,
-    /// The chain's low-bit matrices as NVFP4, a slot at a time, which units of
-    /// [`TWIN_ROWS`] rows or more read; `None` on a load on the file's values.
+    /// What units of [`TWIN_ROWS`] rows or more read of the chain's low-bit matrices
+    /// ([`Wide::read_as`]).
+    pub(super) weights: PassWeights,
+    /// Those matrices as NVFP4, a slot at a time; `None` on a load on the file's values.
     pub(super) twin: Option<Nvfp4Twin>,
 }
 
@@ -229,8 +232,25 @@ impl Wide {
                 .apart
                 .map(|a| WideApart::new(stream, d, rows, a))
                 .transpose()?,
+            weights: PassWeights::File,
             twin: None,
         })
+    }
+
+    /// Long units from here on read the low-bit matrices as `weights` says: over `twin`'s NVFP4, or
+    /// the file's values with their rows rounded to FP4. Load-time only.
+    pub(super) fn read_as(
+        &mut self,
+        gpu: &Gpu,
+        (weights, twin): (PassWeights, Option<Nvfp4Twin>),
+    ) -> Result<(), GpuError> {
+        (self.weights, self.twin) = (weights, twin);
+        if weights == PassWeights::Fp4Rows {
+            for acts in [&mut self.act_hid, &mut self.act_attn, &mut self.act_h] {
+                acts.read_as_fp4(gpu)?;
+            }
+        }
+        Ok(())
     }
 
     /// Device bytes, the twin's aside (the load counts those by its sites).
@@ -681,7 +701,7 @@ fn gated_256_core(
             WHAT_GATED,
             "the wide part's q8_1 blocks of the attention rows",
         ))?;
-        return q35.gated.enqueue_gemm(
+        q35.gated.enqueue_gemm(
             stream,
             (attn, q),
             GateLayout {
@@ -690,10 +710,11 @@ fn gated_256_core(
                 offset: d.head,
                 col_stride: d.q_rows,
             },
-            a,
+            &mut *a,
             m,
             c.sink,
-        );
+        )?;
+        return a.round_fp4(stream, m);
     }
     let gated = gated_rows
         .as_mut()
@@ -1339,8 +1360,9 @@ fn ffn_joined(
         }
         FfnRoute::Dense => (&*dense, GemmInput::PerSlot),
     };
-    match twin.as_mut().filter(|t| m >= TWIN_ROWS && t.holds(&n.gate)) {
-        Some(twin) => {
+    let twin = twin.as_mut().filter(|t| m >= TWIN_ROWS && t.holds(&n.gate));
+    match (twin, act_fused.as_mut()) {
+        (Some(twin), Some(act)) => {
             let block = TwinBlock {
                 w: c.w,
                 route: table.0,
@@ -1348,10 +1370,6 @@ fn ffn_joined(
                 ff: d.ff,
                 hidden: d.hidden,
             };
-            let act = act_fused.as_mut().ok_or(GpuError::state(
-                WHAT_FFN,
-                "the fused launch's native FP4 columns of a load with an NVFP4 twin",
-            ))?;
             let to = (act, BlockOrder::Rows);
             site::gated_twin(
                 gpu,
@@ -1363,7 +1381,33 @@ fn ffn_joined(
                 c.sink,
             )?;
         }
-        None => {
+        // The split launches over the twin: a slot a site, all three written first.
+        (Some(twin), None) => {
+            for name in [&n.gate, &n.up, &n.down] {
+                twin.write(gpu, c.w, name)?;
+            }
+            let of = |name| (SiteTy::Nvfp4, SiteWeight::of_twin(name, twin));
+            let block = Gated {
+                w: c.w,
+                route: table.0,
+                gate: of(&n.gate),
+                up: of(&n.up),
+                down: of(&n.down),
+                ff: d.ff,
+                hidden: d.hidden,
+                rule: Act::SiluMul,
+                input: table.1,
+            };
+            let io = GatedIo {
+                x: &hid,
+                gate: h,
+                up,
+                rows: act_h.swiglu_rows(),
+                y: &mut *down,
+            };
+            site::gated(gpu, &wide_kernels(k), &block, (m, m), io, c.sink)?;
+        }
+        (None, _) => {
             let rows = (act_h, &mut *h, &mut *up, &mut *down);
             slots_gemm(c, n, &d, table, &hid, rows, m)?;
         }
@@ -1924,12 +1968,34 @@ mod tests {
         // An E2M1 half byte a value and a scale byte a sixteen, an f32 frame and peak a site.
         let slot = d.ff * d.hidden * 9 / 16;
         let plans = [low, kv8];
-        let names = twin_sites(&plans, &d).map(|s| s.len());
-        assert_eq!(names, [6 + 4, 2]);
-        assert_eq!(twin_need(&plans, &d), 2 * slot + 12 * 8);
+        let names = |w| twin_sites(w, &plans, &d).map(|s| s.len());
+        let (fp4, alone) = (PassWeights::Fp4, PassWeights::Fp4Weights);
+        assert_eq!(names(fp4), [6 + 4, 2, 0]);
+        assert_eq!(names(alone), [6 + 2, 2, 2]);
+        assert_eq!(names(PassWeights::Fp4Rows), [0; 3]);
+        assert_eq!(twin_need(fp4, &plans, &d), 2 * slot + 12 * 8);
+        assert_eq!(twin_need(alone, &plans, &d), 3 * slot + 12 * 8);
+        assert_eq!(twin_need(PassWeights::File, &plans, &d), 0);
         let rows = 2 * TWIN_ROWS;
         let need = |w| arena_bytes(&d, rows, load_forms(w, &plans[..1], &d));
         let col = |k| act32_col_bytes(k) + fp4_col_bytes(k);
+        // The weights alone rounded: the 8-bit rows of 32 of the three widths and no FP4 column.
+        let gated_rows = |p| {
+            if flash_gates(gqa(p)) {
+                0
+            } else {
+                4 * d.attn_len()
+            }
+        };
+        assert_eq!(
+            need(alone) - need(PassWeights::File),
+            rows * ([d.hidden, d.attn_len(), d.ff]
+                .map(act32_col_bytes)
+                .iter()
+                .sum::<usize>()
+                + gated_rows(&plans[0]))
+        );
+        assert_eq!(need(PassWeights::Fp4Rows), need(PassWeights::File));
         let gated = if flash_gates(gqa(&plans[0])) {
             0
         } else {

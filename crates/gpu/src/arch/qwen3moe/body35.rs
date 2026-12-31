@@ -191,13 +191,21 @@ pub struct Open35 {
     pub weights: PassWeights,
 }
 
-/// The sites a load under [`PassWeights::Fp4`] of `plans` reads as NVFP4, each with its values, by the
-/// slot of the twin it takes: every one a unit reads alone, one after another, the FFN's down among them,
-/// and the FFN's up, which its gate's launch reads beside the gate. A delta layer's β and α are not among
-/// them: a unit of any length reads the file's few rows, or the one stack the load makes of them
-/// ([`beta_alpha_stack`]).
-pub(super) fn twin_sites<'p>(plans: &'p [LayerPlan], d: &Dims) -> [Vec<(&'p str, usize)>; 2] {
-    let (mut alone, mut up) = (Vec::new(), Vec::new());
+/// The sites a load of `plans` under `weights` reads as NVFP4, each with its values, by the slot of the twin
+/// it takes: every one a unit reads alone, one after another; the FFN's up, which its gate's launch reads
+/// beside the gate; and the FFN's down, alone under [`PassWeights::Fp4`], in a slot of its own on the split
+/// launches of [`PassWeights::Fp4Weights`], which are handed the three together. None under a word that makes
+/// no twin. A delta layer's β and α are not among them: a unit of any length reads the file's few rows, or the
+/// one stack the load makes of them ([`beta_alpha_stack`]).
+pub(super) fn twin_sites<'p>(
+    weights: PassWeights,
+    plans: &'p [LayerPlan],
+    d: &Dims,
+) -> [Vec<(&'p str, usize)>; 3] {
+    let (mut alone, mut up, mut down) = (Vec::new(), Vec::new(), Vec::new());
+    if !weights.encodes() {
+        return [alone, up, down];
+    }
     let add = |to: &mut Vec<_>, ty: SiteTy, name: &'p str, values: usize| {
         if Nvfp4Twin::takes(ty) {
             to.push((name, values));
@@ -226,15 +234,21 @@ pub(super) fn twin_sites<'p>(plans: &'p [LayerPlan], d: &Dims) -> [Vec<(&'p str,
         }
         let f = &p.ffn;
         add(&mut alone, f.gate_ty, &f.gate, d.ff * h);
-        add(&mut alone, f.down_ty, &f.down, d.ff * h);
+        let to = if weights == PassWeights::Fp4 {
+            &mut alone
+        } else {
+            &mut down
+        };
+        add(to, f.down_ty, &f.down, d.ff * h);
         add(&mut up, f.up_ty, &f.up, d.ff * h);
     }
-    [alone, up]
+    [alone, up, down]
 }
 
-/// The device bytes of the twin of `plans` ([`Nvfp4Twin::bytes`] of the one [`twin_sites`] lists).
-pub(super) fn twin_need(plans: &[LayerPlan], d: &Dims) -> usize {
-    twin_sites(plans, d)
+/// The device bytes of the twin of `plans` under `weights` ([`Nvfp4Twin::bytes`] of the one [`twin_sites`]
+/// lists), 0 with none.
+pub(super) fn twin_need(weights: PassWeights, plans: &[LayerPlan], d: &Dims) -> usize {
+    twin_sites(weights, plans, d)
         .iter()
         .map(|slot| {
             let most = slot.iter().map(|&(_, values)| values).max();
@@ -244,7 +258,8 @@ pub(super) fn twin_need(plans: &[LayerPlan], d: &Dims) -> usize {
 }
 
 /// Why a load of `plans` in ubatches of `ubatch` tokens reads no low-bit matrix as NVFP4
-/// ([`PassWeights::Fp4`]), in words; `None` where it can.
+/// ([`PassWeights::Fp4`]), in words; `None` where it can. The one condition of every word but the file's, so that
+/// they compare on one load.
 pub(super) fn twin_why_not(plans: &[LayerPlan], d: &Dims, ubatch: usize) -> Option<&'static str> {
     let dense = |p: &LayerPlan| matches!(p.ffn.route, FfnRoute::Dense);
     let mixer = |p: &LayerPlan| match &p.mixer {
@@ -272,13 +287,17 @@ pub(super) fn twin_why_not(plans: &[LayerPlan], d: &Dims, ubatch: usize) -> Opti
 
 /// The arena forms of a load of `plans` under `weights`: under [`PassWeights::Fp4`] each unit's rows
 /// also in the native FP4 columns, the fused gate·up's output columns, and the f32 rows of a gated flash whose output is not gated in its
-/// own launch.
+/// own launch; under [`PassWeights::Fp4Weights`] the 8-bit rows of 32 in place of both FP4 columns.
 pub(super) fn load_forms(weights: PassWeights, plans: &[LayerPlan], d: &Dims) -> Forms {
     let forms = Forms::of(plans, d);
-    if weights == PassWeights::File {
+    if !weights.encodes() {
         return forms;
     }
-    let fp4 = site::WideActs::wants(SiteTy::Nvfp4);
+    let native = weights == PassWeights::Fp4;
+    let fp4 = site::WideForms {
+        fp4: native,
+        ..site::WideActs::wants(SiteTy::Nvfp4)
+    };
     let apart_gate = |p: &LayerPlan| match &p.mixer {
         MixerPlan::Gqa(g) => g.kind == GqaKind::Gated256 && !flash_gates(g),
         MixerPlan::Delta(_) | MixerPlan::ShortConv(_) => false,
@@ -286,7 +305,8 @@ pub(super) fn load_forms(weights: PassWeights, plans: &[LayerPlan], d: &Dims) ->
     Forms {
         hid: forms.hid.union(fp4),
         attn: forms.attn.union(fp4),
-        fused: true,
+        h: if native { forms.h } else { forms.h.union(fp4) },
+        fused: native,
         out_gate: forms.out_gate || plans.iter().any(apart_gate),
         ..forms
     }
@@ -454,17 +474,21 @@ fn ubatch_arena(
     Ok(a)
 }
 
-/// The NVFP4 twin of `plans`' low-bit matrices, resident in `w` ([`twin_sites`]). It holds the bytes
-/// [`twin_need`] counts, or the load fails by name. Load-time only.
+/// The NVFP4 twin of `plans`' low-bit matrices, resident in `w` ([`twin_sites`]); `None` under a word that
+/// makes none. It holds the bytes [`twin_need`] counts, or the load fails by name. Load-time only.
 fn chain_twin(
     gpu: &Gpu,
     w: &Weights,
-    plans: &[LayerPlan],
+    (weights, plans): (PassWeights, &[LayerPlan]),
     d: &Dims,
-) -> Result<Nvfp4Twin, GpuError> {
-    let slots = twin_sites(plans, d).map(|s| s.into_iter().map(|(name, _)| name).collect());
+) -> Result<Option<Nvfp4Twin>, GpuError> {
+    if !weights.encodes() {
+        return Ok(None);
+    }
+    let slots = twin_sites(weights, plans, d);
+    let slots = slots.map(|s| s.into_iter().map(|(name, _)| name).collect());
     let twin = Nvfp4Twin::new(gpu, w, &slots)?;
-    let need = twin_need(plans, d);
+    let need = twin_need(weights, plans, d);
     if twin.bytes() != need {
         return Err(GpuError::shape(
             WHAT,
@@ -474,19 +498,24 @@ fn chain_twin(
             ),
         ));
     }
-    Ok(twin)
+    Ok(Some(twin))
 }
 
-/// `twin` in the wide part of the prompt arena `u`; refused where `u` has none.
-fn hang_twin(u: &mut Arena, twin: Option<Nvfp4Twin>) -> Result<(), GpuError> {
-    if let Some(twin) = twin {
-        let wide = u.wide.as_mut().ok_or(GpuError::state(
-            WHAT,
-            "the wide part of a prompt arena that reads NVFP4 twins",
-        ))?;
-        wide.twin = Some(twin);
+/// The wide part of the prompt arena `u` reading its low-bit matrices as `read` says ([`Wide::read_as`]);
+/// refused where a word other than the file's has no wide part to read it.
+fn hang_twin(
+    gpu: &Gpu,
+    u: &mut Arena,
+    read: (PassWeights, Option<Nvfp4Twin>),
+) -> Result<(), GpuError> {
+    if read.0 == PassWeights::File {
+        return Ok(());
     }
-    Ok(())
+    let wide = u.wide.as_mut().ok_or(GpuError::state(
+        WHAT,
+        "the wide part of a prompt arena that reads low-bit matrices as NVFP4",
+    ))?;
+    wide.read_as(gpu, read)
 }
 
 // The plan prices a verifying load's records at `runtime::stores::PASS_ROWS` rows.
@@ -1136,7 +1165,7 @@ impl Pre35 {
         let common = common_forms(file, &d, &spec.layers, mode)?;
         let pd = plan_dims(&d);
         let plans = layer_plans(file, WHAT, &pd, &kinds, &spec.layers, &Sites35::CARD, mode)?;
-        if weights == PassWeights::Fp4 {
+        if weights != PassWeights::File {
             let why = match mode {
                 Read35::Whole => twin_why_not(&plans, &d, ubatch.get()),
                 Read35::Placed => Some("the load is placed: the host tier reads the file's values"),
@@ -1144,7 +1173,11 @@ impl Pre35 {
             if let Some(why) = why {
                 return Err(GpuError::shape(
                     WHAT,
-                    format!("{}=fp4: {why}", bloomery_levers::PASS_WEIGHTS),
+                    format!(
+                        "{}={}: {why}",
+                        bloomery_levers::PASS_WEIGHTS,
+                        weights.as_str()
+                    ),
                 ));
             }
         }
@@ -1524,10 +1557,7 @@ impl GpuModel<Body35> {
     pub fn whole_load(file: &Split, o: Open35) -> Result<WholeLoad, GpuError> {
         let pre = Pre35::read(file, o, Read35::Whole)?;
         let forms = load_forms(pre.weights, &pre.plans, &pre.d);
-        let twin = match pre.weights {
-            PassWeights::File => 0,
-            PassWeights::Fp4 => twin_need(&pre.plans, &pre.d),
-        };
+        let twin = twin_need(pre.weights, &pre.plans, &pre.d);
         Ok(WholeLoad::Checked {
             arena: (ubatch_need(&pre.d, forms, pre.ubatch.get()).1 + twin) as u64,
             reserve: FIT_RESERVE as u64,
@@ -1791,13 +1821,10 @@ impl Body35 {
         let (mut u, placed) = match placed {
             None => {
                 // The twin first: the arena's check then reads the room it leaves.
-                let twin = match weights {
-                    PassWeights::File => None,
-                    PassWeights::Fp4 => Some(chain_twin(gpu, w, &plans, &d)?),
-                };
+                let twin = chain_twin(gpu, w, (weights, &plans), &d)?;
                 let free = gpu.alloc_room()?;
                 let mut u = ubatch_arena(stream, (d, forms), ubatch.get(), free)?;
-                hang_twin(&mut u, twin)?;
+                hang_twin(gpu, &mut u, (weights, twin))?;
                 (u, None)
             }
             Some((open, counted)) => {
@@ -1855,12 +1882,9 @@ impl Body35 {
         })
     }
 
-    /// What the prompt arena's long units read of a low-bit matrix: whether it holds a twin.
+    /// What the prompt arena's long units read of a low-bit matrix.
     fn pass_weights(&self) -> PassWeights {
-        match self.u.wide.as_ref().and_then(|w| w.twin.as_ref()) {
-            Some(_) => PassWeights::Fp4,
-            None => PassWeights::File,
-        }
+        (self.u.wide.as_ref()).map_or(PassWeights::File, |w| w.weights)
     }
 
     /// Every layer's kind, in order.
@@ -2737,7 +2761,7 @@ impl GpuModel<Body35> {
         let d = body.u.dims;
         let size = ubatch_of(&d, u)?;
         let weights = body.pass_weights();
-        if weights == PassWeights::Fp4
+        if weights != PassWeights::File
             && let Some(why) = twin_why_not(&body.plans, &d, u)
         {
             return Err(GpuError::shape(
@@ -2749,7 +2773,8 @@ impl GpuModel<Body35> {
         let free = gpu.alloc_room()?;
         let mut arena = ubatch_arena(gpu.stream(), (d, forms), u, free)?;
         arena.media = body.u.media.take();
-        hang_twin(&mut arena, body.u.wide.as_mut().and_then(|w| w.twin.take()))?;
+        let twin = body.u.wide.as_mut().and_then(|w| w.twin.take());
+        hang_twin(gpu, &mut arena, (weights, twin))?;
         body.u = arena;
         body.ubatch = size;
         Ok(())

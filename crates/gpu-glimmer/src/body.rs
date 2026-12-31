@@ -25,7 +25,7 @@ use bloomery_gpu::site::{ByName, ByNameKernels};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
 
-use bloomery_levers::HostCfg;
+use bloomery_levers::{HostCfg, PassWeights};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use model::arch::Arch;
@@ -1180,6 +1180,10 @@ fn attention_fp4_missing(
         None => Some((
             "no-prompt-pass",
             "no prompt pass is attached (a prompt fed by steps runs the step's projections)",
+        )),
+        Some(p) if p.shape().weights == PassWeights::Fp4Weights => Some((
+            "eight-bit-rows",
+            "BLOOMERY_PASS_WEIGHTS=fp4-weights reads its NVFP4 with 8-bit rows",
         )),
         Some(p) if p.b.attention.holds_wide_fp4() => None,
         Some(_) if !bloomery_gpu::NATIVE_FP4 => {

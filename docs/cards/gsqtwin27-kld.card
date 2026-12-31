@@ -4,6 +4,10 @@
 # the prompt pass, then 128 ids by the step. Untimed: no lease, the card's gate lock only.
 # Set: 54 documents, 6 each of English, Korean and code at 512, 4,096 and 16,384 prompt ids by the model's own tokenizer.
 # Arms, one binary: file = no lever, the reference; fp4 = BLOOMERY_PASS_WEIGHTS=fp4.
+#   fp4-weights = BLOOMERY_PASS_WEIGHTS=fp4-weights (the NVFP4 matrices under 8-bit rows), fp4-rows = BLOOMERY_PASS_WEIGHTS=fp4-rows (the file's values under
+#   rows rounded to FP4): each side of fp4 alone, on 512-row units and the split launches, for the cause of a miss and never for a rate.
+# Prediction of the two [derived]: a KLD goes with the square of the rounding, and a weight's is 0.08 to 0.09 relative where a row's is 0.096, so fp4-weights
+#   takes 0.41 to 0.47 of fp4's KLD, fp4-rows 0.53 to 0.59, and the two add to fp4's within a fifth. A sum far under fp4's says the roundings meet in one place.
 # Prediction [derived]: gsqtwin-kld.card's 0.007 to 0.018 for the same rounding of the same types over 64 layers beside its 60; the recurrent state adds its
 #   projections' rounding to every later row where a K/V row's stays its own, so the upper half and past it: 0.010 to 0.030.
 # The rule: gsqtwin-kld.card's (mean KLD under 0.02, the PPL ratio's 95 % interval in 0.98..1.02, no domain-and-length group over 0.06); past it the user
@@ -18,4 +22,5 @@ condition: one binary for every arm, the same token set (quality.sh's .sig holds
 reason: the default of BLOOMERY_PASS_WEIGHTS on the Body35 chain
 decide-in: under 0.02 fp4 becomes the unset word where the load can run it; from 0.02 to 0.03 the user decides on the number
 decide-below: the same as under 0.02; the state does not gather the rounding, say so in the report
-decide-above: rerun with the delta layers' qkv read from the file's values (twin_sites without it): if that arm is under 0.02 it is the default's shape
+decide-above: read the two arms: if fp4-weights carries most of it, rerun with each sub-block's scale the best of eight (gemm/twin.rs); if fp4-rows does, the
+  weights stay NVFP4 and the rows go to 8 bits where they carry it, at the integer product's rate; the user decides on the number

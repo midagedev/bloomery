@@ -2269,10 +2269,23 @@ impl Scratch {
         Ok(s)
     }
 
-    /// Whether the low-bit projections of a long walk read their NVFP4 twin, where the scratch holds one: on as
-    /// it is made.
+    /// Whether the low-bit projections of a long walk read their NVFP4 twin, where the scratch holds one, and
+    /// their rows as FP4 ones, where it does that ([`Scratch::read_as_fp4`]): on as it is made.
     pub fn set_twin(&mut self, on: bool) {
         self.twin.off = !on;
+        for q in [&mut self.input, &mut self.output]
+            .into_iter()
+            .filter_map(|a| a.q128.as_mut())
+        {
+            q.set_fp4(on);
+        }
+    }
+
+    /// The low-bit projections of a long walk read the file's values over rows rounded to FP4
+    /// ([`WideActs::read_as_fp4`]). Load-time only.
+    pub fn read_as_fp4(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        self.input.read_as_fp4(gpu)?;
+        self.output.read_as_fp4(gpu)
     }
 
     /// Device bytes of the NVFP4 twin, 0 where the scratch holds none.

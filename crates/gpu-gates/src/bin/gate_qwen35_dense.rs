@@ -20,7 +20,7 @@
 //! family's rotation schedules them); the fixture tier holds no run of them on any file.
 //!
 //! The twin clauses (module `twin`, real tier, `--only t` alone) hold the prompt pass that reads each low-bit matrix as NVFP4
-//! made on the card (`BLOOMERY_PASS_WEIGHTS=fp4`) against the same file's load on its own values. They read no reference set,
+//! made on the card (`BLOOMERY_PASS_WEIGHTS=fp4`), and the two words that round one side alone (`fp4-weights`, `fp4-rows`), against the same file's load on its own values. They read no reference set,
 //! so they run on any low-bit file of the family by its path. `t_short_is_file`: a prompt under a twin's least rows and the steps after
 //! it, bit for bit. `t_block_is_file`: a first, a middle and the last layer's dense block over more rows than that, within
 //! [`twin::TWIN_BAND`]. `t_long_moves`: a long prompt's last row differs from the file's (the arm ran), within the distance of
@@ -164,6 +164,8 @@ mod twin {
     /// The distance of a dense block's rows between the two loads. [derived, no reading yet] The body gate of Muse Glimmer's
     /// `TWIN_BAND`: 0.23 to 0.28 on simulated blocks of random low-bit matrices, past 1 for a block that reads another matrix.
     pub(super) const TWIN_BAND: f64 = 0.4;
+    /// What a block with four bits on either side is past. [derived, no reading yet] The same gate's `ROUNDED_LEAST`.
+    const ROUNDED_LEAST: f64 = 0.03;
     /// The rows of the block clause and the ids of the long prompt, no multiple of a tile or a block, and a prompt under a
     /// twin's least rows; steps after each.
     const LONG: usize = 1_333;
@@ -238,39 +240,45 @@ mod twin {
             println!("  t_refused: {said:?} {}", verdict(ok));
             return if ok { Ok(()) } else { Err(checks_failed()) };
         }
-        let (file, twin) = (
-            side(&path, PassWeights::File)?,
-            side(&path, PassWeights::Fp4)?,
-        );
+        let file = side(&path, PassWeights::File)?;
         let bits = |a: &[f32], b: &[f32]| {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
         };
-        let same = (file.short.iter().zip(&twin.short))
-            .filter(|(a, b)| bits(a, b))
-            .count();
-        let short = same == STEPS + 1;
-        println!(
-            "  t_short_is_file: {same}/{} rows of a prompt of {SHORT} ids and its steps bit for bit {}",
-            STEPS + 1,
-            verdict(short)
-        );
-        let mut ok = short;
-        for ((l, a), (_, b)) in file.blocks.iter().zip(&twin.blocks) {
-            let d = rel(b, a);
-            let block = d > 0.0 && d < TWIN_BAND;
+        let mut ok = true;
+        for word in [
+            PassWeights::Fp4,
+            PassWeights::Fp4Weights,
+            PassWeights::Fp4Rows,
+        ] {
+            println!(" {}:", word.as_str());
+            let twin = side(&path, word)?;
+            let same = (file.short.iter().zip(&twin.short))
+                .filter(|(a, b)| bits(a, b))
+                .count();
+            let short = same == STEPS + 1;
             println!(
-                "  t_block_is_file: layer {l}, {LONG} rows, distance {d:.3e} (above 0, band {TWIN_BAND:.1e}) {}",
-                verdict(block)
+                "  t_short_is_file: {same}/{} rows of a prompt of {SHORT} ids and its steps bit for bit {}",
+                STEPS + 1,
+                verdict(short)
             );
-            ok &= block;
+            ok &= short;
+            for ((l, a), (_, b)) in file.blocks.iter().zip(&twin.blocks) {
+                let d = rel(b, a);
+                let block = d > ROUNDED_LEAST && d < TWIN_BAND;
+                println!(
+                    "  t_block_is_file: layer {l}, {LONG} rows, distance {d:.3e} (above {ROUNDED_LEAST:.1e}, band {TWIN_BAND:.1e}) {}",
+                    verdict(block)
+                );
+                ok &= block;
+            }
+            let d = rel(&twin.long, &file.long);
+            let long = d > 0.0 && d < 1.0;
+            println!(
+                "  t_long_moves: the last row of {LONG} ids, distance {d:.3e} (above 0, under 1) {}",
+                verdict(long)
+            );
+            ok &= long;
         }
-        let d = rel(&twin.long, &file.long);
-        let long = d > 0.0 && d < 1.0;
-        println!(
-            "  t_long_moves: the last row of {LONG} ids, distance {d:.3e} (above 0, under 1) {}",
-            verdict(long)
-        );
-        ok &= long;
         if ok { Ok(()) } else { Err(checks_failed()) }
     }
 }
