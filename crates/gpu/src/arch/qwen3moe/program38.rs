@@ -2089,7 +2089,7 @@ fn qsa_keys(
     c.k.qsa.enqueue_pool(
         stream,
         PoolArgs {
-            kr: &*kr,
+            kr,
             ring: &*ring,
             gain: f32_gain(w, &qp.idx_k_norm)?,
             table: c.table,
@@ -2104,7 +2104,7 @@ fn qsa_keys(
     c.k.qsa.enqueue_key_append(
         stream,
         KeyAppendArgs {
-            kr: &*kr,
+            kr,
             pos,
             m,
             ctx,

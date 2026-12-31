@@ -892,7 +892,7 @@ mod tests {
             (want.len() / 8, want.len() / 64),
             "{ty:?}"
         );
-        for (t, want) in want.chunks_exact(16).enumerate() {
+        for (t, want) in want.as_chunks::<16>().0.iter().enumerate() {
             let byte = (e[t / 4] >> (8 * (t % 4))) as u8;
             let s = f64::from(ue4m3_host(byte)) * f64::from(frame);
             let amax = want.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));

@@ -1993,6 +1993,10 @@ impl<'a> SiteWeight<'a> {
 }
 
 /// A site's NVFP4 planes ([`SiteWeight::nvfp4`]).
+#[allow(
+    clippy::large_enum_variant,
+    reason = "views on the stack for one launch: a box would allocate in the step"
+)]
 enum Nvfp4Planes<'a> {
     Held(Nvfp4Stack<'a>),
     Twin(TwinPlanes<'a>),
