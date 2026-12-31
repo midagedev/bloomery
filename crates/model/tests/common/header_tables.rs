@@ -6,12 +6,20 @@
 //! (`{array_len, head}`) and is left out of the `Split`. A tensor line is `name`, type name,
 //! dims joined by `x`, and the shard.
 
+use std::path::PathBuf;
+
 use gguf::write::{Layout, TensorDecl};
 use gguf::{GgmlType, Split, Value};
 
 /// The header of the tables `kv` and `tensors` as a `Split` holding no tensor's bytes, laid out at
 /// a path of its own under `tag` (the tests run in threads of one process).
 pub fn header_of(tag: &str, kv: &str, tensors: &str) -> Split {
+    Split::from_headers(vec![shard_of(tag, kv, tensors)]).expect("the header-only split opens")
+}
+
+/// One shard of [`header_of`]: its path, its header's bytes and its file's length, as
+/// `Split::from_headers` takes the shards of a set.
+pub fn shard_of(tag: &str, kv: &str, tensors: &str) -> (PathBuf, Vec<u8>, u64) {
     let table =
         serde_json::from_str::<serde_json::Value>(kv).expect("the checked-in header table parses");
     let table = table.as_object().expect("the header table is an object");
@@ -22,7 +30,7 @@ pub fn header_of(tag: &str, kv: &str, tensors: &str) -> Split {
     let tensors: Vec<TensorDecl> = tensors.lines().map(decl).collect();
     let layout = Layout::new(&kvs, tensors).expect("the header lays out");
     let path = std::env::temp_dir().join(format!("bloomery-hdr-{tag}-{}.gguf", std::process::id()));
-    Split::header_only(path, &layout).expect("the header-only split opens")
+    (path, layout.header_bytes().to_vec(), layout.file_len())
 }
 
 /// One line of a tensor table as the declaration the header lays out: its bytes the file's, whole

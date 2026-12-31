@@ -38,6 +38,7 @@ use crate::moe::{Join, JoinHosted, JoinKernels, MoeSpec, N_EXPERT, N_USED};
 use crate::route::{ROUTE_ROWS, RouteKernels, RouteOut};
 use crate::wide::{Coef, Read, WideKernels, WideSpec, Write};
 use bloomery_gpu::card_leg::{LegShape, Relu2Bufs, Relu2Gemm, Relu2Leg, Relu2Run, Relu2Stacks};
+use bloomery_gpu::joined::Joins;
 use bloomery_gpu::relu2_clamp::Relu2ClampKernels;
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::RouterKernels;
 use bloomery_gpu::weights::{DevWeight, Weights};
@@ -47,18 +48,18 @@ use cuda_core::{CudaStream, DeviceBuffer};
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Program";
 
-/// A reader's load-time values: `read_logit[streams]` and the norm weight `[dim]` it feeds.
+/// A reader's load-time values: its factors `read[streams]` and the norm weight `[dim]` it feeds.
 #[derive(Clone, Copy, Debug)]
 pub struct ReaderIn<'a> {
-    pub read_logit: &'a [f32],
+    pub read: &'a [f32],
     pub norm: &'a [f32],
 }
 
-/// A writer's load-time values: `write_logit[streams]` and `retention_logit[streams]`.
+/// A writer's load-time values: its factors `write[streams]` and `keep[streams]`.
 #[derive(Clone, Copy, Debug)]
 pub struct WriterIn<'a> {
-    pub write_logit: &'a [f32],
-    pub retention_logit: &'a [f32],
+    pub write: &'a [f32],
+    pub keep: &'a [f32],
 }
 
 /// An `E` sublayer's sites, by the names of their resident weights, and its small vectors.
@@ -291,14 +292,13 @@ struct CoefBuf<'s> {
 impl CoefBuf<'_> {
     fn reader(&mut self, r: ReaderIn<'_>) -> Result<usize, GpuError> {
         let at = self.v.len();
-        self.v.extend(Coef::reader(self.spec, r.read_logit)?);
+        self.v.extend(Coef::reader(self.spec, r.read)?);
         Ok(at)
     }
 
     fn writer(&mut self, w: WriterIn<'_>) -> Result<usize, GpuError> {
         let at = self.v.len();
-        self.v
-            .extend(Coef::writer(self.spec, w.write_logit, w.retention_logit)?);
+        self.v.extend(Coef::writer(self.spec, w.write, w.keep)?);
         Ok(at)
     }
 }
@@ -322,15 +322,15 @@ fn upload(
 impl Program {
     /// Resolve `blocks` and the readout (`readout_logit`, the final norm) against `w`, load the
     /// kernels and allocate the rows of a pass of up to `cap` tokens. Every resident site and
-    /// stack is checked for its shape here, so a pass refuses nothing a load could have. Load-time
-    /// only.
+    /// stack is checked for its shape here, so a pass refuses nothing a load could have. `joins`
+    /// are the joined sites `w` holds in several weights ([`Lin`]). Load-time only.
     pub fn load(
         gpu: &Gpu,
         w: &Weights,
         (wide, moe): (WideSpec, MoeSpec),
         blocks: &[BlockIn<'_>],
         readout: ReaderIn<'_>,
-        cap: usize,
+        (cap, joins): (usize, Joins),
     ) -> Result<Program, GpuError> {
         wide.check(WHAT)?;
         moe.check(WHAT)?;
@@ -483,7 +483,7 @@ impl Program {
                 leg: Relu2Leg::load(gpu)?,
                 clamp: Relu2ClampKernels::load(ctx)?,
             },
-            lin: Lin::new(gpu, cap)?,
+            lin: Lin::new(gpu, w, joins, cap)?,
             bufs,
             cap,
             m: 0,
@@ -534,6 +534,7 @@ impl Program {
             + b.leg.bytes()
             + b.gemm.as_ref().map_or(0, Relu2Gemm::bytes)
             + self.coef.num_bytes()
+            + self.lin.bytes()
     }
 
     /// The pass's dense projections (a mixer's own sites run through them).
@@ -762,7 +763,7 @@ impl Program {
                 )?;
             }
             self.lin
-                .enqueue(gpu, (w, &p.down_proj), shortcut, m, latent)?;
+                .enqueue(gpu, (w, &p.down_proj), fault, shortcut, m, latent)?;
         }
         self.stage.routed = true;
         Ok(())
@@ -960,12 +961,12 @@ impl Program {
             KindPlan::Moe(p) => (&p.shared, self.moe.shared_ff, extra),
         };
         self.lin
-            .enqueue_on((gpu, stream), (w, &names[0]), ffn_in, m, hidden)?;
+            .enqueue_on((gpu, stream), (w, &names[0]), fault, ffn_in, m, hidden)?;
         self.k
             .clamp
             .enqueue_rows(stream, hidden, m * ff, self.moe.clamp_scale, fault, act)?;
         self.lin
-            .enqueue_on((gpu, stream), (w, &names[1]), act, m, out)?;
+            .enqueue_on((gpu, stream), (w, &names[1]), fault, act, m, out)?;
         self.stage.back = true;
         if let KindPlan::Dense { .. } = ffn.kind {
             self.pending = Pending::Upd {
@@ -1033,6 +1034,7 @@ impl Program {
         self.lin.enqueue(
             gpu,
             (w, &p.up_proj),
+            fault,
             &self.bufs.latent_normed,
             m,
             &mut self.bufs.upd,
@@ -1092,6 +1094,7 @@ impl Program {
         self.lin.enqueue(
             gpu,
             (w, &p.up_proj),
+            fault,
             &self.bufs.latent_normed,
             m,
             &mut self.bufs.upd,

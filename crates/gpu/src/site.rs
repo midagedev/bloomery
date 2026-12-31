@@ -1486,6 +1486,53 @@ impl ByName {
         m: usize,
         out: Out<'_>,
     ) -> Result<(), GpuError> {
+        self.part_on(gpu, stream, (k, g32), (w, name), (fault, false), x, m, out)
+    }
+
+    /// [`ByName::gemv_on`] of the resident weights `parts` of one width over the same rows `x`:
+    /// each writes its rows, from the first `parts` gives it, of the `stride`-value columns of
+    /// `y`. The rows are quantized once for every part that reads them so.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the card, the stream, the kernels, the parts, the sink, the rows, their count and the joined output (rust-quality R8)"
+    )]
+    pub fn gemv_parts_on(
+        &mut self,
+        gpu: &Gpu,
+        stream: &cuda_core::CudaStream,
+        kernels: (Option<&ByNameKernels>, Option<&Gemm32Kernels>),
+        (w, parts): (&Weights, &[(String, usize)]),
+        fault: FaultSink,
+        x: &DeviceBuffer<f32>,
+        m: usize,
+        (y, stride): (&mut DeviceBuffer<f32>, usize),
+    ) -> Result<(), GpuError> {
+        let mut held = false;
+        for (name, at) in parts {
+            let out = Out::part(y, *at, stride);
+            self.part_on(gpu, stream, kernels, (w, name), (fault, held), x, m, out)?;
+            held |= resident_type(w, "site::ByName::gemv_parts", name)?.reads() == Form::Q8x128;
+        }
+        Ok(())
+    }
+
+    /// [`ByName::gemv_on`], where `held` says the q8_1 form of the weight's width holds `x`'s `m`
+    /// columns already.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the card, the stream, the kernels, the site, the sink, the rows, their count and the output (rust-quality R8)"
+    )]
+    fn part_on(
+        &mut self,
+        gpu: &Gpu,
+        stream: &cuda_core::CudaStream,
+        (k, g32): (Option<&ByNameKernels>, Option<&Gemm32Kernels>),
+        (w, name): (&Weights, &str),
+        (fault, held): (FaultSink, bool),
+        x: &DeviceBuffer<f32>,
+        m: usize,
+        out: Out<'_>,
+    ) -> Result<(), GpuError> {
         const WHAT: &str = "site::ByName::gemv";
         let weight = w.resident(WHAT, name)?;
         let ty = resident_ty(WHAT, (None, weight, name))?;
@@ -1527,7 +1574,9 @@ impl ByName {
                             format!("{name}: no q8_1 form of {m} columns of {wk} values was made"),
                         )
                     })?;
-                gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
+                if !held {
+                    gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
+                }
                 let key = (ty, w, name);
                 let row_major = kgemv_order(ty) == Some(Order::RowMajor) && m > 1;
                 if m == 1 && !whole {

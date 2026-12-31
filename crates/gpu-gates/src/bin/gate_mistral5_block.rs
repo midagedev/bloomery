@@ -67,6 +67,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(feature = "mistral5")]
 mod gate {
+    use bloomery_gpu::joined::Joins;
     use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace as CardSpace;
     use bloomery_gpu::weights::Weights;
     use bloomery_gpu::{DeviceTensor, Gpu};
@@ -86,7 +87,9 @@ mod gate {
     use model::arch::mistral5::moe::{
         BiasSpace, FfnWeights, MoeSpec, Picks, RoutedWeights, clamped_relu2, ffn, route,
     };
-    use model::arch::mistral5::wide::{Precision, Reader, WideSpec, Writer};
+    use model::arch::mistral5::wide::{
+        Precision, Reader, WideSpec, Writer, keep_factor, read_factor, write_factor,
+    };
     use model::placement::accepts;
     use std::collections::BTreeMap;
 
@@ -161,11 +164,11 @@ mod gate {
         attn_read: Vec<f32>,
         attn_norm: Vec<f32>,
         attn_write: Vec<f32>,
-        attn_ret: Vec<f32>,
+        attn_keep: Vec<f32>,
         ffn_read: Vec<f32>,
         ffn_norm: Vec<f32>,
         ffn_write: Vec<f32>,
-        ffn_ret: Vec<f32>,
+        ffn_keep: Vec<f32>,
         short_read: Vec<f32>,
         short_norm: Vec<f32>,
     }
@@ -304,21 +307,26 @@ mod gate {
         let mut small = |n: usize, lo: f32, hi: f32| -> Vec<f32> {
             uni(&mut rng, n, lo, hi).into_iter().map(bf16).collect()
         };
+        // The logits a checkpoint trains, as the factors a header holds.
+        let factors = |logits: Vec<f32>, of: fn(f32) -> f32| -> Vec<f32> {
+            logits.into_iter().map(of).collect()
+        };
+        let keep = |l: f32| keep_factor(l, MAX_FORGET);
         let vecs = (0..3)
             .map(|_| Vecs {
-                attn_read: small(S, -2.0, 2.0),
+                attn_read: factors(small(S, -2.0, 2.0), read_factor),
                 attn_norm: small(D, 0.5, 1.5),
-                attn_write: small(S, -2.0, 2.0),
-                attn_ret: small(S, -2.0, 2.0),
-                ffn_read: small(S, -2.0, 2.0),
+                attn_write: factors(small(S, -2.0, 2.0), write_factor),
+                attn_keep: factors(small(S, -2.0, 2.0), keep),
+                ffn_read: factors(small(S, -2.0, 2.0), read_factor),
                 ffn_norm: small(D, 0.5, 1.5),
-                ffn_write: small(S, -2.0, 2.0),
-                ffn_ret: small(S, -2.0, 2.0),
-                short_read: small(S, -2.0, 2.0),
+                ffn_write: factors(small(S, -2.0, 2.0), write_factor),
+                ffn_keep: factors(small(S, -2.0, 2.0), keep),
+                short_read: factors(small(S, -2.0, 2.0), read_factor),
                 short_norm: small(D, 0.5, 1.5),
             })
             .collect();
-        let readout = small(S, -2.0, 2.0);
+        let readout = factors(small(S, -2.0, 2.0), read_factor);
         let final_norm = small(D, 0.5, 1.5);
         let embed = small(CAP * D, -1.0, 1.0);
         let host = Host {
@@ -394,7 +402,6 @@ mod gate {
             dim: D,
             streams: S,
             norm_eps: EPS,
-            max_forget: MAX_FORGET,
             precision: if c.bf16 {
                 Precision::Bf16Served
             } else {
@@ -437,23 +444,19 @@ mod gate {
     fn host_block(h: &Host, b: usize) -> BlockWeights<'_> {
         let v = &h.vecs[b];
         let part = |kind| FfnPart {
-            reader: Reader {
-                read_logit: &v.ffn_read,
-            },
+            reader: Reader { read: &v.ffn_read },
             writer: Writer {
-                write_logit: &v.ffn_write,
-                retention_logit: &v.ffn_ret,
+                write: &v.ffn_write,
+                keep: &v.ffn_keep,
             },
             norm: &v.ffn_norm,
             kind,
         };
         BlockWeights {
-            attn_reader: Reader {
-                read_logit: &v.attn_read,
-            },
+            attn_reader: Reader { read: &v.attn_read },
             attn_writer: Writer {
-                write_logit: &v.attn_write,
-                retention_logit: &v.attn_ret,
+                write: &v.attn_write,
+                keep: &v.attn_keep,
             },
             attn_norm: &v.attn_norm,
             ffn: match b {
@@ -463,7 +466,7 @@ mod gate {
                 }))),
                 1 => Some(part(FfnKind::Moe(MoeFfn {
                     shortcut_reader: Reader {
-                        read_logit: &v.short_read,
+                        read: &v.short_read,
                     },
                     shortcut_norm: &v.short_norm,
                     routed: routed(h),
@@ -484,29 +487,29 @@ mod gate {
                 let v = &h.vecs[b];
                 let ffn = |sites| FfnIn {
                     reader: ReaderIn {
-                        read_logit: &v.ffn_read,
+                        read: &v.ffn_read,
                         norm: &v.ffn_norm,
                     },
                     writer: WriterIn {
-                        write_logit: &v.ffn_write,
-                        retention_logit: &v.ffn_ret,
+                        write: &v.ffn_write,
+                        keep: &v.ffn_keep,
                     },
                     sites,
                 };
                 BlockIn {
                     attn_reader: ReaderIn {
-                        read_logit: &v.attn_read,
+                        read: &v.attn_read,
                         norm: &v.attn_norm,
                     },
                     attn_writer: WriterIn {
-                        write_logit: &v.attn_write,
-                        retention_logit: &v.attn_ret,
+                        write: &v.attn_write,
+                        keep: &v.attn_keep,
                     },
                     ffn: match b {
                         0 => Some(ffn(FfnSites::Dense { w: DENSE, ff: R })),
                         1 => Some(ffn(FfnSites::Moe(MoeSites {
                             shortcut: Some(ReaderIn {
-                                read_logit: &v.short_read,
+                                read: &v.short_read,
                                 norm: &v.short_norm,
                             }),
                             gate: GATE,
@@ -543,7 +546,8 @@ mod gate {
             } else {
                 mix_name(cx.block)
             };
-            cx.lin.enqueue(cx.gpu, (self.w, &name), x, cx.m, y)
+            let fault = cx.gpu.layer_sink(cx.block)?;
+            cx.lin.enqueue(cx.gpu, (self.w, &name), fault, x, cx.m, y)
         }
     }
 
@@ -738,7 +742,7 @@ mod gate {
                     let upd = rd(gpu, t.upd, m * D)?;
                     let pv = &h.vecs[0];
                     for (x, u) in hs1.chunks_exact_mut(row).zip(upd.as_chunks::<D>().0) {
-                        hw.write(x, writer(&pv.ffn_write, &pv.ffn_ret), u, None)?;
+                        hw.write(x, writer(&pv.ffn_write, &pv.ffn_keep), u, None)?;
                     }
                 }
                 _ => {
@@ -750,7 +754,7 @@ mod gate {
                         .zip(upd.as_chunks::<D>().0)
                         .zip(extra.as_chunks::<D>().0)
                     {
-                        hw.write(x, writer(&pv.ffn_write, &pv.ffn_ret), u, Some(&e[..]))?;
+                        hw.write(x, writer(&pv.ffn_write, &pv.ffn_keep), u, Some(&e[..]))?;
                     }
                 }
             }
@@ -862,7 +866,7 @@ mod gate {
             let s2 = rd(gpu, t.streams, m * row)?;
             let mut hs2 = s1.clone();
             for (x, u) in hs2.chunks_exact_mut(row).zip(mixer_out.as_chunks::<D>().0) {
-                hw.write(x, writer(&v.attn_write, &v.attn_ret), u, None)?;
+                hw.write(x, writer(&v.attn_write, &v.attn_keep), u, None)?;
             }
             ck.exact(&format!("{tag}_back_streams"), &s2, &hs2);
             trace(&format!("b{b}_back_streams"), &s2, row);
@@ -1013,7 +1017,7 @@ mod gate {
         let v = &h.vecs[2];
         let mut hs = s_prev;
         for (x, u) in hs.chunks_exact_mut(row).zip(mixer_out.as_chunks::<D>().0) {
-            hw.write(x, writer(&v.attn_write, &v.attn_ret), u, None)?;
+            hw.write(x, writer(&v.attn_write, &v.attn_keep), u, None)?;
         }
         ck.exact(&format!("{tag0}_readout_streams"), &s_end, &hs);
         if let Some((name, end, tied)) = block_end.take() {
@@ -1036,11 +1040,8 @@ mod gate {
         Ok(out)
     }
 
-    fn writer<'a>(write: &'a [f32], ret: &'a [f32]) -> Writer<'a> {
-        Writer {
-            write_logit: write,
-            retention_logit: ret,
-        }
+    fn writer<'a>(write: &'a [f32], keep: &'a [f32]) -> Writer<'a> {
+        Writer { write, keep }
     }
 
     /// Every token's `read_normed` of `streams`.
@@ -1052,7 +1053,7 @@ mod gate {
     ) -> Result<Vec<f32>, GateError> {
         let mut out = Vec::with_capacity(streams.len() / S);
         for x in streams.as_chunks::<{ S * D }>().0 {
-            out.extend(hw.read_normed(x, Reader { read_logit: read }, norm)?);
+            out.extend(hw.read_normed(x, Reader { read }, norm)?);
         }
         Ok(out)
     }
@@ -1163,14 +1164,12 @@ mod gate {
                     dim,
                     streams: S,
                     eps: EPS,
-                    max_forget: MAX_FORGET,
                     bf16: bf,
                 };
                 let hw = WideSpec {
                     dim,
                     streams: S,
                     norm_eps: EPS,
-                    max_forget: MAX_FORGET,
                     precision: if bf {
                         Precision::Bf16Served
                     } else {
@@ -1187,13 +1186,15 @@ mod gate {
                 let streams = r(uni(&mut rng, m * S * dim, -2.0, 2.0));
                 let upd = uni(&mut rng, m * dim, -2.0, 2.0);
                 let extra = uni(&mut rng, m * dim, -2.0, 2.0);
-                let wl = r(uni(&mut rng, S, -2.0, 2.0));
-                let rl = r(uni(&mut rng, S, -2.0, 2.0));
-                let ra = r(uni(&mut rng, S, -2.0, 2.0));
-                let rb = r(uni(&mut rng, S, -2.0, 2.0));
+                let mut factors = |of: fn(f32) -> f32| -> Vec<f32> {
+                    uni(&mut rng, S, -2.0, 2.0).into_iter().map(of).collect()
+                };
+                let write = factors(write_factor);
+                let keep = factors(|l| keep_factor(l, MAX_FORGET));
+                let (ra, rb) = (factors(read_factor), factors(read_factor));
                 let na = r(uni(&mut rng, dim, 0.5, 1.5));
                 let nb = r(uni(&mut rng, dim, 0.5, 1.5));
-                let mut coef = Coef::writer(&c, &wl, &rl)?;
+                let mut coef = Coef::writer(&c, &write, &keep)?;
                 let a_at = coef.len();
                 coef.extend(Coef::reader(&c, &ra)?);
                 let b_at = coef.len();
@@ -1238,14 +1239,14 @@ mod gate {
                     .zip(upd.chunks_exact(dim))
                     .zip(extra.chunks_exact(dim))
                 {
-                    hw.write(x, writer(&wl, &rl), u, two.then_some(e))?;
+                    hw.write(x, writer(&write, &keep), u, two.then_some(e))?;
                 }
                 let mut ha = Vec::new();
                 let mut hb = Vec::new();
                 for x in hs.chunks_exact(row) {
-                    ha.extend(hw.read_normed(x, Reader { read_logit: &ra }, &na)?);
+                    ha.extend(hw.read_normed(x, Reader { read: &ra }, &na)?);
                     if both {
-                        hb.extend(hw.read_normed(x, Reader { read_logit: &rb }, &nb)?);
+                        hb.extend(hw.read_normed(x, Reader { read: &rb }, &nb)?);
                     } else {
                         hb.extend(std::iter::repeat_n(LEFT, dim));
                     }
@@ -1581,10 +1582,17 @@ mod gate {
             sites.shortcut = None;
         }
         let readout = ReaderIn {
-            read_logit: &h.readout,
+            read: &h.readout,
             norm: &h.final_norm,
         };
-        let mut prog = Program::load(gpu, w, (wide, moe), &blocks, readout, CAP)?;
+        let mut prog = Program::load(
+            gpu,
+            w,
+            (wide, moe),
+            &blocks,
+            readout,
+            (CAP, Joins::default()),
+        )?;
         let mut mixer = StandIn { w, b1: false };
         for m in PASSES {
             let tag = format!("{}_noshortcut_m{m}", c.name);
@@ -1675,7 +1683,6 @@ mod gate {
                 dim: D,
                 streams: S,
                 eps: EPS,
-                max_forget: MAX_FORGET,
                 bf16: c.bf16,
             };
             let card_moe = CardMoe {
@@ -1692,10 +1699,17 @@ mod gate {
             }
             let blocks = card_blocks(&host);
             let readout = ReaderIn {
-                read_logit: &host.readout,
+                read: &host.readout,
                 norm: &host.final_norm,
             };
-            let mut prog = Program::load(&gpu, &w, (card_wide, card_moe), &blocks, readout, CAP)?;
+            let mut prog = Program::load(
+                &gpu,
+                &w,
+                (card_wide, card_moe),
+                &blocks,
+                readout,
+                (CAP, Joins::default()),
+            )?;
             println!(
                 "{}: program of {} blocks, {} bytes of rows and factors for {CAP} tokens",
                 c.name,

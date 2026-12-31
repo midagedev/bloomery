@@ -288,8 +288,8 @@ pub struct Weights<'a> {
     pub k_conv: &'a [f32],
     /// `v_conv1d`: `[heads * steps * v_dim, conv_taps]`.
     pub v_conv: &'a [f32],
-    /// `decay.A_log`: `[heads]`.
-    pub a_log: &'a [f32],
+    /// `-exp(decay.A_log)`: `[heads]`, a head's log decay a unit of its gate.
+    pub rate: &'a [f32],
     /// `decay.dt_bias`: `[heads]`.
     pub dt_bias: &'a [f32],
     /// `o_norm.weight`: `[heads * v_dim]`, the gain of the output group norm.
@@ -388,7 +388,7 @@ impl<'a> Layer<'a> {
             ("q_conv", w.q_conv.len(), wd.q * g.conv_taps),
             ("k_conv", w.k_conv.len(), wd.k * g.conv_taps),
             ("v_conv", w.v_conv.len(), wd.v * g.conv_taps),
-            ("A_log", w.a_log.len(), g.heads),
+            ("rate", w.rate.len(), g.heads),
             ("dt_bias", w.dt_bias.len(), g.heads),
             ("o_norm", w.o_norm.len(), wd.out),
         ];
@@ -491,8 +491,8 @@ impl<'a> Layer<'a> {
         let g = self.geom.geom;
         let mut log_decay = Vec::with_capacity(decay_logit.len());
         for row in decay_logit.chunks_exact(g.heads) {
-            for ((&logit, &a_log), &dt_bias) in row.iter().zip(self.w.a_log).zip(self.w.dt_bias) {
-                let log = -a_log.exp() * softplus(logit + dt_bias);
+            for ((&logit, &rate), &dt_bias) in row.iter().zip(self.w.rate).zip(self.w.dt_bias) {
+                let log = rate * softplus(logit + dt_bias);
                 log_decay.push(g.decay_floor.map_or(log, |floor| log.max(floor)));
             }
         }
@@ -700,7 +700,7 @@ mod tests {
                 q_conv: &w[7],
                 k_conv: &w[8],
                 v_conv: &w[9],
-                a_log: &w[10],
+                rate: &w[10],
                 dt_bias: &w[11],
                 o_norm: &w[12],
             }
@@ -764,7 +764,11 @@ mod tests {
                     heads,
                     wd.out,
                 ];
-                let w = sizes.iter().map(|&len| r.f32s(len)).collect();
+                let mut w: Vec<Vec<f32>> = sizes.iter().map(|&len| r.f32s(len)).collect();
+                // The fixture holds the checkpoint's `A_log`, a header its rate.
+                for v in &mut w[10] {
+                    *v = -v.exp();
+                }
                 let passes = (0..n_passes)
                     .map(|_| {
                         let m = r.u32() as usize;
@@ -1241,7 +1245,7 @@ mod tests {
             zeros(wd.beta),
         );
         let (qc, kc, vc) = (zeros(wd.q * 2), zeros(wd.k * 2), zeros(wd.v * 2));
-        let (a_log, dt_bias, o_norm) = (vec![0.0f32, 0.0], vec![0.0f32, 0.0], vec![1.0f32, 1.0]);
+        let (rate, dt_bias, o_norm) = (vec![-1.0f32, -1.0], vec![0.0f32, 0.0], vec![1.0f32, 1.0]);
         let w = Weights {
             wq: &wq,
             wk: &wk,
@@ -1253,12 +1257,12 @@ mod tests {
             q_conv: &qc,
             k_conv: &kc,
             v_conv: &vc,
-            a_log: &a_log,
+            rate: &rate,
             dt_bias: &dt_bias,
             o_norm: &o_norm,
         };
         let layer = Layer::new(c, w).unwrap();
-        // exp(A_log) = 1: g = -softplus(logit). 0 -> -ln 2 = -0.693, clamped to the floor -0.25;
+        // A rate of -1: g = -softplus(logit). 0 -> -ln 2 = -0.693, clamped to the floor -0.25;
         // -30 -> -9.4e-14, above the floor and not clamped.
         let (log_decay, beta) = layer.gates(&[0.0, -30.0], &[0.0]);
         assert_eq!(log_decay[0], -0.25, "g below the floor is the floor");

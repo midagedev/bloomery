@@ -393,7 +393,7 @@ impl Bulk {
             part,
             widths,
             tile,
-            lin: Lin::new(gpu, limits.chunk_rows)?,
+            lin: Lin::new(gpu, w, body.prog.lin().joins(), limits.chunk_rows)?,
             route: GemmRoute::new(stream, limits.chunk_rows * N_USED, N_EXPERT)?,
             words: DeviceBuffer::zeroed(stream, words)?,
             words_host: PinnedStage::new(gpu.context(), words)?,

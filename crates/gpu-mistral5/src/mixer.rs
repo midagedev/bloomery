@@ -143,7 +143,7 @@ pub enum LayerIn {
         /// `[channels][taps]`: the q, k, then v channels' taps.
         conv_w: Vec<f32>,
         dt_bias: Vec<f32>,
-        /// `-exp(A_log)` a head.
+        /// The decay's rate, `-exp(A_log)` a head.
         ssm_a: Vec<f32>,
         gain: Vec<f32>,
     },
@@ -867,7 +867,7 @@ impl Mixers {
         };
         let s = &mut self.s;
         cx.lin
-            .enqueue_on((gpu, stream), (w, &l.w_in), x, m, &mut s.proj)?;
+            .enqueue_on((gpu, stream), (w, &l.w_in), fault, x, m, &mut s.proj)?;
         let at = WordsAt { cap: self.cap };
         let pos = Window::<u32>::of(&self.words, at.pos() * 4, m)?;
         self.k.gdp.enqueue_conv_prep(
@@ -912,7 +912,8 @@ impl Mixers {
                 rows: &mut l.rows,
             },
         )?;
-        cx.lin.enqueue_on((gpu, stream), (w, &l.w_out), &s.yg, m, y)
+        cx.lin
+            .enqueue_on((gpu, stream), (w, &l.w_out), fault, &s.yg, m, y)
     }
 
     /// The attention mixer of block `b` over `m` rows of `x` into `y` (module doc): eleven
@@ -946,11 +947,11 @@ impl Mixers {
             &mut s.lnq,
         )?;
         cx.lin
-            .enqueue_on((gpu, stream), (w, &l.qkv), x, m, &mut s.proj)?;
+            .enqueue_on((gpu, stream), (w, &l.qkv), fault, x, m, &mut s.proj)?;
         cx.lin
-            .enqueue_on((gpu, stream), (w, &l.ikw), x, m, &mut s.ikw)?;
+            .enqueue_on((gpu, stream), (w, &l.ikw), fault, x, m, &mut s.ikw)?;
         cx.lin
-            .enqueue_on((gpu, stream), (w, &l.wq_b), &s.lnq, m, &mut s.iq)?;
+            .enqueue_on((gpu, stream), (w, &l.wq_b), fault, &s.lnq, m, &mut s.iq)?;
         let qw = ah * HEAD_256;
         let qkv_w = qw + 2 * HEAD_256;
         let ikw_w = INDEX_DIM + ih;
@@ -1083,7 +1084,8 @@ impl Mixers {
             },
             ah,
         )?;
-        cx.lin.enqueue_on((gpu, stream), (w, &l.wo), &s.att, m, y)
+        cx.lin
+            .enqueue_on((gpu, stream), (w, &l.wo), fault, &s.att, m, y)
     }
 }
 

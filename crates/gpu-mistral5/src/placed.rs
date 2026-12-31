@@ -28,6 +28,7 @@
 //! the card's slots with the host's sums the serve uploaded. A load opened with passes of one row
 //! walks its prompt as steps.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use bloomery_gpu::checkpoint::saved::Identity;
@@ -42,6 +43,7 @@ use bloomery_gpu::host::swap::{PassReport, Residency};
 use bloomery_gpu::host::swap_source::{Convert, FileStacks, PlanStacks, ResidencySpec, StackFacts};
 use bloomery_gpu::host::{BatchLeg, PassKind, StepLeg};
 use bloomery_gpu::hybrid::{Hybrid, SlotMap};
+use bloomery_gpu::joined::Joins;
 use bloomery_gpu::model::{HostServed, hosted_hybrid_cols, refuse_reserve_past, stage_run};
 use bloomery_gpu::prompt_timing::{Mark, PromptStats, PromptTiming};
 use bloomery_gpu::weights::Weights;
@@ -325,6 +327,8 @@ impl Body {
             )?)),
         );
         let reserve = inputs.prompt_reserve;
+        // The joins the weights' load leaves in several weights, for the body made over them.
+        let joins = Cell::new(Joins::default());
         GpuModel::load_placed_from(
             model_file,
             origin.bytes(),
@@ -333,14 +337,17 @@ impl Body {
             host,
             spec,
             (&[], 0),
-            |stream, _file, _layers, w| join_parts(stream, w, hp),
+            |stream, _file, _layers, w| {
+                joins.set(join_parts(stream, w, hp)?);
+                Ok(())
+            },
             |gpu, file, w, set, glue| {
                 let map = SlotMap::of_plan(plan, card, None, run.clone(), N_EXPERT)?;
                 let mut n_card = vec![0; n];
                 for b in run.clone().filter(|&b| routed[b]) {
                     n_card[b] = map.on_card(b)?;
                 }
-                let mut body = Body::load(gpu, w, hp, (ctx, rows), &n_card)?;
+                let mut body = Body::load(gpu, (w, joins.take()), hp, (ctx, rows), &n_card)?;
                 body.who = Identity::of_load(model::arch::mistral5::ARCH, file, gpu, ctx).ok();
                 if w.get(&names::token_embd()).is_none() {
                     let table = EmbedTable::new(Arc::clone(file), &names::token_embd(), hp.n_embd)
