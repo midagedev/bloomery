@@ -461,6 +461,14 @@ pub(crate) fn iq1_group_half(i: u32, neg: bool, n: u32) -> u32 {
     prmt(iq1_table(neg), 0, sel >> (16 * (n & 1)))
 }
 
+/// IQ1 grid entry `i`'s selectors (eleven bits): nibble `j` is value `j`'s
+/// `g + 1`, for a caller with a weight table of its own (`gemm`'s wide rows).
+#[inline(always)]
+pub(crate) fn iq1_sel(i: u32) -> u32 {
+    // SAFETY: i & 2047 < 2048, GRID1_SEL's length.
+    unsafe { *GRID1_SEL.get_unchecked((i & 2047) as usize) }
+}
+
 /// The IQ2_XXS grid's three magnitudes as bytes 0..3 of a `prmt` word (byte
 /// 3 unused) and their negatives as bytes 0..3 of the second: selector
 /// nibble `c` picks magnitude `c` (0, 1, 2), `c | 4` its negative.

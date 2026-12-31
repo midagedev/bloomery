@@ -1,5 +1,5 @@
 //! The grouped GEMM: one block per (tile, [`GEMM_BM`]-row slab) of a route
-//! table, its four entries' device code — the per-type decode, the staging,
+//! table, its entries' device code — the per-type decode, the staging,
 //! the step walk and the block — and [`GemmKernels::enqueue_gemm`], which
 //! launches them. The entries are declared in `kernels.rs`.
 //!
@@ -89,6 +89,7 @@
 //! the staging copies that permutation verbatim, 16 bytes at a time.
 
 use super::route::gemm_max_tiles;
+use super::wide::{DenseForm, WideKernels};
 use super::{GEMM_BN, Gemm32Kernels, GemmAct, GemmAct32, GemmKernels, GemmRoute, SwigluSlots};
 use crate::fault::FaultSink;
 use crate::iq::{
@@ -228,7 +229,7 @@ const _: () = assert!(WT_ROW_W % 8 == 4 && WT_ROW_W == 4 + 16 && GEMM_THREADS ==
 pub(super) const Q2K_SB_BYTES: usize = 84;
 pub(super) const Q3K_SB_BYTES: usize = 110;
 pub(super) const Q4K_SB_BYTES: usize = 144;
-const Q5K_SB_BYTES: usize = 176;
+pub(super) const Q5K_SB_BYTES: usize = 176;
 pub(super) const Q6K_SB_BYTES: usize = 210;
 pub(super) const IQ2XXS_SB_BYTES: usize = 66;
 pub(super) const IQ2XS_SB_BYTES: usize = 74;
@@ -2653,13 +2654,25 @@ fn staged_in_copies(w: &DeviceTensor<u32>) -> bool {
 }
 
 impl GemmKernels {
+    /// Whether the launch `g` over the stack `w` is `wide.rs`'s ([`WideKernels::takes`]), unless the handle
+    /// keeps every launch in tiles ([`DenseForm::Tiles`]).
+    fn runs_wide(&self, g: &GemmLaunch, w: &DeviceTensor<u32>) -> bool {
+        self.dense != DenseForm::Tiles && WideKernels::takes(g, w.buf().len())
+    }
+
     /// Enqueue `y[s][r] = Σ_k w[e(s)][r][k] · x[c(s)][k]` for every slot of
     /// the last fill of the route table ([`GemmArgs`] names each operand).
     /// Asynchronous, allocation-free, capturable. A slot the route refused
     /// (an expert id past the stack) gets NaN in every row, and the fault
     /// word says so.
     pub fn enqueue_gemm(&self, stream: &CudaStream, a: GemmArgs<'_>) -> Result<(), GpuError> {
-        let g = GemmLaunch::check("GemmKernels::enqueue_gemm", &a)?;
+        let what = "GemmKernels::enqueue_gemm";
+        let g = GemmLaunch::check(what, &a)?;
+        if self.runs_wide(&g, a.w) {
+            return self
+                .wide
+                .enqueue(stream, what, a, &g, (self.dense, self.groups));
+        }
         let cfg = LaunchConfig1D::new(g.grid, GEMM_THREADS_U32, 0);
         match a.ty {
             GemmWeight::Q3K => launch_gemm!(self, stream, cfg, g, a, prepare_gemm_q3k, gemm_q3k),
@@ -2732,6 +2745,11 @@ impl GemmKernels {
     ) -> Result<(), GpuError> {
         let what = "GemmKernels::enqueue_gemm_bf16";
         let g = GemmLaunch::check(what, &a)?;
+        if self.runs_wide(&g, a.w) {
+            return self
+                .wide
+                .enqueue_bf16(stream, what, a, &g, (self.dense, self.groups));
+        }
         let cfg = LaunchConfig1D::new(g.grid, GEMM_THREADS_U32, 0);
         match a.ty {
             GemmWeight::Q3K => {

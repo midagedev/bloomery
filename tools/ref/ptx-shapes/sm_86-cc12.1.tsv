@@ -1012,3 +1012,25 @@ generate_ds41 sigmoid_grouped_512_8_router 0 0
 generate_ds41 sigmoid_grouped_512_8_router_pick 0 0
 generate_ds41 sigmoid_grouped_64_8_router 0 0
 generate_ds41 sigmoid_grouped_64_8_router_pick 0 0
+# PIN(2026-12-31): the wide form of the grouped GEMM (crates/gpu/src/gemm/wide.rs), a block of 512 threads alone on its SM, at 0/0 [derived: every array of its walk is indexed by constants once unrolled, and the count of live values is about 100 to 116 of the 128 registers launch_bounds(512, 1) leaves a thread; IQ2_S, IQ2_XS and Q6_K are the nearest to it]. Not measured.
+generate_ds41 gemm_iq1m_wide 0 0
+generate_ds41 gemm_iq1s_wide 0 0
+generate_ds41 gemm_iq2s_wide 0 0
+generate_ds41 gemm_iq2xs_wide 0 0
+generate_ds41 gemm_iq2xxs_wide 0 0
+generate_ds41 gemm_iq3s_wide 0 0
+generate_ds41 gemm_iq3xxs_wide 0 0
+generate_ds41 gemm_iq4xs_wide 0 0
+generate_ds41 gemm_iq4xs_wide_bf16 0 0
+generate_ds41 gemm_q2k_wide 0 0
+generate_ds41 gemm_q3k_wide 0 0
+generate_ds41 gemm_q3k_wide_bf16 0 0
+generate_ds41 gemm_q4k_wide 0 0
+generate_ds41 gemm_q4k_wide_bf16 0 0
+generate_ds41 gemm_q5k_wide 0 0
+generate_ds41 gemm_q5k_wide_bf16 0 0
+generate_ds41 gemm_q6k_wide 0 0
+generate_ds41 gemm_q6k_wide_bf16 0 0
+# PIN(2026-12-31): gemm_q8_0p's walk over a one-expert table's slots in the launch's own equal tiles (crates/gpu/src/gemm/gemm32.rs), at gemm_q8_0p's 0/0 [derived: the walk is the same, the tile's start and length come from two divisions before it]. Not measured.
+generate_ds41 gemm_q8_0p_even 0 0
+generate_ds41 gemm_q8_0p_even_bf16 0 0

@@ -85,6 +85,42 @@ pub(super) const fn tile_parts(word: u32) -> (u32, u32) {
     (word & ((1 << TILE_START_BITS) - 1), word >> TILE_START_BITS)
 }
 
+/// The slots a one-expert table lists, the first of `cols`: where its last tile ends. The slots a remapped
+/// fill left to the host and the ones it refused are past them.
+///
+/// # Safety
+///
+/// `n_tiles.len() >= 1`, and `tiles` holds the two words of each of the `n_tiles[0]` tiles.
+#[inline(always)]
+pub(super) unsafe fn one_expert_listed(tiles: &[u32], n_tiles: &[u32]) -> usize {
+    // SAFETY: this fn's contract.
+    let n = unsafe { *n_tiles.get_unchecked(0) } as usize;
+    if n == 0 {
+        return 0;
+    }
+    // SAFETY: tile n - 1 is the last, both its words inside `tiles` by this fn's contract.
+    let (start, len) = tile_parts(unsafe { *tiles.get_unchecked(2 * n - 1) });
+    (start + len) as usize
+}
+
+/// Tile `tile` of a one-expert table's `listed` slots, `(first index, length)`, where the launch cuts its
+/// `n_slots` into at most `max_tiles` equal tiles of whole n-tiles instead of taking the table's; `None` past
+/// the listed slots. A tile is at most [`GEMM_BN`] wide where `n_slots <= GEMM_BN · max_tiles`.
+#[inline(always)]
+pub(super) fn even_tile(
+    tile: usize,
+    listed: usize,
+    n_slots: usize,
+    max_tiles: usize,
+) -> Option<(usize, usize)> {
+    let cols = 8 * n_slots.div_ceil(8 * max_tiles);
+    let start = tile * cols;
+    if start >= listed {
+        return None;
+    }
+    Some((start, (listed - start).min(cols)))
+}
+
 /// The most tiles `n_slots` slots over `n_experts` experts can make: an
 /// expert with `c > 0` slots makes `ceil(c / GEMM_BN)` tiles, which is at
 /// most `(c - 1) / GEMM_BN` plus one, so the sum is at most
@@ -539,6 +575,29 @@ impl GemmKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn even_tiles_cover_the_listed_slots_once() {
+        for n_slots in 1..=300usize {
+            for max_tiles in n_slots.div_ceil(GEMM_BN)..=n_slots.div_ceil(8) {
+                for listed in [0, 1, n_slots / 2, n_slots] {
+                    let mut at = 0;
+                    for t in 0..max_tiles {
+                        let Some((start, len)) = even_tile(t, listed, n_slots, max_tiles) else {
+                            continue;
+                        };
+                        assert_eq!(
+                            start, at,
+                            "{n_slots} slots, {max_tiles} tiles, {listed} listed"
+                        );
+                        assert!((1..=GEMM_BN).contains(&len));
+                        at += len;
+                    }
+                    assert_eq!(at, listed, "{n_slots} slots, {max_tiles} tiles");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_set_holds_one_table_a_distinct_nonzero_count_ascending() {
