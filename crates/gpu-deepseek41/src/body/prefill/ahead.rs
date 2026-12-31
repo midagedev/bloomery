@@ -65,18 +65,31 @@ fn pieces(n: usize) -> usize {
     n.div_ceil(PIECE)
 }
 
-/// The reads of `runs`, ascending by site and then by token, over `rows`, `[site][token][word]`,
-/// and the ids of the group's tokens, `ids`: a site has room for `tokens` tokens of `words` words,
-/// and a token has `token_ids` ids. Refused by name: a run past the ids or out of order.
+/// The run of the batch `set` at layer `layer`, and the first of its reads among those of `runs`
+/// ([`deal`]).
+fn run_at(runs: &[SiteRun], (layer, set): (usize, usize)) -> Option<(usize, &SiteRun)> {
+    let mut first = 0;
+    runs.iter().find_map(|r| {
+        let at = first;
+        first += pieces(r.tokens.len());
+        ((r.layer, r.set) == (layer, set)).then_some((at, r))
+    })
+}
+
+/// The reads of `runs`, which it puts in the order of `rows`, `[site][token][word]`: a file may
+/// give its layers their sites in any order. Over the ids of the group's tokens, `ids`: a site has
+/// room for `tokens` tokens of `words` words, and a token has `token_ids` ids. Refused by name: a
+/// run past the ids, or over a token of its site that another run has.
 fn deal<'b>(
     rows: &'b mut [u32],
     ids: &'b [u32],
-    runs: &[SiteRun],
+    runs: &mut [SiteRun],
     [tokens, token_ids, words]: [usize; 3],
 ) -> Result<Vec<Piece<'b>>, GpuError> {
+    runs.sort_by_key(|r| (r.site, r.tokens.start));
     let (mut rest, mut at) = (rows, 0);
     let mut reads = Vec::new();
-    for r in runs {
+    for r in &*runs {
         for t in r.tokens.clone().step_by(PIECE) {
             let end = (t + PIECE).min(r.tokens.end);
             let from = (r.site * tokens + t) * words;
@@ -157,19 +170,21 @@ impl RowStage {
         self.planned > 0
     }
 
-    /// Run `f` while the readers read the rows of `runs`, in order: ascending by site, then by
-    /// token. A failure of `f` ends the reading. `f`'s value, the step's wait in microseconds and
-    /// the reads it took.
+    /// Run `f`, whose copies go on `stream`, while the readers read the rows of `runs`, ascending
+    /// by site and then by token. The reading ends when `f` does, however it leaves, and a reader's
+    /// failure is `f`'s where a step takes a row it left unread. `f`'s value, the step's wait in
+    /// microseconds and the reads it took.
     pub(super) fn beside<R>(
         &mut self,
-        runs: Vec<SiteRun>,
+        stream: &CudaStream,
+        mut runs: Vec<SiteRun>,
         f: impl FnOnce(&RowsAhead<'_>) -> Result<R, GpuError>,
     ) -> Result<(R, [u64; 2]), GpuError> {
         let planned = std::mem::take(&mut self.planned);
         let ids = &self.ids[..planned * self.token_ids];
-        let (rows, uploads) = self.rows.lend()?;
+        let (rows, uploads) = self.rows.lend(stream)?;
         let shape = [self.tokens, self.token_ids, self.site_words];
-        let reads = deal(rows, ids, &runs, shape)?;
+        let reads = deal(rows, ids, &mut runs, shape)?;
         let ahead = RowsAhead {
             reads: Ahead::new(reads),
             uploads,
@@ -178,38 +193,21 @@ impl RowStage {
             waited: Cell::new(0),
             taken: Cell::new(0),
         };
-        let (reads, failed) = (&ahead.reads, Mutex::new(None));
+        let reads = &ahead.reads;
         let ran = std::thread::scope(|s| {
+            let _ends = reads.ends();
             for (i, reader) in self.readers.iter_mut().enumerate() {
-                let failed = &failed;
-                let spawned = std::thread::Builder::new()
+                std::thread::Builder::new()
                     .name(format!("engram-rows-{i}"))
                     .spawn_scoped(s, move || match float_caller() {
                         Ok(()) => reads.work(|p| reader.read(p.site, p.ids, p.out)),
-                        Err(e) => {
-                            let e = GpuError::plan("an engram row reader", e);
-                            failed
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .get_or_insert(e);
-                            reads.stop();
-                        }
-                    });
-                if let Err(e) = spawned {
-                    reads.stop();
-                    return Err(GpuError::plan("an engram row reader", e));
-                }
+                        Err(e) => reads.fail(GpuError::plan("an engram row reader", e)),
+                    })
+                    .map_err(|e| GpuError::plan("an engram row reader", e))?;
             }
-            let ran = f(&ahead);
-            // The layers took every read, or failed and take no more.
-            reads.stop();
-            ran
-        });
-        // A reader that never read says why, before the step that missed its rows.
-        if let Some(e) = failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
-            return Err(e);
-        }
-        Ok((ran?, [ahead.waited.get() / 1000, ahead.taken.get()]))
+            f(&ahead)
+        })?;
+        Ok((ran, [ahead.waited.get() / 1000, ahead.taken.get()]))
     }
 }
 
@@ -223,16 +221,8 @@ impl RowsAhead<'_> {
         tokens: usize,
         dst: &mut DeviceBuffer<u32>,
     ) -> Result<u64, GpuError> {
-        let mut first = 0;
-        let run = self.runs.iter().find(|r| {
-            let this = (r.layer, r.set) == (layer, set);
-            if !this {
-                first += pieces(r.tokens.len());
-            }
-            this
-        });
-        let run = run.filter(|r| r.tokens.len() == tokens);
-        let run = run.ok_or_else(|| GpuError::Shape {
+        let run = run_at(&self.runs, (layer, set)).filter(|(_, r)| r.tokens.len() == tokens);
+        let (first, run) = run.ok_or_else(|| GpuError::Shape {
             what: WHAT,
             detail: format!(
                 "the engram step at layer {layer} asks for the rows of {tokens} tokens of batch \
@@ -277,7 +267,7 @@ mod tests {
             set,
             tokens,
         };
-        let runs = [
+        let mut runs = [
             run(1, 0, 0, 0..130),
             run(1, 0, 1, 130..200),
             run(14, 2, 0, 8..130),
@@ -286,7 +276,7 @@ mod tests {
         let (tokens, token_ids, words) = (256, 6, 3);
         let ids: Vec<u32> = (0..200 * token_ids as u32).collect();
         let mut rows = vec![u32::MAX; 3 * tokens * words];
-        let reads = deal(&mut rows, &ids, &runs, [tokens, token_ids, words]).unwrap();
+        let reads = deal(&mut rows, &ids, &mut runs, [tokens, token_ids, words]).unwrap();
         assert_eq!(reads.len(), 3 + 2 + 2 + 2);
         for p in reads {
             for (ids, out) in p.ids.chunks(token_ids).zip(p.out.chunks_mut(words)) {
@@ -310,11 +300,45 @@ mod tests {
         }
     }
 
-    /// A run past the group's ids, past a site's room, or behind one dealt already is refused.
+    /// A file whose earlier layer has the later site: each step's reads are still its own site's
+    /// and tokens', where [`run_at`] says they start.
     #[test]
-    fn a_run_out_of_its_group_or_order_is_refused() {
+    fn a_step_finds_its_reads_whatever_order_the_layers_have_their_sites_in() {
+        let (tokens, words) = (256, 2);
+        let ids: Vec<u32> = (0..200).collect();
+        let mut rows = vec![0; 2 * tokens * words];
+        let steps = [
+            (3, 1, 0, 0..130),
+            (3, 1, 1, 130..200),
+            (7, 0, 0, 0..130),
+            (7, 0, 1, 130..200),
+        ];
+        let mut runs = steps.clone().map(|(layer, site, set, tokens)| SiteRun {
+            layer,
+            site,
+            set,
+            tokens,
+        });
+        let reads = deal(&mut rows, &ids, &mut runs, [tokens, 1, words]).expect("any order");
+        for (layer, site, set, at) in steps {
+            let (first, run) = run_at(&runs, (layer, set)).expect("the step's run");
+            assert_eq!(run.tokens, at);
+            let mine = &reads[first..first + pieces(at.len())];
+            assert!(
+                mine.iter().all(|p| p.site == site),
+                "layer {layer} batch {set}"
+            );
+            let read: Vec<u32> = mine.iter().flat_map(|p| p.ids).copied().collect();
+            assert_eq!(read, ids[at], "layer {layer} batch {set}");
+        }
+        assert!(run_at(&runs, (4, 0)).is_none());
+    }
+
+    /// A run past the group's ids, past a site's room, or over another's tokens is refused.
+    #[test]
+    fn a_run_out_of_its_group_or_over_another_is_refused() {
         let refused = |ids: usize, runs: &[(usize, Range<usize>)]| {
-            let runs: Vec<SiteRun> = runs
+            let mut runs: Vec<SiteRun> = runs
                 .iter()
                 .map(|(site, tokens)| SiteRun {
                     layer: 0,
@@ -323,12 +347,12 @@ mod tests {
                     tokens: tokens.clone(),
                 })
                 .collect();
-            deal(&mut [0; 2 * 128], &vec![0; ids], &runs, [128, 1, 1]).is_err()
+            deal(&mut [0; 2 * 128], &vec![0; ids], &mut runs, [128, 1, 1]).is_err()
         };
         assert!(!refused(100, &[(0, 0..100), (1, 0..100)]));
         assert!(refused(100, &[(0, 0..101)]));
         assert!(refused(150, &[(0, 0..130)]));
-        assert!(refused(100, &[(1, 0..64), (0, 0..64)]));
+        assert!(!refused(100, &[(1, 0..64), (0, 0..64)]));
         assert!(refused(100, &[(0, 0..64), (0, 32..64)]));
         assert!(refused(100, &[(2, 0..64)]));
     }

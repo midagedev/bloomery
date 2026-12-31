@@ -37,10 +37,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Ends the work when the thread doing a part unwinds, so its reader does not wait for good.
-struct Unwound<'a, T, E>(&'a Ahead<T, E>);
+/// Ends the work when it is dropped ([`Ahead::stop`]), whatever its holder does: a worker's, over a
+/// part it may unwind from, so the reader does not wait for good; and the reader's
+/// ([`Ahead::ends`]).
+pub struct Ends<'a, T, E>(&'a Ahead<T, E>);
 
-impl<T, E> Drop for Unwound<'_, T, E> {
+impl<T, E> Drop for Ends<'_, T, E> {
     fn drop(&mut self) {
         self.0.stop();
     }
@@ -71,7 +73,7 @@ impl<T, E> Ahead<T, E> {
             let Some(mut part) = lock(slot).take() else {
                 continue;
             };
-            let unwound = Unwound(self);
+            let unwound = self.ends();
             let ran = f(&mut part);
             std::mem::forget(unwound);
             *lock(slot) = Some(part);
@@ -105,6 +107,20 @@ impl<T, E> Ahead<T, E> {
     /// Start no further part: for a reader that will take no more.
     pub fn stop(&self) {
         lock(&self.state).ended.get_or_insert(None);
+        self.changed.notify_all();
+    }
+
+    /// The work's end tied to the reader's: it ends when this is dropped, as the reader returns,
+    /// fails or unwinds.
+    #[must_use]
+    pub fn ends(&self) -> Ends<'_, T, E> {
+        Ends(self)
+    }
+
+    /// End the work for a thread that can do no part of it: `e` is given as a part's own failure
+    /// is, to the first taker it fails, and to none where every part was done.
+    pub fn fail(&self, e: E) {
+        lock(&self.state).ended.get_or_insert(Some(e));
         self.changed.notify_all();
     }
 }
@@ -158,6 +174,60 @@ mod tests {
         assert!(matches!(ahead.take(5), Err(AheadError::Failed(e)) if e == "part 2"));
         assert!(matches!(ahead.take(2), Err(AheadError::Ended)));
         assert_eq!(ahead.take(1).expect("done before the failure"), 1);
+    }
+
+    /// A reader that unwinds ends the work as one that returns does: the part under way is done and
+    /// no other is started.
+    #[test]
+    fn a_reader_that_unwinds_ends_the_work() {
+        struct Left<'a>(&'a std::sync::Barrier);
+        impl Drop for Left<'_> {
+            fn drop(&mut self) {
+                self.0.wait();
+            }
+        }
+        let (started, left) = (AtomicUsize::new(0), std::sync::Barrier::new(2));
+        let ahead: Ahead<usize, ()> = Ahead::new((0..8).collect());
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|s| {
+                // Dropped behind the work's end, which the worker's second part waits for.
+                let _left = Left(&left);
+                let _ends = ahead.ends();
+                s.spawn(|| {
+                    ahead.work(|i| {
+                        started.fetch_add(1, Ordering::Relaxed);
+                        if *i == 1 {
+                            left.wait();
+                        }
+                        Ok(())
+                    });
+                });
+                ahead.take(0).expect("the first part");
+                panic!("the reader's own panic");
+            });
+        }));
+        assert!(ran.is_err());
+        assert_eq!(started.load(Ordering::Relaxed), 2);
+    }
+
+    /// A thread that can do no part fails the taker of a part that is not done, with its reason and
+    /// once; a reader whose parts were all done never hears of it.
+    #[test]
+    fn a_thread_that_can_do_nothing_fails_only_a_part_not_done() {
+        let ahead: Ahead<usize, &str> = Ahead::new(vec![0, 1]);
+        ahead.fail("no cpu to run on");
+        assert!(matches!(
+            ahead.take(1),
+            Err(AheadError::Failed("no cpu to run on"))
+        ));
+        assert!(matches!(ahead.take(0), Err(AheadError::Ended)));
+        let done: Ahead<usize, &str> = Ahead::new(vec![0, 1]);
+        done.work(|_| Ok(()));
+        done.fail("no cpu to run on");
+        assert_eq!(
+            [done.take(0), done.take(1)].map(|p| p.expect("done")),
+            [0, 1]
+        );
     }
 
     /// A taker that waits when the last worker unwinds, or when the work is stopped, is told so.

@@ -106,7 +106,8 @@ use bloomery_gpu::host::swap::{Piece, SwapSource, Transform};
 use bloomery_gpu::{WindowMut, make_beside};
 use bloomery_levers::PrefillBulk;
 use model::arch::deepseek41::batch::{
-    AttnBatchLens, BulkFront, bulk_chunks, bulk_half, bulk_host_bytes, bulk_most, bulk_room,
+    AttnBatchLens, BulkFront, BulkHostMade, bulk_chunks, bulk_half, bulk_host_bytes, bulk_most,
+    bulk_room,
 };
 use model::arch::names::routed_stacks;
 use model::placement::accepts;
@@ -681,11 +682,10 @@ pub(in crate::body) struct Bulk {
     /// The buffers a block's attention projections run batch-wide in.
     front: WideProj,
     /// The layers' split, taken in turn, their pinned rows made for the largest
-    /// size a call has run ([`Bulk::ready`]).
+    /// size made ready ([`Bulk::ready`]).
     shares: [BulkShare; 2],
-    /// Of the host half, the bytes made and counted in the host's books
-    /// ([`Body::bulk_host`]).
-    host_made: u64,
+    /// The host halves made, at load and by the calls ([`Body::bulk_host`]).
+    host_made: BulkHostMade,
     /// After the views of its span.
     room: Room,
     /// The sizes a call picks from, ascending; one or more.
@@ -941,7 +941,7 @@ impl Bulk {
             rows: FfnBulk::new(gpu, sets * T_MAX, [n, ff], counts)?,
             front: WideProj::new(gpu, &BulkFront::of(hp))?,
             shares: BulkShare::pair(gpu, shape, PRICES)?,
-            host_made: 0,
+            host_made: BulkHostMade::default(),
             room,
             segment: widest.next_multiple_of(256) / 4,
             images: vec![0; params],
@@ -1068,6 +1068,7 @@ impl Bulk {
             }
             r => r,
         };
+        self.host_made.pin(self.sizes[at].host);
         self.loans.ready_us += micros(t0);
         Ok(())
     }
@@ -1810,7 +1811,8 @@ impl Body {
     /// The host's half of `b`'s passes of size `at` made for a call that ends at
     /// position `through`, once the plan's host experts it displaces have
     /// yielded: the pinned memory, and the union's scratch as wide as a chunk.
-    /// Nothing where a call of that size or a larger one ran before.
+    /// Nothing where a call of that size or a larger one ran before; held to the
+    /// count of the largest size made, which a load may have pinned already.
     fn bulk_host(
         &mut self,
         gpu: &Gpu,
@@ -1818,21 +1820,22 @@ impl Body {
         (at, through): (usize, usize),
     ) -> Result<(), GpuError> {
         let counted = b.sizes[at].host;
-        let asks = counted.saturating_sub(b.host_made);
+        let asks = b.host_made.asks(counted);
         if asks == 0 {
             return Ok(());
         }
         self.bulk_counted(b, at)?;
         make_beside(self, (asks, through), || b.ready(gpu, at))?;
-        b.host_made = counted;
+        b.host_made.ask(counted);
         let cols = bulk_chunks(b.sizes[at].rows).0;
         self.hybrid.host_mut().widen_union(cols, SHARE_SLOTS)?;
         let made = b.pinned_bytes() + self.hybrid.host_mut().union_bytes();
-        if made as u64 > counted {
+        let most = b.host_made.most();
+        if made as u64 > most {
             return Err(GpuError::Shape {
                 what: BULK,
                 detail: format!(
-                    "the pass made {made} bytes of host memory, past the {counted} its plan counts"
+                    "the pass made {made} bytes of host memory, past the {most} its plan counts"
                 ),
             });
         }
@@ -1845,11 +1848,11 @@ impl Body {
     #[must_use]
     pub fn bulk_host_bytes(&mut self) -> Option<(u64, Option<u64>)> {
         let b = self.bulk.as_deref()?;
-        let made = match b.host_made {
-            0 => b.pinned_bytes() as u64,
-            _ => (b.pinned_bytes() + self.hybrid.host_mut().union_bytes()) as u64,
+        let slabs = match b.host_made.asked() {
+            true => self.hybrid.host_mut().union_bytes(),
+            false => 0,
         };
-        Some((made, self.plan_prompt))
+        Some(((b.pinned_bytes() + slabs) as u64, self.plan_prompt))
     }
 
     /// The next call makes the pass's host half as a load's first does, against a
@@ -1857,7 +1860,7 @@ impl Body {
     pub fn count_no_bulk_host(&mut self) {
         self.plan_prompt = Some(0);
         if let Some(b) = self.bulk.as_deref_mut() {
-            b.host_made = 0;
+            b.host_made.unask();
         }
     }
 
@@ -1868,7 +1871,8 @@ impl Body {
     /// sized, or where the experts' slots a grown K/V left hold no pass; each
     /// such call is counted ([`LoanStats`]). A call larger than every one before
     /// makes the host memory it needs ([`Body::bulk_host`]); where that, or the
-    /// mapping of the room, fails, the load goes on without the pass ([`Body::take_bulk_refusal`]).
+    /// mapping of the room, fails, the load goes on without the pass and says so on
+    /// stderr, once ([`Body::take_bulk_refusal`]).
     pub(super) fn bulk_open(
         &mut self,
         gpu: &Gpu,
@@ -1911,6 +1915,7 @@ impl Body {
             // No slot is lent yet, so nothing is owed: the call runs in the
             // default groups, as every later one.
             Err(e) => {
+                eprintln!("bulk prompt pass: off from this call on ({e})");
                 self.bulk_off = Some((e.to_string(), false));
                 drop(k);
                 if let Some(book) = self.host_grow.as_mut() {
@@ -2188,10 +2193,10 @@ impl Body {
             "{LINE} up to {top} rows a pass for a text prompt of {} ids or more ({lever}), its room \
              {room}; {host} B of host memory beside it at that size, {}; {front}",
             least(self.levers.bulk, self.levers.bulk_from_ids()).min(top),
-            match (b.host_made, b.pinned_bytes()) {
-                (0, 0) => "made at the first call that needs it",
-                (0, _) => "its pinned part made",
-                _ => "made",
+            match (b.host_made.asked(), b.pinned_bytes()) {
+                (false, 0) => "made at the first call that needs it",
+                (false, _) => "its pinned part made",
+                (true, _) => "made",
             }
         )))
     }
@@ -2434,7 +2439,7 @@ impl<'a> GroupCx<'a> {
         let mut stage = k.row_stage.take();
         let ran = match stage.as_mut().filter(|s| s.planned()) {
             Some(s) => self.row_runs(members).and_then(|runs| {
-                s.beside(runs, |rows| {
+                s.beside(self.gpu.stream(), runs, |rows| {
                     self.bulk_layers(k, &aside, members, Some(rows), observe)
                 })
                 .map(|((), [wait_us, reads])| {
@@ -2461,8 +2466,8 @@ impl<'a> GroupCx<'a> {
         Ok(self.layers.len())
     }
 
-    /// The engram rows the group's steps take, in the order they take them: per
-    /// site of the layers, each batch's from the first token its layer runs.
+    /// The engram rows the group's steps take: per layer with a site, each batch's
+    /// from the first token its layer runs, none for a batch it runs no token of.
     fn row_runs(&self, members: &[Member]) -> Result<Vec<SiteRun>, GpuError> {
         let first = members.first().map_or(0, |m| m.b);
         let mut runs = Vec::new();
