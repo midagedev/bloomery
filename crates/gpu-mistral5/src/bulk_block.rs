@@ -911,7 +911,7 @@ impl Program {
         } else {
             let j = Join {
                 card: &routed.slots,
-                host: &routed.slots,
+                host: None,
                 sel: &routed.ids,
                 weights: &routed.weights,
                 gain: &p.norm,

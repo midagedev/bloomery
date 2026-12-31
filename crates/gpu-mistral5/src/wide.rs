@@ -19,7 +19,8 @@
 //! `wide_write_read_1x3072` over the draft block's one: one block of [`WIDE_LANES`] lanes a token,
 //! three values a lane, every load issued before the first use, the row held in registers through
 //! its norm, and the sum of squares kept in pairs of f32 ([`crate::dsum`]) instead of on the card's
-//! FP64 units.
+//! FP64 units. The draft's input pack of so few rows, two norms of a row each, takes the same form
+//! (`draft_pack_3072`).
 //!
 //! The per-sublayer factors `f_s` (read), `c_s` (write) and `r_s` (keep) do not depend on the
 //! token: the header holds them (`model::arch::mistral5::wide`'s, made of the checkpoint's logits
@@ -209,6 +210,68 @@ struct LaneBufs {
     out_b: *mut f32,
 }
 
+/// The norm scales of two rows of [`LANE_DIM`] values, `a` and `b` lane `tid`'s three of each: the
+/// sums of squares as [`Pair`]s, joined in f64 by one lane. A sum that is not finite raises
+/// [`FaultSite::HcMix`], the second's only with `read_b`.
+///
+/// # Safety
+/// Every lane of a block of 1024 calls it; `shared` is the block's own arrays of 64, 64 and 2 values,
+/// which nothing else uses across the call.
+#[inline(always)]
+unsafe fn scales2(
+    (a, b): ([f32; 3], [f32; 3]),
+    read_b: bool,
+    (tid, eps): (usize, f32),
+    shared: (*mut f32, *mut f32, *mut f32),
+    fault: FaultSink,
+) -> (f32, f32) {
+    let sa = squares3(a).warp_sum();
+    let sb = squares3(b).warp_sum();
+    let (pa, pb, ps) = shared;
+    let (warp, lane) = (tid / 32, tid % 32);
+    if lane == 0 {
+        // SAFETY: warp < 32, two values a warp in 64 slots; its lane 0 alone writes them before
+        // the barrier that publishes them.
+        unsafe {
+            *pa.add(2 * warp) = sa.hi;
+            *pa.add(2 * warp + 1) = sa.lo;
+            *pb.add(2 * warp) = sb.hi;
+            *pb.add(2 * warp + 1) = sb.lo;
+        }
+    }
+    thread::sync_threads();
+    if warp == 0 {
+        // SAFETY: lane < 32; every warp's pair was written before the barrier above.
+        let (a, b) = unsafe {
+            (
+                Pair {
+                    hi: *pa.add(2 * lane),
+                    lo: *pa.add(2 * lane + 1),
+                },
+                Pair {
+                    hi: *pb.add(2 * lane),
+                    lo: *pb.add(2 * lane + 1),
+                },
+            )
+        };
+        let (a, b) = (a.warp_sum(), b.warp_sum());
+        if lane == 0 {
+            let (ta, tb) = (a.wide(), b.wide());
+            if !ta.is_finite() || (read_b && !tb.is_finite()) {
+                fault.raise(FaultSite::HcMix);
+            }
+            // SAFETY: two slots, thread 0 alone writes them before the barrier below.
+            unsafe {
+                *ps = norm_scale(ta, 3072, eps);
+                *ps.add(1) = norm_scale(tb, 3072, eps);
+            }
+        }
+    }
+    thread::sync_threads();
+    // SAFETY: thread 0 wrote both slots before the barrier above.
+    unsafe { (*ps, *ps.add(1)) }
+}
+
 /// Token `blockIdx.x` of a lane form over `S` streams of [`LANE_DIM`] values: the values of
 /// `wide_write_read`, each lane the three at `tid + 1024·v`. Its sums of squares are [`Pair`]s,
 /// joined in f64 by one lane, so a normed row is the other entry's bit for bit unless the mean
@@ -304,51 +367,8 @@ unsafe fn lane_block<const S: usize>(
     } else {
         [0.0; 3]
     };
-    let sa = squares3(ma).warp_sum();
-    let sb = squares3(mb).warp_sum();
-    let (pa, pb, ps) = shared;
-    let (warp, lane) = (tid / 32, tid % 32);
-    if lane == 0 {
-        // SAFETY: warp < 32, two values a warp in 64 slots; its lane 0 alone writes them before
-        // the barrier that publishes them.
-        unsafe {
-            *pa.add(2 * warp) = sa.hi;
-            *pa.add(2 * warp + 1) = sa.lo;
-            *pb.add(2 * warp) = sb.hi;
-            *pb.add(2 * warp + 1) = sb.lo;
-        }
-    }
-    thread::sync_threads();
-    if warp == 0 {
-        // SAFETY: lane < 32; every warp's pair was written before the barrier above.
-        let (a, b) = unsafe {
-            (
-                Pair {
-                    hi: *pa.add(2 * lane),
-                    lo: *pa.add(2 * lane + 1),
-                },
-                Pair {
-                    hi: *pb.add(2 * lane),
-                    lo: *pb.add(2 * lane + 1),
-                },
-            )
-        };
-        let (a, b) = (a.warp_sum(), b.warp_sum());
-        if lane == 0 {
-            let (ta, tb) = (a.wide(), b.wide());
-            if !ta.is_finite() || (read_b && !tb.is_finite()) {
-                fault.raise(FaultSite::HcMix);
-            }
-            // SAFETY: two slots, thread 0 alone writes them before the barrier below.
-            unsafe {
-                *ps = norm_scale(ta, 3072, eps);
-                *ps.add(1) = norm_scale(tb, 3072, eps);
-            }
-        }
-    }
-    thread::sync_threads();
-    // SAFETY: thread 0 wrote both slots before the barrier above.
-    let (ka, kb) = unsafe { (*ps, *ps.add(1)) };
+    // SAFETY: the caller's shared arrays, which nothing else of the block uses.
+    let (ka, kb) = unsafe { scales2((ma, mb), read_b, (tid, eps), shared, fault) };
     // SAFETY: t < m, so the token's 3072 values lie in each output by the launch contract; lane
     // `tid` alone writes its three.
     unsafe {
@@ -660,6 +680,76 @@ mod wide_kernels {
             lane_block::<1>(bufs, (flags, m, eps), [w_at, a_at, b_at], shared, fault);
         }
     }
+
+    /// The draft's input pack at 3072 values: row `blockIdx.x` of `out` is the embedding row `e`
+    /// normed with the gain `enorm`, then the hidden row `h` with `hnorm`, each `(x·k)·g` with
+    /// `k = 1 / sqrt(mean(x²) + eps)` over its own row. A lane takes three values of each row, every
+    /// load issued before the first use. A row whose sum of squares is not finite raises
+    /// [`FaultSite::HcMix`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(1024)]
+    #[launch_contract(
+        domain = 1,
+        block = (1024, 1, 1),
+        requires = (
+            e.len() >= m * 3072,
+            h.len() >= m * 3072,
+            enorm.len() >= 3072,
+            hnorm.len() >= 3072,
+            out.len() >= m * 6144
+        )
+    )]
+    pub fn draft_pack_3072(
+        e: &[f32],
+        h: &[f32],
+        enorm: &[f32],
+        hnorm: &[f32],
+        m: u32,
+        eps: f32,
+        mut out: DisjointSlice<f32>,
+        fault: FaultSink,
+    ) {
+        static mut SA: SharedArray<f32, 64> = SharedArray::UNINIT;
+        static mut SB: SharedArray<f32, 64> = SharedArray::UNINIT;
+        static mut SCALE: SharedArray<f32, 2> = SharedArray::UNINIT;
+        let t = thread::blockIdx_x() as usize;
+        // Block-uniform: no barrier below is skipped by part of a block.
+        if t >= m as usize {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        // SAFETY: t < m, so the row's 3072 values lie in each input by the launch contract, which only
+        // reads them; tid < 1024.
+        let (ve, vh, ge, gh) = unsafe {
+            (
+                lane3(e.as_ptr().add(t * 3072), tid),
+                lane3(h.as_ptr().add(t * 3072), tid),
+                lane3(enorm.as_ptr(), tid),
+                lane3(hnorm.as_ptr(), tid),
+            )
+        };
+        // SAFETY: SA, SB and SCALE are this block's own shared arrays, reached without a reference to a
+        // `static mut`; every lane of the block calls.
+        let (ke, kh) = unsafe {
+            let shared = (
+                SharedArray::as_raw_mut_ptr(&raw mut SA),
+                SharedArray::as_raw_mut_ptr(&raw mut SB),
+                SharedArray::as_raw_mut_ptr(&raw mut SCALE),
+            );
+            scales2((ve, vh), true, (tid, eps), shared, fault)
+        };
+        // SAFETY: the row's 6144 values lie in `out` by the launch contract; lane `tid` alone writes its
+        // three of each half.
+        unsafe {
+            let row = out.as_mut_ptr().add(t * 6144);
+            put3(row, tid, norm3(ve, ke, ge, false));
+            put3(row.add(3072), tid, norm3(vh, kh, gh, false));
+        }
+    }
 }
 
 /// The residual's shape and arithmetic (`params.json` `dim`, `wide_residual.num_residuals`,
@@ -750,6 +840,23 @@ pub struct Read<'a> {
     pub norm: &'a DeviceBuffer<f32>,
 }
 
+/// What the draft's input pack reads ([`WideKernels::enqueue_pack`]): `m` embedding rows and hidden rows
+/// of [`LANE_DIM`] values and each one's gain.
+pub struct Pack<'a> {
+    pub e: &'a DeviceBuffer<f32>,
+    pub h: &'a DeviceBuffer<f32>,
+    pub enorm: &'a DeviceBuffer<f32>,
+    pub hnorm: &'a DeviceBuffer<f32>,
+    pub m: usize,
+    pub eps: f32,
+}
+
+/// Whether `m` rows of `dim` values take the lane forms.
+#[must_use]
+pub fn in_lanes(dim: usize, m: usize) -> bool {
+    dim == LANE_DIM && m <= LANE_ROWS
+}
+
 /// The loaded wide module.
 pub struct WideKernels {
     module: wide_kernels::LoadedModule,
@@ -762,6 +869,49 @@ impl WideKernels {
         // the launcher checks its launch contract.
         let module = unsafe { bloomery_gpu::shared_module!(wide_kernels, ctx)? };
         Ok(WideKernels { module })
+    }
+
+    /// Enqueue the draft's input pack of `p` into `out`, `m` rows of twice [`LANE_DIM`] values: the
+    /// common pack's arithmetic (`bloomery_gpu::mtp`) in lanes, for rows [`in_lanes`] takes. Its sums
+    /// of squares are kept in pairs, so a scale may differ from the common pack's in the last place.
+    /// Shapes outside the buffers are refused by name. One launch. Asynchronous, allocation-free,
+    /// capturable.
+    pub fn enqueue_pack(
+        &self,
+        stream: &CudaStream,
+        p: &Pack<'_>,
+        out: &mut DeviceBuffer<f32>,
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "mistral5::WideKernels::enqueue_pack";
+        let (m, d) = (p.m, LANE_DIM);
+        if m == 0
+            || p.e.len() < m * d
+            || p.h.len() < m * d
+            || p.enorm.len() < d
+            || p.hnorm.len() < d
+            || out.len() < m * 2 * d
+        {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{m} rows (at least one) of {d}: embedding {}, hidden {}, gains {} and {}, out {}",
+                    p.e.len(),
+                    p.h.len(),
+                    p.enorm.len(),
+                    p.hnorm.len(),
+                    out.len()
+                ),
+            ));
+        }
+        let grid = launch_u32(WHAT, "m", m)?;
+        let prep =
+            self.module
+                .prepare_draft_pack_3072(LaunchConfig1D::new(grid, WIDE_LANES_U32, 0))?;
+        self.module.draft_pack_3072(
+            stream, &prep, p.e, p.h, p.enorm, p.hnorm, grid, p.eps, out, fault,
+        )?;
+        Ok(())
     }
 
     /// Enqueue one boundary over `m` tokens: `write` into `streams`, then the read `a` into
@@ -836,7 +986,7 @@ impl WideKernels {
             ));
         }
         let grid = launch_u32(WHAT, "m", m)?;
-        let lanes = d == LANE_DIM && m <= LANE_ROWS;
+        let lanes = in_lanes(d, m);
         if lanes && ns == 3 {
             let prep = self
                 .module

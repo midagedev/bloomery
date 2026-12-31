@@ -4,7 +4,8 @@
 //!
 //! A row of the draft at position `p` reads the token after `p` and the trunk's readout row at `p`
 //! (the final-normed row the head reads): `x = eh_proj([enorm(embed(t_{p+1})) | hnorm(h_p)])`
-//! (the common input pack, [`MtpKernels::enqueue_mtp_input`]), then one block of the crate's block
+//! (the common input pack, [`MtpKernels::enqueue_mtp_input`], or for a few rows of Nano's width its lane
+//! form, [`crate::wide::WideKernels::enqueue_pack`]), then one block of the crate's block
 //! program on one plain stream (a reader of factor 1, a writer of factors 1 and 1, so
 //! `x <- x + update`): the attention norm and its own DSA mixer and cache, the FFN norm, the shortcut
 //! pre-norm of the block's input feeding the routed experts (all 512 on the card; a header whose
@@ -61,7 +62,7 @@ use crate::draft_rows::RowHead;
 use crate::lin::GEMV_COLS;
 use crate::mixer::{Dims, LayerIn, MixerCall, Mixers, WordsAt, attn_qkv, gdp_shape, indexer_kw};
 use crate::moe::{MoeSpec, N_EXPERT};
-use crate::wide::WideSpec;
+use crate::wide::{Pack, WideSpec, in_lanes};
 
 #[path = "bulk_draft.rs"]
 mod bulk;
@@ -93,6 +94,8 @@ pub enum Mutant {
     NoInputNorms,
     /// A draft step past the first reads the trunk's last kept row again, not the draft's output.
     TrunkDepth,
+    /// A pass of several rows launches the captured pass of one row fewer.
+    ShortReplay,
 }
 
 /// The draft block on the card and its sequence state.
@@ -120,6 +123,8 @@ pub struct Draft {
     /// ([`Draft::capture`]); a pass past them is enqueued launch by launch.
     replays: Vec<Graph>,
     replay_head: DraftHead,
+    /// Every pass launch by launch, a gate's arm ([`Draft::set_eager`]).
+    eager: bool,
     eh_proj: String,
     dim: usize,
     eps: f32,
@@ -517,8 +522,14 @@ impl Draft {
             rows.upload_noted(stream)?;
         }
         self.prog.begin(gpu, m)?;
-        let same = replay && head && self.head_of == self.replay_head && self.mutant.is_none();
-        match self.replays.get(m - 1).filter(|_| same) {
+        let same = replay && head && self.head_of == self.replay_head && !self.eager;
+        let captured = match self.mutant {
+            None => Some(m - 1),
+            Some(Mutant::ShortReplay) => Some(m.saturating_sub(2)),
+            // The defect is one of the launches or of their input, so they run.
+            Some(_) => None,
+        };
+        match captured.filter(|_| same).and_then(|i| self.replays.get(i)) {
             Some(graph) => graph.launch(stream),
             None => self.launches(gpu, w_head, (m, head)),
         }
@@ -564,21 +575,36 @@ impl Draft {
         } else {
             (&self.enorm, &self.hnorm)
         };
-        self.k.enqueue_mtp_input(
-            stream,
-            MtpInputArgs {
+        if in_lanes(d, m) {
+            let pack = Pack {
                 e: &self.emb,
                 h: &self.hid,
                 enorm: gains.0,
                 hnorm: gains.1,
-                hidden: d,
-                eps: self.eps,
                 m,
-                streams: 1,
-                fault: gpu.unlabelled_sink(),
-                out: &mut self.pack,
-            },
-        )?;
+                eps: self.eps,
+            };
+            let fault = gpu.unlabelled_sink();
+            self.prog
+                .wide()
+                .enqueue_pack(stream, &pack, &mut self.pack, fault)?;
+        } else {
+            self.k.enqueue_mtp_input(
+                stream,
+                MtpInputArgs {
+                    e: &self.emb,
+                    h: &self.hid,
+                    enorm: gains.0,
+                    hnorm: gains.1,
+                    hidden: d,
+                    eps: self.eps,
+                    m,
+                    streams: 1,
+                    fault: gpu.unlabelled_sink(),
+                    out: &mut self.pack,
+                },
+            )?;
+        }
         let site = (&self.w, self.eh_proj.as_str());
         let fault = gpu.unlabelled_sink();
         self.prog
@@ -869,6 +895,7 @@ impl Body {
             branch: Branch::new(gpu.stream_handle())?,
             replays: Vec::new(),
             replay_head: head_of,
+            eager: false,
             eh_proj: nb(b, names::NEXTN_EH_PROJ),
             dim: d,
             eps: hp.rms_eps,
@@ -1053,6 +1080,18 @@ impl Draft {
     /// the trunk's readout row at its position and the id after it, so a row of another pair is another row.
     pub fn value_rows(&self, gpu: &Gpu, n: usize) -> Result<Vec<f32>, GpuError> {
         self.mixers.value_rows(gpu, 0, n)
+    }
+
+    /// Whether every pass is enqueued launch by launch, no captured one standing for it: the arm a
+    /// gate holds the captured passes to.
+    pub fn set_eager(&mut self, eager: bool) {
+        self.eager = eager;
+    }
+
+    /// The rows of the longest captured pass: a pass of up to so many is a replay.
+    #[must_use]
+    pub fn captured_rows(&self) -> usize {
+        self.replays.len()
     }
 
     /// Set or clear a gate's FAIL-first defect ([`Mutant`]).
