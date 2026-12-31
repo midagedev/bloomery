@@ -50,9 +50,9 @@ pub use registry::{
     OVERLAP, PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_DEFAULT,
     PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT,
     PREFILL_GROUP_MAX, PROMPT_ATTENTION, PROMPT_ATTENTION_UNSET, PROMPT_LAST, PROMPT_LAST_UNSET,
-    QWEN3_KV, QWEN35_TILE, QWEN35_TILE_MAX, QWEN38_EXPERTS, QWEN38_NARROW, R8, RESIDENCY,
-    ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE,
-    WORD_OPS,
+    QWEN3_KV, QWEN35_TILE, QWEN35_TILE_MAX, QWEN38_EXPERTS, QWEN38_HC, QWEN38_NARROW, R8,
+    RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES,
+    WARM_PROFILE, WORD_OPS,
 };
 
 /// The trunk (layers, hidden width) whose DFlash 2 loads take the BF16 arm with
@@ -1941,6 +1941,13 @@ impl Levers {
     pub fn qwen38_narrow_bf16(&self, trunk: (usize, usize), dflash2: bool) -> bool {
         self.word(QWEN38_NARROW)
             .map_or_else(|| qwen38_narrow_unset(trunk, dflash2), |w| w == "bf16")
+    }
+
+    /// `BLOOMERY_QWEN38_HC`: whether a qwen4exp load asks for its bf16 hyper-connection downs and
+    /// ups in Q8_0 planes.
+    #[must_use]
+    pub fn qwen38_hc_q8(&self) -> bool {
+        self.word(QWEN38_HC) == Some("q8_0")
     }
 
     /// `BLOOMERY_QWEN35_TILE`: the least rows of a pass whose low-bit sites run on the BF16 tile;

@@ -756,6 +756,33 @@ impl PlanInputs {
         Ok(self)
     }
 
+    /// Ask the load for the trunk's hyper-connection downs and ups in Q8_0
+    /// planes ([`Role::HyperBottleneck`]) where the file holds them in bf16,
+    /// and answer how many it has. A step reads each whole, 34 bytes a 32
+    /// values in place of 64. An inject, a merged `[down | inject]` and the
+    /// head's own mix keep the file's type.
+    pub fn bottlenecks_in_q8(&mut self) -> usize {
+        let mut asked = 0;
+        for t in &mut self.model.tensors {
+            let named = t.name.split_once('.').is_some_and(|(_, rest)| {
+                rest.split_once('.').is_some_and(|(_, stem)| {
+                    matches!(
+                        stem,
+                        "hc_attn_down.weight"
+                            | "hc_attn_up.weight"
+                            | "hc_ffn_down.weight"
+                            | "hc_ffn_up.weight"
+                    )
+                })
+            });
+            if named && t.role == Role::HyperConnection && t.ty == GgmlType::BF16 {
+                t.role = Role::HyperBottleneck;
+                asked += 1;
+            }
+        }
+        asked
+    }
+
     /// Every feature of the file the engine does not run, as
     /// [`coverage::check`] lists them. Empty for a file the program runs.
     pub fn unimplemented(&self) -> Vec<Unimplemented> {
@@ -4255,6 +4282,51 @@ mod tests {
             super::PlanInputs::describe_in(&split, (u64::MAX, HostRead::Given)).expect("describes");
         let _ = std::fs::remove_file(&path);
         inputs
+    }
+
+    /// A load that asks holds every trunk layer's bf16 downs and ups in Q8_0 planes and nothing
+    /// else: the injects, the norms and the head's own mix keep their formats, and a file that holds
+    /// the matrices in another type has none to ask for. Mutant: the type left out of the rule (the
+    /// f32 file's count is not 0), or an inject taken (its format is `Q8_0Planes`).
+    #[test]
+    fn a_load_asks_for_its_bf16_bottlenecks_in_q8_0_planes() {
+        use crate::placement::{CardFormat, Role};
+        use gguf::GgmlType;
+
+        let mut inputs = ring_inputs([256, 1, 8]);
+        assert_eq!(
+            inputs.bottlenecks_in_q8(),
+            0,
+            "the header holds them in f32"
+        );
+        let mixes = |name: &str| name.contains("hc_") && !name.contains("norm");
+        for t in &mut inputs.model.tensors {
+            if mixes(&t.name) {
+                t.ty = GgmlType::BF16;
+            }
+        }
+        let before: Vec<_> = inputs
+            .model
+            .tensors
+            .iter()
+            .map(|t| inputs.model.card_format(t))
+            .collect();
+        assert_eq!(inputs.bottlenecks_in_q8(), 4 * inputs.model.layers);
+        for (t, was) in inputs.model.tensors.iter().zip(before) {
+            let asked = t.layer.is_some()
+                && ["_down.weight", "_up.weight"]
+                    .iter()
+                    .any(|end| t.name.contains(".hc_") && t.name.ends_with(end));
+            let want = if asked {
+                assert_eq!(was, Some(CardFormat::Bf16Raw), "{}", t.name);
+                assert_eq!(t.role, Role::HyperBottleneck, "{}", t.name);
+                Some(CardFormat::Q8_0Planes)
+            } else {
+                was
+            };
+            assert_eq!(inputs.model.card_format(t), want, "{}", t.name);
+        }
+        assert_eq!(inputs.bottlenecks_in_q8(), 0, "they are asked for once");
     }
 
     /// Where the ring's floor leaves the card no routed expert (every plan of these 8-expert

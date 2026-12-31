@@ -1656,6 +1656,9 @@ mod tests {
         // PIN(2026-12-31): and bf16, the same projections and the per-head latent matrices of a file
         // kept close to its checkpoint (Hy4.1-flash's GSQ-RCO files); derivation: as f32's, a row of k
         // values is k bytes of codes and k / 16 of scales whatever width the file's values have.
+        // PIN(2026-12-31): and bf16, a bottleneck matrix of a hyper-connection mix whose load asked for
+        // the planes (`Role::HyperBottleneck`); derivation: a bf16 block is one value, so the planes of k
+        // values are the f32 row's, k bytes of codes and k / 16 of scales.
         assert_eq!(
             held(CardFormat::Q8_0Planes),
             [

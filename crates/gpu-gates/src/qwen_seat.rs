@@ -9,7 +9,25 @@ use crate::model_file::refuse_decision_model;
 use gguf::Split;
 use model::arch::models::shape::gqa_row;
 use model::arch::models::{Ffn, ModelSpec};
+use model::arch::qwen35moe::place::PlanInputs;
 use model::placement::accepts::{Program, program_of};
+
+/// `BLOOMERY_QWEN38_HC=q8_0` (`q8`) on the plan inputs of a qwen4exp file
+/// ([`PlanInputs::bottlenecks_in_q8`]): every plan and the load made from `inputs` hold the
+/// matrices in Q8_0 planes. Nothing with the lever off.
+///
+/// # Errors
+/// The lever set on a file that holds none of the matrices in bf16.
+pub fn hold_bottlenecks(inputs: &mut PlanInputs, q8: bool) -> Result<(), GateError> {
+    if q8 && inputs.bottlenecks_in_q8() == 0 {
+        return Err(
+            "BLOOMERY_QWEN38_HC=q8_0 requantizes the BF16 downs and ups of the layers' \
+             hyper-connections; this file holds none in BF16"
+                .into(),
+        );
+    }
+    Ok(())
+}
 
 /// The families of the Qwen generative seat's two bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

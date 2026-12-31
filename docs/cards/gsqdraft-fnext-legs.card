@@ -1,0 +1,25 @@
+# gsqdraft-fnext-legs: where the plain step of Qwen3.8-Flash-Next IQ3_XXS waits: on the host tier or on the card.
+# Ours 140 tok/s, 7.1 ms a step; Strata 164, 6.1 ms, the same file and card.
+# Card chain [derived]: about 1,340 launches x 1.6 us of latency = 2.1 ms, and 4.6 GB read whole a step (hyper-
+# connections 1.27, attention 1.79, card experts 0.73, head 0.44, the rest 0.35) at 1.7 TB/s = 2.7 ms: 4.8 ms. The
+# sibling with every expert on the card (Qwen4-35B-A3B, 3.1 ms a step) scaled by layers and width gives 5.0 ms.
+# Host leg [derived]: 480 picks a step, 54 % of the experts on the card and the residency rule: 0.75 to 0.90 of the
+# picks hit, 48 to 120 host slots. A slot is 1.78 MB at the 110 to 130 GB/s our IQ2/IQ3 rows run at on 32 threads:
+# 14 to 16 us; a service's fixed part 5 to 12 us x 48. So 0.9 to 2.4 ms, 1.4 ms at the middle.
+kind: calibration
+question: how long is the host tier's service in a plain step of Qwen3.8-Flash-Next IQ3_XXS on the RTX 5090?
+term: stat summary leg_us_mean (host_slots_mean and wall_us_mean read beside it) @ n=256 greedy, the prose prompt
+  of the baselines, bloomery-serve at its defaults with BLOOMERY_DRAFT=off and BLOOMERY_STEP_STATS=1, RTX 5090
+unit: us
+predict: 900..2400
+condition: the 5090 alone, no other host load; the plan line reads card_experts near 13328 and host_experts near
+  11248 and pages none; one warm request before the counted one; the rate of the stats arm is not used (the probe
+  has a cost)
+reason: sets which half of the 1 ms gap to Strata the next round works on; why now: no recorded run of this file
+  splits the step, and the two halves have different levers
+decide-in: the gap to Strata is the host leg and its waits: open the resident bonus on this router (the pick leans
+  to experts on the card), the lever that takes host slots away, with its KLD row
+decide-below: the card chain is the gap (over 5.5 ms against 4.8 derived): one nsys window of 20 steps, launch by
+  launch against Strata's table
+decide-above: read host_slots_mean first: over 120 the residency rule does not follow this text, so fix the rule;
+  at 120 or less a slot costs over 16 us, so bench the file's IQ rows on the host at these shapes

@@ -723,7 +723,9 @@ impl fmt::Display for Requantized {
 /// a latent mixer's per-head matrices are requantized to Q8_0 planes the same way: their kernels
 /// read those planes only. llama.cpp's converter writes the two 128-wide projections of
 /// `hy_v4_flash` in f32; a file kept close to the checkpoint holds them, and the per-head
-/// matrices, in bf16.
+/// matrices, in bf16. A bf16 or q6_K matrix of a mix's bottleneck ([`Role::HyperBottleneck`]) is
+/// requantized to them because its load asked: a step reads each whole, and the planes are 34 bytes
+/// a 32 values where bf16 is 64.
 // PIN(2026-12-05): q6_K joined the hyper-connection role's requantized types, through
 // `CardFormat::holds`; derivation: the file's 80 q6_K `hc_*_up` (8192 rows of 256 values,
 // 1,720,320 B) hold 2,228,224 B as Q8_0 planes, the bytes of the file's own q8_0 `output_hc_up`.
@@ -740,6 +742,9 @@ pub fn card_format_of_role(ty: GgmlType, role: Role) -> Option<CardFormat> {
         (Role::IndexPool | Role::LatentHeads, Some(_))
             if matches!(ty, GgmlType::F32 | GgmlType::BF16) =>
         {
+            Some(CardFormat::Q8_0Planes)
+        }
+        (Role::HyperBottleneck, _) if matches!(ty, GgmlType::BF16 | GgmlType::Q6_K) => {
             Some(CardFormat::Q8_0Planes)
         }
         (_, f) => f,
