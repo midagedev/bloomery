@@ -24,6 +24,10 @@
 //! returns at once, and an expert no slot picked has no tile, so its weights
 //! are never read.
 //!
+//! A one-expert table's launch is `wide.rs`'s instead: the same operands and
+//! the same bits over blocks of 64 rows by up to 256 columns, whose rows are
+//! decoded once for all of the block's columns (`wide_rows.rs`).
+//!
 //! One file per owner: `grouped.rs` the GEMM (its decode, staging and block
 //! walk, and [`GemmKernels::enqueue_gemm`]), `route.rs` the route table,
 //! `swiglu.rs` the SwiGLU quantizer's launcher, `swiglu32.rs` the SwiGLU
@@ -77,6 +81,9 @@ mod remap;
 // After `gemm32`, for the same reason.
 mod kernels32;
 mod mxfp8gemm;
+// After `grouped`: its block takes that module's vote.
+mod wide;
+mod wide_rows;
 
 mod batch;
 
@@ -104,6 +111,7 @@ pub use kernels32::Gemm32Kernels;
 pub use remap::place_map;
 pub use route::{BlockOrder, GemmRoute, GemmTile, RouteSet};
 pub use swiglu32::SwigluSlots;
+pub use wide::DenseForm;
 
 /// Slots one route table and one GEMM take: an 8,192-token unit at sixteen
 /// slots a token.

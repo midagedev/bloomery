@@ -93,6 +93,12 @@
 //! `--bench-kernels` runs no case: it prices the GEMM's launches instead
 //! (`bench` below, lead-only through `tools/ref/time-gate.sh`).
 //!
+//! `dense_forms` holds the two forms of a one-expert launch against each other
+//! (`gemm/wide.rs` and the tile entries, `DenseForm`), every type bit for bit
+//! in F32 and BF16 at four widths: over the dense table, over one with a column
+//! under the F32 walk's floor and a NaN, and over a remapped one with host
+//! slots and a refused one.
+//!
 //! The route table (`GemmKernels::enqueue_route`, case `route_table`) for T
 //! ∈ {1, 17, 512, 1000, 4095, 4096} tokens under the four routings, on a
 //! Qwen3 stack's shape (128 experts, top-8: up to 32,768 slots), a Qwen3.6
@@ -236,10 +242,11 @@
 //! - `g32_slab`: both Q8_0-plane entries on one stack past the raster's
 //!   bytes, 4112 rows (32 full slabs and one of 16) at K 2560 and at K 2592
 //!   (81 blocks a row, so rows start inside a group of eight scales), through
-//!   the dense table — 16 columns (one tile, 33 blocks: `gemm_q8_0p`), 65 (two
-//!   tiles, 66 blocks, under one wave of the card: `gemm_q8_0p`) and 1100
+//!   the dense table — 16 and 65 columns (one and two of the table's tiles,
+//!   under one wave of the card: `gemm_q8_0p_even` in as many narrower tiles as
+//!   give the card's SMs a block each, or `gemm_q8_0p` where none do) and 1100
 //!   (18 tiles, 594 blocks: `gemm_q8_0p_slab`, one full raster group of 16
-//!   tiles and one of 2): the entry `q8_0p_slab` names for each; then the same through a
+//!   tiles and one of 2): the entry `q8_0p_slab` and `q8_0p_even` name for each; then the same through a
 //!   handle whose large stacks go in groups by their activations' bytes (`gemm_q8_0p_slab_raster`). Numerical checks
 //!   cover all outputs at 16/65 columns and a rotating quarter at 1100;
 //!   checked outputs match the band and the contract's transcription bit for bit.
@@ -404,8 +411,8 @@ mod bench_arm;
 mod gate {
     use bloomery_gpu::arch::qwen3moe::ubatch::UBATCH;
     use bloomery_gpu::gemm::{
-        GEMM_BN, GEMM_SLOT_CAP, GemmAct, GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmTile,
-        GemmWeight,
+        DenseForm, GEMM_BN, GEMM_SLOT_CAP, Gemm32Kernels, GemmAct, GemmArgs, GemmInput,
+        GemmKernels, GemmRoute, GemmTile, GemmWeight,
     };
     use bloomery_gpu::hybrid::HOST;
     use bloomery_gpu::iq::{IqFormat, IqKernels, IqRows};
@@ -2012,11 +2019,143 @@ mod gate {
         Ok(ok)
     }
 
+    /// Every type the GEMM reads, by its word in a case's or an arm's name.
+    const GEMM_TYPES: [(GemmWeight, &str); 13] = [
+        (GemmWeight::Q2K, "q2k"),
+        (GemmWeight::Q3K, "q3k"),
+        (GemmWeight::Q4K, "q4k"),
+        (GemmWeight::Q5K, "q5k"),
+        (GemmWeight::Q6K, "q6k"),
+        (GemmWeight::Iq1S, "iq1s"),
+        (GemmWeight::Iq1M, "iq1m"),
+        (GemmWeight::Iq2Xxs, "iq2xxs"),
+        (GemmWeight::Iq2Xs, "iq2xs"),
+        (GemmWeight::Iq2S, "iq2s"),
+        (GemmWeight::Iq3Xxs, "iq3xxs"),
+        (GemmWeight::Iq3S, "iq3s"),
+        (GemmWeight::Iq4Xs, "iq4xs"),
+    ];
+
+    /// The wide form of a one-expert launch (`gemm/wide.rs`) against the tile entries, bit for bit, in F32
+    /// and, for a type that has it, in BF16: every type over 144 rows, a last slab of one warp's, and three
+    /// super-blocks, at one, three and eight n-tiles a warp and at the rule's width. Three tables: the dense
+    /// one; the same with one column whose scales lie under the F32 walk's floor, so its blocks walk again
+    /// exactly, and one column of a NaN; and a remapped one, a third of its slots the host's and one refused,
+    /// whose host slots neither form may write and whose refused slot both fill with NaN.
+    fn dense_forms_case(dev: &Dev<'_>) -> Result<bool, GateError> {
+        if !wanted("dense_forms") {
+            return Ok(true);
+        }
+        const ROWS: usize = 144;
+        const K: usize = 768;
+        const T: usize = 531;
+        let gpu = dev.gpu;
+        let stream = gpu.stream();
+        let sink = gpu.unlabelled_sink();
+        let g32 = Gemm32Kernels::load(gpu.context())?;
+        let of = |form| -> Result<GemmKernels, GateError> {
+            Ok(GemmKernels::load(gpu.context())?.with_dense_form(form))
+        };
+        let tiles = of(DenseForm::Tiles)?;
+        let forms = [
+            ("rule", of(DenseForm::Rule)?),
+            ("wide1", of(DenseForm::Wide(1))?),
+            ("wide3", of(DenseForm::Wide(3))?),
+            ("wide8", of(DenseForm::Wide(8))?),
+        ];
+        // Id 0 is the stack's expert, 1 the host's, 9 past the map.
+        let map = DeviceBuffer::from_host(stream, &[0u32, HOST])?;
+        let host = |s: usize| s % 3 == 1;
+        let bad = 200usize;
+        let ids: Vec<u32> = (0..T)
+            .map(|s| if s == bad { 9 } else { u32::from(host(s)) })
+            .collect();
+        let ids = DeviceBuffer::from_host(stream, &ids)?;
+        let mut ok = true;
+        for (ty, word) in GEMM_TYPES {
+            let words = bytes_to_words(&synthetic(ty, ROWS * K / 256, 0xf0f));
+            let w = DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS)?;
+            for table in ["dense", "range", "remap"] {
+                let mut x = activations(K, T, 0xd0f);
+                if table == "range" {
+                    x[7 * K..8 * K].iter_mut().for_each(|v| *v *= 1e-25);
+                    x[300 * K + 5] = f32::NAN;
+                }
+                let xd = DeviceBuffer::from_host(stream, &x)?;
+                let mut act = GemmAct::new(stream, T, K)?;
+                gpu.enqueue_quantize_gemm(&xd, T, &mut act, sink)?;
+                let mut route = GemmRoute::new(stream, T, 1)?;
+                if table == "remap" {
+                    g32.enqueue_route_remap(stream, &ids, &map, T, &mut route, sink)?;
+                } else {
+                    tiles.enqueue_route_dense(stream, T, &mut route, sink)?;
+                }
+                let run = |gk: &GemmKernels| -> Result<(Vec<f32>, Vec<u16>), GateError> {
+                    let mut y = DeviceBuffer::from_host(stream, &vec![SENT; T * ROWS])?;
+                    let mut b = DeviceBuffer::from_host(stream, &vec![0x1234u16; T * ROWS])?;
+                    macro_rules! args {
+                        ($y:expr) => {
+                            GemmArgs {
+                                ty,
+                                w: &w,
+                                rows_per_expert: ROWS,
+                                act: &act,
+                                route: &route,
+                                input: GemmInput::PerSlot,
+                                y: $y,
+                            }
+                        };
+                    }
+                    gk.enqueue_gemm(stream, args!(&mut y))?;
+                    if ty.stores_bf16() {
+                        gk.enqueue_gemm_bf16(stream, args!(&mut b))?;
+                    }
+                    Ok((y.to_host_vec(stream)?, b.to_host_vec(stream)?))
+                };
+                let (want, want_b) = run(&tiles)?;
+                let row = |s: usize| &want[s * ROWS..(s + 1) * ROWS];
+                let sent = |s: usize| row(s).iter().all(|v| v.to_bits() == SENT.to_bits());
+                let nan = |s: usize| row(s).iter().all(|v| v.is_nan());
+                // What the tile entries wrote is the case the table's name says.
+                let as_named = (0..T).all(|s| match table {
+                    "remap" if s == bad => nan(s),
+                    "remap" => sent(s) == host(s),
+                    "range" => nan(s) == (s == 300),
+                    _ => row(s).iter().all(|v| v.is_finite()),
+                });
+                for (name, gk) in &forms {
+                    let (got, got_b) = run(gk)?;
+                    let same =
+                        |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+                    let off = (0..T * ROWS).filter(|&i| !same(got[i], want[i])).count();
+                    let first = (0..T * ROWS).find(|&i| !same(got[i], want[i]));
+                    let off_b = got_b
+                        .iter()
+                        .zip(&want_b)
+                        .filter(|&(a, b)| a != b && !(a & 0x7fff > 0x7f80 && b & 0x7fff > 0x7f80))
+                        .count();
+                    let pass = as_named && off == 0 && off_b == 0;
+                    println!(
+                        "gemm case=dense_forms ty={word} table={table} form={name} as_named={as_named} \
+                         cells_off={off} bf16_cells_off={off_b} first={:?} {}",
+                        first.map(|i| (i / ROWS, i % ROWS, got[i], want[i])),
+                        verdict(pass)
+                    );
+                    ok &= pass;
+                }
+                // The NaN column and the refused slot raised their faults.
+                gpu.clear_fault()?;
+            }
+        }
+        Ok(ok)
+    }
+
     /// The dense cases: a one-expert stack through `enqueue_route_dense`, against the reference. A Q4_K one
     /// of 2048 × 2048 for T ∈ TOKENS; and one a type of 2064 × 8192, past the 8 MB from which the blocks of a
     /// handle's `_raster` entries go in groups of tiles (`raster_group`: sixteen here), over two tiles and over
-    /// eighteen, its last slab ragged; and one a raw-block type of 2064 × 2048, the group of all rows a dense
-    /// projection's prompt pass is (`dense_raw`). `order` ends the names of a handle's cases.
+    /// eighteen, its last slab ragged; and one a type of 2064 × 2048, the group of all rows a dense
+    /// projection's prompt pass is (`dense_raw`): one column, a tile and one more, a wide block's 256 and
+    /// one more, and several. `order` ends the names of a handle's cases.
     fn dense_case(dev: &Dev<'_>, order: &str) -> Result<bool, GateError> {
         let mut ok = true;
         if wanted("dense") {
@@ -2038,19 +2177,9 @@ mod gate {
             }
         }
         if wanted("dense_raw") {
-            for (ty, word) in [
-                (GemmWeight::Q2K, "q2k"),
-                (GemmWeight::Iq1S, "iq1s"),
-                (GemmWeight::Iq1M, "iq1m"),
-                (GemmWeight::Iq2Xxs, "iq2xxs"),
-                (GemmWeight::Iq2Xs, "iq2xs"),
-                (GemmWeight::Iq2S, "iq2s"),
-                (GemmWeight::Iq3Xxs, "iq3xxs"),
-                (GemmWeight::Iq3S, "iq3s"),
-                (GemmWeight::Iq4Xs, "iq4xs"),
-            ] {
+            for (ty, word) in GEMM_TYPES {
                 let name = format!("dense_raw_{word}_2064x2048{order}");
-                ok &= dense_stack(dev, (ty, &name), (2064, 2048), &[1, 65, 300])?;
+                ok &= dense_stack(dev, (ty, &name), (2064, 2048), &[1, 65, 257, 700])?;
             }
         }
         Ok(ok)
@@ -3464,6 +3593,7 @@ mod gate {
         ok &= iq_card_cases(&dev)?;
         ok &= dense_case(&dev, "")?;
         ok &= dense_case(&raster, "_raster")?;
+        ok &= dense_forms_case(&dev)?;
         ok &= route_table_case(&dev)?;
         ok &= swiglu_case(&dev)?;
         ok &= relu_sqr_case(&dev)?;
@@ -4189,26 +4319,35 @@ mod gate {
             Ok(ran)
         }
 
-        /// One K-quant matrix over the plain columns of a prompt chunk through a one-expert table: Hy4's
-        /// output projection (`hy4wo`, 3072 rows of 16384) and output gate (`hy4gate`, 16384 rows of
-        /// 3072) as Q4_K, Q5_K and Q6_K, beside the `gemm_q8_0p_hy4*` arms of the same shapes; `_raster` after the
-        /// shape is the handle whose large stacks go in groups of tiles, as on those arms.
+        /// One matrix of any of [`GEMM_TYPES`] over the plain columns of a prompt chunk through a one-expert
+        /// table: Hy4's output projection (`hy4wo`, 3072 rows of 16384) and output gate (`hy4gate`, 16384
+        /// rows of 3072), beside the `gemm_q8_0p_hy4*` arms of the same shapes, and Muse Glimmer's gate or up
+        /// (`dfgu`), down (`dfdown`), query (`dfq`) and output (`dfo`), beside those of a draft layer. After
+        /// the shape, `_raster` is the handle whose large stacks go in groups of tiles, as on those arms,
+        /// `_tiles` the entries a routed table takes, and `_w<n>` the wide form at `n` n-tiles a warp.
         fn kq_dense_arm(gpu: &bloomery_gpu::Gpu, arm: &str) -> Result<bool, GateError> {
             use bloomery_gpu::gemm::{
-                GemmAct, GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmWeight,
+                DenseForm, GemmAct, GemmArgs, GemmInput, GemmKernels, GemmRoute,
             };
             let Some((ty, shape, t)) = arm.strip_prefix("gemm_").and_then(|a| {
                 let (ty, a) = a.split_once('_')?;
-                let (shape, t) = a.split_once("_t")?;
+                let (shape, t) = a.rsplit_once("_t")?;
                 Some((ty, shape, t.parse::<usize>().ok()?))
             }) else {
                 return Ok(false);
             };
-            let ty = match ty {
-                "q4k" => GemmWeight::Q4K,
-                "q5k" => GemmWeight::Q5K,
-                "q6k" => GemmWeight::Q6K,
-                _ => return Ok(false),
+            let Some(&(ty, _)) = super::GEMM_TYPES.iter().find(|(_, word)| *word == ty) else {
+                return Ok(false);
+            };
+            let (shape, form) = match shape.split_once("_w") {
+                Some((s, n)) => match n.parse() {
+                    Ok(n) => (s, DenseForm::Wide(n)),
+                    Err(_) => return Ok(false),
+                },
+                None => match shape.strip_suffix("_tiles") {
+                    Some(s) => (s, DenseForm::Tiles),
+                    None => (shape, DenseForm::Rule),
+                },
             };
             let (shape, groups) = match shape.strip_suffix("_raster") {
                 Some(s) => (s, true),
@@ -4217,24 +4356,21 @@ mod gate {
             let (rows, k) = match shape {
                 "hy4wo" => (3072usize, 16384usize),
                 "hy4gate" => (16384, 3072),
+                "dfgu" => (19968, 6656),
+                "dfdown" => (6656, 19968),
+                "dfq" => (4096, 6656),
+                "dfo" => (6656, 4096),
                 _ => return Ok(false),
             };
             let stream = gpu.stream();
             let sink = gpu.unlabelled_sink();
-            let gk = GemmKernels::load(gpu.context())?.in_groups(groups);
+            let gk = GemmKernels::load(gpu.context())?
+                .in_groups(groups)
+                .with_dense_form(form);
             let bb = ty.block_bytes();
             let words = (rows * k / 256 * bb).div_ceil(4).div_ceil(rows);
-            // Finite f16 steps of 2^-9, so no tile's range vote walks its cells again exactly.
-            let mut v = fill_pattern(rows * words);
-            for sb in 0..rows * k / 256 {
-                if ty == GemmWeight::Q6K {
-                    let at = bb * sb + 208;
-                    let half = 16 * (at / 2 % 2) as u32;
-                    v[at / 4] = v[at / 4] & !(0xffff << half) | 0x1800 << half;
-                } else {
-                    v[bb * sb / 4] = 0x1800_1800;
-                }
-            }
+            // Finite steps, so no block's range vote walks its cells again exactly.
+            let v = super::bytes_to_words(&super::synthetic(ty, rows * k / 256, 0xbe7c));
             let w = DeviceTensor::<u32>::upload(stream, &v, rows, words)?;
             let xs = DeviceBuffer::<f32>::from_host(stream, &fill_pattern_f32(t * k))?;
             let mut act = GemmAct::new(stream, t, k)?;
@@ -4417,7 +4553,9 @@ mod gate {
         /// launches of eight columns at T 16). Hy4's two largest attention
         /// matrices, the output gate `hy4gate` (16384 × 3072) and the output
         /// `hy4wo` (3072 × 16384), at the prompt pass's attention chunk (256)
-        /// and at 2048. Then K 2560 stacks around
+        /// and at 2048. A Glimmer trunk layer's key or value `glkv` (256 × 6656),
+        /// so few blocks that the launch cuts narrower tiles than the table's: an
+        /// arm's `_plain` twin runs `gemm_q8_0p` over the table's own. Then K 2560 stacks around
         /// one resident-block wave read from the loaded slab entry, a block per
         /// 128-row slab and tile: at T 16 (one tile) one block under (`wavem1`),
         /// one wave (`wave`) and one block over (`wavep1`); at T 65 (two tiles,
@@ -4429,14 +4567,16 @@ mod gate {
         fn q8p_gemm_arms(gpu: &bloomery_gpu::Gpu, only: Option<&str>) -> Result<bool, GateError> {
             use bloomery_gpu::gemm::{
                 Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmKernels,
-                GemmRoute,
+                GemmRoute, Q8_0pEntry,
             };
             use bloomery_gpu::q8f32::{GemvOut, Q8_0GemvMcolArgs};
             let stream = gpu.stream();
             let mut ran = false;
             let sink = gpu.unlabelled_sink();
-            let plain = only.map(|o| o.replace("_raster", ""));
-            let groups = plain.as_deref() != only;
+            // `_plain` names `gemm_q8_0p` over the table's own tiles, whatever the launch's rule picks.
+            let table_tiles = only.is_some_and(|o| o.ends_with("_plain"));
+            let plain = only.map(|o| o.replace("_raster", "").replace("_plain", ""));
+            let groups = only.is_some_and(|o| o.contains("_raster"));
             let only = plain.as_deref();
             let (gk, g32) = (
                 GemmKernels::load(gpu.context())?,
@@ -4450,6 +4590,7 @@ mod gate {
                 ("out", 2560, 6144, &[16, 512, 2048]),
                 ("q", 12288, 2560, &[16, 512, 2048]),
                 ("kv", 512, 2560, &[16, 512, 2048]),
+                ("glkv", 256, 6656, &[512, 2048]),
                 ("shgu", 640, 2560, &[16, 512, 2048]),
                 ("shdown", 2560, 640, &[16, 512, 2048]),
                 ("hcdown", 320, 10240, &[16, 512, 2048]),
@@ -4518,6 +4659,11 @@ mod gate {
                     if only.is_some_and(|o| o != op) {
                         continue;
                     }
+                    let op = if table_tiles {
+                        format!("{op}_plain")
+                    } else {
+                        op
+                    };
                     ran = true;
                     let xs = DeviceBuffer::<f32>::from_host(stream, &fill_pattern_f32(t * k))?;
                     let mut act = GemmAct32::new(stream, t, k)?;
@@ -4526,17 +4672,15 @@ mod gate {
                     gk.enqueue_route_dense(stream, t, &mut route, sink)?;
                     let mut y = DeviceBuffer::<f32>::zeroed(stream, t * rows)?;
                     let mut enq = |s: &CudaStream| {
-                        g32.enqueue_gemm32(
-                            s,
-                            Gemm32Args {
-                                w: Gemm32Weight::Q8_0Plane { qs: &qs, d: &d },
-                                rows_per_expert: rows,
-                                act: &act,
-                                route: &route,
-                                input: GemmInput::PerSlot,
-                                y: &mut y,
-                            },
-                        )
+                        let args = Gemm32Args {
+                            w: Gemm32Weight::Q8_0Plane { qs: &qs, d: &d },
+                            rows_per_expert: rows,
+                            act: &act,
+                            route: &route,
+                            input: GemmInput::PerSlot,
+                            y: &mut y,
+                        };
+                        g32.enqueue_gemm32_entry(s, args, table_tiles.then_some(Q8_0pEntry::Plain))
                     };
                     let e = burst(stream, &mut enq)?;
                     let g = gpu.capture(|s| (0..N).try_for_each(|_| enq(s)))?;
@@ -6871,12 +7015,22 @@ mod gate {
                     // The launch's grid: 128-row slabs times the dense table's
                     // `m / 64 + 1` tiles (`gemm_max_tiles`).
                     let grid = u32::try_from(SLAB_ROWS.div_ceil(128) * (m / 64 + 1))?;
-                    let expected_entry = if m > 64 && grid >= wave {
-                        entry_slab
+                    // PIN(2026-12-31): inside a wave the launch cuts its own tiles where narrower ones fill
+                    // the card, at most a block an SM (`Gemm32Kernels::q8_0p_even`).
+                    let slabs = SLAB_ROWS.div_ceil(128);
+                    let (expected_entry, grid) = if m > 64 && grid >= wave {
+                        (entry_slab, grid)
                     } else {
-                        "gemm_q8_0p"
+                        match dev.g32.q8_0p_even(SLAB_ROWS, m) {
+                            Some(tiles) => ("gemm_q8_0p_even", u32::try_from(slabs * tiles)?),
+                            None => ("gemm_q8_0p", grid),
+                        }
                     };
-                    let entry_ok = entry.name == expected_entry && entry.grid == [grid, 1, 1];
+                    let sms = gpu.context().multiprocessor_count()?;
+                    let spread = expected_entry != "gemm_q8_0p_even"
+                        || (grid <= sms && grid as usize > slabs * m.div_ceil(64));
+                    let entry_ok =
+                        entry.name == expected_entry && entry.grid == [grid, 1, 1] && spread;
                     graph.launch(stream)?;
                     stream.synchronize()?;
                     let mut got = y.to_host_vec(stream)?;

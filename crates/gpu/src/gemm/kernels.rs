@@ -21,6 +21,7 @@ use super::route::{
     scan_word, tile_parts, tile_word,
 };
 use super::swiglu::swiglu_quant_block;
+use super::wide::{DenseForm, WideKernels};
 use super::{GEMM_BN, GEMM_SLOT_CAP};
 use crate::GpuError;
 use crate::fault::{FaultSink, FaultSite};
@@ -1765,8 +1766,12 @@ mod gemm_kernels {
 /// launches order with the rest of the step and are capturable.
 pub struct GemmKernels {
     pub(super) module: gemm_kernels::LoadedModule,
+    /// The entries of a one-expert table's launches (`wide.rs`).
+    pub(super) wide: WideKernels,
     /// Large stacks go in groups of tiles ([`GemmKernels::load_in_groups`]).
     pub(super) groups: bool,
+    /// The entries a one-expert table's launches take ([`GemmKernels::with_dense_form`]).
+    pub(super) dense: DenseForm,
 }
 
 impl GemmKernels {
@@ -1777,7 +1782,9 @@ impl GemmKernels {
         let module = unsafe { crate::shared_module!(gemm_kernels, ctx)? };
         Ok(GemmKernels {
             module,
+            wide: WideKernels::load(ctx)?,
             groups: false,
+            dense: DenseForm::Rule,
         })
     }
 
@@ -1794,5 +1801,12 @@ impl GemmKernels {
     #[must_use]
     pub fn in_groups(self, groups: bool) -> GemmKernels {
         GemmKernels { groups, ..self }
+    }
+
+    /// The handle whose one-expert launches take `dense`: a gate's or a bench's, to hold the forms against
+    /// each other. The same bits.
+    #[must_use]
+    pub fn with_dense_form(self, dense: DenseForm) -> GemmKernels {
+        GemmKernels { dense, ..self }
     }
 }
