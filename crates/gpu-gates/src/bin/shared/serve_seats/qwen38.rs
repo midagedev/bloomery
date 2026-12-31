@@ -517,6 +517,7 @@ use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::kv_format::{KvChoice, KvFrom, KvQ8};
 use bloomery_gpu::model::ChainBody;
 use bloomery_gpu::model::StepMode;
+use bloomery_gpu::route_dial::RouteDials;
 use bloomery_gpu::{ElasticBody, Gpu, GpuError, GpuModel};
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
@@ -2876,6 +2877,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         elastic: levers.elastic(),
         draft_store_cap: levers.draft_store_cap(),
         dense_bf16,
+        dials: RouteDials::from_levers(&levers),
         kv_spill,
         giveback,
     };
@@ -3234,6 +3236,8 @@ struct SeatArgs {
     /// cores: the dense sites, and the mix and the router of a file whose mix is of rank 256
     /// (`GpuModel::<Body38>::set_narrow`).
     dense_bf16: bool,
+    /// `BLOOMERY_ROUTE_RESIDENT_BONUS`: the bonus on the decode rows' picks.
+    dials: RouteDials,
     /// The plan's terms of the `kv spill` hint ([`PlanInputs::kv_spill_terms`]), `None` where it
     /// has none.
     kv_spill: Option<KvSpillTerms>,
@@ -3583,6 +3587,10 @@ impl Q38 {
         bloomery_gpu_gates::start::stage("autotune");
         let autotune = autotune_picks(&m, a.autotune)?;
         m.set_narrow(a.dense_bf16)?;
+        let (pick, layers) = m.set_route_dials(&a.dials)?;
+        if let Some(line) = bloomery_gpu_gates::qwen_seat::bonus_line(pick, layers) {
+            eprintln!("{line}");
+        }
         eprintln!(
             "load dense={} prompt_tiles={}",
             if a.dense_bf16 { "bf16" } else { "f32" },

@@ -489,6 +489,7 @@ mod cli {
     use bloomery_gpu::hybrid::HybridStats;
     use bloomery_gpu::kv_format::{KvChoice, KvQ8};
     use bloomery_gpu::model::{ChainBody, MAX_PASS_ROWS, SlotRows, StepMode};
+    use bloomery_gpu::route_dial::RouteDials;
     use bloomery_gpu::route_softmax::MAX_TOKENS;
     use bloomery_gpu::{Gpu, GpuModel, NemotronHModel, NemotronHMoeModel, Qwen3moeModel};
 
@@ -1918,6 +1919,7 @@ mod cli {
             bloomery_levers::QWEN38_HC,
             bloomery_levers::QWEN35_TILE,
             bloomery_levers::QWEN35_FLASH,
+            bloomery_levers::ROUTE_RESIDENT_BONUS,
             bloomery_levers::QWEN3_KV,
             bloomery_levers::KV_FLOOR,
             bloomery_levers::KV_HOST,
@@ -2324,6 +2326,14 @@ mod cli {
             return Err(format!(
                 "BLOOMERY_QWEN35_TILE={from} runs a qwen35 or qwen35moe file's passes on the BF16 \
                  tile; a {} file's have none",
+                family.name()
+            )
+            .into());
+        }
+        if RouteDials::from_levers(&levers).any() && family != Family::Qwen38 {
+            return Err(format!(
+                "BLOOMERY_ROUTE_RESIDENT_BONUS steers a qwen4exp file's router here; a {} file's \
+                 takes none",
                 family.name()
             )
             .into());
@@ -3630,6 +3640,10 @@ mod cli {
         if let Some(on) = levers.split_walk() {
             body.set_split_walk(if on { SplitWalk::Rule } else { SplitWalk::Off })?;
         }
+        let (pick, layers) = m.set_route_dials(&RouteDials::from_levers(levers))?;
+        if let Some(line) = bloomery_gpu_gates::qwen_seat::bonus_line(pick, layers) {
+            println!("{line}");
+        }
         let trunk = (m.layers().len(), m.body("generate_qwen3moe")?.embed_width());
         let narrow = levers.qwen38_narrow_bf16(trunk, false);
         m.set_narrow(narrow)?;
@@ -3682,7 +3696,7 @@ mod cli {
         sync: bool,
     ) -> Result<(), GateError> {
         if let Some(score) = &run.score {
-            return score_model(m, score, path);
+            return score_model(m, score, path, run.stats);
         }
         let mut s = Session::from_model(m, u32::try_from(run.ctx)?);
         let count = arms.len();
@@ -3708,6 +3722,7 @@ mod cli {
         mut m: GpuModel<B>,
         score: &Score,
         path: B::Path,
+        stats: bool,
     ) -> Result<(), GateError> {
         let docs = score_walk::read_docs(&score.docs)?;
         let vocab = m.n_vocab()?;
@@ -3726,12 +3741,27 @@ mod cli {
         );
         println!("score: {head}");
         let mut dump = score_walk::Dump::open(&score.out, &head, score.top, &docs)?;
+        let fed: usize = docs.iter().skip(dump.done).map(|d| d.ids.len()).sum();
+        // A read before the walk and one after it: no go wait is asked for, whose ring is far
+        // shorter than a walk.
+        let probe = |m: &GpuModel<B>| {
+            if stats {
+                B::host_probe(m, None)
+            } else {
+                Ok(None)
+            }
+        };
+        let before = probe(&m)?;
         match score.walk {
             ScoreWalk::Decode => score_walk::walk_decode(&mut m, &docs, &mut dump)?,
             ScoreWalk::Warm => {
                 score_walk::walk_warm(&mut m, &docs, &mut dump, |m, ids| B::prefill(m, ids, path))?;
             }
             ScoreWalk::Rows => B::score_rows(&mut m, &docs, &mut dump)?,
+        }
+        if let (Some(before), Some(after)) = (before, probe(&m)?) {
+            println!("score stats: the walk's {fed} positions as one step");
+            print_stats(&[before, after], 0);
         }
         println!("score: {} documents in {}", docs.len(), score.out.display());
         Ok(())

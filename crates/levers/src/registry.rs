@@ -2614,7 +2614,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         ),
         doc: "Routed MoE decode on a load that keeps a hot subset of experts on the card \
               (DeepSeek V4.1's step and pair rows; the decode rows of the bodies on the common \
-              routed block that take it, GLM-5.4's and Ling 3.3's): a bias toward the experts that are on \
+              routed block that take it, GLM-5.4's and Ling 3.3's; a qwen4exp file's of 512 experts a \
+              layer, Qwen3.8-Flash-Next): a bias toward the experts that are on \
               the stage card at that moment. Takes a single decimal λ (0 to 100, at most 3 places) \
               or a linear per-layer ramp `lo:hi` (e.g. `0.15:0.70`, interpolated from the first \
               routed layer at `lo` to the last at `hi`). The rule, per routed layer and decode step: the \
@@ -2638,7 +2639,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               `BLOOMERY_DRAFT` too: a verify row picks as the step at its position does, so the text is \
               the biased model's whatever the draft proposes. It is refused by name \
               on a router that selects by probability alone (a softmax entry, which has no selection bias: \
-              Mistral-Large-4's; ERNIE 5.5's split sigmoid router takes the bias in place). \
+              Mistral-Large-4's; ERNIE 5.5's split sigmoid router takes the bias in place). A qwen4exp \
+              router is a softmax too, and there λ (0 to 32) is on the logit: a launch behind the \
+              router's, in each layer with experts on the card and a host leg, picks again with the \
+              probabilities of the experts off the card taken at e^-λ, and weighs the picks by their own. \
               Unset, a V4.1 load takes 0.3 (0.1 beside an expert tier card, the ramp 0.15:0.70 on a \
               pyramid file) when some routed \
               layer keeps some, not all and not none, of its experts on the stage card and no \
