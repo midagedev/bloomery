@@ -65,7 +65,7 @@ impl BulkCx<'_> {
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let (gpu, w, m) = (self.gpu, self.w, self.m);
-        if let DevWeight::Mxfp8 { k, .. } | DevWeight::Mxfp6 { k, .. } = w.resident(WHAT, name)? {
+        if let Some(DevWeight::Mxfp8 { k, .. } | DevWeight::Mxfp6 { k, .. }) = w.get(name) {
             let planes = w.e4m3(WHAT, name)?;
             if *k == form.k() {
                 self.tile
@@ -93,7 +93,7 @@ impl BulkCx<'_> {
                 );
             }
         }
-        self.lin.enqueue(gpu, (w, name), x, m, y)
+        self.lin.enqueue(gpu, (w, name), self.fault, x, m, y)
     }
 }
 

@@ -447,6 +447,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             );
             let held = match header.place(&name) {
                 Some(gguf::Place::File { .. }) => "file run",
+                Some(gguf::Place::Runs { .. }) => "runs of a file",
                 Some(gguf::Place::Stack { .. }) => "stack in place",
                 Some(gguf::Place::Made) => "made by the part source",
                 None => "not located",

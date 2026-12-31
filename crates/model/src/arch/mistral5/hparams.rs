@@ -96,8 +96,6 @@ pub struct Moe {
 pub struct Wide {
     /// `residual.streams`.
     pub streams: usize,
-    /// `residual.max_forget`: a stream keeps at least `1 - max_forget` of itself.
-    pub max_forget: f32,
     /// `residual.fp32`: the streams are f32, and nothing on the way into or out of them rounds to
     /// bf16. A header without the key is false: bf16 streams.
     pub fp32: bool,
@@ -185,7 +183,6 @@ pub const READ: &[&str] = &[
     "expert_weights_norm",
     "expert_bias_space",
     "residual.streams",
-    "residual.max_forget",
     "residual.fp32",
     "logits_fp32",
     "mtp.depth",
@@ -368,14 +365,6 @@ impl Hparams {
                 format!("is {}, above the {} experts", moe.top_k, moe.n_expert),
             ));
         }
-        let max_forget = meta_f32(split, "residual.max_forget")?;
-        if !(max_forget > 0.0 && max_forget < 1.0) {
-            return Err(metadata(
-                split,
-                "residual.max_forget",
-                format!("is {max_forget}, not in (0, 1)"),
-            ));
-        }
         let hp = Hparams {
             n_layer,
             n_trunk,
@@ -392,7 +381,6 @@ impl Hparams {
             moe,
             wide: Wide {
                 streams: n("residual.streams")?,
-                max_forget,
                 fp32: has("residual.fp32") && meta_bool(split, "residual.fp32")?,
             },
             logits_fp32: meta_bool(split, "logits_fp32")?,
@@ -537,10 +525,6 @@ impl Hparams {
                 "expert_bias_space".to_string(),
                 Value::String(self.moe.bias_space.name().to_string()),
             ),
-            (
-                "residual.max_forget".to_string(),
-                Value::F32(self.wide.max_forget),
-            ),
             ("logits_fp32".to_string(), Value::Bool(self.logits_fp32)),
         ]);
         if let Some(mtp) = &self.mtp {
@@ -618,7 +602,6 @@ pub(super) mod tests {
             ("expert_weights_norm", V::Bool(true)),
             ("expert_bias_space", V::Str("score")),
             ("residual.streams", V::U32(3)),
-            ("residual.max_forget", V::F32(0.1)),
             ("logits_fp32", V::Bool(true)),
         ];
         if let Some(n) = nextn {
@@ -702,7 +685,6 @@ pub(super) mod tests {
             },
             wide: Wide {
                 streams: 3,
-                max_forget: 0.1,
                 fp32: false,
             },
             logits_fp32: true,

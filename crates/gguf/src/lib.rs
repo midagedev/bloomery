@@ -258,6 +258,14 @@ pub enum LoadError {
         name: String,
         detail: String,
     },
+    /// A key or tensor of a file whose converter's words the open reads under the engine's
+    /// ([`arch::nemochonk`]).
+    #[error("{arch}: {name} {detail}")]
+    Relabel {
+        arch: &'static str,
+        name: String,
+        detail: String,
+    },
     /// A [`Split::located`] argument that does not describe a split.
     #[error("located split: {detail}")]
     Located { detail: String },
@@ -647,6 +655,16 @@ pub struct Split {
     overlay: Vec<(String, Value)>,
     /// The shard that is the Engram companion file, once attached.
     companion: Option<usize>,
+    /// What the open read under another architecture's names; `None` for a file read as it is.
+    renamed: Option<Box<Renamed>>,
+}
+
+/// A file the open reads under the names of another architecture ([`arch::nemochonk`]).
+struct Renamed {
+    /// The file's own `general.architecture`.
+    architecture: &'static str,
+    /// The shard of a file that the open joined to the ones named to it.
+    joined: Option<usize>,
 }
 
 /// How a stack's matrices lie in their bytes. A tensor's type says how a row encodes its values;
@@ -686,6 +704,10 @@ pub enum Place {
         layout: StackLayout,
         scales: Vec<f32>,
     },
+    /// The declared type's bytes, whole rows of it, as `runs` (file offsets) of shard `shard`, one
+    /// after another in the tensor's own order: a tensor a converter reordered the rows of, or
+    /// joined to others. [`Split::data`] refuses it as one run; [`Split::runs`] gives them.
+    Runs { shard: usize, runs: Vec<Range<u64>> },
     /// Bytes a step makes of the file's tensors (a cast, a `+1`, a normalize): no file run holds
     /// them, so [`Split::data`] refuses them and the part source makes them.
     Made,
@@ -701,6 +723,8 @@ pub struct StackMatrix<'a> {
 
 const UNREAD_STACK: &str =
     "is a stack of matrices read one at a time (Split::matrix), not one run of bytes";
+const UNREAD_RUNS: &str =
+    "is several runs of its file, read one at a time (Split::runs), not one run of bytes";
 const UNREAD_MADE: &str = "is made by a step from the file's tensors: no run of any file holds it";
 
 impl Place {
@@ -708,7 +732,7 @@ impl Place {
     /// shard; `None` for a made tensor, which no shard holds.
     fn listed_in(&self) -> Option<usize> {
         match self {
-            Place::File { shard, .. } => Some(*shard),
+            Place::File { shard, .. } | Place::Runs { shard, .. } => Some(*shard),
             Place::Stack { codes_in, .. } => Some(codes_in.first().copied().unwrap_or(0)),
             Place::Made => None,
         }
@@ -735,6 +759,22 @@ impl Place {
                     return Err(format!(
                         "{name}: {} bytes at {range:?}, the declared {nbytes}",
                         range.end - range.start
+                    ));
+                }
+                Ok(())
+            }
+            Place::Runs { shard, runs } => {
+                let file_len = len(*shard)?;
+                if let Some(r) = runs.iter().find(|r| r.start >= r.end || r.end > file_len) {
+                    return Err(format!(
+                        "{name}: bytes {r:?} are empty or lie outside shard {shard}'s {file_len}"
+                    ));
+                }
+                let held: u64 = runs.iter().map(|r| r.end - r.start).sum();
+                if held != nbytes {
+                    return Err(format!(
+                        "{name}: {held} bytes in {} runs, the declared {nbytes}",
+                        runs.len()
                     ));
                 }
                 Ok(())
@@ -848,9 +888,17 @@ impl Split {
     /// `split.count` is a one-shard model. A set whose Engram tables are
     /// in a file of their own gets that companion as a further shard
     /// ([`engram::attach_companion`]): its tensors are the split's, and
-    /// `split.tensors.count` still counts the model shards' alone.
+    /// `split.tensors.count` still counts the model shards' alone. A file whose
+    /// converter names the model's keys and tensors in other words than the
+    /// engine's is read under the engine's ([`arch::nemochonk`]), with the file
+    /// of its next-token block, where one lies beside it, as a further shard.
     pub fn open(first: impl AsRef<Path>) -> Result<Split, LoadError> {
         let mut split = Split::open_model(first.as_ref())?;
+        if let Some((draft, path)) = arch::nemochonk::beside(&split)? {
+            split.shards.push(draft);
+            split.paths.push(path);
+        }
+        let mut split = arch::nemochonk::canonical(split)?;
         engram::attach_companion(&mut split)?;
         Ok(split)
     }
@@ -916,20 +964,11 @@ impl Split {
     /// and size, against the file `layout` would write), and every read of a tensor's bytes is
     /// refused by name ([`Gguf::data`]: past the data the shard holds).
     pub fn header_only(path: PathBuf, layout: &write::Layout) -> Result<Split, LoadError> {
-        let bytes = layout.header_bytes().to_vec();
-        let h = parse_header(&bytes, layout.file_len())?;
-        let tensors = strict_tensors(h.tensors, h.data_base, layout.file_len(), &[], true)?;
-        let shard = Gguf {
-            _file: None,
-            map: Backing::Header(bytes),
-            meta: h.meta,
-            offsets: h.offsets,
-            tensors,
-            data_base: h.data_base,
-            alignment: h.alignment,
-            unread: HashMap::new(),
-        };
-        Split::assemble(vec![shard], vec![path], None)
+        Split::from_headers(vec![(
+            path,
+            layout.header_bytes().to_vec(),
+            layout.file_len(),
+        )])
     }
 
     /// The split another process holds, from its shards' headers alone: shard `i` is named
@@ -963,7 +1002,19 @@ impl Split {
             });
             paths.push(path);
         }
-        Split::assemble(readers, paths, None)
+        let split = Split {
+            shards: readers,
+            paths,
+            by_name: HashMap::new(),
+            places: HashMap::new(),
+            overlay: Vec::new(),
+            companion: None,
+            renamed: None,
+        };
+        if split.architecture() == Some(arch::nemochonk::ARCH) {
+            return arch::nemochonk::canonical(split);
+        }
+        Split::assemble(split.shards, split.paths, None)
     }
 
     /// The header `layout` lays out, over the files that hold the tensors' bytes where they
@@ -1047,6 +1098,10 @@ impl Split {
                     info.offset = u64::MAX;
                     unread[shard].insert(name.clone(), UNREAD_STACK);
                 }
+                Place::Runs { .. } => {
+                    info.offset = u64::MAX;
+                    unread[shard].insert(name.clone(), UNREAD_RUNS);
+                }
                 Place::Made => {
                     info.offset = u64::MAX;
                     unread[0].insert(name.clone(), UNREAD_MADE);
@@ -1099,6 +1154,7 @@ impl Split {
             places,
             overlay: Vec::new(),
             companion: None,
+            renamed: None,
         })
     }
 
@@ -1277,6 +1333,15 @@ impl Split {
         Ok(taken)
     }
 
+    /// The file an open joined to the ones named to it: a model's next-token block found beside
+    /// its trunk (`arch::nemochonk`).
+    #[must_use]
+    pub fn joined_file(&self) -> Option<&Path> {
+        self.renamed
+            .as_ref()
+            .and_then(|r| self.shard_path(r.joined?))
+    }
+
     /// Number of shards (1 for a single file).
     pub fn shard_count(&self) -> usize {
         self.shards.len()
@@ -1360,9 +1425,75 @@ impl Split {
         match self.places.get(name) {
             Some(Place::File { shard, range }) => Ok((*shard, range.clone())),
             Some(Place::Stack { .. }) => Err(unread(UNREAD_STACK)),
+            Some(Place::Runs { .. }) => Err(unread(UNREAD_RUNS)),
             Some(Place::Made) => Err(unread(UNREAD_MADE)),
             None => Err(unread("is not a tensor of the split")),
         }
+    }
+
+    /// The bytes of tensor `name`, in its own order, as the runs its file keeps them in: one for a
+    /// [`Place::File`], each of a [`Place::Runs`]. A stack or a made tensor is refused by name.
+    pub fn runs(&self, name: &str) -> Result<Vec<&[u8]>, LoadError> {
+        let len = self.find(name).map_or(0, |(_, t)| t.nbytes);
+        self.runs_in(name, 0..len)
+    }
+
+    /// Bytes `within` of tensor `name`, counted in its own order, as [`Split::runs`] gives them.
+    /// A range past the tensor's bytes is refused by name.
+    pub fn runs_in(&self, name: &str, within: Range<u64>) -> Result<Vec<&[u8]>, LoadError> {
+        let (shard, runs) = self.runs_at(name, within)?;
+        let map = self.shards[shard].mapping();
+        runs.into_iter()
+            .map(|r| map.get(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| LoadError::Unread {
+                name: name.to_string(),
+                what: "has a run outside its file",
+            })
+    }
+
+    /// Where [`Split::runs_in`] reads bytes `within` of tensor `name`: the shard and the file
+    /// offsets of each run, in the tensor's own order.
+    pub fn runs_at(
+        &self,
+        name: &str,
+        within: Range<u64>,
+    ) -> Result<(usize, Vec<Range<u64>>), LoadError> {
+        let one;
+        let (shard, runs) = match self.places.get(name) {
+            Some(Place::Runs { shard, runs }) => (*shard, runs.as_slice()),
+            _ => {
+                let (shard, run) = self.run(name)?;
+                one = [run];
+                (shard, one.as_slice())
+            }
+        };
+        let mut held = Vec::with_capacity(runs.len());
+        let mut at = 0;
+        for run in runs {
+            let end = at + (run.end - run.start);
+            let (from, to) = (within.start.max(at), within.end.min(end));
+            if from < to {
+                held.push(run.start + (from - at)..run.start + (to - at));
+            }
+            at = end;
+        }
+        if within.start > within.end || within.end > at {
+            return Err(LoadError::Unread {
+                name: name.to_string(),
+                what: "is shorter than the bytes asked of it",
+            });
+        }
+        Ok((shard, held))
+    }
+
+    /// The file's own `general.architecture`: [`Split::architecture`], but for a file the open
+    /// read under the engine's words ([`arch::nemochonk`]).
+    pub fn file_architecture(&self) -> Option<&str> {
+        self.renamed
+            .as_ref()
+            .map(|r| r.architecture)
+            .or_else(|| self.architecture())
     }
 
     /// Matrix `e` of the stack `name` of a located split ([`Place::Stack`]): its runs where the

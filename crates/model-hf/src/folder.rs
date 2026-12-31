@@ -980,7 +980,7 @@ pub fn plan_lines(header: &Split, skipped: &BTreeMap<String, String>) -> Vec<Str
         tally(&mut total, t.nbytes);
         tally(by_type.entry(t.ty.as_u32()).or_default(), t.nbytes);
         let place = match header.place(&t.name) {
-            Some(Place::File { .. }) => 0,
+            Some(Place::File { .. } | Place::Runs { .. }) => 0,
             Some(Place::Stack { .. }) => 1,
             Some(Place::Made) => 2,
             None => 3,

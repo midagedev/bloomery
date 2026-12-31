@@ -357,7 +357,7 @@ impl Arch {
             "inkling2" | INKLING2_LOOP => Ok(Arch::Inkling2),
             gguf::arch::ernie55::ARCH => Ok(Arch::Ernie55),
             "ergo" => Ok(Arch::Ergo),
-            mistral5::ARCH => Ok(Arch::Mistral5),
+            mistral5::ARCH | gguf::arch::nemochonk::ARCH => Ok(Arch::Mistral5),
             glm_loop::hparams::ARCH | glm_loop::hparams::ARCH_LLAMA_CPP => Ok(Arch::GlmLoop),
             gguf::arch::bailingmoe3::ARCH => Ok(Arch::Ling33),
             other => Err(ModelError::UnknownArchitecture(other.to_string())),

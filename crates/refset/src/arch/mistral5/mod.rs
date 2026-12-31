@@ -22,10 +22,22 @@ use std::path::{Path, PathBuf};
 use safetensors::Safetensors;
 
 use crate::RefError;
+use crate::arch::BesideDraft;
+use crate::arch::draft::DraftFile;
 use crate::family::{Build, Family, Identity};
 
 /// The architecture every set names in its `# arch` line.
 pub const ARCH: &str = "mistral5";
+
+/// The next-token block of Mistral 5 Nano as a GGUF of its own, which
+/// `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF` holds beside its trunks. The path is
+/// the file name alone, which is all the `--hf` resolve reads; an open of the trunk finds the
+/// file by its header, whatever its name (`gguf::Split::open`), and no lever names another.
+pub static BESIDE: BesideDraft = BesideDraft {
+    arch: ARCH,
+    file: DraftFile::Fixed("mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"),
+    lever: "the trunk's folder",
+};
 
 /// The cut fixture every [`TAPS`] set is dumped from and the body gate loads: the first seven sublayers of the checkpoint
 /// (`M-M-M*E`), every expert, the vocabulary cut to the ids the prompts and their greedy continuations use (1,336).

@@ -68,6 +68,46 @@ fn render(template: &ChatTemplate, vars: &Map<String, Value>) -> String {
         .unwrap_or_else(|e| panic!("the template renders: {e}"))
 }
 
+/// llama.cpp's template is known with and without its last newline, and is not the model's: the
+/// chats it renders otherwise are named here.
+#[test]
+fn llama_cpps_template_is_known() {
+    let theirs = include_str!("../src/mistral5-llama-cpp-template.jinja");
+    assert!(mistral5::is_llama_cpp_template(theirs));
+    assert!(mistral5::is_llama_cpp_template(theirs.trim_end()));
+    assert!(!mistral5::is_llama_cpp_template(CHAT_TEMPLATE));
+    assert!(!mistral5::is_llama_cpp_template(&theirs[1..]));
+    let ours = ChatTemplate::parse(CHAT_TEMPLATE).expect("the row's template");
+    let theirs = ChatTemplate::parse(theirs).expect("llama.cpp's template");
+    let chats = json(REQUESTS);
+    let apart: Vec<&str> = chats["chats"]
+        .as_array()
+        .expect("the chats")
+        .iter()
+        .filter(|chat| {
+            let mut vars = vars_of(chat);
+            let model = ours.render(&vars).ok();
+            vars.insert("bos_token".into(), json!("<s>"));
+            vars.insert("eos_token".into(), json!("</s>"));
+            theirs.render(&vars).ok() != model
+        })
+        .map(|chat| chat["name"].as_str().expect("a name"))
+        .collect();
+    // A past turn's `reasoning`, the response format (the server hands `json_schema` to no
+    // template), the `developer` role it refuses, and the image it writes after the text.
+    assert_eq!(
+        apart,
+        [
+            "multi-turn-reasoning-field",
+            "json-schema",
+            "json-object-low",
+            "developer-role",
+            "image-turn",
+            "two-images",
+        ]
+    );
+}
+
 /// A prompt's ids with each `[IMG]` expanded as the image processor writes it: `cols` of `[IMG]`
 /// and an `[IMG_BREAK]` for each of `rows`, the last break an `[IMG_END]`.
 fn expand(tok: &Tokenizer, file: &Tekken, ids: Vec<u32>, images: &[(u32, u32)]) -> Vec<u32> {

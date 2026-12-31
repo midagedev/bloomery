@@ -177,7 +177,8 @@ mod gate {
         q_conv: Vec<f32>,
         k_conv: Vec<f32>,
         v_conv: Vec<f32>,
-        a_log: Vec<f32>,
+        /// `−e^A_log`, as a header holds it.
+        rate: Vec<f32>,
         dt_bias: Vec<f32>,
         o_norm: Vec<f32>,
         /// The token inputs, `[TOKENS][A::DIM]`.
@@ -210,9 +211,9 @@ mod gate {
             );
             let s_in = (9.0f32 / A::DIM as f32).sqrt();
             let s_out = (9.0f32 / out as f32).sqrt();
-            let a_log = draw(0x5eed_0d0a, g.heads, 0.05, A::A_MAX)
+            let rate = draw(0x5eed_0d0a, g.heads, 0.05, A::A_MAX)
                 .into_iter()
-                .map(|e| bf16(e.ln()))
+                .map(|e| -bf16(e.ln()).exp())
                 .collect();
             Synth {
                 wq: draw(0x5eed_0d01, q * A::DIM, -s_in, s_in),
@@ -225,7 +226,7 @@ mod gate {
                 q_conv: draw(0x5eed_0d08, q * g.conv_taps, -0.5, 0.5),
                 k_conv: draw(0x5eed_0d09, k * g.conv_taps, -0.5, 0.5),
                 v_conv: draw(0x5eed_0d0b, v * g.conv_taps, -0.5, 0.5),
-                a_log,
+                rate,
                 dt_bias: draw(0x5eed_0d0c, g.heads, -4.0, -1.0),
                 o_norm: draw(0x5eed_0d0d, out, 0.5, 1.5),
                 x: draw(0x5eed_0d0e, TOKENS * A::DIM, -1.0, 1.0),
@@ -244,7 +245,7 @@ mod gate {
                 q_conv: &self.q_conv,
                 k_conv: &self.k_conv,
                 v_conv: &self.v_conv,
-                a_log: &self.a_log,
+                rate: &self.rate,
                 dt_bias: &self.dt_bias,
                 o_norm: &self.o_norm,
             }
@@ -273,11 +274,6 @@ mod gate {
                 .flatten()
                 .copied()
                 .collect()
-        }
-
-        /// `ssm_a = −e^A_log`, as the reference forms it and a loader resolves it.
-        fn ssm_a(&self) -> Vec<f32> {
-            self.a_log.iter().map(|a| -a.exp()).collect()
         }
     }
 
@@ -1091,7 +1087,7 @@ mod gate {
             k: GdpKernels::load(gpu.context())?,
             conv_w: DeviceBuffer::from_host(stream, &synth.conv_w())?,
             dt_bias: DeviceBuffer::from_host(stream, &synth.dt_bias)?,
-            ssm_a: DeviceBuffer::from_host(stream, &synth.ssm_a())?,
+            ssm_a: DeviceBuffer::from_host(stream, &synth.rate)?,
             gain: DeviceBuffer::from_host(stream, &synth.o_norm)?,
         };
         let mut ok = passes::<A>(gpu, &card, &reference, &proj)?;

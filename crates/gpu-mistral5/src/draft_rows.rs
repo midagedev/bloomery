@@ -84,11 +84,25 @@ pub struct RowHead {
     vocab: usize,
 }
 
+/// Whether a head of this form has a gemv over listed rows ([`RowHead::enqueue`]).
+fn listed(w: &DevWeight) -> bool {
+    matches!(
+        w,
+        DevWeight::Mxfp8 { .. } | DevWeight::Mxfp6 { .. } | DevWeight::Bf16 { .. }
+    )
+}
+
 impl RowHead {
-    /// The list's head for a vocabulary of `vocab` ids; `None` for one no longer than the list, whose
-    /// whole head is the shorter read. Load-time only.
-    pub fn new(gpu: &Gpu, vocab: usize) -> Result<Option<RowHead>, GpuError> {
-        if vocab <= LIST_ROWS {
+    /// The list's head for a vocabulary of `vocab` ids scored by the weight `name` of `w`; `None` for
+    /// one no longer than the list, whose whole head is the shorter read, and for a weight whose
+    /// form has no launch over listed rows ([`listed`]), whose drafts score the whole head.
+    /// Load-time only.
+    pub fn new(
+        gpu: &Gpu,
+        (w, name): (&Weights, &str),
+        vocab: usize,
+    ) -> Result<Option<RowHead>, GpuError> {
+        if vocab <= LIST_ROWS || !listed(w.resident(WHAT, name)?) {
             return Ok(None);
         }
         let stream = gpu.stream();

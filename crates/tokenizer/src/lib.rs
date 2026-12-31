@@ -287,11 +287,13 @@ enum Frag {
 
 impl Tokenizer {
     /// Load the vocabulary from a GGUF file's header; for a split set, the
-    /// first shard (the one that carries `tokenizer.ggml.*`).
+    /// first shard (the one that carries `tokenizer.ggml.*`). A `nemochonk` file's vocabulary is
+    /// read as `gguf::Split::open` gives it (`gguf::arch::nemochonk::canonical_vocabulary`).
     pub fn from_gguf(path: impl AsRef<Path>) -> Result<Tokenizer, Error> {
         let path = path.as_ref();
-        let inv =
+        let mut inv =
             gguf::inventory_of(path).map_err(|e| Error::Gguf(path.display().to_string(), e))?;
+        gguf::arch::nemochonk::canonical_vocabulary(&mut inv.meta);
         Tokenizer::from_keys(&inv.meta)
     }
 

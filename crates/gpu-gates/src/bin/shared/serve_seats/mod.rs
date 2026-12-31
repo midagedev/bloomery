@@ -443,7 +443,7 @@ pub const SEATS: &[Seat] = &[
         mistral5,
         "mistral5",
         Serves::Arch(&[Arch::Mistral5]),
-        ["  mistral5 Mistral 5 Nano, Flash        -m <folder>"]
+        ["  mistral5 Mistral 5 Nano, Flash        -m <path>"]
     ),
     // The row with its module: a build without the `ergo` feature serves no ergo seat.
     #[cfg(feature = "ergo")]
