@@ -2676,10 +2676,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         },
         default: Unset::Means(
             "0.3 on a DeepSeek V4.1 decode whose layers keep some of their experts on the stage \
-             card, beside no draft and no expert tier card (0.1 beside a tier card; the ramp \
-             0.15:0.70 on a pyramid file); 0 beside a \
-             draft, on a load that keeps all or none of a layer's experts on the stage card, in \
-             the other families and in a binary that does not act on the lever",
+             card, with a draft or without (0.1 beside an expert tier card; the ramp 0.15:0.70 on a \
+             pyramid file); 0 on a load that keeps all or none of a layer's experts on the stage \
+             card, in the other families and in a binary that does not act on the lever",
         ),
         doc: "Routed MoE decode on a load that keeps a hot subset of experts on the card \
               (DeepSeek V4.1's step and pair rows; the decode rows of the bodies on the common \

@@ -327,13 +327,13 @@ impl MtpWalk {
 pub use super::draft::{DraftSource, draft_source};
 
 /// Arm the draft of `source` ([`Body::arm_draft`]) on the model of header `hp` for the context
-/// its state was opened at, within the plan's `reserve`.
+/// its state was opened at, within the plan's `reserve`: its load line's words, where it has any.
 pub fn arm_source(
     model: &mut GpuModel<Body>,
     source: &DraftSource,
     hp: &Hparams,
     reserve: u64,
-) -> Result<(), GpuError> {
+) -> Result<Option<String>, GpuError> {
     let ctx = model.body(WHAT)?.mixers.ctx();
     Body::arm_draft(model, (hp, source), (ctx, reserve))
 }

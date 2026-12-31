@@ -282,8 +282,8 @@ fn card_of(gib: u64) -> CardSpec {
 }
 
 /// Every published file reads as the master dialect's fixed loop of three passes over layers 6 to 17,
-/// is covered but for a head whose type no head kernel reads, and plans whole on a 32 GiB card: every
-/// expert of the 24 layers on it. Mutants: `loop.varying` back among the other dialect's keys
+/// is covered, its head with it, and plans whole on a 32 GiB card in the types it holds: every expert of
+/// the 24 layers on it. Mutants: no `head` for IQ4_XS in `gguf::qtype`; `loop.varying` back among the other dialect's keys
 /// (`refuse_other_dialect`: the header stops at it); IQ4_XS out of the attention pin (it names the
 /// first IQ4_XS projection).
 #[test]
@@ -297,19 +297,10 @@ fn the_published_mini_files_read_and_plan_whole() {
 
         let read = model::arch::inkling2::spec::read(&split).unwrap_or_else(|e| panic!("{e}"));
         let missing = coverage::check(&read.spec, &read.tensors);
+        assert!(missing.is_empty(), "{what}: {missing:?}");
         let head_ty = split.find("output.weight").expect("the head").1.ty;
         let runs = kernels::head(head_ty).is_some();
-        assert_eq!(missing.is_empty(), runs, "{what}: {missing:?}");
-        assert!(
-            missing.iter().all(|m| m.feature.contains("output head")),
-            "{what}: {missing:?}"
-        );
-
-        // A head no kernel reads stops the plan by the same name; the rest of the file plans.
-        assert_eq!(Inputs::read(&split).is_ok(), runs, "{what}: head {head_ty}");
-        let split = header(&format!("ink-gsq-plan-{what}"), head, types, |name| {
-            (name == "output.weight" && !runs).then_some("Q5_K")
-        });
+        assert!(runs, "{what}: no head kernel reads {head_ty}");
         let inputs = Inputs::read(&split).unwrap_or_else(|e| panic!("{what}: {e}"));
         let machine = workstation::plan_on(card_of(32), inputs.model.layers);
         let plan = inputs

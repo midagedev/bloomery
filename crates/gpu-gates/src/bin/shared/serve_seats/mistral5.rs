@@ -315,7 +315,9 @@ impl Family for Mistral5 {
                 found.path.display()
             )
         })?;
-        walk::arm_source(s.model_mut(), &source, &found.hp, found.reserve)?;
+        if let Some(line) = walk::arm_source(s.model_mut(), &source, &found.hp, found.reserve)? {
+            println!("{line}");
+        }
         eprintln!(
             "draft: the next-token block of {} from {}, {} drafts a window (BLOOMERY_DRAFT=off \
              runs plain steps)",

@@ -35,15 +35,18 @@ use cuda_device::{
 };
 use cuda_host::cuda_module;
 use gguf::GgmlType;
+use model::placement::kernels::narrow;
 use std::sync::Arc;
 
 /// Threads of a block: eight rows, a warp each.
 const THREADS: u32 = 256;
 const ROWS_PER_BLOCK: usize = 8;
 /// The most weights a launch reads.
-pub const MAX_RUNS: usize = 5;
+pub const MAX_RUNS: usize = narrow::RUNS;
 /// The most columns a launch dots.
-pub const MAX_COLS: usize = 8;
+pub const MAX_COLS: usize = narrow::COLS;
+// The entries take five weights, and their launch contracts spell the columns as a literal.
+const _: () = assert!(MAX_RUNS == 5 && MAX_COLS == 8);
 
 /// The forms an entry walks, as its code of them.
 const BF16: u32 = 0;
@@ -71,6 +74,16 @@ const TYPES: [(GgmlType, u32, usize); 10] = [
     (GgmlType::IQ3_S, IQ3_S, Iq3S::BB),
     (GgmlType::IQ4_XS, IQ4_XS, Iq4Xs::BB),
 ];
+
+// The entries walk the types the rule sends here, and no other.
+const _: () = {
+    assert!(TYPES.len() == narrow::WALKED.len());
+    let mut i = 0;
+    while i < TYPES.len() {
+        assert!(narrow::among(TYPES[i].0, &narrow::WALKED));
+        i += 1;
+    }
+};
 
 /// The form of `ty`'s rows in an entry: its code and a super-block's bytes.
 fn coded(ty: GgmlType) -> Option<(u32, usize)> {
