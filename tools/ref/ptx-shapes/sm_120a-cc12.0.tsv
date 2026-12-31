@@ -943,6 +943,8 @@ generate_ds41 q8_0_gemv_sel32_cols 0 0
 generate_ds41 hc_head_f32 0 0
 # PIN(2026-12-31): hc_pre_f32 (crates/gpu/src/hc_f32_pieces.rs), the V4-rule entry over hc_pre_f32_rmsadd's own first half, in ds41_hc_pre_f32's place: 0/0 [derived: this table's 0/0 rows of hc_pre_f32_rmsadd, its gemv half, and hc_pre_q8_0, its finish; the next scan of this arch measures it].
 generate_ds41 hc_pre_f32 0 0
+# PIN(2026-12-31): ds41_q5k_gemv_heads_groups (crates/gpu-deepseek41/src/dense.rs), ds41_q5k_gemv_heads over a pass's token groups: 0/0 [derived: this table's 0/0 rows of ds41_q5k_gemv_f32_mcol, the walk it runs, and ds41_q3k_gemv_heads_groups, its grid; the next scan of this arch measures it].
+generate_ds41 ds41_q5k_gemv_heads_groups 0 0
 generate_ds41 hc_pre_f32_rmsadd 0 0
 generate_ds41 indexer_score_f32 0 0
 generate_ds41 indexer_window 0 0

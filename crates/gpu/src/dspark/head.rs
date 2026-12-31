@@ -2650,7 +2650,10 @@ mod tests {
     use crate::dspark::InPlace;
     use crate::dspark::dense::upload_blocks;
     use crate::dspark::fold::{fold, fold_sigma};
-    use gguf::quant::{Q8Block, half_to_f32, quantize_q8_0};
+    use crate::test_gguf::{Rng, write_file};
+    use crate::weights::Weights;
+    use gguf::Split;
+    use gguf::quant::{Q8Block, dequant_row, half_to_f32, quantize_q8_0};
 
     const H: usize = 256;
     const R: usize = 64;
@@ -2688,6 +2691,133 @@ mod tests {
 
     fn dot(a: &[f64], b: &[f64]) -> f64 {
         a.iter().zip(b).map(|(x, y)| x * y).sum()
+    }
+
+    /// A head over the target's matrix of each type read as one expert, in place: every logit of a
+    /// block of 1 to 8 rows is the host's f64 dot of the matrix's dequantized row with that row's
+    /// normed input, within the q8_1 rounding of the input ([`ONE_EXPERT_BAND`]), in the
+    /// row-major layout the Markov loop reads, and a block's row is the one-row block's, bit for bit.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_one_expert_target_head_is_the_hosts_dot_in_every_block() {
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        // Each type and the byte places of a super-block's f16 fields.
+        for (ty, halves) in [
+            (GgmlType::Q5_K, [0usize, 2].as_slice()),
+            (GgmlType::IQ3_S, &[0]),
+            (GgmlType::IQ4_XS, &[0]),
+        ] {
+            one_expert_head_is_the_hosts_dot(&gpu, ty, halves);
+        }
+    }
+
+    /// Of a dot's own scale, the root of its terms' squares: `head.rs`'s band for the same launches
+    /// over the target's own rows. Another row's input moves a logit by 1.4 of that scale.
+    const ONE_EXPERT_BAND: f64 = 0.03;
+
+    fn one_expert_head_is_the_hosts_dot(gpu: &Gpu, ty: GgmlType, halves: &[usize]) {
+        const K: usize = 512;
+        const IDS: usize = 600;
+        const RANK: usize = 64;
+        const NAME: &str = "output.weight";
+        let s = gpu.stream();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let block = ty.type_size().expect("a sized type") as usize;
+        let mut bytes: Vec<u8> = (0..IDS * K / 256 * block)
+            .map(|_| (rng.next() >> 32) as u8)
+            .collect();
+        for b in bytes.chunks_exact_mut(block) {
+            for &at in halves {
+                // f16 values in [2^-10, 2^-6): every row is finite.
+                let h = ((5 + rng.below(4)) << 10 | rng.below(1 << 10)) as u16;
+                b[at..at + 2].copy_from_slice(&h.to_le_bytes());
+            }
+        }
+        let mut host = vec![0.0f32; IDS * K];
+        for (src, dst) in bytes.chunks(K / 256 * block).zip(host.chunks_mut(K)) {
+            dequant_row(ty, src, dst).expect("a row of the type");
+        }
+        let path = write_file(
+            &format!("{ty}-draft-head"),
+            &[(NAME.to_string(), vec![K as u64, IDS as u64], ty, bytes)],
+        );
+        let split = Split::open(&path).expect("the file opens");
+        let w = Weights::load_where(s, &split, |_| true).expect("resident");
+        drop(split);
+        let _ = std::fs::remove_dir_all(path.parent().expect("the file's directory"));
+        let gain: Vec<f32> = (0..K).map(|_| rng.uni(0.9, 1.1)).collect();
+        let table = || {
+            DeviceTensor::upload(s, &vec![0u32; IDS * RANK / 2], IDS, RANK / 2).expect("a table")
+        };
+        // SAFETY: `w` lives to the end of the test, past the head and every launch.
+        let target =
+            unsafe { TargetHead::in_place(&w, (NAME, K), Head::NARROW_ROWS, gpu.context()) }
+                .unwrap_or_else(|e| panic!("a {ty} target matrix: {e}"));
+        assert!(
+            matches!(target, TargetHead::OneExpertInPlace { .. }),
+            "{ty}: the head reads it as another form"
+        );
+        let weights = HeadWeights {
+            norm: DeviceTensor::upload(s, &gain, 1, K).expect("norm"),
+            eps: 1e-6,
+            source: HeadSource::Target(target),
+            tail: HeadTail::Markov(MarkovTail {
+                markov_w1: table(),
+                markov_w2: table(),
+                to_target: None,
+                conf: None,
+            }),
+        };
+        let mut head = Head::new(gpu, weights, K, Head::NARROW_ROWS)
+            .unwrap_or_else(|e| panic!("a {ty} draft head: {e}"));
+        assert_eq!(head.n_vocab(), IDS);
+        let x: Vec<f32> = (0..Head::NARROW_ROWS * K)
+            .map(|_| rng.uni(-2.0, 2.0))
+            .collect();
+        let mut logits = |rows: &[f32]| -> Vec<f32> {
+            let m = rows.len() / K;
+            let xd = DeviceBuffer::from_host(s, rows).expect("x");
+            head.enqueue_logits(gpu, &xd, m).expect("the logits");
+            let out = head.logits(s, m).expect("the logits back");
+            assert_eq!(out.len(), IDS * m);
+            out
+        };
+        let alone: Vec<Vec<f32>> = x.chunks(K).map(&mut logits).collect();
+        for (t, (row, got)) in x.chunks(K).zip(&alone).enumerate() {
+            let ms = row.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / K as f64;
+            let sc = 1.0 / (ms + 1e-6).sqrt();
+            let normed: Vec<f64> = row
+                .iter()
+                .zip(&gain)
+                .map(|(&v, &g)| f64::from(v) * sc * f64::from(g))
+                .collect();
+            for (v, (&card, wv)) in got.iter().zip(host.chunks(K)).enumerate() {
+                let (sum, sq) = wv
+                    .iter()
+                    .zip(&normed)
+                    .map(|(&a, &b)| f64::from(a) * b)
+                    .fold((0.0, 0.0), |(sum, sq), p| (sum + p, sq + p * p));
+                let off = (f64::from(card) - sum).abs();
+                assert!(
+                    off <= ONE_EXPERT_BAND * sq.sqrt() + 1e-6,
+                    "{ty} row {t}, id {v}: the card's {card}, the host's {sum} (the dot's own \
+                     scale {})",
+                    sq.sqrt()
+                );
+            }
+        }
+        for m in 2..=Head::NARROW_ROWS {
+            let got = logits(&x[..m * K]);
+            for (at, &card) in got.iter().enumerate() {
+                let (v, t) = (at / m, at % m);
+                assert_eq!(
+                    card.to_bits(),
+                    alone[t][v].to_bits(),
+                    "{ty} block of {m} rows, id {v} row {t}: {card}, the one-row block's {}",
+                    alone[t][v]
+                );
+            }
+        }
     }
 
     /// The anchor form of the recurrent head against its rule on the host in f64 with the

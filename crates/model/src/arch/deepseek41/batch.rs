@@ -558,8 +558,9 @@ impl BulkFront {
 
     /// `p` with what a call cuts: the normed input, q_a, its norm, the latent
     /// rows, the query heads, the attention output and wo_a in f32; the q8_1
-    /// forms of the four inputs; and with an engram site the q8 form of its
-    /// rows and the gates.
+    /// forms of the four inputs; the normed input's q8 form, which a Q8_0 q_a
+    /// or latent projection reads; and with an engram site its rows' q8 and
+    /// q8_1 forms, one for each kind of projection, and the gates.
     fn rows(&self, p: Part) -> Part {
         let (t, g) = (self.tokens, self.groups);
         let wo_a = g * self.o_lora;
@@ -573,16 +574,17 @@ impl BulkFront {
             .word(t * self.wo_a_values());
         let p = q8act(q8act(p, t, self.n_embd), t, self.q_lora);
         let p = q8act(q8act(p, t * g, self.heads / g), t, wo_a);
+        // A q8 form is 80 bytes per 64 values (`GemmAct32::bytes_at`), 64 of
+        // them codes, 8 scales and 8 sums, a buffer each.
+        let q8 = |p: Part, k: usize| {
+            let steps = t * k.div_ceil(64);
+            p.word(16 * steps).word(2 * steps).word(2 * steps)
+        };
+        let p = q8(p, self.n_embd);
         if self.engram == 0 {
             return p;
         }
-        // The rows' q8 form is 80 bytes per 64 values (`GemmAct32::bytes_at`),
-        // 64 of them codes, 8 scales and 8 sums, a buffer each.
-        let steps = t * self.engram.div_ceil(64);
-        p.word(16 * steps)
-            .word(2 * steps)
-            .word(2 * steps)
-            .word(t * self.streams)
+        q8act(q8(p, self.engram), t, self.engram).word(t * self.streams)
     }
 }
 
@@ -1280,8 +1282,9 @@ mod tests {
     /// - Of the span too, HC_PRE over 65 groups of 8 tokens in two pieces
     ///   (24,960, 1,040 and 65 words, the last two ending 192 and 252 bytes
     ///   short) and its mixes (24·512); the front over a batch's 512 tokens,
-    ///   every width 256 and one output group: seven f32 rows (917,504 words)
-    ///   and four q8_1 forms of 512 columns; the attention's: three batches'
+    ///   every width 256 and one output group: seven f32 rows (917,504 words),
+    ///   four q8_1 forms of 512 columns and one q8 form (four steps of 80 bytes
+    ///   a column); the attention's: three batches'
     ///   four tables of 512·64, the latent row of 128 tokens, the partials of
     ///   its one head over two segments (128·2·256 and 128·2·2), 3·512
     ///   positions and 3·2·512 counts. A group of the default's three sets
@@ -1304,7 +1307,7 @@ mod tests {
         let sets = 4 * 2_621_440;
         let maps = 4 * 5 * 4 * 64;
         let hc = 4 * (24_960 + 1_040 + 65 + 12_288) + 192 + 252;
-        let front = 4 * 917_504 + 4 * 512 * form;
+        let front = 4 * 917_504 + 4 * 512 * form + 512 * 4 * 80;
         let attn = 4 * (393_216 + 128 * 256 + 128 * 512 + 128 * 4 + 1_536 + 3_072);
         assert_eq!(
             room.span,
@@ -1492,17 +1495,22 @@ mod tests {
         });
     }
 
-    /// An engram site adds its rows' q8 form and its gates to the front:
+    /// An engram site adds its rows' two forms and its gates to the front:
     /// V4.1's rows, 6,144 values, and its projection, 25,600, fit the
     /// attention's buffers.
     #[test]
-    fn an_engram_site_adds_its_rows_q8_form_and_gates() {
+    fn an_engram_site_adds_its_rows_forms_and_gates() {
         let with = Hparams::v41_fixture_model();
         let mut without = with.clone();
         without.engram = None;
         let front = |hp: &Hparams| BulkFront::of(hp).rows(Part::new(BULK)).bytes();
-        // 512 tokens of 96 steps of 80 bytes, and of four f32 gates.
-        assert_eq!(front(&with) - front(&without), 3_932_160 + 8_192);
+        // 512 tokens of 96 steps of 80 bytes; of 24 super-blocks in q8_1, 768
+        // bytes of codes in three widths, 32 of sums and 8 of scales each; and
+        // of four f32 gates.
+        assert_eq!(
+            front(&with) - front(&without),
+            3_932_160 + 9_928_704 + 8_192
+        );
     }
 
     /// The made figures of a body that allocated a part short are refused,

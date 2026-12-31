@@ -643,6 +643,9 @@ pub(in crate::body) struct Bulk {
     images: Vec<u32>,
     /// The layers that run through `front` ([`Body::set_bulk_wide`]).
     wide: Range<usize>,
+    /// The tensors whose format `front` does not read, one a sub-layer that
+    /// runs a chunk at a time for it.
+    by_chunk: Vec<String>,
     first: usize,
     n_embd: usize,
     ff: usize,
@@ -783,6 +786,14 @@ impl Bulk {
             experts: n_expert,
             part: SEGMENT_EXPERTS,
         };
+        let mut by_chunk = body.attn.chunked_projections(w)?;
+        for l in layers.clone() {
+            if let Some(name) = body.glue.wkv(l)
+                && !body.glue.wide_engram(w, l)?
+            {
+                by_chunk.push(name.to_string());
+            }
+        }
         let bulk = Bulk {
             open: None,
             unpack,
@@ -795,6 +806,7 @@ impl Bulk {
             segment: widest.next_multiple_of(256) / 4,
             images: vec![0; params],
             wide: 0..usize::MAX,
+            by_chunk,
             first: layers.start,
             n_embd: n,
             ff,
@@ -1855,9 +1867,17 @@ impl Body {
                 format!("lent by the experts' slots for a call, {rows} rows and {need} B of it now")
             }
         };
+        let front = match b.by_chunk.as_slice() {
+            [] => "every projection batch-wide".to_string(),
+            [first, ..] => format!(
+                "{} attention and Engram steps in chunks of eight rows, which is slower, for the \
+                 format of {first} and its like",
+                b.by_chunk.len()
+            ),
+        };
         Ok(Some(format!(
             "{LINE} up to {top} rows a pass for a text prompt of {} ids or more ({lever}), its room \
-             {room}; {host} B of host memory beside it at that size, {}",
+             {room}; {host} B of host memory beside it at that size, {}; {front}",
             least(self.levers.bulk, self.levers.bulk_from).min(top),
             match b.host_made {
                 0 => "made at the first call that needs it",
