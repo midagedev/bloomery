@@ -65,10 +65,11 @@ pub fn shape_of(spec: &ModelSpec, file: &Split) -> Result<Shape, GateError> {
 /// Q8_0 over four streams of 2,048 values and a rank of 256; a walk's entries are even, so an odd
 /// count takes the head's mix in or, where that one has no entry, one out; a selecting layer's q, k
 /// and v (Q8_0) and its indexer's key and query (BF16) are one launch where all read rows of one
-/// width, a multiple of 256; the routed down of Q5_K, Q6_K, Q2_K or i-quant super-block rows of 512
-/// values runs the slots' sum and the shared add, and the Q4_K or Q5_K gate·up before it an F32
-/// router's selection. Before a raw one, an i-quant gate·up over rows of 2,048 values reads the
-/// router's ids and quantizes its own rows.
+/// width, a multiple of 256; elsewhere the BF16 ones are, k and v among them where all four are; the
+/// routed down of Q5_K, Q6_K, Q2_K or i-quant super-block rows of 512 values runs the slots' sum and
+/// the shared add, and the Q4_K or Q5_K gate·up before it an F32 router's selection. Before a raw
+/// one, an i-quant gate·up over rows of 2,048 values reads the router's ids and quantizes its own
+/// rows.
 #[must_use]
 fn folded_launches(shape: &Shape, file: &Split) -> Folds {
     use model::arch::qwen35moe::names as n;
@@ -99,7 +100,22 @@ fn folded_launches(shape: &Shape, file: &Split) -> Folds {
             let one = k.is_some_and(|k| k > 0 && k.is_multiple_of(256))
                 && coded.iter().all(|s| width(s, GgmlType::Q8_0) == k)
                 && wide.iter().all(|s| width(s, GgmlType::BF16) == k);
-            folds.joined += 4 * usize::from(one);
+            let bf16 = |s: &[String]| {
+                let k = width(&s[0], GgmlType::BF16);
+                k.is_some_and(|k| k > 0 && k.is_multiple_of(256))
+                    && s.iter().all(|s| width(s, GgmlType::BF16) == k)
+            };
+            let saves = match (bf16(&wide), bf16(&coded)) {
+                (true, true)
+                    if width(&coded[0], GgmlType::BF16) == width(&wide[0], GgmlType::BF16) =>
+                {
+                    3
+                }
+                (true, _) => 1,
+                (false, _) => 0,
+            };
+            folds.wide += saves;
+            folds.joined += (4 - saves) * usize::from(one);
         }
         let joins = info(&n::ffn_down_exps(l)).is_some_and(|t| {
             t.dims.first() == Some(&512)

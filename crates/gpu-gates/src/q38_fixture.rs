@@ -81,8 +81,11 @@ pub struct Folds {
     /// The mixes whose norm and down are one launch, the head's among them: one less each in a
     /// step on the f32 arm.
     pub enters: usize,
-    /// A selecting layer's input sites past the first where the five are one launch: a step's on
-    /// the f32 arm.
+    /// A selecting layer's BF16 input sites past the first (the indexer's key and query, with k
+    /// and v or alone), which one launch runs at every row count.
+    pub wide: usize,
+    /// What a step on the f32 arm goes without past [`Folds::wide`] where a selecting layer's five
+    /// input sites are one launch.
     pub joined: usize,
     /// The layers whose routed down, slots' sum and shared add are one launch where the load runs
     /// them without a host leg: one less there in a step and in a verify.
@@ -196,8 +199,8 @@ impl Shape {
         self.nodes_walk() + self.by_name.one - self.n_gdn() * GDN_STEP_FOLD
     }
 
-    /// The launches a step and a verify share: the embedding row, each layer's, the PLE site's
-    /// and its rows' arrival, and the head's.
+    /// The launches a step and a verify share: the embedding row, each layer's less its joined
+    /// BF16 sites' ([`Folds::wide`]), the PLE site's and its rows' arrival, and the head's.
     fn nodes_walk(&self) -> usize {
         EMBED_LAUNCHES
             + self.n_gdn() * GDN_LAYER_LAUNCHES
@@ -206,6 +209,7 @@ impl Shape {
             + self.arrivals() * ARRIVAL_NODES
             + HEAD_LAUNCHES
             + usize::from(self.head.quantizes)
+            - self.folds.wide
     }
 
     /// The stream memory-operation batches of a captured step's layers: each layer's go and wait
@@ -360,19 +364,20 @@ mod tests {
         assert_eq!(by.nodes_slot(), 3);
         assert_eq!(by.nodes_decode_card(4), 131 + 26);
         // Mixes that enter in one launch (eight less the PLE site's layer's, and the head's) and
-        // the selecting layers' five sites in one save in the step alone; a joined down saves in
-        // both, on the layers without a host leg.
+        // the selecting layers' five sites in one save in the step alone; their two BF16 sites in
+        // one save in every walk; a joined down saves in both, on the layers without a host leg.
         let folds = Folds {
             enters: 8,
-            joined: 2 * 4,
+            wide: 2,
+            joined: 2 * 3,
             downs: vec![0, 1, 3],
             routes: vec![0, 3],
             fused: vec![1, 3],
         };
         let folded = fix.with_folds(folds);
         assert_eq!(folded.nodes_decode(), 111 - 16);
-        assert_eq!(folded.nodes_decode_narrow(), 111);
-        assert_eq!(folded.nodes_verify(), 113);
+        assert_eq!(folded.nodes_decode_narrow(), 111 - 2);
+        assert_eq!(folded.nodes_verify(), 113 - 2);
         assert_eq!(folded.folded_routes(&[0, 1, 2]), 1);
         assert_eq!(folded.folded_downs(&[1, 2, 3]), 2);
         assert_eq!(folded.fused_gate_ups(&[0, 1, 2], false), 1);

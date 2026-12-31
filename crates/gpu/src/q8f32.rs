@@ -1728,12 +1728,12 @@ pub(crate) fn bf16_vec_walk(k: usize, w_addr: u64, x_addr: u64) -> bool {
 }
 
 #[inline(always)]
-fn bf16_lo(word: u32) -> f32 {
+pub(crate) fn bf16_lo(word: u32) -> f32 {
     f32::from_bits(word << 16)
 }
 
 #[inline(always)]
-fn bf16_hi(word: u32) -> f32 {
+pub(crate) fn bf16_hi(word: u32) -> f32 {
     f32::from_bits(word & 0xffff_0000)
 }
 

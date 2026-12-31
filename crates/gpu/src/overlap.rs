@@ -25,6 +25,8 @@ const WHAT: &str = "overlap";
 /// The entries that ask for weights and then wait: the ones launched behind a programmatic edge.
 const EARLY: &[&str] = &[
     "bf16_gemv_mcol_vec",
+    "dense_join_wide_2",
+    "dense_join_wide_4",
     "hc_narrow_down_4",
     "hc_narrow_up_mix_4",
     "iq1_m_cols4",
