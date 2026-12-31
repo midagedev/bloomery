@@ -1101,6 +1101,39 @@ pub fn a16_beside(
     }
 }
 
+/// Whether [`a16_with_kv_on`] runs a site of type `ty` and two of types `kv` over the same BF16 columns of `k` values in one
+/// launch: a type [`crate::raw_a16`] reads beside two Q8_0 ones.
+#[must_use]
+pub fn a16_with_kv_fits(ty: SiteTy, kv: [SiteTy; 2], k: usize) -> bool {
+    let raw = !matches!(ty, SiteTy::Nvfp4 | SiteTy::Q4K | SiteTy::Q8_0);
+    raw && a16_fits(ty, k) && kv == [SiteTy::Q8_0; 2]
+}
+
+/// [`a16_on`] of the site `name` of type `ty` and of the two Q8_0 sites `kv` over the same columns in one launch, `ys` in
+/// that order, each output bit for bit its own launch's: a grouped-query layer's k and v have too few rows to fill a card.
+/// Sites [`a16_with_kv_fits`] does not hold are a named error.
+pub fn a16_with_kv_on(
+    stream: &cuda_core::CudaStream,
+    kk: &KGemvKernels,
+    (ty, w, name): (SiteTy, &Weights, &str),
+    kv: [&str; 2],
+    xb: &DeviceBuffer<f32>,
+    (m, k): (usize, usize),
+    ys: [&mut DeviceBuffer<f32>; 3],
+) -> Result<(), GpuError> {
+    const WHAT: &str = "site::a16_with_kv";
+    if !a16_with_kv_fits(ty, [SiteTy::Q8_0; 2], k) {
+        return Err(GpuError::shape(
+            WHAT,
+            format!("{name} is {ty} over {k} values: no entry runs two Q8_0 sites beside it"),
+        ));
+    }
+    let planes = [q8_0_planes(w, WHAT, kv[0])?, q8_0_planes(w, WHAT, kv[1])?];
+    let weight = (ty.ggml(), kq(w, WHAT, name)?);
+    kk.a16
+        .enqueue_with_kv(stream, weight, planes, xb, (m, k), ys)
+}
+
 /// [`a16_on`] of an NVFP4 or Q4_K site writing row-major `y[r * m + c]` directly (for output heads
 /// without a transpose). Another type is a named error.
 pub fn w4a16_rm_on(
@@ -3659,8 +3692,8 @@ fn swiglu(
 #[cfg(test)]
 mod tests {
     use super::{
-        Form, Order, SiteTy, SwigluLaunch, WideActs, WideForms, WideKernels, by_name_extra,
-        file_site, gemm_weight, kgemv_order, reads_at, reads_wide, swiglu_launch,
+        Form, Order, SiteTy, SwigluLaunch, WideActs, WideForms, WideKernels, a16_with_kv_fits,
+        by_name_extra, file_site, gemm_weight, kgemv_order, reads_at, reads_wide, swiglu_launch,
     };
     use crate::gemm::{Gemm32Kernels, GemmKernels, GemmWeight, MmaForm};
     use crate::kquant::Act;
@@ -3668,6 +3701,24 @@ mod tests {
     use gguf::quant::{GgmlType, dequant_row};
     use gguf::write::{Layout, TensorDecl};
     use model::placement::kernels;
+
+    /// K and V run beside q where q is one of the low-bit types at whole super-blocks and both are Q8_0: an NVFP4, Q4_K or
+    /// Q8_0 q, a k or v of another type and a width of half a super-block each run their launches.
+    ///
+    /// FAIL-first: the fit answering for `kv[0]` alone takes a Q8_0 k beside a Q4_K v.
+    #[test]
+    fn k_and_v_run_beside_a_low_bit_q_where_both_are_q8_0() {
+        let q8 = SiteTy::Q8_0;
+        for ty in [SiteTy::Iq3S, SiteTy::Iq2Xxs, SiteTy::Q3K, SiteTy::Q2K] {
+            assert!(a16_with_kv_fits(ty, [q8; 2], 6656), "{ty}");
+            assert!(!a16_with_kv_fits(ty, [q8; 2], 6656 + 128), "{ty}");
+            assert!(!a16_with_kv_fits(ty, [q8, SiteTy::Q4K], 6656), "{ty}");
+            assert!(!a16_with_kv_fits(ty, [SiteTy::Q4K, q8], 6656), "{ty}");
+        }
+        for ty in [SiteTy::Nvfp4, SiteTy::Q4K, q8] {
+            assert!(!a16_with_kv_fits(ty, [q8; 2], 6656), "{ty}");
+        }
+    }
 
     /// A site's activation form is the kernel table's for its type at any width, except NVFP4,
     /// whose gemv reads whole q8_1 super-blocks of 256 values: at a width they do not divide (the
