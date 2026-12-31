@@ -204,6 +204,27 @@ fn with_folder<R>(
     Ok(result)
 }
 
+/// The Engram file `--ple` names in the server arguments `args` becomes this process's
+/// ([`gguf::engram::name_companion`]). A server calls it once its arguments are checked and before
+/// it opens a model file: the header that picks the seat is opened with its companion.
+pub fn name_engram(args: &[String]) -> Result<(), GateError> {
+    for path in engram_files(args)? {
+        gguf::engram::name_companion(path)?;
+    }
+    Ok(())
+}
+
+/// The files `--ple` names in the server arguments `args`, another flag's value never read as one.
+fn engram_files(args: &[String]) -> Result<Vec<&Path>, GateError> {
+    crate::llama_launch::serve_args(args)
+        .filter(|(flag, _)| *flag == gguf::engram::COMPANION_FLAG)
+        .map(|(flag, value)| match value {
+            Some(v) => Ok(Path::new(v)),
+            None => Err(format!("{flag} needs a value").into()),
+        })
+        .collect()
+}
+
 /// `f` of the model's header, keeping a checkpoint folder for its seat's open.
 pub fn with_header<R>(path: &Path, f: impl FnOnce(&Split) -> R) -> Result<R, GateError> {
     #[cfg(feature = "checkpoint")]
@@ -346,9 +367,34 @@ pub(crate) fn test_header(
 #[cfg(test)]
 mod tests {
     use super::{
-        NONE, NONE_FLAGS, Split, decision_type, header, reference_of, refuse_decision_model,
-        test_header,
+        NONE, NONE_FLAGS, Split, decision_type, engram_files, header, reference_of,
+        refuse_decision_model, test_header,
     };
+
+    #[test]
+    fn a_servers_engram_files_are_the_values_of_ple() {
+        let files = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            engram_files(&args)
+                .map(|v| {
+                    v.iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(files("--ctx 4096 --plan"), Ok(vec![]));
+        assert_eq!(
+            files("--plan --ple a.gguf --port 0 --ple b.gguf"),
+            Ok(vec!["a.gguf".to_owned(), "b.gguf".to_owned()])
+        );
+        assert_eq!(files("--alias --ple --port 0"), Ok(vec![]));
+        assert_eq!(
+            files("--port 0 --ple"),
+            Err("--ple needs a value".to_owned())
+        );
+    }
+
     use gguf::Value;
 
     /// A header of architecture `fixture` with the optional `fixture.decision.type` marker.

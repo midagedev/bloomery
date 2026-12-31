@@ -16,9 +16,9 @@
 //!    shard paths (what the card engine passes) finds both tables.
 //!
 //! The pins are the 1017 `Q3_K_M` set's, so the gate passes on that set and on
-//! every other publisher's file of the same model: ISTA-DASLab's 2.00 bpw
-//! shards state the same facts under other keys and keep the tables in a file
-//! of their own. `BLOOMERY_V41_MODEL` names the first shard to open;
+//! every other publisher's file of the same model: ISTA-DASLab's shards state
+//! the same facts under other keys and keep the tables in a file of their own,
+//! a table a site or one for both. `BLOOMERY_V41_MODEL` names the first shard to open;
 //! `BLOOMERY_V41_ENGRAM` the companion file when it is not beside the model.
 //!
 //! `hw_`: needs the V4.1 shards on the box (`just gate-ds41-open`). Headers
@@ -161,8 +161,7 @@ fn hw_ds41_open_gives_every_tensor_a_role() {
         stored.len(),
     );
 
-    // The tables sit in the model's shards or, when the header names a file for them, in the companion;
-    // the file's layout decides whether each site has a tensor of its own or every site's rows sit in one
+    // The tables sit in the model's shards or, all of them, in the companion; the file's layout decides whether each site has a tensor of its own or every site's rows sit in one
     // (`EngramTables`, the owner every reader of a site's rows asks).
     let tables: Vec<_> = model
         .tensors
@@ -194,12 +193,20 @@ fn hw_ds41_open_gives_every_tensor_a_role() {
     );
     let in_companion = tables.iter().filter(|t| t.shard >= shards).count();
     let named = facts::text_opt(o.split.keys(), ARCH, &ENGRAM.file).expect("engram.file");
+    let companion = o.split.companion();
     row(
         &mut out,
         &mut bad,
         "tables in the companion",
         in_companion,
-        if named.is_some() { tables.len() } else { 0 },
+        if companion.is_some() { tables.len() } else { 0 },
+    );
+    row(
+        &mut out,
+        &mut bad,
+        "a file the header names is the companion",
+        named.is_none() || companion.is_some(),
+        true,
     );
     row(
         &mut out,
@@ -208,7 +215,7 @@ fn hw_ds41_open_gives_every_tensor_a_role() {
         o.split.shard_count(),
         shards + usize::from(in_companion > 0),
     );
-    if let Some(p) = o.split.shard_path(shards).filter(|_| in_companion > 0) {
+    if let Some((p, _)) = companion {
         let _ = writeln!(out, "fact companion = {}", p.display());
     }
     finish(&out, &bad);

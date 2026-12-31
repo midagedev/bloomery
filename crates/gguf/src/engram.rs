@@ -9,15 +9,31 @@
 //! on it and it on neither.
 //!
 //! The Engram tables of some sets are not in the model split: a separate GGUF
-//! (its architecture [`Companion::arch`]) holds them, and `<arch>.engram.file`
-//! names it. [`Split::open`] attaches it ([`attach_companion`]) as a further
-//! shard, so every reader that looks a tensor up in the split, or opens the
-//! split's shard paths, sees the tables as part of the model.
+//! holds them, in either layout ([`EngramLayout`]) — a table a site, in a file
+//! of architecture [`Companion::arch`] that `<arch>.engram.file` names, or
+//! every site's rows in the one tensor of a file that names no architecture
+//! (what llama.cpp takes as `--ple FILE`). [`Split::open`] attaches it
+//! ([`attach_companion`]) as a further shard, so every reader that looks a
+//! tensor up in the split, or opens the split's shard paths, sees the tables
+//! as part of the model. The path a command line ([`name_companion`]) or the
+//! environment ([`Companion::env`]) gives is one setting, and this module is
+//! where the two meet.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::facts::{Fact, FactError, HashFact, count, counts, counts_opt, full_key, text_opt};
 use crate::{GENERAL_ARCHITECTURE, Gguf, LoadError, Split, Value};
+
+/// The flag that names a model's companion file on a command line, as
+/// llama.cpp spells it.
+pub const COMPANION_FLAG: &str = "--ple";
+
+/// The key a model and a companion state the checkpoint they are of under.
+const GENERAL_BASENAME: &str = "general.basename";
+/// The key a file states its own name under.
+const GENERAL_NAME: &str = "general.name";
 
 /// One architecture's Engram facts under every publisher's spelling.
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +85,113 @@ pub struct Companion {
     /// The path `env` holds, when set: used only when the model split lacks an
     /// Engram table.
     pub explicit: fn() -> Option<PathBuf>,
+    /// The companions a refusal can name for the reader to download.
+    pub published: &'static [Published],
+}
+
+/// A companion file a publisher keeps beside its model files.
+#[derive(Clone, Copy, Debug)]
+pub struct Published {
+    /// The `general.basename` of the models it is for.
+    pub basename: &'static str,
+    /// The file's name in the repository.
+    pub file: &'static str,
+    /// The repository's page.
+    pub url: &'static str,
+}
+
+/// The companion the command line named, for the whole process.
+static NAMED: OnceLock<PathBuf> = OnceLock::new();
+
+/// The command line's [`COMPANION_FLAG`] names `path`: every split this process
+/// opens from now on takes its Engram tables from it, as the architecture's
+/// variable ([`Companion::env`]) would have it. A second call that names
+/// another file is refused; the variable naming another file is refused where
+/// the model opens.
+pub fn name_companion(path: &Path) -> Result<(), LoadError> {
+    let held = NAMED.get_or_init(|| path.to_path_buf());
+    if one_file(held, path) {
+        return Ok(());
+    }
+    Err(companion_err(
+        path,
+        format!(
+            "{COMPANION_FLAG} names it, and {COMPANION_FLAG} {} before it: a model has one Engram file",
+            held.display()
+        ),
+    ))
+}
+
+/// What a start says of the Engram companion `split`, the process's model,
+/// took: the file, its tables' type and their rows; `None` for a model that
+/// takes none. A model that takes none while the command line's
+/// [`COMPANION_FLAG`] names a file ([`name_companion`]) is refused by name, so
+/// a flag that did nothing is never silent.
+pub fn companion_line(split: &Split) -> Result<Option<String>, LoadError> {
+    line_of(NAMED.get().map(PathBuf::as_path), split)
+}
+
+fn line_of(named: Option<&Path>, split: &Split) -> Result<Option<String>, LoadError> {
+    let Some((path, g)) = split.companion() else {
+        return match named {
+            Some(p) => Err(companion_err(
+                p,
+                format!(
+                    "{COMPANION_FLAG} names it, and this {} model reads no Engram file",
+                    split.architecture().unwrap_or("<missing>")
+                ),
+            )),
+            None => Ok(None),
+        };
+    };
+    let tables: Vec<_> = g
+        .iter_tensors()
+        .map(|t| {
+            let rows = t.dims.get(1).copied().unwrap_or(0);
+            format!("{} {} rows={rows}", t.name, t.ty)
+        })
+        .collect();
+    Ok(Some(format!(
+        "engram tables: {} ({})",
+        path.display(),
+        tables.join(", ")
+    )))
+}
+
+/// A companion path a setting gave, and the setting.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Given<'a> {
+    /// The flag or the variable, as the errors name it.
+    pub(crate) by: &'static str,
+    pub(crate) path: &'a Path,
+}
+
+/// Whether two spellings name one file.
+fn one_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The one setting the flag and the variable `env` are: either's path, or the
+/// one file both name. Two files are refused with both named.
+fn given<'a>(
+    flag: Option<&'a Path>,
+    env: &'static str,
+    var: Option<&'a Path>,
+) -> Result<Option<Given<'a>>, LoadError> {
+    match (flag, var) {
+        (Some(f), Some(v)) if !one_file(f, v) => Err(companion_err(
+            f,
+            format!(
+                "{COMPANION_FLAG} names it, and {env} names {}: one setting, two files",
+                v.display()
+            ),
+        )),
+        (Some(path), _) => Ok(Some(Given {
+            by: COMPANION_FLAG,
+            path,
+        })),
+        (None, var) => Ok(var.map(|path| Given { by: env, path })),
+    }
 }
 
 /// How a file lays out its Engram tables.
@@ -294,6 +417,14 @@ fn companion_err(path: &Path, detail: impl Into<String>) -> LoadError {
     }
 }
 
+/// `first`'s directory, as a path that can be read.
+fn dir_of(first: &Path) -> &Path {
+    first
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Where the companion named `name` sits: beside `first`, then in the
 /// sibling directory named by `name`'s stem. Each is returned in lookup
 /// order; `name` must be a bare file name.
@@ -315,48 +446,30 @@ fn companion_candidates(
     Ok([dir.join(name), sibling.join(name)])
 }
 
-/// The companion path for a model of architecture `arch` whose first shard is
-/// `first`, naming `name`: `explicit` when given, else the first of
-/// [`companion_candidates`] that exists; none present is an error naming
-/// every path looked at.
-fn find_companion(
-    facts: &EngramFacts,
-    arch: &str,
-    first: &Path,
-    name: Option<&str>,
-    explicit: Option<&Path>,
-) -> Result<PathBuf, LoadError> {
-    let env = facts.companion.env;
-    if let Some(p) = explicit {
-        if p.is_file() {
-            return Ok(p.to_path_buf());
-        }
-        return Err(companion_err(p, format!("the {env} path is not a file")));
+/// Whether a file that calls itself `file` may hold a part of the model whose
+/// basename is `model`: its name starts with the model's words, in any case and
+/// with any separator between them.
+fn starts_with_model(file: &str, model: &str) -> bool {
+    let mut theirs = words_of(file);
+    words_of(model).all(|w| theirs.next().is_some_and(|t| t.eq_ignore_ascii_case(w)))
+}
+
+/// A name's words: its runs of letters, digits and points.
+fn words_of(name: &str) -> impl Iterator<Item = &str> {
+    name.split(|c: char| !(c.is_alphanumeric() || c == '.'))
+        .filter(|w| !w.is_empty())
+}
+
+/// The tensor count the GGUF file at `path` states in its first 16 bytes;
+/// `None` for a file that is no GGUF.
+fn stated_tensors(path: &Path) -> std::io::Result<Option<u64>> {
+    let mut head = [0u8; 16];
+    match std::fs::File::open(path)?.read_exact(&mut head) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        read => read?,
     }
-    let Some(name) = name else {
-        return Err(companion_err(
-            first,
-            format!(
-                "the model split lacks Engram tables, and neither {} nor {env} names the file that holds them",
-                full_key(arch, facts.file.name)
-            ),
-        ));
-    };
-    let [beside, sibling] = companion_candidates(facts, first, name)?;
-    for p in [&beside, &sibling] {
-        if p.is_file() {
-            return Ok(p.clone());
-        }
-    }
-    Err(companion_err(
-        first,
-        format!(
-            "the model split lacks Engram tables; {} names {name:?}, found neither at {} nor at {}",
-            full_key(arch, facts.file.name),
-            beside.display(),
-            sibling.display()
-        ),
-    ))
+    let [m0, m1, m2, m3, _, _, _, _, count @ ..] = head;
+    Ok(([m0, m1, m2, m3] == *b"GGUF").then(|| u64::from_le_bytes(count)))
 }
 
 /// The model's Engram facts the companion is checked against.
@@ -386,92 +499,319 @@ impl Sites {
     }
 }
 
-/// The companion `g` (at `path`) holds exactly the tables `missing` of the
-/// model's `sites`, in the shape the model's header states.
-fn check_companion(
-    facts: &EngramFacts,
-    arch: &str,
-    path: &Path,
-    g: &Gguf,
-    sites: &Sites,
-    missing: &[u64],
-) -> Result<(), LoadError> {
-    let bad = |detail: String| companion_err(path, detail);
-    let file_arch = facts.companion.arch;
-    match g.architecture() {
-        Some(a) if a == file_arch => {}
-        other => {
-            return Err(bad(format!(
-                "{GENERAL_ARCHITECTURE} is {:?}, want {file_arch:?}",
-                other.unwrap_or("<missing>")
-            )));
+/// A model split that lacks Engram tables, and what the file that holds them
+/// must be.
+struct Wanted<'a> {
+    facts: &'a EngramFacts,
+    arch: &'a str,
+    /// The model's keys.
+    meta: &'a [(String, Value)],
+    /// The model's first shard.
+    first: &'a Path,
+    sites: Sites,
+    /// The sites whose own table the split lacks, never empty.
+    missing: Vec<u64>,
+}
+
+impl Wanted<'_> {
+    /// The companion at `path`, checked.
+    fn open(&self, path: PathBuf) -> Result<(PathBuf, Gguf), LoadError> {
+        let g = crate::open_shard(&path)?;
+        self.check(&path, &g)?;
+        Ok((path, g))
+    }
+
+    /// The file that holds the tables: the one a setting gave, else the one the
+    /// header names, else the one beside the model.
+    fn find(&self, given: Option<Given<'_>>) -> Result<(PathBuf, Gguf), LoadError> {
+        if let Some(Given { by, path }) = given {
+            if path.is_file() {
+                return self.open(path.to_path_buf());
+            }
+            return Err(companion_err(path, format!("the {by} path is not a file")));
+        }
+        let name = text_opt(self.meta, self.arch, &self.facts.file).map_err(LoadError::from)?;
+        match name {
+            Some(name) => self.named(&name),
+            None => self.beside(),
         }
     }
-    if g.value("split.count")
-        .and_then(Value::as_unsigned)
-        .is_some_and(|c| c != 1)
-    {
-        return Err(bad(
-            "is one shard of a split set; the companion is one file".to_string(),
-        ));
-    }
-    let theirs = text_opt(g.keys(), arch, &facts.source).map_err(LoadError::from)?;
-    if let (Some(ours), Some(theirs)) = (&sites.source, &theirs)
-        && ours != theirs
-    {
-        return Err(bad(format!(
-            "{} is {theirs:?}, the model's is {ours:?}: the tables are another export's",
-            full_key(arch, facts.source.name)
-        )));
-    }
-    for t in g.iter_tensors() {
-        let site = sites
-            .layers
-            .iter()
-            .position(|&l| (facts.table)(l) == t.name);
-        let Some(site) = site else {
-            return Err(bad(format!(
-                "{} is not the table of an Engram layer of the model ({:?})",
-                t.name, sites.layers
-            )));
-        };
-        let rows = match t.dims[..] {
-            [width, rows] if width == sites.key_length => rows,
-            _ => {
-                return Err(bad(format!(
-                    "{} has dims {:?}, want [{}, rows]",
-                    t.name, t.dims, sites.key_length
-                )));
+
+    /// The companion the header names `name`: the first of
+    /// [`companion_candidates`] that exists; none present is an error naming
+    /// every path looked at.
+    fn named(&self, name: &str) -> Result<(PathBuf, Gguf), LoadError> {
+        let [beside, sibling] = companion_candidates(self.facts, self.first, name)?;
+        for p in [&beside, &sibling] {
+            if p.is_file() {
+                return self.open(p.clone());
             }
+        }
+        Err(companion_err(
+            self.first,
+            format!(
+                "the model split lacks Engram tables; {} names {name:?}, found neither at {} nor at {}: \
+                 give its path with {}",
+                full_key(self.arch, self.facts.file.name),
+                beside.display(),
+                sibling.display(),
+                self.settings()
+            ),
+        ))
+    }
+
+    /// The settings that name a companion, for a refusal.
+    fn settings(&self) -> String {
+        format!("{COMPANION_FLAG} FILE or {}=FILE", self.facts.companion.env)
+    }
+
+    /// The one GGUF file in the first shard's directory that holds the tables
+    /// and fits the model. Only a file of no more tensors than the model has
+    /// sites can be one, so of every other file 16 bytes are read. Two that
+    /// fit, and none, are refused by name: the first with both, the second with
+    /// the settings, what to download, and each file that holds an Engram
+    /// table and does not fit, with why.
+    fn beside(&self) -> Result<(PathBuf, Gguf), LoadError> {
+        let dir = dir_of(self.first);
+        let mut paths = std::fs::read_dir(dir)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        paths.retain(|p| p.extension().is_some_and(|x| x == "gguf") && p.is_file());
+        paths.sort();
+        let most = self.sites.layers.len() as u64;
+        let (mut fit, mut refused) = (Vec::new(), Vec::new());
+        for path in paths {
+            match stated_tensors(&path) {
+                Ok(Some(n)) if (1..=most).contains(&n) => {}
+                Ok(_) => continue,
+                Err(e) => {
+                    refused.push(companion_err(&path, e.to_string()));
+                    continue;
+                }
+            }
+            match crate::open_shard(&path) {
+                Ok(g) if !self.holds_a_table(&g) => {}
+                Ok(g) => match self.check(&path, &g) {
+                    Ok(()) => fit.push((path, g)),
+                    Err(e) => refused.push(e),
+                },
+                Err(e) => refused.push(e),
+            }
+        }
+        if fit.len() > 1 {
+            let names: Vec<_> = fit.iter().map(|(p, _)| p.display().to_string()).collect();
+            return Err(companion_err(
+                self.first,
+                format!(
+                    "the model split lacks Engram tables, and {} files beside it hold them ({}): name \
+                     one with {}",
+                    names.len(),
+                    names.join(", "),
+                    self.settings()
+                ),
+            ));
+        }
+        fit.pop().ok_or_else(|| self.none_beside(dir, &refused))
+    }
+
+    /// Whether `g` holds a table of the model in either layout.
+    fn holds_a_table(&self, g: &Gguf) -> bool {
+        g.find(self.facts.concat_table).is_some()
+            || self
+                .sites
+                .layers
+                .iter()
+                .any(|&l| g.find(&(self.facts.table)(l)).is_some())
+    }
+
+    /// The refusal of a model no file in `dir` holds the tables of; `refused`
+    /// are the files that came near.
+    fn none_beside(&self, dir: &Path, refused: &[LoadError]) -> LoadError {
+        let basename = text_of(self.meta, GENERAL_BASENAME);
+        let published = self
+            .facts
+            .companion
+            .published
+            .iter()
+            .find(|p| basename == Some(p.basename));
+        let download = match published {
+            Some(p) => format!("download {} from {}", p.file, p.url),
+            None => format!(
+                "get the file its publisher keeps them in (a GGUF of {} alone, or of one {} a layer)",
+                self.facts.concat_table,
+                (self.facts.table)(self.missing.first().copied().unwrap_or(0))
+            ),
         };
-        if let Some(want) = sites.rows.as_ref().map(|r| r.get(site))
-            && want != Some(&rows)
+        let near: String = refused.iter().map(|e| format!("; {e}")).collect();
+        companion_err(
+            self.first,
+            format!(
+                "the model split lacks the Engram tables of layers {:?}, and no file in {} holds \
+                 them: {download}, and put it there or give its path with {}{near}",
+                self.missing,
+                dir.display(),
+                self.settings()
+            ),
+        )
+    }
+
+    /// The companion `g` (at `path`) holds the tables the model lacks, of the
+    /// model's own export, in the shape the model's header states.
+    fn check(&self, path: &Path, g: &Gguf) -> Result<(), LoadError> {
+        let theirs = text_opt(g.keys(), self.arch, &self.facts.source).map_err(LoadError::from)?;
+        if let (Some(ours), Some(theirs)) = (&self.sites.source, &theirs)
+            && ours != theirs
+        {
+            return Err(companion_err(
+                path,
+                format!(
+                    "{} is {theirs:?}, the model's is {ours:?}: the tables are another export's",
+                    full_key(self.arch, self.facts.source.name)
+                ),
+            ));
+        }
+        if g.find(self.facts.concat_table).is_some() {
+            self.check_concatenated(path, g)
+        } else {
+            self.check_per_site(path, g)
+        }
+    }
+
+    /// `g` is the one table of every site's rows and nothing else, and the
+    /// model's sites tile it ([`EngramTables::read`], the reader's own rule).
+    ///
+    /// Its split numbers are not read: a publisher numbers the file as one more
+    /// shard of its own set, which says nothing of a model split another way.
+    /// The hash constants of two checkpoints of one model are the same, so rows
+    /// and widths cannot tell their tables apart; the names can.
+    fn check_concatenated(&self, path: &Path, g: &Gguf) -> Result<(), LoadError> {
+        let bad = |detail: String| companion_err(path, detail);
+        let table = self.facts.concat_table;
+        if let Some(a) = g.architecture()
+            && a != self.facts.companion.arch
+            && a != self.arch
         {
             return Err(bad(format!(
-                "{} has {rows} rows, {} says {want:?}",
-                t.name,
-                full_key(arch, facts.rows.name)
+                "{GENERAL_ARCHITECTURE} is {a:?}, want {:?}, {:?} or none",
+                self.facts.companion.arch, self.arch
             )));
         }
-    }
-    for &l in missing {
-        let name = (facts.table)(l);
-        if g.find(&name).is_none() {
+        if g.tensor_count() != 1 {
             return Err(bad(format!(
-                "lacks {name}, which the model split lacks too"
+                "holds {} tensors beside {table}: the Engram file holds that table alone",
+                g.tensor_count() - 1
             )));
         }
+        if self.missing.len() != self.sites.layers.len() {
+            return Err(bad(format!(
+                "holds {table}, the rows of every site, and the model split holds the table of a \
+                 site of its own (it lacks those of layers {:?} of {:?}): two layouts of one Engram",
+                self.missing, self.sites.layers
+            )));
+        }
+        let model = text_of(self.meta, GENERAL_BASENAME);
+        if let (Some(model), Some(file)) = (model, text_of(g.keys(), GENERAL_NAME))
+            && !starts_with_model(file, model)
+        {
+            return Err(bad(format!(
+                "{GENERAL_NAME} is {file:?}, the model's {GENERAL_BASENAME} is {model:?}: the \
+                 tables are another model's"
+            )));
+        }
+        let find = |n: &str| g.find(n).map(|t| (t.dims.clone(), t.ty.as_u32()));
+        let tables = EngramTables::read(self.meta, self.arch, self.facts, find)
+            .map_err(|e| bad(e.to_string()))?;
+        let width = tables.and_then(|t| t.sites.first().map(|s| s.width));
+        if width != Some(self.sites.key_length) {
+            return Err(bad(format!(
+                "{table} has rows of {} values, {} says {}",
+                width.unwrap_or(0),
+                full_key(self.arch, self.facts.key_length.name),
+                self.sites.key_length
+            )));
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// `g` holds exactly the tables the model lacks, a tensor a site.
+    fn check_per_site(&self, path: &Path, g: &Gguf) -> Result<(), LoadError> {
+        let bad = |detail: String| companion_err(path, detail);
+        let (facts, sites) = (self.facts, &self.sites);
+        let file_arch = facts.companion.arch;
+        match g.architecture() {
+            Some(a) if a == file_arch => {}
+            other => {
+                return Err(bad(format!(
+                    "{GENERAL_ARCHITECTURE} is {:?}, want {file_arch:?}",
+                    other.unwrap_or("<missing>")
+                )));
+            }
+        }
+        if g.value("split.count")
+            .and_then(Value::as_unsigned)
+            .is_some_and(|c| c != 1)
+        {
+            return Err(bad(
+                "is one shard of a split set; the companion is one file".to_string(),
+            ));
+        }
+        for t in g.iter_tensors() {
+            let site = sites
+                .layers
+                .iter()
+                .position(|&l| (facts.table)(l) == t.name);
+            let Some(site) = site else {
+                return Err(bad(format!(
+                    "{} is not the table of an Engram layer of the model ({:?})",
+                    t.name, sites.layers
+                )));
+            };
+            let rows = match t.dims[..] {
+                [width, rows] if width == sites.key_length => rows,
+                _ => {
+                    return Err(bad(format!(
+                        "{} has dims {:?}, want [{}, rows]",
+                        t.name, t.dims, sites.key_length
+                    )));
+                }
+            };
+            if let Some(want) = sites.rows.as_ref().map(|r| r.get(site))
+                && want != Some(&rows)
+            {
+                return Err(bad(format!(
+                    "{} has {rows} rows, {} says {want:?}",
+                    t.name,
+                    full_key(self.arch, facts.rows.name)
+                )));
+            }
+        }
+        for &l in &self.missing {
+            let name = (facts.table)(l);
+            if g.find(&name).is_none() {
+                return Err(bad(format!(
+                    "lacks {name}, which the model split lacks too"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The text `meta` states under the bare key `key`.
+fn text_of<'a>(meta: &'a [(String, Value)], key: &str) -> Option<&'a str> {
+    meta.iter().find_map(|(k, v)| match v {
+        Value::String(s) if k == key => Some(s.as_str()),
+        _ => None,
+    })
 }
 
 /// Attach the Engram companion to `split` when the model needs one: an
 /// architecture with an Engram table ([`crate::arch::engram_facts`]) whose
 /// header lists Engram sites, a model split that lacks a site's table, and the
-/// file that holds it ([`find_companion`]; the architecture's
-/// [`Companion::env`] names it outright). A split whose tables are all
-/// present, or a header with no Engram sites, is left alone; the variable set
-/// for such a model is refused, because the file it names would be ignored.
+/// file that holds it ([`Wanted::find`]). A split whose tables are all
+/// present, or a header with no Engram sites, is left alone; a setting that
+/// names a file for such a model is refused, because the file would be
+/// ignored.
 pub fn attach_companion(split: &mut Split) -> Result<(), LoadError> {
     let Some(arch) = split.architecture().map(str::to_string) else {
         return Ok(());
@@ -479,15 +819,17 @@ pub fn attach_companion(split: &mut Split) -> Result<(), LoadError> {
     let Some(facts) = crate::arch::engram_facts(&arch) else {
         return Ok(());
     };
-    let explicit = (facts.companion.explicit)();
-    attach_companion_with(split, &arch, facts, explicit.as_deref())
+    let var = (facts.companion.explicit)();
+    let flag = NAMED.get().map(PathBuf::as_path);
+    let given = given(flag, facts.companion.env, var.as_deref())?;
+    attach_companion_with(split, &arch, facts, given)
 }
 
 pub(crate) fn attach_companion_with(
     split: &mut Split,
     arch: &str,
     facts: &EngramFacts,
-    explicit: Option<&Path>,
+    given: Option<Given<'_>>,
 ) -> Result<(), LoadError> {
     let first = split
         .shard_path(0)
@@ -502,25 +844,116 @@ pub(crate) fn attach_companion_with(
         }
         _ => Vec::new(),
     };
-    let (Some(sites), false) = (&sites, missing.is_empty()) else {
-        return match explicit {
-            Some(p) => Err(companion_err(
-                p,
+    let (Some(sites), false) = (sites, missing.is_empty()) else {
+        return match given {
+            Some(Given { by, path }) => Err(companion_err(
+                path,
                 format!(
-                    "{} names a file, and the model split {} holds every Engram table it needs",
-                    facts.companion.env,
+                    "{by} names a file, and the model split {} holds every Engram table it needs",
                     first.display()
                 ),
             )),
             None => Ok(()),
         };
     };
-    let name = text_opt(split.keys(), arch, &facts.file).map_err(LoadError::from)?;
-    if name.is_none() && explicit.is_none() {
-        return Ok(());
+    let wanted = Wanted {
+        facts,
+        arch,
+        meta: split.keys(),
+        first: &first,
+        sites,
+        missing,
+    };
+    let (path, g) = wanted.find(given)?;
+    split.attach_companion(g, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENV: &str = "ENGRAM_FILE";
+
+    #[test]
+    fn the_flag_and_the_variable_are_one_setting() {
+        let d = std::env::temp_dir().join(format!("engram-given-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let (a, b) = (d.join("a.gguf"), d.join("b.gguf"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let by = |flag: Option<&Path>, var: Option<&Path>| {
+            given(flag, ENV, var).map(|g| g.map(|g| (g.by, g.path.to_path_buf())))
+        };
+        assert_eq!(by(None, None).unwrap(), None);
+        assert_eq!(
+            by(Some(&a), None).unwrap(),
+            Some((COMPANION_FLAG, a.clone()))
+        );
+        assert_eq!(by(None, Some(&b)).unwrap(), Some((ENV, b.clone())));
+        // One file, in the same words or in others.
+        let round = d.join("sub").join("..").join("a.gguf");
+        for var in [&a, &round] {
+            assert_eq!(
+                by(Some(&a), Some(var)).unwrap(),
+                Some((COMPANION_FLAG, a.clone()))
+            );
+        }
+        // Two files, there or not.
+        for var in [b, d.join("none.gguf")] {
+            let e = by(Some(&a), Some(&var)).unwrap_err().to_string();
+            for want in [COMPANION_FLAG, ENV, "a.gguf", &var.display().to_string()] {
+                assert!(e.contains(want), "{want}: {e}");
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
-    let path = find_companion(facts, arch, &first, name.as_deref(), explicit)?;
-    let g = crate::open_shard(&path)?;
-    check_companion(facts, arch, &path, &g, sites, &missing)?;
-    split.attach_shard(g, path)
+
+    /// The process's one setting: this test alone gives it, and no test opens a V4.1 split
+    /// through [`Split::open`] in this crate.
+    #[test]
+    fn the_flag_names_one_file_a_process() {
+        let (a, b) = (Path::new("no-such/a.gguf"), Path::new("no-such/b.gguf"));
+        name_companion(a).unwrap();
+        name_companion(a).unwrap();
+        let e = name_companion(b).unwrap_err().to_string();
+        assert!(e.contains("a.gguf") && e.contains("b.gguf"), "{e}");
+        assert!(e.contains(COMPANION_FLAG), "{e}");
+    }
+
+    #[test]
+    fn a_flag_a_model_did_not_use_is_refused_by_name() {
+        let d = std::env::temp_dir().join(format!("engram-unused-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("m.gguf");
+        let arch = Value::String("deepseek4".to_string());
+        crate::write::write_file(&p, &[(GENERAL_ARCHITECTURE.to_string(), arch)], &[]);
+        let split = Split::open_model(&p).unwrap();
+        assert_eq!(line_of(None, &split).unwrap(), None);
+        let e = line_of(Some(Path::new("tables.gguf")), &split);
+        let e = e.unwrap_err().to_string();
+        for want in [COMPANION_FLAG, "tables.gguf", "deepseek4"] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_model_is_named_by_the_first_words_of_its_companion() {
+        let model = "DeepSeek-V4.1-Flash-1214";
+        for file in [
+            "DeepSeek-V4.1-Flash-1214 Engram tables",
+            "deepseek v4.1 flash 1214",
+        ] {
+            assert!(starts_with_model(file, model), "{file}");
+        }
+        for file in [
+            "DeepSeek-V4.1-Flash-1017 Engram tables",
+            "DeepSeek-V4.1-Flash",
+            "Engram tables of DeepSeek-V4.1-Flash-1214",
+            "DeepSeek-V4.1-Flash-12145",
+            "",
+        ] {
+            assert!(!starts_with_model(file, model), "{file}");
+        }
+    }
 }

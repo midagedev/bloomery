@@ -197,6 +197,17 @@ pub struct RowTypes {
     pub engram: Option<GgmlType>,
 }
 
+/// The types the card's row kernels read an engram table's rows in, over the
+/// file's own bytes (`chain::glue`'s `TableRows`, whose test decodes a row of
+/// each). A table of any other type is refused where the file is planned.
+pub const ENGRAM_ROWS: [GgmlType; 5] = [
+    GgmlType::Q8_0,
+    GgmlType::Q3_K,
+    GgmlType::IQ4_NL,
+    GgmlType::MXFP8,
+    GgmlType::Q6_K,
+];
+
 impl RowTypes {
     /// The engram tables' type, or the error that names the file's lack of
     /// engram sites.

@@ -870,6 +870,9 @@ models (the --model word is optional with a model file: the file's architecture 
             }
             return refuse(Code::Usage, e);
         }
+        if let Err(e) = model_file::name_engram(&rest) {
+            return refuse(Code::Usage, e);
+        }
         // A driver that cannot run the CUDA 13 code ends a start that names a card seat, a head or
         // a catalog model before any download. A start with a file for the file to pick its seat
         // (no model word, or the host seat's) goes on with no card: the host seat takes it, or
@@ -2826,6 +2829,23 @@ models (the --model word is optional with a model file: the file's architecture 
                 }
             }
             assert!(bad.is_empty(), "{}", bad.join("\n"));
+        }
+
+        /// The V4.1 seat alone keeps its row tables in a file a flag names: it takes `--ple`, and
+        /// every other seat refuses it by name.
+        #[test]
+        fn the_engram_file_flag_is_the_v41_seats() {
+            let args = line("--ple tables.gguf");
+            for seat in SEATS {
+                let got = (seat.check)(&args, false, false).map_err(|e| e.to_string());
+                match got {
+                    Ok(_) => assert_eq!(seat.word, "ds41", "{} took --ple", seat.word),
+                    Err(e) => {
+                        assert_ne!(seat.word, "ds41", "{e}");
+                        assert!(e.contains("--ple"), "{}: {e}", seat.word);
+                    }
+                }
+            }
         }
 
         #[test]

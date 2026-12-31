@@ -18,19 +18,28 @@
 //!   `ple.head_vocab_sizes`, `ple.head_offsets`) and `engram.pad_token_id`,
 //!   and every site's rows in the one table [`CONCAT_TABLE`]
 //!   ([`crate::engram::EngramLayout::Concatenated`]).
+//! * ISTA-DASLab's GSQ-RCO sets of the 1214 checkpoint: llama.cpp's keys and
+//!   tensor names as Unsloth's, with [`CONCAT_TABLE`] in a file of its own.
 //!
 //! The spellings are Strata's packer tables (`ALIASES`, `ple_to_engram`,
 //! `int_tensors_to_engram` of its v0.2.4 `pack_gguf.py`) checked against the
 //! published headers. The mechanism that reads them is [`crate::facts`].
 //!
 //! The Engram tables of an ISTA set are not in its model split: a separate
-//! GGUF (architecture [`ENGRAM_ARCH`]) holds them, and
-//! `<arch>.engram.file` names it ([`crate::engram::attach_companion`]).
+//! GGUF holds them, a table a site in a file of architecture [`ENGRAM_ARCH`]
+//! that `<arch>.engram.file` names, or [`CONCAT_TABLE`] alone in a file no key
+//! names ([`crate::engram::attach_companion`]).
+//!
+//! What places a site in [`CONCAT_TABLE`] is `ple.head_offsets`, which the
+//! converter counts from the table's row 0 as it writes the sites' rows in
+//! layer order (llama.cpp `conversion/deepseek41.py`, `set_gguf_parameters` and
+//! `_write_engram_tables`), and the reader adds to `hash % prime` with no
+//! other base (`src/models/deepseek41.cpp`, `engram_hash`).
 
 use std::path::PathBuf;
 
 use crate::Value;
-use crate::engram::{Companion, EngramFacts};
+use crate::engram::{Companion, EngramFacts, Published};
 use crate::facts::{Conv, Fact, FactError, HashFact, Kind};
 
 /// ik's `LLM_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS`
@@ -215,6 +224,11 @@ pub static ENGRAM: EngramFacts = EngramFacts {
         arch: ENGRAM_ARCH,
         env: COMPANION_ENV,
         explicit: companion_path,
+        published: &[Published {
+            basename: "DeepSeek-V4.1-Flash-1214",
+            file: "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+            url: "https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        }],
     },
 };
 
@@ -229,7 +243,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::engram::{EngramLayout, EngramTables, attach_companion_with};
+    use crate::engram::{COMPANION_FLAG, EngramLayout, EngramTables, Given, attach_companion_with};
     use crate::facts::{Norm, count, hash_constant, resolve};
     use crate::write::{TensorDecl, write_file};
     use crate::{GENERAL_ARCHITECTURE, GgmlType, LoadError, Split, inventory_of};
@@ -582,7 +596,7 @@ mod tests {
         let mut split = Split::open_model(&p).unwrap();
         attach_companion_with(&mut split, ARCH, &ENGRAM, None).unwrap();
         assert_eq!(split.shard_count(), 1);
-        let e = attach_companion_with(&mut split, ARCH, &ENGRAM, Some(&p)).unwrap_err();
+        let e = attach_companion_with(&mut split, ARCH, &ENGRAM, by_env(&p)).unwrap_err();
         assert!(e.to_string().contains("holds every Engram table"), "{e}");
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -720,10 +734,27 @@ mod tests {
         model
     }
 
-    fn attached(model: &Path, explicit: Option<&Path>) -> Result<Split, LoadError> {
+    fn attached(model: &Path, given: Option<Given<'_>>) -> Result<Split, LoadError> {
         let mut split = Split::open_model(model)?;
-        attach_companion_with(&mut split, ARCH, &ENGRAM, explicit)?;
+        attach_companion_with(&mut split, ARCH, &ENGRAM, given)?;
         Ok(split)
+    }
+
+    /// The companion file's path.
+    fn companion(split: &Split) -> Option<&Path> {
+        split.companion().map(|(p, _)| p)
+    }
+
+    /// `path` as the variable gives it.
+    fn by_env(path: &Path) -> Option<Given<'_>> {
+        let by = COMPANION_ENV;
+        Some(Given { by, path })
+    }
+
+    /// `path` as the flag gives it.
+    fn by_flag(path: &Path) -> Option<Given<'_>> {
+        let by = COMPANION_FLAG;
+        Some(Given { by, path })
     }
 
     #[test]
@@ -833,10 +864,10 @@ mod tests {
         let model = pair_of_files(&d, 3, 3);
         // The header names no file, so only the explicit path finds it.
         let mut split = Split::open_model(&model).unwrap();
-        attach_companion_with(&mut split, ARCH, &ENGRAM, Some(&d.join("engram.gguf"))).unwrap();
+        attach_companion_with(&mut split, ARCH, &ENGRAM, by_env(&d.join("engram.gguf"))).unwrap();
         assert_eq!(split.shard_count(), 2);
         let mut split = Split::open_model(&model).unwrap();
-        let e = attach_companion_with(&mut split, ARCH, &ENGRAM, Some(&d.join("none.gguf")))
+        let e = attach_companion_with(&mut split, ARCH, &ENGRAM, by_env(&d.join("none.gguf")))
             .unwrap_err();
         assert!(
             e.to_string().contains(COMPANION_ENV) && e.to_string().contains("none.gguf"),
@@ -864,9 +895,221 @@ mod tests {
         let mut split = Split::open_model(&full).unwrap();
         assert!(attach_companion_with(&mut split, ARCH, &ENGRAM, None).is_ok());
         assert_eq!(split.shard_count(), 1);
-        let e = attach_companion_with(&mut split, ARCH, &ENGRAM, Some(&d.join("engram.gguf")))
+        let e = attach_companion_with(&mut split, ARCH, &ENGRAM, by_env(&d.join("engram.gguf")))
             .unwrap_err();
         assert!(e.to_string().contains("holds every Engram table"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The name the toy models state for themselves, and one of another checkpoint.
+    const MODEL: &str = "Toy-V4.1-Flash-1214";
+    const OTHER: &str = "Toy-V4.1-Flash-1017";
+
+    /// A model in two shards that states a two-site Engram (layers 1 and 3 of 8 and 18 rows, of
+    /// 32 values) under the `ple.*` keys and holds no table of it, with `extra` keys and
+    /// `tensors`: its first shard.
+    fn slab_model(
+        d: &Path,
+        extra: &[(String, Value)],
+        tensors: &[(TensorDecl, Vec<u8>)],
+    ) -> PathBuf {
+        let shard = |no: u16| {
+            [
+                kv("split.no", Value::U16(no)),
+                kv("split.count", Value::U16(2)),
+                kv("split.tensors.count", Value::I32(2 + tensors.len() as i32)),
+            ]
+        };
+        let one = |name: &str| i32_tensor(name, &[1], &[7]);
+        let mut kvs = pairs(&[
+            (
+                "ple.layers",
+                Value::Array(vec![Value::U32(1), Value::U32(3)]),
+            ),
+            ("ple.head_vocab_sizes", u64s(&[3, 5, 7, 11])),
+            ("ple.head_offsets", u64s(&[0, 3, 8, 15])),
+            ("embedding_length_per_layer_input", Value::U32(32)),
+            ("block_count", Value::U32(4)),
+        ]);
+        kvs.push(kv("general.basename", text(MODEL)));
+        kvs.extend(shard(0));
+        kvs.extend_from_slice(extra);
+        let mut first = vec![one("token_embd.weight")];
+        first.extend_from_slice(tensors);
+        write(
+            d,
+            "m-00002-of-00002.gguf",
+            &shard(1),
+            &[one("output.weight")],
+        );
+        write(d, "m-00001-of-00002.gguf", &kvs, &first)
+    }
+
+    /// A table named `name` of `rows` IQ4_NL rows of `width` values, every byte `fill`.
+    fn nl_table(name: &str, width: u64, rows: u64, fill: u8) -> (TensorDecl, Vec<u8>) {
+        let nbytes = width / 32 * 18 * rows;
+        let decl = TensorDecl {
+            name: name.to_string(),
+            dims: vec![width, rows],
+            type_id: GgmlType::IQ4_NL.as_u32(),
+            nbytes,
+        };
+        (decl, vec![fill; nbytes as usize])
+    }
+
+    /// The keys ISTA-DASLab's Engram file states: a name, and its place in a six-shard set that
+    /// is not the model's.
+    fn slab_keys(name: &str) -> Vec<(String, Value)> {
+        vec![
+            kv("general.name", text(name)),
+            kv("split.no", Value::U16(5)),
+            kv("split.count", Value::U16(6)),
+            kv("split.tensors.count", Value::I32(1043)),
+        ]
+    }
+
+    /// The one-table Engram file of [`slab_model`], as published, at `<d>/<name>`.
+    fn slab(d: &Path, name: &str) -> PathBuf {
+        let table = nl_table(CONCAT_TABLE, 32, 26, 9);
+        write(
+            d,
+            name,
+            &slab_keys(&format!("{MODEL} Engram tables")),
+            &[table],
+        )
+    }
+
+    #[test]
+    fn a_one_table_engram_file_joins_the_split_by_flag_by_variable_and_by_place() {
+        let d = dir("slab");
+        let away = dir("slab-away");
+        let model = slab_model(&d, &[], &[]);
+        let there = slab(&away, "engram.gguf");
+        for given in [by_flag(&there), by_env(&there)] {
+            let split = attached(&model, given).unwrap();
+            assert_eq!((split.shard_count(), companion(&split)), (3, Some(&*there)));
+            assert_eq!(split.find(CONCAT_TABLE).map(|(s, _)| s), Some(2));
+            let line = crate::engram::companion_line(&split).unwrap().unwrap();
+            assert!(
+                line.contains("engram.gguf") && line.contains("iq4_nl rows=26"),
+                "{line}"
+            );
+            let tables = EngramTables::read(split.keys(), ARCH, &ENGRAM, |n| {
+                split.find(n).map(|(_, t)| (t.dims.clone(), t.ty.as_u32()))
+            });
+            let at: Vec<_> = tables.unwrap().unwrap().sites;
+            let at: Vec<_> = at.iter().map(|s| (s.layer, s.base_row, s.rows)).collect();
+            assert_eq!(at, vec![(1, 0, 8), (3, 8, 18)]);
+        }
+        // Beside the shards no setting names it, whatever else lies there.
+        let beside = slab(&d, "Toy-Engram-IQ4_NL.gguf");
+        std::fs::write(d.join("notes.gguf"), b"GG").unwrap();
+        write(&d, "draft.gguf", &[], &[i32_tensor("d.weight", &[1], &[1])]);
+        let split = attached(&model, None).unwrap();
+        assert_eq!(companion(&split), Some(&*beside));
+        // It stays the split's companion through a renumbering of the layers.
+        let tail = split.tail(1).unwrap();
+        assert_eq!(companion(&tail), Some(&*beside));
+        for d in [d, away] {
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_model_with_no_engram_file_beside_it_names_the_flag_and_the_download() {
+        let d = dir("slab-none");
+        let model = slab_model(&d, &[], &[]);
+        let e = attached(&model, None).err().unwrap().to_string();
+        for want in [COMPANION_FLAG, COMPANION_ENV, CONCAT_TABLE, "layers [1, 3]"] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        // The published set's own file is named, with its page.
+        let published = &ENGRAM.companion.published[0];
+        let named = [kv("general.basename", text(published.basename))];
+        let shard = Split::open_model(&model).unwrap();
+        let mut meta = shard.keys().to_vec();
+        meta.retain(|(k, _)| k != "general.basename");
+        meta.extend(named);
+        write(
+            &d,
+            "m-00001-of-00002.gguf",
+            &meta,
+            &[i32_tensor("token_embd.weight", &[1], &[7])],
+        );
+        let e = attached(&model, None).err().unwrap().to_string();
+        for want in [COMPANION_FLAG, published.file, published.url] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn two_engram_files_that_fit_are_refused_with_both_named() {
+        let d = dir("slab-two");
+        let model = slab_model(&d, &[], &[]);
+        let (a, b) = (slab(&d, "a.gguf"), slab(&d, "b.gguf"));
+        let e = attached(&model, None).err().unwrap().to_string();
+        for want in ["a.gguf", "b.gguf", "2 files", COMPANION_FLAG] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        assert_eq!(
+            companion(&attached(&model, by_flag(&b)).unwrap()),
+            Some(&*b)
+        );
+        // A file that does not fit is no second one, and with none left it is named with why.
+        let short = nl_table(CONCAT_TABLE, 32, 25, 9);
+        write(&d, "b.gguf", &slab_keys(MODEL), &[short]);
+        assert_eq!(companion(&attached(&model, None).unwrap()), Some(&*a));
+        std::fs::remove_file(&a).unwrap();
+        let e = attached(&model, None).err().unwrap().to_string();
+        assert!(e.contains("b.gguf") && e.contains("has 25 rows"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_one_table_engram_file_that_is_not_the_models_is_refused_by_name() {
+        let d = dir("slab-bad");
+        let model = slab_model(&d, &[], &[]);
+        let table = || nl_table(CONCAT_TABLE, 32, 26, 9);
+        let arch = |a: &str| vec![kv(GENERAL_ARCHITECTURE, text(a))];
+        let wide = nl_table(CONCAT_TABLE, 64, 26, 9);
+        let raw = int_tensor_of(CONCAT_TABLE, GgmlType::Q8_K, &[256, 26], vec![0; 292 * 26]);
+        let extra = vec![table(), i32_tensor("token_embd.weight", &[1], &[1])];
+        let other = format!("{OTHER} Engram tables");
+        let cases = [
+            (
+                "rows",
+                slab_keys(MODEL),
+                vec![nl_table(CONCAT_TABLE, 32, 27, 9)],
+                "has 27 rows",
+            ),
+            ("width", slab_keys(MODEL), vec![wide], "rows of 64 values"),
+            ("type", slab_keys(MODEL), vec![raw], CONCAT_TABLE),
+            ("model", slab_keys(&other), vec![table()], OTHER),
+            ("arch", arch("gemma4"), vec![table()], "\"gemma4\""),
+            ("extra", slab_keys(MODEL), extra, "holds 1 tensors beside"),
+        ];
+        for (name, kvs, tensors, want) in cases {
+            let p = write(&d, "bad.engram", &kvs, &tensors);
+            let e = attached(&model, by_flag(&p)).err().map(|e| e.to_string());
+            let e = e.unwrap_or_else(|| panic!("{name}: taken"));
+            assert!(e.contains(want), "{name}: {e}");
+        }
+        // The architecture's own companion name, the model's, and no name at all are taken.
+        for kvs in [
+            arch(ENGRAM_ARCH),
+            arch(ARCH),
+            slab_keys(&MODEL.replace('-', " ")),
+        ] {
+            let p = write(&d, "good.engram", &kvs, &[table()]);
+            attached(&model, by_flag(&p)).unwrap();
+        }
+        // A model that holds one site's own table is of the other layout.
+        let model = slab_model(&d, &[], &[nl_table(&table_name(1), 32, 8, 9)]);
+        let e = attached(&model, by_flag(&slab(&d, "s.engram")))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("two layouts"), "{e}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

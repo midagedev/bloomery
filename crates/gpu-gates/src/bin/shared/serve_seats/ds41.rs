@@ -9,12 +9,17 @@
 //!                         [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache]
 //!                         [--chat-template-file PATH]
 //!                         [--mmproj FILE | --no-mmproj] [--image-min-tokens N]
-//!                         [--image-max-tokens N] [--plan]
+//!                         [--image-max-tokens N] [--plan] [--ple FILE]
 //!
 //! `--plan` prints the lines the decisions before the load make (the `ctx`
 //! line, the `parallel` line) and the plan's own (the `plan` and `need`
 //! records, the `residency` records beside them) and exits 0 before the model
 //! is opened on a card.
+//!
+//! `--ple FILE`, as llama.cpp spells it, names the file a set keeps its Engram
+//! tables in when it is not beside the model's shards; the binary's start takes
+//! it before it opens the model (`model_file::name_engram`), and one line on
+//! stderr names the file a start took (`gguf::engram::companion_line`).
 //!
 //! `--ctx` is also spelled `--ctx-size` and `-c`, as llama-server spells it
 //! (`serve::flag::CTX`); a number flag's value that is not a number is
@@ -294,7 +299,7 @@ const USAGE: &str = "usage: bloomery-serve-ds41 [--host H] [--port P] \
                      [--place a|gate|bp|<stage>[+<tier>…]] [--ctx C] [--alias NAME] \
                      [--cache-ram MIB] [--cache-type-k|-ctk f16|q8_0|hq4_1|hq4|hq3] \
                      [--cache-type-v|-ctv f16|q8_0|hq4_1|hq4|hq3] \
-                     [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--plan] \
+                     [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--plan] [--ple FILE] \
                      [--slot-save-path DIR] [--no-keep-cache] [--chat-template-file PATH] \
                      [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N] [--api-key KEY] \
                      [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
@@ -421,6 +426,8 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
             "--host" => a.host = v.to_owned(),
             "--port" => a.port = number(flag, v)?,
             "--place" => place_flag = Some(place::parse(v)?),
+            // The start named the file before it opened the model (`model_file::name_engram`).
+            gguf::engram::COMPANION_FLAG => {}
             f if CTX.contains(&f) => a.ctx = Some(number(flag, v)?),
             "--alias" => a.alias = Some(v.to_owned()),
             f if serve::flag::CACHE.contains(&f) => a.cache.add(f, v)?,
@@ -699,6 +706,9 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     drop(inv);
 
     let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    if let Some(line) = gguf::engram::companion_line(&split)? {
+        eprintln!("{line}");
+    }
     let mut inputs = PlanInputs::read(&split)?;
     if a.comp_kv != model::arch::kv_quant::KvSideFmt::F16 {
         inputs.kv = inputs.kv.with_comp_kv(a.comp_kv);

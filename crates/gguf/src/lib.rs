@@ -645,6 +645,8 @@ pub struct Split {
     /// Metadata pairs a caller laid over the first shard's: [`Split::value`] answers them before
     /// the file's own keys.
     overlay: Vec<(String, Value)>,
+    /// The shard that is the Engram companion file, once attached.
+    companion: Option<usize>,
 }
 
 /// How a stack's matrices lie in their bytes. A tensor's type says how a row encodes its values;
@@ -1096,6 +1098,7 @@ impl Split {
             by_name,
             places,
             overlay: Vec::new(),
+            companion: None,
         })
     }
 
@@ -1156,13 +1159,16 @@ impl Split {
                 }
             }
         }
-        Split::assemble(self.shards, self.paths, None)
+        let companion = self.companion;
+        let mut tail = Split::assemble(self.shards, self.paths, None)?;
+        tail.companion = companion;
+        Ok(tail)
     }
 
-    /// Add `shard`, the file at `path`, after the shards the split has: its tensors are the
-    /// split's, and a name the split already holds is refused. The shard is no part of the
-    /// model's `split.count` set.
-    pub(crate) fn attach_shard(&mut self, shard: Gguf, path: PathBuf) -> Result<(), LoadError> {
+    /// Add `shard`, the Engram companion file at `path`, after the shards the split has: its
+    /// tensors are the split's, and a name the split already holds is refused. The shard is no
+    /// part of the model's `split.count` set.
+    pub(crate) fn attach_companion(&mut self, shard: Gguf, path: PathBuf) -> Result<(), LoadError> {
         let s = self.shards.len();
         self.paths.push(path);
         index_shard(
@@ -1174,7 +1180,16 @@ impl Split {
             true,
         )?;
         self.shards.push(shard);
+        self.companion = Some(s);
         Ok(())
+    }
+
+    /// The Engram companion file attached to the split ([`engram::attach_companion`]); `None` for
+    /// a model whose own shards hold its tables, or that has none.
+    #[must_use]
+    pub fn companion(&self) -> Option<(&Path, &Gguf)> {
+        let s = self.companion?;
+        Some((self.shard_path(s)?, self.shard(s)?))
     }
 
     /// Lay `patch`'s tensors whose names `take` accepts over this split's tensors of those names:
