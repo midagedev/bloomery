@@ -2642,6 +2642,13 @@ fn row_flash_serves(what: &'static str, n_head: usize, n_kv: usize) -> Result<()
 }
 
 impl GpuModel<Body35> {
+    /// Whether a layer of the trunk routes experts, whose picks read a row's own roundings.
+    pub fn routed(&self) -> Result<bool, GpuError> {
+        let plans = &self.body("qwen35moe::routed")?.plans;
+        let router = |p: &LayerPlan| matches!(p.ffn.route, FfnRoute::Router { .. });
+        Ok(plans.iter().any(router))
+    }
+
     /// How many sites [`GpuModel::set_tile`] would put on the BF16 tile from passes of `from` rows
     /// on: 0 on a placed load, whose passes keep their gemvs, and on a file none of whose sites the
     /// tile reads.

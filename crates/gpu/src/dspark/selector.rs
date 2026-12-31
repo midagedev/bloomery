@@ -842,10 +842,10 @@ impl Selector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DeviceTensor;
-    use crate::dspark::HeadSource;
     use crate::dspark::head::{Head, HeadRows, HeadTail, HeadWeights};
-    use crate::{FaultSite, Gpu};
+    use crate::dspark::{HeadSource, InPlace, TargetHead};
+    use crate::quant_sel::QuantSelKernels;
+    use crate::{DeviceTensor, FaultSite, Gpu, Q8Act};
     use runtime::dspark::{DraftVocab, HeadKind};
     use runtime::selector::{Lattice, lane_dot, top_k, walk_p};
 
@@ -1256,6 +1256,113 @@ mod tests {
             assert_eq!(p[r + 1].to_bits(), step.p.to_bits(), "row {}", r + 1);
         }
     }
+    /// A head over the target's Q5_K matrix in place: at one, three and eight rows its logits are the matrix's dense launch
+    /// over each normed row alone, bit for bit and row-major, over the whole matrix and over a list, whose row `v` is its id's,
+    /// in the launches each counts.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_q5k_head_in_place_is_the_dense_launch() {
+        const M: usize = 8;
+        const SUPERS: usize = 5;
+        const WIDE: usize = 256 * SUPERS;
+        const SB_WORDS: usize = 44;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let n = 1201;
+        let mut st = 0x5eed_0b51;
+        // Random codes, each super-block's two leading f16 scales in [2^-10, 2^-9): finite rows.
+        let words: Vec<u32> = (0..n * SUPERS * SB_WORDS)
+            .map(|i| {
+                let v = next(&mut st) as u32;
+                if i % SB_WORDS == 0 {
+                    0x1400_1400 | (v & 0x03ff_03ff)
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let target =
+            DeviceTensor::upload(stream, &words, n, SB_WORDS * SUPERS).expect("the target");
+        let norm = || DeviceTensor::upload(stream, &[1.0f32; WIDE], 1, WIDE).expect("norm");
+        let w = HeadWeights {
+            norm: norm(),
+            eps: 1e-6,
+            // SAFETY: `target` is a buffer of this card and outlives the head.
+            source: HeadSource::Target(TargetHead::Q5KInPlace(unsafe {
+                InPlace::new(&target, gpu.context())
+            })),
+            tail: HeadTail::Selector(SelectorTail {
+                hidden: Table::new(RANK, WIDE, 41).rows(&gpu),
+                pred: Table::new(n, RANK, 42).rows(&gpu),
+                succ: Table::new(n, RANK, 43).rows(&gpu),
+                top_k: TOP_K,
+            }),
+        };
+        let mut head = Head::new(&gpu, w, WIDE, M).expect("the head");
+        assert!(head.mapped());
+        let x: Vec<f32> = (0..M * WIDE)
+            .map(|_| (next(&mut st) % 2001) as f32 / 1000.0 - 1.0)
+            .collect();
+        let sel = QuantSelKernels::load(gpu.context(), gpu.fault_word()).expect("module");
+        let one = DeviceBuffer::from_host(stream, &[0u32]).expect("id");
+        let gain = norm();
+        let want: Vec<Vec<f32>> = x
+            .chunks_exact(WIDE)
+            .map(|row| {
+                let row = DeviceBuffer::from_host(stream, row).expect("a row");
+                let mut normed = DeviceBuffer::zeroed(stream, WIDE).expect("normed");
+                gpu.elem()
+                    .enqueue_rms_norm(stream, &row, gain.buf(), 1e-6, WIDE, 1, &mut normed)
+                    .expect("norm");
+                let mut act = Q8Act::with_k(stream, 1, WIDE).expect("act");
+                gpu.enqueue_quantize_q8_1(&normed, &mut act)
+                    .expect("quantize");
+                let mut y = DeviceBuffer::zeroed(stream, n).expect("y");
+                let read = (&target, &act, &one);
+                sel.enqueue_gemv_q5k_dense(stream, read, gpu.unlabelled_sink(), &mut y)
+                    .expect("dense");
+                y.to_host_vec(stream).expect("rows")
+            })
+            .collect();
+        let ids: Vec<u32> = (0..500u32).map(|v| (7 * v + 1200) % 1201).collect();
+        let map = DeviceBuffer::from_host(stream, &ids).expect("the map");
+        let xb = DeviceBuffer::from_host(stream, &x).expect("rows");
+        let first = DeviceBuffer::from_host(stream, &[123u32]).expect("anchor");
+        for m in [1usize, 3, M] {
+            for rows in [HeadRows::Whole, HeadRows::Listed(&map)] {
+                let (count, listed, own) = match rows {
+                    HeadRows::Whole => (n, false, head.launches_of(m)),
+                    HeadRows::Listed(map) => (map.len(), true, head.listed_launches(m)),
+                };
+                let g = gpu
+                    .capture(|_| {
+                        head.enqueue_logits_of(&gpu, &xb, m, rows)?;
+                        head.enqueue_tail_of(&gpu, m, &first, rows)
+                    })
+                    .expect("the capture");
+                assert_eq!(g.node_count(), own, "m={m} listed={listed}");
+                g.launch(stream).expect("the head");
+                let got = head.logits(stream, m).expect("logits");
+                for v in 0..count {
+                    let id = if listed { ids[v] as usize } else { v };
+                    for (c, want) in want[..m].iter().enumerate() {
+                        assert_eq!(
+                            got[v * m + c].to_bits(),
+                            want[id].to_bits(),
+                            "m={m} listed={listed} row {v} (id {id}) column {c}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(gpu.take_fault().expect("the word").is_none());
+        assert_eq!(
+            head.weight_buffers().len(),
+            1 + 6,
+            "the target's matrix is none of the draft's"
+        );
+    }
+
     /// A head over a list scores the whole head's rows of those ids, bit for bit, and its candidates are the list's ids: over
     /// the first rows, over a list with a word rewritten since its graph was captured, and over the whole vocabulary after.
     #[test]

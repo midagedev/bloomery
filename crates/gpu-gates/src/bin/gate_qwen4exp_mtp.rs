@@ -17,9 +17,12 @@
 //!   Mixed BF16/F32 router parts in either order are planned, uploaded and
 //!   joined as F32, with the joined values and resident bytes checked.
 //! - (u) before the load: the head `BLOOMERY_MTP_HEAD_ROWS` unset picks on
-//!   this target (`head_list::head_rows_of`) is the shipped list — its
-//!   76,000 rows, its first line naming the target tokenizer's digest, the
-//!   pick `shipped` — and `full` is the full head.
+//!   this target (`head_list::head_rows_of`) is the one this gate states for
+//!   the type of its `output` ([`unset_want`]): the shipped list's 76,000
+//!   rows, the pick `shipped`; over a Q4_K, Q5_K or IQ4_XS one every id below
+//!   100,000 and the list's from there, 132,956 rows, the pick `wide`; or the
+//!   full head, the pick naming the type. The list's first line names the
+//!   target tokenizer's digest, and `full` is the full head.
 //! - (q) `Mtp38::open` refuses by name, beside the loaded model: a draft
 //!   read as carrying its own matrices, and a plan whose row map is not the
 //!   one the load makes (after the draft's uploads, which it frees).
@@ -60,10 +63,10 @@
 //!   head's row of its id, bit for bit; each
 //!   row's token the id of the list's argmax; each head's probability the
 //!   host's softmax maximum over its rows within the sum's rounding bound.
-//!   Where no row-list launch reads the target's `output` (a Q5_K one: the
-//!   variant `q38glue`), every load and walk of this gate takes the full
-//!   head (`scored`), (u) and (d) hold that pick, and (r) holds the list's
-//!   refusal by name.
+//!   Over an `output` no row-list launch reads (this target's header with a
+//!   Q3_K one: [`list_refused`]) a list is refused by name and the unset head
+//!   is the full one. A target that holds such a type itself takes the full
+//!   head in every load and walk of this gate (`scored`).
 //! - (t) the pairing: after the set's prompt through the target by passes,
 //!   the target's streams at position `q` lie within [`FREE_BAND`] of ik's
 //!   warmup hidden row at position `q + 1` — ik's MTP row `p` reads the
@@ -323,7 +326,7 @@ mod gate {
     use bloomery_gpu_gates::slots_gate;
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{
-        GateError, KERNEL_BAND, RefManifest, checks_failed, ref_model_path, verdict,
+        GateError, KERNEL_BAND, RefManifest, checks_failed, ref_model_path, row_bytes, verdict,
     };
     use bloomery_levers::{CARD_BUDGET, CardBudget, HostCfg, Levers};
     use gguf::digest::hex;
@@ -378,7 +381,7 @@ mod gate {
 
     /// The head this run's loads open for the draft, which every walk below asks for: the
     /// [`LIST_ROWS`] list, or the full head where no row-list launch reads the target's `output`
-    /// ([`BorrowedHead::reads_rows`]; `run` records it off the target's header). A run that records
+    /// ([`unset_want`]; `run` records it off the target's header). A run that records
     /// none (the `hw_` tests) opens a list.
     fn scored() -> DraftHead {
         SCORED.get().copied().unwrap_or(DraftHead::Rows)
@@ -513,6 +516,9 @@ mod gate {
     const LIST_ROWS: u32 = 40_960;
     /// The shipped list's rows ([`SHIPPED`]'s first line).
     const SHIPPED_ROWS: usize = 76_000;
+    /// The widened list: every id below the first, then the shipped list's from it on, 32,956 of them.
+    const WIDE_FROM: u32 = 100_000;
+    const WIDE_ROWS: usize = 132_956;
     /// Streams of a hidden row, and the values of one.
     const STREAMS: usize = 4;
     const HIDDEN: usize = 2560;
@@ -592,15 +598,15 @@ mod gate {
     /// the last row (2). 35 + ⌈4m/8⌉.
     const GRAPH_NODES: [usize; 4] = [36, 36, 37, 37];
 
-    /// The launches a captured walk of `m` rows holds past [`GRAPH_NODES`] for the target's
-    /// `output` of type `ty`: a head read through the dense matmul of its type quantizes its row to
-    /// q8_1 first (one), and a gemv that writes a column after another has its rows copied into the
-    /// head's order past one column (one).
-    fn head_nodes(ty: GgmlType, m: usize) -> usize {
+    /// The launches a captured walk of `m` rows with the head `head` holds past [`GRAPH_NODES`] for
+    /// the target's `output` of type `ty`: a head read as q8_1 columns quantizes its rows first (one),
+    /// and a full head whose matmul writes a column after another has its rows copied into the head's
+    /// order past one column (one). A list's launch writes them in that order.
+    fn head_nodes(ty: GgmlType, head: DraftHead, m: usize) -> usize {
         match output_form(ty) {
             Some(BorrowedHead::Site(ty)) => {
                 let tokens = SiteTy::of_ggml(ty).and_then(kgemv_order) == Some(Order::TokenMajor);
-                1 + usize::from(tokens && m > 1)
+                1 + usize::from(tokens && m > 1 && head == DraftHead::Full)
             }
             Some(BorrowedHead::Q6K) => 1,
             _ => 0,
@@ -1773,20 +1779,57 @@ mod gate {
         Ok(t.ty)
     }
 
-    /// (r) where no row-list launch reads the target's `output`: a list handed to the draft's read is
-    /// refused naming the matrix and the setting that reads it, and the pick a load makes is the full
-    /// head ([`shipped_head`]).
+    /// The type of a head no row-list launch reads, for [`list_refused`].
+    const NO_LIST: GgmlType = GgmlType::Q3_K;
+
+    /// The header of `target` with its `output` stored as `ty`, holding no tensor's bytes.
+    fn output_as(target: &Split, ty: GgmlType) -> Result<Split, GateError> {
+        let mut decls = Vec::new();
+        for (_, t) in target.iter_tensors() {
+            let (ty, nbytes) = if t.name == "output.weight" {
+                let rows: u64 = t.dims[1..].iter().product();
+                (
+                    ty,
+                    rows * row_bytes(ty, usize::try_from(t.dims[0])?)? as u64,
+                )
+            } else {
+                (t.ty, t.nbytes)
+            };
+            decls.push(gguf::write::TensorDecl {
+                name: t.name.clone(),
+                dims: t.dims.clone(),
+                type_id: ty.as_u32(),
+                nbytes,
+            });
+        }
+        let layout = gguf::write::Layout::new(target.keys(), decls)?;
+        let path = target.shard_path(0).ok_or("no first shard")?.to_owned();
+        Ok(Split::header_only(path, &layout)?)
+    }
+
+    /// (r) over an `output` no row-list launch reads, `target`'s header with a [`NO_LIST`] one: a list
+    /// handed to the draft's read is refused naming the matrix, its type and the setting that reads
+    /// it, and the unset head is the full one ([`unset_head`]).
     fn list_refused(
         (target, draft): (&Split, &Split),
         inputs: &PlanInputs,
         list: HeadSet,
     ) -> Result<bool, GateError> {
-        let told = MtpInputs::read(draft, target, inputs, list)
+        let target = output_as(target, NO_LIST)?;
+        let told = MtpInputs::read(draft, &target, inputs, list)
             .err()
             .map_or("read".to_string(), |e| e.to_string());
-        let ok = told.contains("output.weight") && told.contains("no row-list launch");
-        println!("(r) a row list over this output: {told} {}", verdict(ok));
-        Ok(ok)
+        let named = [
+            format!("output.weight: is {NO_LIST}"),
+            "no row-list launch".into(),
+            "BLOOMERY_MTP_HEAD_ROWS=full".into(),
+        ];
+        let refused = named.iter().all(|w| told.contains(w.as_str()));
+        println!(
+            "(r) a row list over a {NO_LIST} output: {told} {}",
+            verdict(refused)
+        );
+        Ok(unset_head("(r)", &target, inputs.spec.vocab)? && refused)
     }
 
     /// (r): the list head against the full head over the rows of `g`'s last
@@ -2279,7 +2322,7 @@ mod gate {
         for (rows, own, head, n) in &nodes {
             let want = GRAPH_NODES
                 .get(rows - 1)
-                .map_or(0, |n| n + head_nodes(output, *rows));
+                .map_or(0, |n| n + head_nodes(output, *head, *rows));
             let fits = *n == want;
             ok &= fits;
             println!(
@@ -5997,37 +6040,75 @@ mod gate {
         Ok(ok)
     }
 
-    /// (u) the head a drafted load of this target picks with
-    /// `BLOOMERY_MTP_HEAD_ROWS` unset is the shipped list: its rows, its
-    /// first line naming the target tokenizer's digest, the pick's reason
-    /// `shipped`; `full` set is the full head. Where no row-list launch reads
-    /// the target's `output`, unset is the full head and the reason names the
-    /// output's type.
-    fn shipped_head(file: &Split, vocab: u32) -> Result<bool, GateError> {
-        let want = vocab_sha256(file)?;
-        let first = SHIPPED.text.lines().next().unwrap_or_default();
-        let line_ok = first.contains(&format!(" rows={SHIPPED_ROWS} "))
-            && first.ends_with(&format!(" vocab_sha256={}", hex(&want)));
+    /// The head `BLOOMERY_MTP_HEAD_ROWS` unset picks over an `output` of type `ty` for a target of the
+    /// shipped list's tokenizer: the list's rows, `None` the full head, and the pick's reason. The
+    /// gate's own table, by type, so a rule that moves a type to another head is a red of (u).
+    fn unset_want(ty: GgmlType) -> Result<(Option<usize>, HeadWhy), GateError> {
+        Ok(match ty {
+            GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::BF16 => {
+                (Some(SHIPPED_ROWS), HeadWhy::Shipped)
+            }
+            GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::IQ4_XS => (Some(WIDE_ROWS), HeadWhy::Wide),
+            GgmlType::Q3_K | GgmlType::IQ3_S | GgmlType::NVFP4 => (None, HeadWhy::WholeOutput(ty)),
+            _ => {
+                return Err(format!("no unset head is stated for an output.weight of {ty}").into());
+            }
+        })
+    }
+
+    /// Whether the unset head over `file`'s `output` is the one [`unset_want`] states, its list the
+    /// shipped one's ids, or every id below [`WIDE_FROM`] and the shipped ones from there. `at` is the
+    /// clause.
+    fn unset_head(at: &str, file: &Split, vocab: u32) -> Result<bool, GateError> {
+        let ty = output_ty(file)?;
+        let (rows, why) = unset_want(ty)?;
+        let digest = vocab_sha256(file)?;
+        let lines = SHIPPED.text.lines().filter(|l| !l.starts_with('#'));
+        let shipped = lines.map(str::parse).collect::<Result<Vec<u32>, _>>()?;
+        let ids: Vec<u32> = match why {
+            HeadWhy::Wide => (0..WIDE_FROM)
+                .chain(shipped.into_iter().filter(|&id| id >= WIDE_FROM))
+                .collect(),
+            _ => shipped,
+        };
+        let want = match rows {
+            Some(n) if n != ids.len() => {
+                return Err(format!("the shipped list makes {} rows, not {n}", ids.len()).into());
+            }
+            Some(_) => HeadSet::List {
+                ids: ids.into(),
+                digest,
+            },
+            None => HeadSet::Full,
+        };
         let pick = head_rows_of(None, file, vocab)?;
-        let rows_ok = matches!(&pick.rows, HeadSet::List { ids, digest }
-            if ids.len() == SHIPPED_ROWS && *digest == want);
-        let unset_ok = line_ok
-            && match scored() {
-                DraftHead::Full => {
-                    pick.rows == HeadSet::Full && pick.why == HeadWhy::WholeOutput(output_ty(file)?)
-                }
-                DraftHead::Rows => rows_ok && pick.why == HeadWhy::Shipped,
-            };
+        let ok = pick.rows == want && pick.why == why;
         println!(
-            "(u) unset: head {} of {} rows from {} ({}); the list's first line {first:?}, the \
-             target's tokenizer {} {}",
+            "{at} unset over a {ty} output: head {} of {} rows from {} ({}), want {} rows from {} {}",
             pick.head_word(),
             pick.rows_of(vocab),
             pick.why.from_word(),
             pick.why,
-            hex(&want),
-            verdict(unset_ok)
+            rows.unwrap_or(vocab as usize),
+            why.from_word(),
+            verdict(ok)
         );
+        Ok(ok)
+    }
+
+    /// (u) the head a drafted load of this target picks with `BLOOMERY_MTP_HEAD_ROWS` unset is the one
+    /// its `output`'s type takes ([`unset_head`]), the shipped list's first line naming its rows and
+    /// the target tokenizer's digest; `full` set is the full head.
+    fn shipped_head(file: &Split, vocab: u32) -> Result<bool, GateError> {
+        let digest = hex(&vocab_sha256(file)?);
+        let first = SHIPPED.text.lines().next().unwrap_or_default();
+        let line_ok = first.contains(&format!(" rows={SHIPPED_ROWS} "))
+            && first.ends_with(&format!(" vocab_sha256={digest}"));
+        println!(
+            "(u) the list's first line {first:?}, the target's tokenizer {digest} {}",
+            verdict(line_ok)
+        );
+        let unset_ok = unset_head("(u)", file, vocab)? && line_ok;
         let full = head_rows_of(Some(bloomery_levers::MtpHead::Full), file, vocab)?;
         let full_ok = full.rows == HeadSet::Full && full.why == HeadWhy::SetFull;
         println!(
@@ -7749,17 +7830,16 @@ mod gate {
         let t = Instant::now();
         let inputs = PlanInputs::describe(&file)?;
         let head = head_kind(&file, u32::try_from(HIDDEN)?, inputs.spec.vocab)?;
-        let own = if head.reads_rows() {
-            DraftHead::Rows
-        } else {
-            DraftHead::Full
+        let own = match unset_want(output_ty(&file)?)?.0 {
+            Some(_) => DraftHead::Rows,
+            None => DraftHead::Full,
         };
         if SCORED.set(own).is_err() {
             return Err("the run's head was read twice".into());
         }
         println!("the target's output reads as {head:?}: the draft's walks take the {own:?} head");
         tier::sc(
-            "(u) the unset head is the shipped list of the target's tokenizer (copied into a fixture)",
+            "(u) the unset head is the one the output's type takes, of the target's tokenizer (copied into a fixture)",
         )?;
         let shipped_ok = shipped_head(&file, inputs.spec.vocab)?;
         let ids: Vec<u32> = (0..LIST_ROWS).map(|i| i * 6).collect();
@@ -7903,10 +7983,9 @@ mod gate {
             n_ok &= p.ok();
         }
         ok &= e_ok && l_ok && h_ok && n_ok;
-        if own == DraftHead::Full {
-            tier::sc("(r) a row list over an output no row-list launch reads is refused")?;
-            ok &= list_refused((&head_file, &draft), &inputs, list)?;
-        } else {
+        tier::sc("(r) a row list over an output no row-list launch reads is refused")?;
+        ok &= list_refused((&head_file, &draft), &inputs, list)?;
+        if own == DraftHead::Rows {
             let map = m
                 .body("list")?
                 .mtp()

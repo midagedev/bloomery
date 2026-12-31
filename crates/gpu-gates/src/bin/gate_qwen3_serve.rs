@@ -557,11 +557,13 @@
 //!   counts and a join record that names why.
 //!   Both clauses above run `BLOOMERY_QWEN35_TILE=off`, whose verified rows are the steps' bit for
 //!   bit, so the plain text is the one to hold.
-//! - `mtp_verifies_on_the_tile_unset`: on the same files, a server under `BLOOMERY_DRAFT=mtp` with
-//!   no word on the tile says `load tile_from=3 tile_sites=<n> (unset)` with `n` above 0, and its
-//!   greedy completion of [`MTP_N`] ids accepted at least [`MTP_FLOOR`] of its proposals. Its rows
-//!   are rounded another way than a step's, so its text is not held to the plain one's.
-//!   FAIL-first: a seat that leaves an unset lever on the gemvs prints no such line.
+//! - `mtp_tile_unset_is_by_the_trunk`: on the same files, a server under `BLOOMERY_DRAFT=mtp` with
+//!   no word on the tile says `load tile_from=3 tile_sites=<n> (unset)` with `n` above 0 where the
+//!   trunk is dense, and `load tile=off (unset: …)` where it routes experts; its greedy completion of
+//!   [`MTP_N`] ids accepted at least [`MTP_FLOOR`] of its proposals. A row of the tile is rounded
+//!   another way than a step's, so the text is not held to the plain one's.
+//!   FAIL-first: a seat that leaves an unset lever on the gemvs prints `tile=off` for the dense file;
+//!   one that reads no trunk puts the routed file on the tile.
 //!
 //! The server is stopped by the handle this binary spawned it with before
 //! the CLI loads. Logs per file in `<dir>/<n>/` (`server.err`, `gen.log`,
@@ -4988,7 +4990,7 @@ mod gate {
             } else {
                 println!(
                     "{}: no in-file next-token layer; mtp_ids_match_the_plain_path, \
-                     mtp_drafts_past_a_kept_prefix and mtp_verifies_on_the_tile_unset are pinned \
+                     mtp_drafts_past_a_kept_prefix and mtp_tile_unset_is_by_the_trunk are pinned \
                      to {MTP_FILES:?}",
                     model.display()
                 );
@@ -5002,14 +5004,15 @@ mod gate {
         }
         if drafted {
             check(ok, "mtp_drafts_past_a_kept_prefix", mtp_chats(model, dir));
-            check(ok, "mtp_verifies_on_the_tile_unset", mtp_tile(model, dir));
+            check(ok, "mtp_tile_unset_is_by_the_trunk", mtp_tile(model, dir));
         }
         Ok(())
     }
 
-    /// `mtp_verifies_on_the_tile_unset`: a drafted server with no word on the tile puts its long
-    /// verifies there, says so with the sites it moved, and its draft still pays. `false`, printed,
-    /// where the server fails to listen or to complete.
+    /// `mtp_tile_unset_is_by_the_trunk`: a drafted server with no word on the tile puts a dense
+    /// trunk's long verifies there and says so with the sites it moved, keeps a routed trunk's on their
+    /// gemvs and says why, and its draft still pays. `false`, printed, where the server fails to listen
+    /// or to complete.
     fn mtp_tile(model: &Path, dir: &Path) -> bool {
         let read = || -> Result<bool, GateError> {
             let ids = Tokenizer::from_gguf(model)?.encode(PROSE, false, true);
@@ -5024,16 +5027,23 @@ mod gate {
             println!("mtp tile server stopped: {}", s.stop()?);
             let log = std::fs::read_to_string(sub.join("server.err"))?;
             let line = log.lines().find(|l| l.starts_with("load tile"));
-            let sites = line
-                .and_then(|l| l.strip_prefix("load tile_from=3 tile_sites="))
-                .and_then(|l| l.strip_suffix(" (unset)"))
-                .and_then(|n| n.parse::<usize>().ok());
+            let routed = gguf::Gguf::open(model)?.architecture() == Some("qwen35moe");
+            let as_said = line.is_some_and(|l| {
+                if routed {
+                    l.starts_with("load tile=off (unset: the trunk routes experts")
+                } else {
+                    l.strip_prefix("load tile_from=3 tile_sites=")
+                        .and_then(|l| l.strip_suffix(" (unset)"))
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .is_some_and(|n| n > 0)
+                }
+            });
             let (floor_n, floor_d) = MTP_FLOOR;
             println!(
-                "mtp tile: {line:?}, {} ids, draft_n {proposed}, draft_n_accepted {accepted}",
+                "mtp tile: routed={routed} {line:?}, {} ids, draft_n {proposed}, draft_n_accepted {accepted}",
                 answer.tokens.len()
             );
-            Ok(sites.is_some_and(|n| n > 0)
+            Ok(as_said
                 && answer.tokens.len() == MTP_N
                 && proposed > 0
                 && accepted * floor_d >= proposed * floor_n)

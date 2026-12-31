@@ -3731,6 +3731,12 @@ impl Body38 {
         self.marks = on;
     }
 
+    /// Whether a layer of the load runs experts on the host, where a pass's every row brings its own.
+    #[must_use]
+    pub fn has_host_leg(&self) -> bool {
+        !self.card.all_hostless()
+    }
+
     /// Whether a prompt call takes checkpoints ([`Body38::set_checkpoints`]).
     #[must_use]
     pub fn takes_checkpoints(&self) -> bool {
@@ -6680,7 +6686,7 @@ impl GpuModel<Body38> {
     /// run's can part from the plain one's.
     ///
     /// Refused by name: a cut of the picks (`BLOOMERY_ROUTE_TOPK`), and a bonus on a router of
-    /// another width than 512 experts or past [`crate::route_steer::LAMBDA_MAX`]. An unset bonus is
+    /// another width than 512 experts or past [`runtime::routedial::LOGIT_BONUS_MAX`]. An unset bonus is
     /// none. Captured graphs are dropped first. Load-time only.
     pub fn set_route_dials(&mut self, dials: &RouteDials) -> Result<(BonusPick, usize), GpuError> {
         const WHAT_R: &str = "qwen4exp::set_route_dials";

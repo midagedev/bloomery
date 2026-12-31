@@ -2417,7 +2417,7 @@ mod cli {
             Some(why) => format!("the run drafts nothing ({why})"),
             None => format!("it needs {need}"),
         };
-        if family == Family::Qwen38 && draft != Draft38::Mtp && levers.mtp_head_rows().is_some() {
+        if draft != Draft38::Mtp && levers.mtp_head_rows().is_some() {
             return Err(format!(
                 "BLOOMERY_MTP_HEAD_ROWS picks the MTP draft's head; {}",
                 no_draft("BLOOMERY_DRAFT=mtp on a qwen4exp file")

@@ -422,12 +422,12 @@ pub enum TargetHead {
     /// The target's resident Q4_K matrix, read in place: the super-blocks'
     /// words the K-quant gemv takes over the head's q8_1 rows.
     Q4KInPlace(InPlace),
-    /// The target's resident Q5_K matrix, read in place: the file's blocks as words, which the down
-    /// `_sel` takes as one expert over the head's q8_1 rows, as the target's own head reads them
-    /// ([`QuantSelKernels::enqueue_gemv_q5k_dense`]).
+    /// The target's resident Q5_K matrix, read in place: the file's blocks as words, over the head's
+    /// q8_1 rows as the target's own head reads them
+    /// ([`QuantSelKernels::enqueue_gemv_q5k_dense`]), or a list's rows of it.
     ///
     /// [`QuantSelKernels::enqueue_gemv_q5k_dense`]: crate::quant_sel::QuantSelKernels::enqueue_gemv_q5k_dense
-    OneExpertInPlace(InPlace),
+    Q5KInPlace(InPlace),
     /// The target's resident NVFP4 matrix, read in place: its code and scale
     /// planes (`DevWeight::Nvfp4`) and the tensor's scale, which the NVFP4
     /// gemv takes over the head's q8_1 rows.
@@ -461,7 +461,7 @@ impl TargetHead {
             TargetHead::Q6K(w) => Some(w),
             TargetHead::Q6KInPlace(p) => Some(&p.w),
             TargetHead::Q4KInPlace(_)
-            | TargetHead::OneExpertInPlace(_)
+            | TargetHead::Q5KInPlace(_)
             | TargetHead::Nvfp4InPlace { .. }
             | TargetHead::Q8_0(_)
             | TargetHead::Q8_0InPlace { .. }
@@ -478,7 +478,7 @@ impl TargetHead {
             TargetHead::Q6K(_)
             | TargetHead::Q6KInPlace(_)
             | TargetHead::Q4KInPlace(_)
-            | TargetHead::OneExpertInPlace(_)
+            | TargetHead::Q5KInPlace(_)
             | TargetHead::Nvfp4InPlace { .. } => true,
             TargetHead::Q8_0(_)
             | TargetHead::Q8_0InPlace { .. }
@@ -520,7 +520,7 @@ impl TargetHead {
         match held {
             DevWeight::KQuant { ty, w, k: n } if *n == k => match head_matrix(*ty) {
                 Some(HeadMatrix::Q6K) => Ok(TargetHead::Q6KInPlace(words(w))),
-                Some(HeadMatrix::Q5K) => Ok(TargetHead::OneExpertInPlace(words(w))),
+                Some(HeadMatrix::Q5K) => Ok(TargetHead::Q5KInPlace(words(w))),
                 Some(HeadMatrix::Q4K) => Ok(TargetHead::Q4KInPlace(words(w))),
                 Some(HeadMatrix::LowBit) if TargetHead::reads_low_bit(*ty, k) => {
                     Ok(TargetHead::LowBitInPlace {
@@ -573,7 +573,7 @@ impl TargetHead {
             TargetHead::Q6K(_) => (HeadMatrix::Q6K, HeadPlace::Copy),
             TargetHead::Q6KInPlace(_) => (HeadMatrix::Q6K, HeadPlace::InPlace),
             TargetHead::Q4KInPlace(_) => (HeadMatrix::Q4K, HeadPlace::InPlace),
-            TargetHead::OneExpertInPlace(_) => (HeadMatrix::Q5K, HeadPlace::InPlace),
+            TargetHead::Q5KInPlace(_) => (HeadMatrix::Q5K, HeadPlace::InPlace),
             TargetHead::Nvfp4InPlace { .. } => (HeadMatrix::Nvfp4, HeadPlace::InPlace),
             TargetHead::Q8_0(_) => (HeadMatrix::Q8_0, HeadPlace::Copy),
             TargetHead::Q8_0InPlace { .. } => (HeadMatrix::Q8_0, HeadPlace::InPlace),
@@ -1747,7 +1747,7 @@ impl<L: DraftLayers> DsparkBody<L> {
         let mut graphs = Vec::with_capacity(self.graphs.block.len());
         for m in 1..=self.graphs.block.len() {
             let g = gpu.capture(|_| self.enqueue_block(gpu, m, at))?;
-            self.counted(&g, self.head.launches_of(m.min(self.head_rows)))?;
+            self.counted(&g, self.head.listed_launches(m.min(self.head_rows)))?;
             graphs.push(g);
         }
         self.graphs.listed.push(graphs);
