@@ -834,32 +834,32 @@ impl Weights {
     ) -> Result<Weights, GpuError> {
         stream.context().bind_to_thread()?;
         let mut by_name = BTreeMap::new();
-        let mut kept: Vec<(usize, &TensorInfo)> = Vec::new();
-        for (shard, t) in split.iter_tensors() {
-            if keep(&t.name) {
-                kept.push((shard, t));
-            }
-        }
+        let kept: Vec<&TensorInfo> = split
+            .iter_tensors()
+            .map(|(_, t)| t)
+            .filter(|t| keep(&t.name))
+            .collect();
         // The ring is made after `by_name` and drops before it: its drop
         // drains the copies, so no buffer of a refused load is freed while a
         // copy still writes it.
-        let budget = kept.iter().map(|&(_, t)| upload_budget(t)).sum();
+        let budget = kept.iter().map(|t| upload_budget(t)).sum();
         let mut ring = UploadRing::reading(stream, budget, split)?;
         ring.report_load(budget);
-        for (shard, t) in kept {
+        for t in kept {
             file_slot(&t.name)?;
-            let gguf = split.shard(shard).ok_or_else(|| {
-                GpuError::shape(
-                    "Weights::load_where",
-                    format!("{} names shard {shard}, which the split lacks", t.name),
-                )
-            })?;
             by_name.insert(
                 t.name.clone(),
-                upload_file_tensor_with(&mut ring, stream, gguf, t, card(t), |n| {
-                    let (s, info) = split.find(n)?;
-                    Some((split.shard(s)?, info))
-                })?,
+                upload_file_tensor_with(
+                    &mut ring,
+                    stream,
+                    &split.runs(&t.name)?,
+                    t,
+                    card(t),
+                    |n| {
+                        let (s, info) = split.find(n)?;
+                        Some((split.shard(s)?, info))
+                    },
+                )?,
             );
         }
         ring.finish(stream)?;
@@ -2100,12 +2100,7 @@ pub(crate) fn segment_ranges(
     t: &ModelTensor,
     seg: &Segment,
 ) -> Result<Ranges, GpuError> {
-    let file = SegmentFile::of(split, experts, t, seg)?;
-    Ok(span_ranges(
-        file.shard,
-        file.gguf.data_base() + file.info.offset,
-        &file.spans,
-    ))
+    Ok(SegmentFile::of(split, experts, t, seg)?.ranges)
 }
 
 /// The file bytes of every segment `plan` puts on card `card` ([`segment_ranges`]), in the order
@@ -2125,26 +2120,18 @@ pub(crate) fn card_ranges(split: &Split, plan: &Plan<'_>, card: usize) -> Result
     Ok(out)
 }
 
-/// `spans`' bytes as file offsets of shard `shard`, the tensor's first byte
-/// at `base`.
-fn span_ranges(shard: usize, base: u64, spans: &[Span]) -> Ranges {
-    spans
-        .iter()
-        .map(|span| (shard, base + span.bytes.start..base + span.bytes.end))
-        .collect()
-}
-
 /// Where placement segment `seg` of tensor `t`, a stack of `experts` when it
-/// is one, lies in a split ([`SegmentFile::of`]): the tensor's shard and
-/// header, that shard's reader, the segment's spans, and their file bytes as
-/// one borrowed slice a span. The upload ([`upload_segment`]) and a tier
+/// is one, lies in a split ([`SegmentFile::of`]): the tensor's header entry,
+/// the segment's spans, and their file bytes as one borrowed slice a span, or
+/// one a run of a tensor whose rows its file keeps in another order
+/// (`gguf::Place::Runs`), with where each lies in the file. The upload ([`upload_segment`]) and a tier
 /// node's digest of the rows it holds (`host::node`) read these bytes.
 pub(crate) struct SegmentFile<'f> {
-    pub shard: usize,
     pub info: &'f TensorInfo,
-    pub gguf: &'f Gguf,
     pub spans: Vec<Span>,
     pub bytes: Vec<&'f [u8]>,
+    /// Each of `bytes`: its shard and its file offsets.
+    pub ranges: Ranges,
 }
 
 impl<'f> SegmentFile<'f> {
@@ -2158,45 +2145,39 @@ impl<'f> SegmentFile<'f> {
         t: &ModelTensor,
         seg: &Segment,
     ) -> Result<SegmentFile<'f>, GpuError> {
-        let (shard, info, gguf, spans) = segment_place(split, experts, t, seg)?;
-        let data = gguf.data(info)?;
+        let (info, spans) = segment_place(split, experts, t, seg)?;
         let mut bytes = Vec::with_capacity(spans.len());
+        let mut ranges = Ranges::with_capacity(spans.len());
         for span in &spans {
-            let range = (|| {
-                Some(
-                    usize::try_from(span.bytes.start).ok()?
-                        ..usize::try_from(span.bytes.end).ok()?,
-                )
-            })()
-            .and_then(|r| data.get(r));
-            let slice = range.ok_or_else(|| {
-                placed_refusal(
+            if span.bytes.start > span.bytes.end || span.bytes.end > info.nbytes {
+                return Err(placed_refusal(
                     t,
                     format!("spans {spans:?} run past its {} file bytes", info.nbytes),
-                )
-            })?;
-            bytes.push(slice);
+                ));
+            }
+            bytes.extend(split.runs_in(&t.name, span.bytes.clone())?);
+            let (shard, at) = split.runs_at(&t.name, span.bytes.clone())?;
+            ranges.extend(at.into_iter().map(|r| (shard, r)));
         }
         Ok(SegmentFile {
-            shard,
             info,
-            gguf,
             spans,
             bytes,
+            ranges,
         })
     }
 }
 
 /// Where placement segment `seg` of tensor `t`, a stack of `experts` when it
-/// is one, lies in `split`, without its bytes: the tensor's shard, header
-/// entry and reader, and the segment's spans. A tensor the split lacks or
-/// holds otherwise is refused by name.
+/// is one, lies in `split`, without its bytes: the tensor's header entry and
+/// the segment's spans. A tensor the split lacks or holds otherwise is
+/// refused by name.
 fn segment_place<'f>(
     split: &'f Split,
     experts: u64,
     t: &ModelTensor,
     seg: &Segment,
-) -> Result<(usize, &'f TensorInfo, &'f Gguf, Vec<Span>), GpuError> {
+) -> Result<(&'f TensorInfo, Vec<Span>), GpuError> {
     let spans = seg
         .spans(t, experts)
         .map_err(|e| GpuError::plan(PLACED, e))?;
@@ -2211,10 +2192,7 @@ fn segment_place<'f>(
         );
         return Err(placed_refusal(t, detail));
     }
-    let gguf = split
-        .shard(shard)
-        .ok_or_else(|| placed_refusal(t, format!("shard {shard} is not in the split")))?;
-    Ok((shard, info, gguf, spans))
+    Ok((info, spans))
 }
 
 /// The scales the upload of segment `seg` of `info`, a tensor of `split`,
@@ -2244,7 +2222,7 @@ pub(crate) fn segment_scales(
     t: &ModelTensor,
     seg: &Segment,
 ) -> Result<Option<Vec<f32>>, GpuError> {
-    let (_, info, _, _) = segment_place(split, experts, t, seg)?;
+    let (info, _) = segment_place(split, experts, t, seg)?;
     listed_scales(split, info, seg)
 }
 
@@ -2316,7 +2294,7 @@ impl SegmentLoad {
                 "has two segments on one card".to_string(),
             ));
         }
-        let (_, info, _, spans) = segment_place(&self.split, self.experts, t, seg)?;
+        let (info, spans) = segment_place(&self.split, self.experts, t, seg)?;
         let lens: Vec<usize> = spans
             .iter()
             .map(|s| usize::try_from(s.bytes.end - s.bytes.start))
@@ -2403,11 +2381,10 @@ fn upload_segment(
         return Err(placed_refusal(t, format!("is on a card as {}", seg.format)));
     };
     let SegmentFile {
-        shard: s,
         info,
-        gguf: g,
         spans,
         bytes: src,
+        ranges,
     } = SegmentFile::of(split, experts, t, seg)?;
     let held: u64 = spans.iter().map(|s| s.rows.end - s.rows.start).sum();
     let rows =
@@ -2440,7 +2417,7 @@ fn upload_segment(
     let release = if read_by_steps {
         PendingRelease::new()
     } else {
-        span_ranges(s, g.data_base() + info.offset, &spans)
+        ranges
     };
     Ok((dw, room, release))
 }
@@ -2454,20 +2431,20 @@ pub fn upload_file_tensor(
     t: &TensorInfo,
 ) -> Result<DevWeight, GpuError> {
     let mut ring = UploadRing::new(stream, upload_budget(t))?;
-    let dw = upload_file_tensor_with(&mut ring, stream, gguf, t, None, |n| {
+    let dw = upload_file_tensor_with(&mut ring, stream, &[gguf.data(t)?], t, None, |n| {
         Some((gguf, gguf.find(n)?))
     })?;
     ring.finish(stream)?;
     Ok(dw)
 }
 
-/// [`upload_file_tensor`] on a caller's ring, which the caller synchronizes, in format `card`, or
-/// its type's own when `card` is `None`. `find` resolves a tensor of the file by name (its shard
+/// [`upload_file_tensor`] on a caller's ring, which the caller synchronizes, of `src`, the runs of
+/// `t`'s bytes in its own order, in format `card`, or its type's own when `card` is `None`. `find` resolves a tensor of the file by name (its shard
 /// and entry), so an NVFP4 weight's `.scale` may sit in another shard of the split.
 fn upload_file_tensor_with<'g>(
     ring: &mut UploadRing,
     stream: &CudaStream,
-    gguf: &Gguf,
+    src: &[&[u8]],
     t: &TensorInfo,
     card: Option<CardFormat>,
     find: impl Fn(&str) -> Option<(&'g Gguf, &'g TensorInfo)>,
@@ -2486,7 +2463,7 @@ fn upload_file_tensor_with<'g>(
         format,
         t,
         tensor_rows(t),
-        &[gguf.data(t)?],
+        src,
         scale,
     )
 }

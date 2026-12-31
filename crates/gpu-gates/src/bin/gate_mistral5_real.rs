@@ -74,6 +74,11 @@
 //!
 //! [`BULK_LIMITS`]: bloomery_gpu_mistral5::body::bulk::BULK_LIMITS
 //!
+//! `gate_mistral5_real <file>.gguf gguf` runs that arm alone on a published quantized file with its next-token file beside
+//! it: the taps' ids, none of their values, since the file's weights are not the reference's. Its small passes read an
+//! expert by the route GEMM's `_sel` pair, its bulk passes by strips of the grouped GEMM. The bands are the folder's: they
+//! were read on its weights, and no run on a published file has set or confirmed them.
+//!
 //! Drafts: p64's greedy walk of 32 ids as verifies of 2, 4 and 8 rows ([`Body::verify`]: the last id and `k` drafts, the
 //! walk's own next ids with some made wrong on a fixed pattern), each taken back to the rows it earned
 //! ([`GpuModel::rollback`]), against the walk as steps: the ids equal and the step after them bit for bit (a verify of at
@@ -2339,8 +2344,33 @@ mod gate {
         Ok(ck.failed)
     }
 
+    /// The published quantized file at `path` alone (module doc): the bulk prompt's long arm, its small passes the
+    /// reference.
+    fn file_arm(path: &str, t0: Instant) -> Result<(), GateError> {
+        if !path.ends_with(".gguf") {
+            return Err(format!("{NAME}: {path}: the `gguf` arm reads a .gguf").into());
+        }
+        let set = TapSet::named(EIGHT.real, EIGHT.served)?;
+        let prompts: Vec<(&str, Prompt)> = taps::PROMPTS
+            .iter()
+            .map(|&n| Ok((n, set.prompt(n)?)))
+            .collect::<Result<_, GateError>>()?;
+        let mut ck = Checks::default();
+        bulk_long_arm(&mut ck, At { path, six: false }, &prompts)?;
+        ck.summary(t0.elapsed().as_secs_f64());
+        if ck.failed > 0 {
+            return Err(checks_failed());
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let t0 = Instant::now();
+        if let (Some(path), Some("gguf")) =
+            (std::env::args().nth(1), std::env::args().nth(2).as_deref())
+        {
+            return file_arm(&path, t0);
+        }
         let path = std::env::args()
             .nth(1)
             .ok_or("usage: gate_mistral5_real <the real checkpoint folder, or a .gguf of it> <the twin arm's draft file>")?;

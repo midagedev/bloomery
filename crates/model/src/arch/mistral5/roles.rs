@@ -8,8 +8,8 @@ use super::names::{
     ATTN_CONN_KEEP, ATTN_CONN_READ, ATTN_CONN_WRITE, ATTN_K, ATTN_NORM, ATTN_OUTPUT, ATTN_Q,
     ATTN_V, EXP_PROBS_B, FFN_CONN_KEEP, FFN_CONN_READ, FFN_CONN_WRITE, FFN_DOWN, FFN_DOWN_EXPS,
     FFN_DOWN_SHEXP, FFN_GATE_INP, FFN_LATENT_DOWN, FFN_LATENT_NORM, FFN_LATENT_UP, FFN_NORM,
-    FFN_UP, FFN_UP_EXPS, FFN_UP_SHEXP, GDP_A_LOG, GDP_BETA, GDP_DECAY, GDP_DT_BIAS, GDP_K,
-    GDP_K_CONV, GDP_OUT, GDP_OUT_NORM, GDP_Q, GDP_Q_CONV, GDP_V, GDP_V_CONV, GDP_Z, INDEXER_K,
+    FFN_UP, FFN_UP_EXPS, FFN_UP_SHEXP, GDP_BETA, GDP_DECAY, GDP_DT_BIAS, GDP_K, GDP_K_CONV,
+    GDP_OUT, GDP_OUT_NORM, GDP_Q, GDP_Q_CONV, GDP_RATE, GDP_V, GDP_V_CONV, GDP_Z, INDEXER_K,
     INDEXER_K_NORM, INDEXER_K_NORM_B, INDEXER_Q_B, INDEXER_Q_NORM, INDEXER_Q_NORM_B, INDEXER_W,
     NEXTN_EH_PROJ, NEXTN_ENORM, NEXTN_HNORM, NEXTN_SHARED_HEAD_NORM, OUTPUT_CONN_READ,
     SHORTCUT_CONN_READ, SHORTCUT_NORM,
@@ -31,7 +31,7 @@ pub const GDP: &[&str] = &[
     GDP_Q_CONV,
     GDP_K_CONV,
     GDP_V_CONV,
-    GDP_A_LOG,
+    GDP_RATE,
     GDP_DT_BIAS,
     GDP_OUT_NORM,
 ];
@@ -149,7 +149,7 @@ pub fn dims(h: &Hparams, stem: &str) -> Option<Vec<u64>> {
         GDP_Q_CONV => vec![n(g.conv_kernel), q_dim],
         GDP_K_CONV => vec![n(g.conv_kernel), k_dim],
         GDP_V_CONV => vec![n(g.conv_kernel), v_dim],
-        GDP_A_LOG | GDP_DT_BIAS => vec![n(g.n_v_heads)],
+        GDP_RATE | GDP_DT_BIAS => vec![n(g.n_v_heads)],
         GDP_OUT_NORM => vec![z_dim],
         ATTN_Q => vec![e, n(a.n_head * a.head_dim)],
         ATTN_K | ATTN_V => vec![e, n(a.n_kv * a.head_dim)],
@@ -185,7 +185,7 @@ pub fn dims(h: &Hparams, stem: &str) -> Option<Vec<u64>> {
 pub fn stem_role(stem: &str) -> Option<Role> {
     Some(match stem {
         GDP_Q | GDP_K | GDP_V | GDP_Z | GDP_OUT | GDP_DECAY | GDP_BETA | GDP_Q_CONV
-        | GDP_K_CONV | GDP_V_CONV | GDP_A_LOG | GDP_DT_BIAS | GDP_OUT_NORM | ATTN_Q | ATTN_K
+        | GDP_K_CONV | GDP_V_CONV | GDP_RATE | GDP_DT_BIAS | GDP_OUT_NORM | ATTN_Q | ATTN_K
         | ATTN_V | ATTN_OUTPUT | INDEXER_Q_B | INDEXER_K | INDEXER_W | INDEXER_Q_NORM
         | INDEXER_Q_NORM_B | INDEXER_K_NORM | INDEXER_K_NORM_B | ATTN_NORM => Role::Attention,
         ATTN_CONN_READ | ATTN_CONN_WRITE | ATTN_CONN_KEEP | FFN_CONN_READ | FFN_CONN_WRITE

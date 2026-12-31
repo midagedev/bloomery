@@ -13,21 +13,32 @@
 //! ([`Program::bulk_back`]). Between the parts the scratch is free: the chunks of a pass run each
 //! part in turn, so a block's streamed experts meet every chunk's slots.
 //!
+//! An i-quant file's experts run over the grouped GEMM, a strip of a chunk's rows at a time
+//! ([`IqRows`]), and its dense sites over quantized rows of the same room ([`DenseRoom`]).
+//!
 //! **Bits against [`super::Program`]'s pass.** The boundary, the router, the BF16 projections and
 //! the join are its launches at more rows. An MXFP8 or MXFP6 projection runs the bulk W8A8 tile, whose
-//! cells are the small W8A8 tile's bit for bit (`gate_bulk`, `band`). The experts differ: their
+//! cells are the small W8A8 tile's bit for bit (`gate_bulk`, `band`). The MXFP4 experts differ: their
 //! rows and activations enter the products as MXFP8 (E4M3 codes under a power-of-two scale a 32
 //! values) where the pass's route GEMM quantizes them to eight-bit integers, and a routed row's sum
 //! takes its slots in slot order whatever serves them, as a load with every expert on the card
-//! sums them.
+//! sums them. The i-quant experts' products are the pass's route GEMMs at more rows.
 
-use bloomery_gpu::gemm::{BulkForm, BulkKernels, BulkStack, GemmRoute, UNPACKED_ROWS};
+use bloomery_gpu::card_slots::{CardSlotKernels, Places};
+use bloomery_gpu::gemm::{
+    BulkForm, BulkKernels, BulkStack, GemmAct, GemmArgs, GemmInput, GemmRoute, GemmWeight,
+    UNPACKED_ROWS,
+};
 use bloomery_gpu::host::bulk::{Rooms, StackView};
+use bloomery_gpu::joined::{WideRows, WideSites};
+use bloomery_gpu::q4k_sel::QuantSel;
 use bloomery_gpu::q8f32::E4m3Scales;
 use bloomery_gpu::weights::{DevWeight, HEAD_TENSOR, Weights};
-use bloomery_gpu::{FaultSink, Gpu, GpuError, Pitched, dtod_2d};
+use bloomery_gpu::{DeviceTensor, FaultSink, Gpu, GpuError, Pitched, Window, WindowMut, dtod_2d};
 use cuda_core::DeviceBuffer;
+use gguf::GgmlType;
 use gguf::quant::{MXFP6_CODE_WORDS, MXFP6_WORDS};
+use model::placement::kernels;
 
 use super::{
     FfnPlan, Join, JoinHosted, KindPlan, MoePlan, N_EXPERT, N_USED, Pending, Program, ReadPlan,
@@ -45,6 +56,8 @@ pub(crate) struct BulkCx<'a> {
     pub tile: &'a BulkKernels,
     /// The GEMM kernels, and the dense projections of a site no bulk form serves.
     pub lin: &'a Lin,
+    /// The i-quant experts' places by slot.
+    pub places: &'a CardSlotKernels,
     pub b: usize,
     pub m: usize,
     /// Where a launch of the chunk raises: block `b`'s layer; the draft, whose own block is its 0, the
@@ -55,22 +68,23 @@ pub(crate) struct BulkCx<'a> {
 
 impl BulkCx<'_> {
     /// `y = W · x` over the chunk's rows: an MXFP8 or MXFP6 weight's W8A8 product through `form`, which takes
-    /// `x`'s planes; any other through [`Lin`]. An MXFP6 weight of [`UNPACKED_ROWS`] rows or more goes
-    /// through `plane` where it has the room: the same bits, sooner.
+    /// `x`'s planes; any other through [`Lin`], over `room`'s rows where the site needs some. An MXFP6
+    /// weight of [`UNPACKED_ROWS`] rows or more goes through `room`'s plane where it has the size: the
+    /// same bits, sooner.
     pub(crate) fn dense(
         &self,
         name: &str,
         x: &DeviceBuffer<f32>,
-        (form, plane): (&mut BulkForm, &mut Option<DeviceBuffer<u32>>),
+        (form, room): (&mut BulkForm, &mut DenseRoom),
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let (gpu, w, m) = (self.gpu, self.w, self.m);
-        if let DevWeight::Mxfp8 { k, .. } | DevWeight::Mxfp6 { k, .. } = w.resident(WHAT, name)? {
+        if let Some(DevWeight::Mxfp8 { k, .. } | DevWeight::Mxfp6 { k, .. }) = w.get(name) {
             let planes = w.e4m3(WHAT, name)?;
             if *k == form.k() {
                 self.tile
                     .enqueue_form(gpu.stream(), x, m, form, self.fault)?;
-                if let Some(plane) = plane.as_mut()
+                if let Some(plane) = room.plane.as_mut()
                     && planes.scales == E4m3Scales::Mxfp6
                     && m >= UNPACKED_ROWS
                     && plane.len() >= planes.qs.rows() * k / 4
@@ -93,7 +107,35 @@ impl BulkCx<'_> {
                 );
             }
         }
-        self.lin.enqueue(gpu, (w, name), x, m, y)
+        (self.lin).enqueue_over(gpu, (w, name), self.fault, x, m, y, room.wide.as_mut())
+    }
+}
+
+/// What the dense products of a chunk write beside their output ([`BulkCx::dense`]).
+pub(crate) struct DenseRoom {
+    /// Where an MXFP6 weight's codes are laid out, a byte a value ([`plane_words`]).
+    plane: Option<DeviceBuffer<u32>>,
+    /// The quantized rows and the parts of the sites that need them ([`Lin::wide`]).
+    wide: Option<WideRows>,
+}
+
+/// The product that reads a block's routed stacks over a chunk's slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Product {
+    /// MXFP4 file blocks: the bulk expert tile over the rows' MXFP8 form.
+    Tile,
+    /// The i-quants of the 128-value activation: the grouped GEMM, in strips of rows ([`IqRows`]).
+    Grouped,
+}
+
+/// The product of stacks of `tys`, up and down; `None` for a pair the bulk pass has none for.
+fn product_of(tys: [GgmlType; 2]) -> Option<Product> {
+    if tys == [GgmlType::MXFP4; 2] {
+        Some(Product::Tile)
+    } else if tys.iter().all(|&ty| kernels::relu2_q8act_runs(ty)) {
+        Some(Product::Grouped)
+    } else {
+        None
     }
 }
 
@@ -201,6 +243,61 @@ pub(crate) struct BulkWidths {
     pub dense_ff: usize,
     /// Words of [`plane_words`]'s plane.
     pub plane: usize,
+    /// Whether a block's routed stacks run in strips ([`Product::Grouped`]).
+    pub iq: bool,
+}
+
+impl BulkWidths {
+    /// The hidden rows of the wider feed-forward block, a draft's input pack among them.
+    fn ff(&self) -> usize {
+        self.shared_ff.max(self.dense_ff).max(2 * self.dim)
+    }
+
+    /// Card bytes a row takes of [`BulkRows`]' two regions, the strips apart.
+    fn regions(&self) -> [usize; 2] {
+        let (f, q) = (|n: usize| 4 * n, form_bytes);
+        let a = f(self.proj)
+            .max(f(self.qkv))
+            .max(N_USED * q(self.expert_ff))
+            .max(q(2 * self.dim))
+            .max(f(self.ff()));
+        let b = f(self.channels).max(f(self.att)).max(f(self.ff()));
+        [a, b]
+    }
+
+    /// The rows of a strip of a chunk of `rows` ([`IqRows`]): the chunk in as few strips as keep a
+    /// strip inside the regions the other parts of a block already take.
+    fn strip(&self, rows: usize) -> Result<usize, GpuError> {
+        let [a, b] = self.regions();
+        let [strip_a, strip_b] = IqRows::region_bytes(1, self)?;
+        let strips = strip_a.div_ceil(a).max(strip_b.div_ceil(b)).max(1);
+        Ok(rows.div_ceil(strips))
+    }
+}
+
+/// The scratch of a chunk's i-quant experts, which run `rows` rows of the chunk at a time: an
+/// expert's up rows are an f32 a value where the tile leaves them a byte, so a whole chunk's would
+/// take more than every other part of a block.
+struct IqRows {
+    rows: usize,
+    /// Region a: the latent rows and the slots' activations in the grouped GEMM's form, and each
+    /// slot's place in the stacks.
+    x: GemmAct,
+    h_x: GemmAct,
+    sel: DeviceBuffer<u32>,
+    /// Region b: the slots' up rows.
+    h: DeviceBuffer<f32>,
+}
+
+impl IqRows {
+    /// Card bytes a strip of `rows` rows takes of the two regions.
+    fn region_bytes(rows: usize, w: &BulkWidths) -> Result<[usize; 2], GpuError> {
+        let slots = rows * N_USED;
+        let a = GemmAct::room_bytes(rows, w.latent)?
+            + GemmAct::room_bytes(slots, w.expert_ff)?
+            + Rooms::taken::<u32>(slots);
+        Ok([a, Rooms::taken::<f32>(slots * w.expert_ff)])
+    }
 }
 
 /// Words of the plane [`BulkCx::dense`] lays an MXFP6 weight's codes out in, a byte a value: the widest
@@ -223,8 +320,7 @@ pub(crate) struct BulkRows {
     pub mixer_in: DeviceBuffer<f32>,
     pub shortcut: DeviceBuffer<f32>,
     pub ffn_in: DeviceBuffer<f32>,
-    /// Where a dense product lays an MXFP6 weight's codes out ([`BulkCx::dense`]).
-    pub plane: Option<DeviceBuffer<u32>>,
+    pub dense: DenseRoom,
     /// The planes of a hidden-width row.
     pub x: BulkForm,
     pub logits: DeviceBuffer<f32>,
@@ -248,6 +344,8 @@ pub(crate) struct BulkRows {
     pub qkv: DeviceBuffer<f32>,
     pub att: DeviceBuffer<f32>,
     act: DeviceBuffer<f32>,
+    /// Both regions: the i-quant experts' strips, of a load with any.
+    iq: Option<IqRows>,
 }
 
 /// The bytes of one row of a form of `k` values: codes, scales and the refusal word.
@@ -279,35 +377,47 @@ macro_rules! shared {
 
 impl BulkRows {
     /// Card bytes a chunk of `rows` rows takes, an upper bound: the views' alignment is counted at
-    /// 256 bytes a view.
-    pub(crate) fn bytes(rows: usize, w: &BulkWidths) -> usize {
+    /// 256 bytes a view. `wide` are the load's sites that need rows of their own ([`DenseRoom`]).
+    pub(crate) fn bytes(
+        rows: usize,
+        w: &BulkWidths,
+        wide: Option<&WideSites>,
+    ) -> Result<usize, GpuError> {
         let f = |n: usize| 4 * n;
-        let q = form_bytes;
-        let ff = w.shared_ff.max(w.dense_ff).max(2 * w.dim);
-        let a = f(w.proj)
-            .max(f(w.qkv))
-            .max(N_USED * q(w.expert_ff))
-            .max(q(2 * w.dim))
-            .max(f(ff));
-        let b = f(w.channels).max(f(w.att)).max(f(ff));
         let row = 3 * f(w.dim)
-            + q(w.dim)
+            + form_bytes(w.dim)
             + f(N_EXPERT)
             + 2 * f(w.latent)
             + f(w.betas + w.heads)
-            + 2 * f(w.gdp_out)
-            + a
-            + b;
-        rows * row + 4 * w.plane + 64 * 256
+            + 2 * f(w.gdp_out);
+        let [mut a, mut b] = w.regions().map(|n| n * rows);
+        if w.iq {
+            let [strip_a, strip_b] = IqRows::region_bytes(w.strip(rows)?, w)?;
+            (a, b) = (a.max(strip_a), b.max(strip_b));
+        }
+        let wide = wide.map_or(Ok(0), |s| s.room_bytes(rows))?;
+        Ok(rows * row + a + b + 4 * w.plane + wide + 64 * 256)
     }
 
     /// The scratch cut from `room`.
-    pub(crate) fn cut(room: &mut Rooms, rows: usize, w: &BulkWidths) -> Result<BulkRows, GpuError> {
+    pub(crate) fn cut(
+        room: &mut Rooms,
+        rows: usize,
+        w: &BulkWidths,
+        wide: Option<&WideSites>,
+    ) -> Result<BulkRows, GpuError> {
         let d = w.dim;
         let mixer_in = room.take(rows * d)?;
         let shortcut = room.take(rows * d)?;
         let ffn_in = room.take(rows * d)?;
-        let plane = (w.plane > 0).then(|| room.take(w.plane)).transpose()?;
+        let dense = DenseRoom {
+            plane: (w.plane > 0).then(|| room.take(w.plane)).transpose()?,
+            wide: wide
+                .map(|sites| WideRows::cut(room, sites, rows))
+                .transpose()?,
+        };
+        let strip = if w.iq { w.strip(rows)? } else { 0 };
+        let slots = strip * N_USED;
         let x = form(room, rows, d)?;
         let logits = room.take(rows * N_EXPERT)?;
         let latent_sum = room.take(rows * w.latent)?;
@@ -316,7 +426,7 @@ impl BulkRows {
         let decay = room.take(rows * w.heads)?;
         let o = room.take(rows * w.gdp_out)?;
         let yg = room.take(rows * w.gdp_out)?;
-        let ff = w.shared_ff.max(w.dense_ff).max(2 * d);
+        let ff = w.ff();
         shared! { room,
             proj = room.take(rows * w.proj.max(w.qkv))?;
             yg_x = form(room, rows, w.gdp_out)?;
@@ -326,17 +436,32 @@ impl BulkRows {
             hidden = room.take(rows * ff)?;
             shared_x = form(room, rows, w.shared_ff)?;
             dense_x = form(room, rows, w.dense_ff)?;
+            iq_a = (w.iq)
+                .then(|| {
+                    let x = GemmAct::cut(room, strip, w.latent)?;
+                    let h_x = GemmAct::cut(room, slots, w.expert_ff)?;
+                    Ok::<_, GpuError>((x, h_x, room.take(slots)?))
+                })
+                .transpose()?;
         }
         shared! { room,
             qkv = room.take(rows * w.channels)?;
             att = room.take(rows * w.att)?;
             act = room.take(rows * ff)?;
+            iq_h = (w.iq).then(|| room.take(slots * w.expert_ff)).transpose()?;
         }
+        let iq = iq_a.zip(iq_h).map(|((x, h_x, sel), h)| IqRows {
+            rows: strip,
+            x,
+            h_x,
+            sel,
+            h,
+        });
         Ok(BulkRows {
             mixer_in,
             shortcut,
             ffn_in,
-            plane,
+            dense,
             x,
             logits,
             latent_sum,
@@ -355,6 +480,7 @@ impl BulkRows {
             qkv,
             att,
             act,
+            iq,
         })
     }
 
@@ -377,21 +503,28 @@ impl BulkRows {
     }
 }
 
+/// A routed stack: its type and its rows as the card holds them.
+type Stack<'a> = (GgmlType, &'a DeviceTensor<u32>);
+
 /// A block's streamed experts: their stacks in the ring and where each expert id sits.
 pub(crate) struct Streamed<'a> {
     pub up: StackView<'a>,
     pub down: StackView<'a>,
+    /// The stacks' types.
+    pub tys: [GgmlType; 2],
     /// Per expert id its place in the stacks, or the host mark.
     pub places: &'a DeviceBuffer<u32>,
     pub n: usize,
 }
 
 impl Program {
-    /// The rows' widths of this program and `mixer`'s.
+    /// The rows' widths of this program and `mixer`'s, the routed stacks of block `b` of the types
+    /// `tys[b]`.
     pub(crate) fn bulk_widths(
         &self,
         w: &Weights,
         mixer: crate::mixer::bulk::MixerWidths,
+        tys: &[Option<[GgmlType; 2]>],
     ) -> BulkWidths {
         let plane = plane_words(w.names().filter_map(|n| {
             let p = w.e4m3(WHAT, n).ok()?;
@@ -420,6 +553,10 @@ impl Program {
             shared_ff: self.moe.shared_ff,
             dense_ff,
             plane,
+            iq: tys
+                .iter()
+                .flatten()
+                .any(|&t| product_of(t) == Some(Product::Grouped)),
         }
     }
 
@@ -433,32 +570,39 @@ impl Program {
         self.wide.streams
     }
 
-    /// Whether the bulk walk runs this program: its card stacks are MXFP4 file blocks.
-    pub(crate) fn bulk_runs(&self, w: &Weights) -> bool {
+    /// Whether the bulk walk runs this program with the routed stacks of block `b` of the types
+    /// `tys[b]`: each pair has a product ([`product_of`]), the card's stacks are held in the forms it
+    /// reads, and no `E` block's types are missing.
+    pub(crate) fn bulk_runs(&self, w: &Weights, tys: &[Option<[GgmlType; 2]>]) -> bool {
         (0..self.blocks.len()).all(|b| match moe_plan(&self.blocks, b) {
-            Ok(p) => p.n_card == 0 || self.stacks(w, p).is_ok(),
+            Ok(p) => {
+                let runs = tys.get(b).copied().flatten().and_then(product_of).is_some();
+                runs && (p.n_card == 0 || self.stacks(w, p).is_ok())
+            }
             Err(_) => true,
         })
     }
 
-    /// The card stacks of `p` as the bulk tile reads them, `[up, down]`.
-    fn stacks<'a>(
-        &self,
-        w: &'a Weights,
-        p: &MoePlan,
-    ) -> Result<[&'a DeviceBuffer<u32>; 2], GpuError> {
+    /// The card stacks of `p`, `[up, down]`.
+    fn stacks<'a>(&self, w: &'a Weights, p: &MoePlan) -> Result<[Stack<'a>; 2], GpuError> {
         let of = |name: &str| match w.resident(WHAT, name)? {
-            DevWeight::KQuant {
-                ty: gguf::GgmlType::MXFP4,
-                w: words,
-                ..
-            } => Ok(words.buf()),
+            DevWeight::KQuant { ty, w: words, .. } => Ok((*ty, words)),
             _ => Err(GpuError::shape(
                 WHAT,
-                format!("{name}: the bulk expert tile reads MXFP4 file blocks"),
+                format!("{name}: the bulk expert products read the file's blocks"),
             )),
         };
-        Ok([of(&p.experts[0])?, of(&p.experts[1])?])
+        let pair = [of(&p.experts[0])?, of(&p.experts[1])?];
+        match product_of(pair.map(|(ty, _)| ty)) {
+            Some(_) => Ok(pair),
+            None => Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{} is {} over {}: no bulk expert product",
+                    p.experts[0], pair[0].0, pair[1].0
+                ),
+            )),
+        }
     }
 
     /// Block `cx.b`'s boundary over the chunk: the pending write into its streams (block 0 lays
@@ -537,7 +681,7 @@ impl Program {
         cx.dense(
             &p.down_proj,
             &rows.shortcut,
-            (&mut rows.x, &mut rows.plane),
+            (&mut rows.x, &mut rows.dense),
             latent,
         )?;
         cx.tile
@@ -553,8 +697,8 @@ impl Program {
         route: &mut GemmRoute,
         (places, n): (&DeviceBuffer<u32>, usize),
     ) -> Result<(), GpuError> {
-        let [up, down] = self.stacks(cx.w, moe_plan(&self.blocks, cx.b)?)?;
-        self.bulk_stack(cx, (rows, routed), route, (up, down), (places, n))
+        let stacks = self.stacks(cx.w, moe_plan(&self.blocks, cx.b)?)?;
+        self.bulk_pair(cx, (rows, routed), route, stacks, (places, n))
     }
 
     /// Block `cx.b`'s streamed experts over the chunk's slots, after their copies have landed on
@@ -566,10 +710,123 @@ impl Program {
         route: &mut GemmRoute,
         s: &Streamed<'_>,
     ) -> Result<(), GpuError> {
-        self.bulk_stack(cx, (rows, routed), route, (&s.up, &s.down), (s.places, s.n))
+        let (latent, ff) = (self.moe.latent, self.moe.expert_ff);
+        let bytes = |ty: GgmlType, rows: usize, k: usize| {
+            let block = |n: Option<u64>| n.and_then(|n| usize::try_from(n).ok());
+            block(ty.type_size())
+                .zip(block(ty.blck_size()))
+                .map(|(size, width)| s.n * rows * (k / width) * size)
+                .ok_or_else(|| GpuError::shape(WHAT, format!("streamed experts of type {ty}")))
+        };
+        let up = DeviceTensor::stack_of(&s.up, s.n * ff, bytes(s.tys[0], ff, latent)?)?;
+        let down = DeviceTensor::stack_of(&s.down, s.n * latent, bytes(s.tys[1], latent, ff)?)?;
+        let stacks = [(s.tys[0], &*up), (s.tys[1], &*down)];
+        self.bulk_pair(cx, (rows, routed), route, stacks, (s.places, s.n))
     }
 
-    /// The slots of the `n` experts of one stack pair: the route over `places`, the up product
+    /// The slots of the `n` experts of one stack pair, by the product that reads it.
+    fn bulk_pair(
+        &self,
+        cx: &BulkCx<'_>,
+        (rows, routed): (&mut BulkRows, &mut Routed),
+        route: &mut GemmRoute,
+        [up, down]: [Stack<'_>; 2],
+        (places, n): (&DeviceBuffer<u32>, usize),
+    ) -> Result<(), GpuError> {
+        match product_of([up.0, down.0]) {
+            Some(Product::Tile) => {
+                let words = (up.1.buf(), down.1.buf());
+                self.bulk_stack(cx, (rows, routed), route, words, (places, n))
+            }
+            Some(Product::Grouped) => {
+                let iq = rows.iq.as_mut().ok_or(GpuError::State {
+                    what: WHAT,
+                    missing: "the strips of a load with i-quant experts",
+                })?;
+                self.bulk_strips(cx, (iq, routed), route, [up, down], (places, n))
+            }
+            None => Err(GpuError::shape(
+                WHAT,
+                format!("experts of {} over {}: no bulk product", up.0, down.0),
+            )),
+        }
+    }
+
+    /// [`Program::bulk_stack`] of an i-quant pair, a strip of the chunk's rows at a time: the route
+    /// and each slot's place, the latent rows quantized, the up product, its clamped square
+    /// quantized for the slots these stacks serve, the down product into the strip's slots.
+    fn bulk_strips(
+        &self,
+        cx: &BulkCx<'_>,
+        (iq, routed): (&mut IqRows, &mut Routed),
+        route: &mut GemmRoute,
+        [up, down]: [Stack<'_>; 2],
+        (places, n): (&DeviceBuffer<u32>, usize),
+    ) -> Result<(), GpuError> {
+        let (gpu, stream, fault) = (cx.gpu, cx.gpu.stream(), cx.fault);
+        let (latent, ff) = (self.moe.latent, self.moe.expert_ff);
+        let tys = [GemmWeight::from_ggml(up.0)?, GemmWeight::from_ggml(down.0)?];
+        route.over_experts(n)?;
+        for at in (0..cx.m).step_by(iq.rows) {
+            let m = iq.rows.min(cx.m - at);
+            let slots = m * N_USED;
+            let ids = Window::<u32>::of(&routed.ids, at * N_USED * 4, slots)?;
+            (cx.lin.g32()).enqueue_route_remap(stream, &ids, places, slots, route, fault)?;
+            let of = Places {
+                ids: &ids,
+                n: slots,
+                map: places,
+                row_off: 0,
+                n_expert: N_EXPERT,
+            };
+            (cx.places).enqueue_places(stream, &of, fault, &mut iq.sel)?;
+            let x = Window::<f32>::of(&routed.latent, at * latent * 4, m * latent)?;
+            gpu.enqueue_quantize_gemm(&x, m, &mut iq.x, fault)?;
+            cx.lin.gemm().enqueue_gemm(
+                stream,
+                GemmArgs {
+                    ty: tys[0],
+                    w: up.1,
+                    rows_per_expert: ff,
+                    act: &iq.x,
+                    route,
+                    input: GemmInput::Shared { top_k: N_USED },
+                    y: &mut iq.h,
+                },
+            )?;
+            let q = QuantSel {
+                x: &iq.h,
+                cols: 0..slots,
+                sel: &iq.sel,
+                n_card: n,
+            };
+            let scale = self.moe.clamp_scale;
+            (self.k.clamp).enqueue_quantize_sel_clamp_sqr(
+                stream,
+                &q,
+                scale,
+                (&mut iq.h_x).into(),
+                fault,
+            )?;
+            let to = at * N_USED * latent * 4;
+            let mut y = WindowMut::<f32>::of_mut(&mut routed.slots, to, slots * latent)?;
+            cx.lin.gemm().enqueue_gemm(
+                stream,
+                GemmArgs {
+                    ty: tys[1],
+                    w: down.1,
+                    rows_per_expert: latent,
+                    act: &iq.h_x,
+                    route,
+                    input: GemmInput::PerSlot,
+                    y: &mut y,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The slots of the `n` experts of one MXFP4 pair: the route over `places`, the up product
     /// with its activation, the down product.
     fn bulk_stack(
         &self,
@@ -668,7 +925,7 @@ impl Program {
         cx.dense(
             &p.up_proj,
             &rows.latent_normed,
-            (&mut routed.latent_x, &mut rows.plane),
+            (&mut routed.latent_x, &mut rows.dense),
             &mut c.upd,
         )?;
         c.pending = Pending::Upd { extra: true, at };
@@ -722,7 +979,7 @@ impl Program {
         cx.dense(
             &names[0],
             &rows.ffn_in,
-            (&mut rows.x, &mut rows.plane),
+            (&mut rows.x, &mut rows.dense),
             &mut rows.hidden,
         )?;
         self.k.clamp.enqueue_rows(
@@ -737,7 +994,7 @@ impl Program {
         cx.dense(
             &names[1],
             &rows.act,
-            (&mut rows.act_x[dense], &mut rows.plane),
+            (&mut rows.act_x[dense], &mut rows.dense),
             out,
         )?;
         if dense == 1 {
@@ -821,7 +1078,7 @@ impl Program {
         cx.dense(
             proj,
             &rows.act,
-            (&mut rows.pair_x, &mut rows.plane),
+            (&mut rows.pair_x, &mut rows.dense),
             &mut rows.ffn_in,
         )?;
         self.k.wide.enqueue(
@@ -840,8 +1097,64 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use bloomery_gpu::weights::HEAD_TENSOR;
+    use gguf::GgmlType;
 
-    use super::plane_words;
+    use super::{BulkWidths, IqRows, N_USED, Product, plane_words, product_of};
+
+    /// The Nano's widths over i-quant stacks.
+    const NANO: BulkWidths = BulkWidths {
+        dim: 3072,
+        proj: 18_528,
+        channels: 16_896,
+        betas: 72,
+        heads: 24,
+        gdp_out: 1536,
+        qkv: 16_896,
+        att: 16_896,
+        latent: 768,
+        expert_ff: 4096,
+        shared_ff: 4096,
+        dense_ff: 12_288,
+        plane: 0,
+        iq: true,
+    };
+
+    /// MXFP4 pairs take the tile, pairs of the grouped GEMM's i-quants that GEMM, whichever of them the up
+    /// and the down are; a pair of both, or of a type neither reads, has no bulk product.
+    #[test]
+    fn a_blocks_types_name_its_product() {
+        use GgmlType::{F32, IQ1_M, IQ2_XXS, IQ3_S, IQ3_XXS, MXFP4};
+        assert_eq!(product_of([MXFP4, MXFP4]), Some(Product::Tile));
+        for tys in [[IQ3_XXS, IQ3_XXS], [IQ3_S, IQ2_XXS], [IQ1_M, IQ3_S]] {
+            assert_eq!(product_of(tys), Some(Product::Grouped), "{tys:?}");
+        }
+        for tys in [[MXFP4, IQ3_S], [IQ3_S, MXFP4], [IQ3_S, F32]] {
+            assert_eq!(product_of(tys), None, "{tys:?}");
+        }
+    }
+
+    /// A chunk of the Nano's rows runs its i-quant experts in three strips, whose rows lie in the bytes the
+    /// other parts of a block take of the same regions: a load of them borrows no more for its experts.
+    ///
+    /// Mutant: a strip of the whole chunk, whose up rows are 661 MB of a region of 272 MB.
+    #[test]
+    fn a_strip_lies_in_the_regions_of_the_other_parts() {
+        for rows in [4032, 768, 192] {
+            let strip = NANO.strip(rows).expect("the strip");
+            assert_eq!(strip, rows / 3, "{rows}");
+            let held = IqRows::region_bytes(strip, &NANO).expect("the bytes");
+            for (part, region) in held.into_iter().zip(NANO.regions()) {
+                assert!(
+                    part <= region * rows,
+                    "{rows}: {part} bytes of {}",
+                    region * rows
+                );
+            }
+        }
+        let whole = IqRows::region_bytes(4032, &NANO).expect("the bytes")[1];
+        assert_eq!(whole, 4032 * N_USED * 4096 * 4);
+        assert!(whole > NANO.regions()[1] * 4032);
+    }
 
     /// The plane holds the widest matrix the bulk pass multiplies, a byte a value, and never the head, which is
     /// fourteen times it on this load.

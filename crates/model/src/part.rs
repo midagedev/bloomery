@@ -366,6 +366,20 @@ impl<S: Source, F: Fn(&str) -> bool> Source for Filtered<'_, S, F> {
     }
 }
 
+/// The bytes `at` of a tensor kept as `held`, its runs one after another, as slices of them.
+fn across<'a>(held: &[&'a [u8]], at: &std::ops::Range<usize>) -> Vec<&'a [u8]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for run in held {
+        let (lo, hi) = (at.start.max(start), at.end.min(start + run.len()));
+        if lo < hi {
+            out.push(&run[lo - start..hi - start]);
+        }
+        start += run.len();
+    }
+    out
+}
+
 impl Source for Split {
     type Error = Error;
 
@@ -416,11 +430,19 @@ impl Source for Split {
         let (shard, t) = self
             .find(name)
             .ok_or_else(|| refuse(name, "is not in the file"))?;
+        let (info, runs) = part_at(t, p.at.as_ref())?;
+        if matches!(self.place(name), Some(gguf::Place::Runs { .. })) {
+            let held = self.runs(name)?;
+            return Ok(Part {
+                info,
+                bytes: Bytes::File(runs.iter().flat_map(|r| across(&held, r)).collect()),
+                scale: None,
+            });
+        }
         let data = self
             .shard(shard)
             .ok_or_else(|| refuse(name, format!("names shard {shard}")))?
             .data(t)?;
-        let (info, runs) = part_at(t, p.at.as_ref())?;
         let find = |n: &str| {
             let (s, t) = self.find(n)?;
             Some((self.shard(s)?, t))

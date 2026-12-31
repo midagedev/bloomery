@@ -34,6 +34,7 @@ use bloomery_gpu::checkpoint::saved::Spans;
 use bloomery_gpu::draft::DraftHead;
 use bloomery_gpu::head::{Head, HeadNorm};
 use bloomery_gpu::host::swap::BoundaryAt;
+use bloomery_gpu::joined::Joins;
 use bloomery_gpu::model::HostServed;
 use bloomery_gpu::mtp::{MtpInputArgs, MtpKernels};
 use bloomery_gpu::weights::Weights;
@@ -65,11 +66,9 @@ mod bulk;
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Draft";
 
-/// A read logit whose factor is 1: `sigmoid(30)` is 1 in f32 (`1 + 9.4e-14` rounds to 1), and so
-/// in bf16. With a write logit of 0 (`2 sigmoid(0) = 1`) and no forgetting (`max_forget` 0, a keep
-/// factor of 1) the one-stream wide residual is the draft's plain `x <- x + update`.
-const PLAIN_READ: [f32; 1] = [30.0];
-const PLAIN_WRITE: [f32; 1] = [0.0];
+/// The factors of a one-stream wide residual that is the draft's plain `x <- x + update`: every
+/// read, write and keep factor 1.
+const PLAIN: [f32; 1] = [1.0];
 
 /// A gate's FAIL-first: a defect of the draft's inputs, each of which the draft's clauses must
 /// turn red.
@@ -511,9 +510,11 @@ impl Draft {
             },
         )?;
         self.prog.begin(gpu, m)?;
+        let site = (&self.w, self.eh_proj.as_str());
+        let fault = gpu.unlabelled_sink();
         self.prog
             .lin()
-            .enqueue(gpu, (&self.w, &self.eh_proj), &self.pack, m, &mut self.x)?;
+            .enqueue(gpu, site, fault, &self.pack, m, &mut self.x)?;
         self.prog.enqueue_block(
             gpu,
             &self.w,
@@ -631,10 +632,11 @@ impl Body {
         let mut w = source.load(stream, &prefix)?;
         let qkv = [names::ATTN_Q, names::ATTN_K, names::ATTN_V].map(|s| nb(b, s));
         let refs: Vec<&str> = qkv.iter().map(String::as_str).collect();
-        w.join_rows(stream, &refs, attn_qkv(b))?;
+        let mut joins = Joins::default();
+        joins.join(stream, &mut w, &refs, attn_qkv(b))?;
         let kw = [names::INDEXER_K, names::INDEXER_W].map(|s| nb(b, s));
         let refs: Vec<&str> = kw.iter().map(String::as_str).collect();
-        w.join_rows(stream, &refs, indexer_kw(b))?;
+        joins.join(stream, &mut w, &refs, indexer_kw(b))?;
         let host = |name: &str| -> Result<Vec<f32>, GpuError> {
             to_host(stream, w.f32_buf(WHAT, &nb(b, name))?)
         };
@@ -673,27 +675,26 @@ impl Body {
         .map(|s| nb(b, s));
         let block = BlockIn {
             attn_reader: ReaderIn {
-                read_logit: &PLAIN_READ,
+                read: &PLAIN,
                 norm: &attn_norm,
             },
             attn_writer: WriterIn {
-                write_logit: &PLAIN_WRITE,
-                retention_logit: &PLAIN_WRITE,
+                write: &PLAIN,
+                keep: &PLAIN,
             },
             ffn: Some(FfnIn {
                 reader: ReaderIn {
-                    read_logit: &PLAIN_READ,
+                    read: &PLAIN,
                     norm: &ffn_norm,
                 },
                 writer: WriterIn {
-                    write_logit: &PLAIN_WRITE,
-                    retention_logit: &PLAIN_WRITE,
+                    write: &PLAIN,
+                    keep: &PLAIN,
                 },
                 sites: FfnSites::Moe(MoeSites {
-                    shortcut: short_norm.as_deref().map(|norm| ReaderIn {
-                        read_logit: &PLAIN_READ,
-                        norm,
-                    }),
+                    shortcut: short_norm
+                        .as_deref()
+                        .map(|norm| ReaderIn { read: &PLAIN, norm }),
                     gate: &sites[0],
                     bias: &bias,
                     down_proj: &sites[1],
@@ -709,7 +710,6 @@ impl Body {
             dim: hp.n_embd,
             streams: 1,
             eps: hp.rms_eps,
-            max_forget: 0.0,
             // The draft's one stream is of the trunk's type.
             bf16: !hp.wide.fp32,
         };
@@ -728,10 +728,10 @@ impl Body {
             (wide, moe),
             &[block],
             ReaderIn {
-                read_logit: &PLAIN_READ,
+                read: &PLAIN,
                 norm: &out_norm,
             },
-            DRAFT_ROWS,
+            (DRAFT_ROWS, joins),
         )?;
         let dims = Dims {
             dim: hp.n_embd,
@@ -758,7 +758,7 @@ impl Body {
         let mixers = Mixers::new(gpu, dims, vec![Some(layer)], (DRAFT_ROWS, ctx))?;
         let d = hp.n_embd;
         let rows = |n: usize| DeviceBuffer::<f32>::zeroed(stream, DRAFT_ROWS * n);
-        let row_head = RowHead::new(gpu, hp.n_vocab)?;
+        let row_head = RowHead::new(gpu, (w_trunk, &names::output()), hp.n_vocab)?;
         let draft = Draft {
             prog,
             mixers,
@@ -789,6 +789,7 @@ impl Body {
         // (the trunk's score rows at its pass rows and the draft's cache, score and key rows).
         let per_pos = PASS_SCORE_ROW * body.cap() as u64 + DRAFT_POS_BYTES;
         body.draft = Some(draft);
+        body.refit_bulk(gpu, w_trunk)?;
         // Before the check: a captured verify's heads are the model's, and count against the plan too.
         Body::capture_verifies(model)?;
         let made = made + model.body(WHAT)?.verify_head_bytes() as u64;

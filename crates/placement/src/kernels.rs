@@ -591,6 +591,50 @@ pub const fn relu2_entry(ty: GgmlType) -> Option<DownEntry> {
     }
 }
 
+/// Whether the relu² leg's clamped form over the 128-value [`DownAct::Q8Act`] runs a routed stack
+/// of `ty`, in either role: the i-quants in the file's blocks, whose raw-block `_sel` over that
+/// form (`QuantSelKernels::enqueue_gemv_sel`, an up as a down-shaped `_sel`) runs the step and
+/// whose grouped GEMM ([`gemm`]) runs the prompt over the same quantized rows. Beside
+/// [`relu2_leg_runs`], whose form is the 32-value one; a type may be in both.
+#[must_use]
+pub const fn relu2_q8act_runs(ty: GgmlType) -> bool {
+    matches!(
+        down(ty),
+        Some((
+            DownEntry::Iq1s
+                | DownEntry::Iq1m
+                | DownEntry::Iq2xxs
+                | DownEntry::Iq2xs
+                | DownEntry::Iq2s
+                | DownEntry::Iq3xxs
+                | DownEntry::Iq3s
+                | DownEntry::Iq4xs,
+            DownAct::Q8Act
+        ))
+    )
+}
+
+/// The activation form the relu² leg's clamped run reads a layer's `up` and `down` stacks over:
+/// the 128-value one where both run it ([`relu2_q8act_runs`]), else the 32-value one where both
+/// run that ([`relu2_leg_runs`]); `None` for a layer that has no one form, which the leg refuses.
+#[must_use]
+pub const fn relu2_clamped_act(up: GgmlType, down: GgmlType) -> Option<DownAct> {
+    if relu2_q8act_runs(up) && relu2_q8act_runs(down) {
+        Some(DownAct::Q8Act)
+    } else if relu2_leg_runs(up) && relu2_leg_runs(down) {
+        Some(DownAct::Q8Blocks32)
+    } else {
+        None
+    }
+}
+
+/// Whether the relu² leg's clamped run reads a routed stack of `ty` over either form, beside a
+/// stack of its own type. A layer's two types run where [`relu2_clamped_act`] names their form.
+#[must_use]
+pub const fn relu2_clamped_runs(ty: GgmlType) -> bool {
+    relu2_clamped_act(ty, ty).is_some()
+}
+
 /// The values a [`DownAct::Q8Act`] column holds whole: its super-blocks of 256.
 pub const Q8_ACT_UNIT: u64 = 256;
 
@@ -1194,6 +1238,50 @@ mod tests {
             if card_relu2_runs(ty) {
                 assert_eq!(relu2_entry(ty), up(ty), "{ty:?}");
             }
+        }
+    }
+
+    /// The relu² leg's clamped run reads every i-quant over the 128-value form, each with a grouped
+    /// GEMM entry over the same rows for the prompt; a layer runs one form, so an i-quant beside
+    /// MXFP4 has none, IQ1_S and IQ2_XXS (in both forms' tables) run beside either, and the
+    /// 32-value types keep the form they had. Mutants: [`relu2_clamped_act`] asking one stack alone
+    /// (a layer of an i-quant and MXFP4 gets a form); an entry dropped from [`relu2_q8act_runs`].
+    #[test]
+    fn the_clamped_relu2_leg_reads_a_layer_over_one_form() {
+        use GgmlType::{
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, MXFP4, Q4_K, Q8_0,
+        };
+        let wide: Vec<GgmlType> = ALL.into_iter().filter(|&ty| relu2_q8act_runs(ty)).collect();
+        let mut want = [IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS].to_vec();
+        want.sort_by_key(|ty| ALL.iter().position(|a| a == ty));
+        assert_eq!(wide, want);
+        for &ty in &wide {
+            let gemm = gemm(ty).unwrap_or_else(|| panic!("{ty}: no prompt GEMM"));
+            assert!(!gemm_reads_blocks32(gemm), "{ty}");
+            for &down in &wide {
+                assert_eq!(
+                    relu2_clamped_act(ty, down),
+                    Some(DownAct::Q8Act),
+                    "{ty} {down}"
+                );
+            }
+        }
+        for (up, down) in [(IQ3_S, MXFP4), (MXFP4, IQ3_S), (Q8_0, IQ2_S), (Q4_K, Q4_K)] {
+            assert_eq!(relu2_clamped_act(up, down), None, "{up} {down}");
+        }
+        for (up, down) in [(MXFP4, MXFP4), (MXFP4, IQ1_S), (IQ2_XXS, Q8_0)] {
+            assert_eq!(
+                relu2_clamped_act(up, down),
+                Some(DownAct::Q8Blocks32),
+                "{up} {down}"
+            );
+        }
+        for ty in ALL {
+            assert_eq!(
+                relu2_clamped_runs(ty),
+                relu2_leg_runs(ty) || relu2_q8act_runs(ty),
+                "{ty}"
+            );
         }
     }
 

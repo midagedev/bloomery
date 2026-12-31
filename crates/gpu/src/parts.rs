@@ -558,6 +558,8 @@ impl InPlace {
                 .filter_map(|(_, t)| {
                     let held = match header.place(&t.name)? {
                         Place::File { .. } => Held::File,
+                        // The part source reads the runs; no host reader takes one matrix of them.
+                        Place::Runs { .. } => return None,
                         Place::Stack { codes_at, .. } => Held::Stack(codes_at.len()),
                         Place::Made => return None,
                     };

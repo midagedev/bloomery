@@ -14,6 +14,7 @@ pub mod ernie55;
 pub mod exaone_moe;
 pub mod hy_v4_flash;
 pub mod kimi_k3;
+pub mod nemochonk;
 
 /// The Engram facts of architecture `arch`; `None` for an architecture whose
 /// files carry no Engram table.

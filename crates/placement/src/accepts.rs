@@ -114,8 +114,9 @@ pub enum Program {
     /// DeltaProduct mixers, the multi-query attention over the FP8 indexer's list, the wide
     /// residual's boundaries, the dense and shared blocks in the tanh-clamped square, the router
     /// and the latent projections), the plan's card experts of each `E` block by the common card
-    /// leg's relu² form in MXFP4 ([`kernels::relu2_leg_runs`], the clamp the body's launch adds)
-    /// and the rest on the host tier.
+    /// leg's relu² form behind the clamped square (MXFP4 over the 32-value activation, the
+    /// i-quants in the file's blocks over the 128-value one, [`kernels::relu2_clamped_act`]) and
+    /// the rest on the host tier.
     Mistral5Body,
     /// The Muse Glimmer body (`crates/gpu-glimmer`): a dense 30B on one card, whole (the head-128
     /// attention over a 2,048-key window ring on three layers in four and every key, with no
@@ -597,12 +598,20 @@ pub fn ds41_bulk_refuses(types: [GgmlType; 3]) -> Option<usize> {
     types.iter().position(|ty| !runs(ty))
 }
 
+/// Whether the relu² leg's clamped run has one activation form for a layer of this up and down
+/// ([`kernels::relu2_clamped_act`]); the leg has no tier form of its own.
+#[must_use]
+pub const fn clamped_pair(up: GgmlType, down: GgmlType, _tier: bool) -> bool {
+    kernels::relu2_clamped_act(up, down).is_some()
+}
+
 /// Program `p`'s layer rule over the gate·up and down types, where its leg
 /// has one beyond its arms ([`RoutedRule::Leg`]'s `pair`).
 #[must_use]
 pub fn leg_pair(p: Program) -> Option<LegPair> {
     match p {
         Program::Deepseek41Chain => Some(ds41_pair),
+        Program::Mistral5Body => Some(clamped_pair),
         _ => None,
     }
 }
@@ -724,9 +733,14 @@ pub fn leg_arms(p: Program) -> Option<LegArms> {
             down: fused_down_leg,
             mixed: leg_mixed(p),
         }),
-        Program::ErgoBody | Program::Mistral5Body => Some(LegArms {
+        Program::ErgoBody => Some(LegArms {
             gate_up: kernels::relu2_leg_runs,
             down: kernels::relu2_leg_runs,
+            mixed: leg_mixed(p),
+        }),
+        Program::Mistral5Body => Some(LegArms {
+            gate_up: kernels::relu2_clamped_runs,
+            down: kernels::relu2_clamped_runs,
             mixed: leg_mixed(p),
         }),
         // The host stage holds every stack on the host: no card leg.
@@ -886,9 +900,17 @@ pub fn routed_rule(p: Program) -> RoutedRule {
         },
         // The relu² form's arm for both stacks, in the leg's card format (MXFP4, IQ1_S and
         // IQ2_XXS in the file's blocks).
-        Program::ErgoBody | Program::Mistral5Body => RoutedRule::Leg {
+        Program::ErgoBody => RoutedRule::Leg {
             gate_up: ergo_leg_card,
             down: ergo_leg_card,
+            pair: leg_pair(p),
+            mixed: leg_mixed(p),
+        },
+        // The same form behind the clamped square, over either activation a layer's two types share
+        // ([`leg_pair`]).
+        Program::Mistral5Body => RoutedRule::Leg {
+            gate_up: clamped_leg_card,
+            down: clamped_leg_card,
             pair: leg_pair(p),
             mixed: leg_mixed(p),
         },
@@ -906,6 +928,12 @@ pub fn routed_rule(p: Program) -> RoutedRule {
 /// 32-value `_sel` reads, so the type says it for either part.
 fn ergo_leg_card(ty: GgmlType) -> Option<CardFormat> {
     kernels::relu2_leg_runs(ty).then(|| leg_card_format(ty))
+}
+
+/// The Mistral 5 body's plan arm, an up and a down alike: [`kernels::relu2_clamped_runs`], in the
+/// leg's card format.
+fn clamped_leg_card(ty: GgmlType) -> Option<CardFormat> {
+    kernels::relu2_clamped_runs(ty).then(|| leg_card_format(ty))
 }
 
 /// The latent MoE body's plan arm: [`latent_leg_runs`], in its card format.
@@ -1910,6 +1938,36 @@ mod tests {
                 "a {ty} up over an IQ1_S down"
             );
         }
+    }
+
+    /// The Mistral 5 body's card leg runs a layer whose up and down share an activation form: the
+    /// i-quants of a mixed file beside each other, MXFP4 beside MXFP4, never one beside the other,
+    /// each stack loaded in the file's blocks; the Ergo body's rule keeps to the 32-value form.
+    /// Mutants: [`leg_pair`] without the body (an IQ3_S up over an MXFP4 down is placed, and its
+    /// load refuses the block); the body on [`kernels::relu2_leg_runs`] (no IQ3_S layer is placed).
+    #[test]
+    fn the_mistral5_body_runs_its_iquant_layers_on_the_clamped_leg() {
+        use GgmlType::{IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, MXFP4, Q4_K};
+        let iq = [IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS];
+        let p = Program::Mistral5Body;
+        let RoutedRule::Leg { gate_up, down, .. } = routed_rule(p) else {
+            panic!("the Mistral 5 body's routed experts run on a card leg");
+        };
+        for up in iq {
+            assert_eq!(gate_up(up), Some(CardFormat::KQuant), "{up}");
+            assert_eq!(down(up), Some(CardFormat::KQuant), "{up}");
+            for dn in iq {
+                assert_eq!(leg_runs(p, [up, up, dn]), Some(true), "up {up}, down {dn}");
+            }
+        }
+        assert_eq!(leg_runs(p, [MXFP4; 3]), Some(true));
+        for (up, dn) in [(IQ3_S, MXFP4), (MXFP4, IQ3_S), (Q4_K, Q4_K)] {
+            assert_eq!(leg_runs(p, [up, up, dn]), Some(false), "up {up}, down {dn}");
+        }
+        assert_eq!(
+            leg_runs(Program::ErgoBody, [IQ3_S, IQ3_S, IQ3_S]),
+            Some(false)
+        );
     }
 
     /// The latent MoE body's card leg runs, beside IQ2_XXS and the four 32-value-block types the

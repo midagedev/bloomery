@@ -46,7 +46,7 @@ pub struct BlockSpec {
 /// The weights an `E` block adds to the FFN's: the shortcut read and the routed branch, beside the shared expert.
 #[derive(Clone, Copy, Debug)]
 pub struct MoeFfn<'a> {
-    /// `shortcut_moe_reader.read_logit`.
+    /// `shortcut_moe_reader`.
     pub shortcut_reader: Reader<'a>,
     /// `shortcut_moe_pre_norm.weight`, `[dim]`.
     pub shortcut_norm: &'a [f32],
@@ -243,7 +243,6 @@ mod tests {
                 dim: f.spec_usize("dim"),
                 streams: f.spec_usize("streams"),
                 norm_eps: f.spec_f32("norm_eps"),
-                max_forget: f.spec_f32("max_forget"),
                 precision,
             },
             moe: MoeSpec {
@@ -263,19 +262,20 @@ mod tests {
     /// Block `i` of the fixture's stack: 0 a mixer alone, 1 a mixer and the MoE, 2 a mixer and the dense FFN.
     fn weights_of(f: &Fixture, i: usize) -> BlockWeights<'_> {
         let g = |n: &str| f.get(&format!("s.b{i}.{n}"));
+        let factor = |n: &str| f.factor(&format!("s.b{i}.{n}"));
         let ffn = (i > 0).then(|| FfnPart {
             reader: Reader {
-                read_logit: g("ffn_conn.read_logit"),
+                read: factor("ffn_conn.read_logit"),
             },
             writer: Writer {
-                write_logit: g("ffn_conn.write_logit"),
-                retention_logit: g("ffn_conn.retention_logit"),
+                write: factor("ffn_conn.write_logit"),
+                keep: factor("ffn_conn.retention_logit"),
             },
             norm: g("ffn_norm"),
             kind: if i == 1 {
                 FfnKind::Moe(MoeFfn {
                     shortcut_reader: Reader {
-                        read_logit: g("shortcut_conn.read_logit"),
+                        read: factor("shortcut_conn.read_logit"),
                     },
                     shortcut_norm: g("shortcut_norm"),
                     routed: RoutedWeights {
@@ -301,11 +301,11 @@ mod tests {
         });
         BlockWeights {
             attn_reader: Reader {
-                read_logit: g("attn_conn.read_logit"),
+                read: factor("attn_conn.read_logit"),
             },
             attn_writer: Writer {
-                write_logit: g("attn_conn.write_logit"),
-                retention_logit: g("attn_conn.retention_logit"),
+                write: factor("attn_conn.write_logit"),
+                keep: factor("attn_conn.retention_logit"),
             },
             attn_norm: g("attn_norm"),
             ffn,
@@ -370,7 +370,7 @@ mod tests {
             .chunks_exact(spec.wide.row_len())
             .flat_map(|x| {
                 spec.wide
-                    .readout(x, f.get("s.final.read_logit"), f.get("s.final.norm"))
+                    .readout(x, f.factor("s.final.read_logit"), f.get("s.final.norm"))
                     .unwrap()
             })
             .collect();

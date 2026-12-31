@@ -546,6 +546,16 @@ impl Iq2XxsTab {
         thread::sync_threads();
         Iq2XxsTab(t)
     }
+
+    /// The table at `t` as it stands, for a launch that decodes no IQ2_XXS row.
+    ///
+    /// # Safety
+    ///
+    /// No sub-block is decoded through it.
+    #[inline(always)]
+    pub(crate) unsafe fn unfilled(t: *const u32) -> Iq2XxsTab {
+        Iq2XxsTab(t)
+    }
 }
 
 /// The `iq2xxs_grid` entry `i`'s magnitudes at nibble `n` (bytes `4n .. 4n + 4`

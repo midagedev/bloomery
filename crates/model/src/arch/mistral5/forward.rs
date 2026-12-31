@@ -7,8 +7,8 @@
 //! * [`Model::bind`] reads the header's tensors from a [`Tensors`] source (a checkpoint folder's part source, a GGUF split, a
 //!   test's map) and holds them as the owners take them: every dense tensor widened to f32 through [`gguf::quant::dequant_row`]
 //!   (BF16 as stored; the MXFP8 blocks the folder's `Use::Mxfp8Scaled` made, which are the reference's `e4m3(w / scale) * scale`
-//!   exactly), the embedding and the head as stored bytes (a row is widened where it is read), and each MoE block's two MXFP4
-//!   expert stacks as stored bytes, 49.6 GB over the 28 blocks of the released model, which no f32 copy could hold.
+//!   exactly), the embedding and the head as stored bytes (a row is widened where it is read), and each MoE block's two
+//!   expert stacks as stored bytes, in MXFP4 49.6 GB over the 28 blocks of the released model, which no f32 copy could hold.
 //! * [`Model::pass`] runs `n` tokens through the 40 blocks of the layout (the wide residual's embedding, [`block::block_step`]
 //!   per block with the block's mixer as the closure, the readout, the final norm and the head's logits at the last position).
 //!   One token is a decode step; the state ([`Session`]: each `M` block's [`gdp::State`], each `*` block's [`attn::Cache`], the
@@ -46,7 +46,7 @@ use std::fmt;
 use std::ops::Range;
 
 use gguf::GgmlType;
-use gguf::quant::{QuantError, bf16_bits_to_f32, dequant_row};
+use gguf::quant::{QuantError, dequant_row};
 
 use super::attn::{self, AttnError};
 use super::block::{
@@ -323,7 +323,7 @@ struct GdpW {
     q_conv: Vec<f32>,
     k_conv: Vec<f32>,
     v_conv: Vec<f32>,
-    a_log: Vec<f32>,
+    rate: Vec<f32>,
     dt_bias: Vec<f32>,
     o_norm: Vec<f32>,
 }
@@ -341,7 +341,7 @@ impl GdpW {
             q_conv: &self.q_conv,
             k_conv: &self.k_conv,
             v_conv: &self.v_conv,
-            a_log: &self.a_log,
+            rate: &self.rate,
             dt_bias: &self.dt_bias,
             o_norm: &self.o_norm,
         }
@@ -379,9 +379,9 @@ struct MoeW<'s> {
     norm: Vec<f32>,
     shared_w1: Vec<f32>,
     shared_w2: Vec<f32>,
-    /// `ffn_up_exps.weight`, MXFP4, `[latent, ff, n_expert]`: expert `e`'s rows are `ff` rows of `latent` values.
+    /// `ffn_up_exps.weight` as stored, `[latent, ff, n_expert]`: expert `e`'s rows are `ff` rows of `latent` values.
     stack_w1: Part<'s>,
-    /// `ffn_down_exps.weight`, MXFP4, `[ff, latent, n_expert]`.
+    /// `ffn_down_exps.weight` as stored, `[ff, latent, n_expert]`.
     stack_w2: Part<'s>,
 }
 
@@ -428,9 +428,29 @@ pub struct Model<'s> {
     resident: u64,
 }
 
-/// MXFP4: values and bytes of one block.
-const MX_VALUES: u64 = 32;
-const MX_BYTES: u64 = 17;
+/// The bytes of one row of `info`, whose type a row decode reads: refused by name where a row is no whole blocks, or the part
+/// is not the rows its dims give.
+fn row_bytes(info: &gguf::TensorInfo) -> Result<usize, ForwardError> {
+    let (Some(blck), Some(size)) = (info.ty.blck_size(), info.ty.type_size()) else {
+        return Err(ForwardError::Decode {
+            name: info.name.clone(),
+            source: QuantError::Unsupported(info.ty),
+        });
+    };
+    let k = info.dims.first().copied().unwrap_or(0);
+    let rows: u64 = info.dims.iter().skip(1).product();
+    let row = k / blck * size;
+    if k == 0 || !k.is_multiple_of(blck) || rows * row != info.nbytes {
+        return Err(ForwardError::Shape {
+            name: info.name.clone(),
+            detail: format!(
+                "{} bytes, dims {:?}: not whole rows of {} blocks",
+                info.nbytes, info.dims, info.ty
+            ),
+        });
+    }
+    Ok(row as usize)
+}
 
 impl<'s> Model<'s> {
     /// The model `hp` describes from `tensors`: every trunk block's tensors widened, the stacks and the two vocabulary matrices
@@ -466,23 +486,20 @@ impl<'s> Model<'s> {
         })
         .map_err(|e| ForwardError::Unsupported(e.to_string()))?;
 
-        let want_bf16 = |name: String, dims: Vec<u64>| -> Result<Part<'s>, ForwardError> {
+        let rows = |name: String| -> Result<Part<'s>, ForwardError> {
             let part = tensors.part(&name)?;
-            if part.info.dims != dims || part.info.ty != GgmlType::BF16 {
+            let dims = [e, hp.n_vocab as u64];
+            if part.info.dims != dims {
                 return Err(ForwardError::Shape {
                     name,
-                    detail: format!(
-                        "is {:?} {:?}; the forward reads {:?} {dims:?}",
-                        part.info.ty,
-                        part.info.dims,
-                        GgmlType::BF16
-                    ),
+                    detail: format!("is {:?}; the forward reads {dims:?}", part.info.dims),
                 });
             }
+            row_bytes(&part.info)?;
             Ok(part)
         };
-        let embed = want_bf16(names::token_embd(), vec![e, hp.n_vocab as u64])?;
-        let head = want_bf16(names::output(), vec![e, hp.n_vocab as u64])?;
+        let embed = rows(names::token_embd())?;
+        let head = rows(names::output())?;
         let out_norm = load(tensors, &names::output_norm(), &[e])?;
         let out_read = load(
             tensors,
@@ -545,7 +562,7 @@ impl<'s> Model<'s> {
                 q_conv: get(names::GDP_Q_CONV)?,
                 k_conv: get(names::GDP_K_CONV)?,
                 v_conv: get(names::GDP_V_CONV)?,
-                a_log: get(names::GDP_A_LOG)?,
+                rate: get(names::GDP_RATE)?,
                 dt_bias: get(names::GDP_DT_BIAS)?,
                 o_norm: get(names::GDP_OUT_NORM)?,
             })),
@@ -578,25 +595,18 @@ impl<'s> Model<'s> {
                             ForwardError::Unsupported(format!("no dims for the stem {stem}"))
                         })?;
                         let part = tensors.part(&name)?;
-                        let per_expert = hp.moe.latent as u64 * hp.moe.ff as u64;
-                        let want = per_expert / MX_VALUES * MX_BYTES * hp.moe.n_expert as u64;
-                        if part.info.ty != GgmlType::MXFP4
-                            || part.info.dims != d
-                            || part.info.nbytes != want
-                            || part.spans().len() != 1
-                        {
+                        if part.info.dims != d || part.spans().len() != 1 {
                             return Err(ForwardError::Shape {
                                 name,
                                 detail: format!(
-                                    "is {:?} {:?} in {} runs of {} bytes; the forward reads one run of {:?} {d:?}, {want} bytes",
+                                    "is {:?} {:?} in {} runs; the forward reads one run of {d:?}",
                                     part.info.ty,
                                     part.info.dims,
                                     part.spans().len(),
-                                    part.info.nbytes,
-                                    GgmlType::MXFP4
                                 ),
                             });
                         }
+                        row_bytes(&part.info)?;
                         Ok(part)
                     };
                     FfnW::Moe(Box::new(MoeW {
@@ -670,7 +680,6 @@ impl<'s> Model<'s> {
             dim: self.hp.n_embd,
             streams: self.hp.wide.streams,
             norm_eps: self.hp.rms_eps,
-            max_forget: self.hp.wide.max_forget,
             precision: self.options.residual.unwrap_or(if self.hp.wide.fp32 {
                 Precision::F32
             } else {
@@ -763,11 +772,11 @@ impl<'s> Model<'s> {
         w1: &mut [f32],
         w2: &mut [f32],
     ) -> Result<(), QuantError> {
-        let per = self.hp.moe.latent * self.hp.moe.ff;
-        let bytes = per / MX_VALUES as usize * MX_BYTES as usize;
         for (part, dst) in [(&m.stack_w1, w1), (&m.stack_w2, w2)] {
+            // `bind` held the stack to `n_expert` equal matrices of whole rows in one run.
+            let bytes = part.info.nbytes as usize / self.hp.moe.n_expert;
             let spans = part.spans();
-            dequant_row(GgmlType::MXFP4, &spans[0][e * bytes..(e + 1) * bytes], dst)?;
+            dequant_row(part.info.ty, &spans[0][e * bytes..(e + 1) * bytes], dst)?;
         }
         Ok(())
     }
@@ -786,7 +795,7 @@ impl BlockW<'_> {
         n += match &self.mixer {
             MixerW::Gdp(g) => f(&[
                 &g.wq, &g.wk, &g.wv, &g.wo_gate, &g.wo, &g.w_decay, &g.w_beta, &g.q_conv,
-                &g.k_conv, &g.v_conv, &g.a_log, &g.dt_bias, &g.o_norm,
+                &g.k_conv, &g.v_conv, &g.rate, &g.dt_bias, &g.o_norm,
             ]),
             MixerW::Dsa(d) => f(&[
                 &d.wq,
@@ -974,13 +983,14 @@ impl Model<'_> {
         let d = self.hp.n_embd;
         let wide = self.wide();
         let bytes = joined(&self.embed);
+        let stride = row_bytes(&self.embed.info)?;
         let mut buf = vec![0.0f32; d];
         let mut streams = Vec::with_capacity(ids.len() * wide.row_len());
         for &id in ids {
             let row = id as usize;
             dequant_row(
-                GgmlType::BF16,
-                &bytes[row * d * 2..(row + 1) * d * 2],
+                self.embed.info.ty,
+                &bytes[row * stride..(row + 1) * stride],
                 &mut buf,
             )
             .map_err(|source| ForwardError::Decode {
@@ -1024,11 +1034,11 @@ impl Model<'_> {
             };
             let block_w = BlockWeights {
                 attn_reader: Reader {
-                    read_logit: &bw.attn_read,
+                    read: &bw.attn_read,
                 },
                 attn_writer: Writer {
-                    write_logit: &bw.attn_write,
-                    retention_logit: &bw.attn_keep,
+                    write: &bw.attn_write,
+                    keep: &bw.attn_keep,
                 },
                 attn_norm: &bw.attn_norm,
                 ffn: bw
@@ -1123,7 +1133,7 @@ impl Model<'_> {
                 let shortcut = wide.read_normed(
                     x,
                     Reader {
-                        read_logit: &m.shortcut_read,
+                        read: &m.shortcut_read,
                     },
                     &m.shortcut_norm,
                 )?;
@@ -1172,7 +1182,7 @@ impl Model<'_> {
             FfnW::Dense { w1, w2 } => FfnKind::Dense(FfnWeights { w1, w2 }),
             FfnW::Moe(m) => FfnKind::Moe(MoeFfn {
                 shortcut_reader: Reader {
-                    read_logit: &m.shortcut_read,
+                    read: &m.shortcut_read,
                 },
                 shortcut_norm: &m.shortcut_norm,
                 routed: RoutedWeights {
@@ -1191,12 +1201,10 @@ impl Model<'_> {
             }),
         };
         FfnPart {
-            reader: Reader {
-                read_logit: &f.read,
-            },
+            reader: Reader { read: &f.read },
             writer: Writer {
-                write_logit: &f.write,
-                retention_logit: &f.keep,
+                write: &f.write,
+                keep: &f.keep,
             },
             norm: &f.norm,
             kind,
@@ -1262,7 +1270,7 @@ impl Model<'_> {
         }
     }
 
-    /// The head's f32 logits for one hidden row: `output.weight` (BF16, `[dim, vocab]`) times it, each logit a dot accumulated
+    /// The head's f32 logits for one hidden row: `output.weight` (`[dim, vocab]`, a row widened where it is read) times it, each logit a dot accumulated
     /// in f64 and rounded once.
     fn logits(&self, hidden: &[f32]) -> Result<Vec<f32>, ForwardError> {
         if let Some(index) = hidden.iter().position(|v| !v.is_finite()) {
@@ -1273,24 +1281,39 @@ impl Model<'_> {
         }
         let (d, vocab) = (self.hp.n_embd, self.hp.n_vocab);
         let bytes = joined(&self.head);
+        let stride = row_bytes(&self.head.info)?;
         let mut logits = vec![0.0f32; vocab];
+        let failed = std::sync::Mutex::new(None);
         let shared = Shared::new(&mut logits);
         par_chunks(vocab, vocab * d, |r| {
+            let mut row = vec![0.0f32; d];
             for v in r {
-                let row = &bytes[v * d * 2..(v + 1) * d * 2];
+                let stored = &bytes[v * stride..(v + 1) * stride];
+                if let Err(e) = dequant_row(self.head.info.ty, stored, &mut row) {
+                    failed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_or_insert(e);
+                    return;
+                }
                 let dot = row
-                    .as_chunks::<2>()
-                    .0
                     .iter()
                     .zip(hidden)
-                    .fold(0.0f64, |a, (w, &h)| {
-                        a + f64::from(bf16_bits_to_f32(u16::from_le_bytes(*w))) * f64::from(h)
-                    });
+                    .fold(0.0f64, |a, (&w, &h)| a + f64::from(w) * f64::from(h));
                 // SAFETY: `v` is inside this chunk's range of `0..vocab`, which no other chunk has.
                 unsafe { shared.put(v, dot as f32) };
             }
         });
-        Ok(logits)
+        match failed
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Some(source) => Err(ForwardError::Decode {
+                name: names::output(),
+                source,
+            }),
+            None => Ok(logits),
+        }
     }
 }
 
@@ -1358,7 +1381,6 @@ mod tests {
             },
             wide: Wide {
                 streams: 3,
-                max_forget: 0.1,
                 fp32: false,
             },
             logits_fp32: true,
@@ -1494,6 +1516,85 @@ mod tests {
             assert_eq!(whole.position(), IDS.len());
             assert_eq!(pass.final_hidden.len(), d);
             assert_eq!(pass.logits.len(), 40);
+        }
+    }
+
+    /// The matrices of a file whose rows are in the types llama.cpp quantizes to (each tensor its own) give the logits of the
+    /// same values in F32, bit for bit: every type is widened by `gguf::quant::dequant_row`, the embedding, the head and the
+    /// expert stacks among them.
+    #[test]
+    fn rows_of_every_file_type_are_their_values() {
+        const TYPES: [GgmlType; 11] = [
+            GgmlType::IQ1_S,
+            GgmlType::IQ1_M,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+            GgmlType::IQ4_XS,
+            GgmlType::Q4_K,
+            GgmlType::Q8_0,
+            GgmlType::BF16,
+        ];
+        let mut hp = tiny();
+        // Rows of whole 256-value super-blocks.
+        hp.n_embd = 256;
+        hp.dense_ff = 256;
+        (hp.moe.latent, hp.moe.ff, hp.moe.shared_ff) = (256, 256, 256);
+        (hp.gdp.v_dim, hp.attn.head_dim) = (128, 128);
+        for shift in 0..TYPES.len() {
+            let mut rng = Rng(0x51 + shift as u64);
+            let mut held = Made::new(&hp, 0x9E37_79B9_7F4A_7C15);
+            let mut wide = Made::new(&hp, 0x9E37_79B9_7F4A_7C15);
+            let mut n = shift;
+            for (name, (ty, dims, bytes)) in &mut held.0 {
+                let k = dims[0] as usize;
+                if dims.len() < 2 || !k.is_multiple_of(256) {
+                    continue;
+                }
+                let to = TYPES[n % TYPES.len()];
+                n += 1;
+                let rows = dims[1..].iter().product::<u64>() as usize;
+                let (per, size) = (to.blck_size().unwrap(), to.type_size().unwrap());
+                let row = k / per as usize * size as usize;
+                let mut raw = Vec::with_capacity(rows * row);
+                while raw.len() < rows * row {
+                    let mut block: Vec<u8> = (0..size)
+                        .map(|_| ((rng.next() + 1.0) * 127.5) as u8)
+                        .collect();
+                    match to {
+                        GgmlType::BF16 => block = vec![block[0], 0x3c],
+                        // Every block opens with its half-precision scale; a Q4_K's offsets follow it.
+                        GgmlType::Q4_K => block[..4].copy_from_slice(&[0, 0x10, 0, 0x10]),
+                        // An IQ1_M's scale is the top nibbles of its last four words.
+                        GgmlType::IQ1_M => {
+                            for (at, top) in [(49, 0), (51, 0), (53, 0x40), (55, 0x10)] {
+                                block[at] = block[at] & 0xf | top;
+                            }
+                        }
+                        _ => block[..2].copy_from_slice(&[0, 0x14]),
+                    }
+                    raw.extend(block);
+                }
+                let mut values = vec![0.0f32; rows * k];
+                for (src, dst) in raw.chunks_exact(row).zip(values.chunks_exact_mut(k)) {
+                    gguf::quant::dequant_row(to, src, dst).unwrap();
+                }
+                assert!(values.iter().all(|v| v.is_finite()), "{name} {to}");
+                (*ty, *bytes) = (to, raw);
+                let flat = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                *wide.0.get_mut(name).unwrap() = (GgmlType::F32, dims.clone(), flat);
+            }
+            assert!(n - shift > TYPES.len(), "each type at some tensor");
+            let logits = |made: &Made| {
+                let m = Model::bind(hp.clone(), made, Options::default()).unwrap();
+                m.pass(&mut m.new_session(), &IDS, Capture::default())
+                    .unwrap()
+                    .logits
+            };
+            let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            assert_eq!(bits(logits(&held)), bits(logits(&wide)), "shift {shift}");
         }
     }
 

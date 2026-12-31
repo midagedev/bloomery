@@ -19,10 +19,10 @@
 //! a lane, every load issued before the first use, the row held in registers through its norm, and
 //! the sum of squares kept in pairs of f32 ([`crate::dsum`]) instead of on the card's FP64 units.
 //!
-//! The per-sublayer factors `f_s = sigmoid(read_logit_s)`, `c_s = 2 sigmoid(write_logit_s)` and
-//! `r_s = 1 - max_forget · sigmoid(-retention_logit_s)` do not depend on the token: they are
-//! resolved once at load on the host ([`Coef`]) by the host reference's own arithmetic, so the card
-//! and the host share their bits. With `bf16` (the header sets no `residual.fp32`: bf16 streams)
+//! The per-sublayer factors `f_s` (read), `c_s` (write) and `r_s` (keep) do not depend on the
+//! token: the header holds them (`model::arch::mistral5::wide`'s, made of the checkpoint's logits
+//! where it is read) and [`Coef`] lays them out once at load, so the card and the host share their
+//! bits. With `bf16` (the header sets no `residual.fp32`: bf16 streams)
 //! the fused kernel's rounding points are kept: the read factor (at load), each update, each stored
 //! stream value, the mix before the norm and the norm's output are rounded to bf16 (ties to even)
 //! and held in f32; without it nothing is rounded. The norm squares in f32, sums the
@@ -531,13 +531,12 @@ mod wide_kernels {
 }
 
 /// The residual's shape and arithmetic (`params.json` `dim`, `wide_residual.num_residuals`,
-/// `norm_eps`, `wide_residual.retention.max_forget`, and whether the streams are bf16).
+/// `norm_eps`, and whether the streams are bf16).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WideSpec {
     pub dim: usize,
     pub streams: usize,
     pub eps: f32,
-    pub max_forget: f32,
     /// The bf16 rounding points; f32 streams have none.
     pub bf16: bool,
 }
@@ -564,52 +563,33 @@ impl WideSpec {
     }
 }
 
-/// `1 / (1 + e^-x)` in f32: the host reference's `sigmoid` (`model::arch::mistral5::wide`).
-#[must_use]
-pub fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
-
-/// A sublayer's resolved factors, made once at load by the host reference's arithmetic.
+/// A sublayer's factors as the card reads them, laid out once at load.
 pub struct Coef;
 
 impl Coef {
-    /// A reader's factors from its `read_logit[streams]`: `sigmoid(l)`, rounded to bf16 under
-    /// `spec.bf16` (the fused kernel casts the factor to the stream's type).
-    pub fn reader(spec: &WideSpec, read_logit: &[f32]) -> Result<Vec<f32>, GpuError> {
-        expect(spec, "read_logit", read_logit)?;
-        Ok(read_logit
-            .iter()
-            .map(|&l| rnd(sigmoid(l), spec.bf16))
-            .collect())
+    /// A reader's factors `read[streams]`, rounded to bf16 under `spec.bf16` (the fused kernel
+    /// casts the factor to the stream's type).
+    pub fn reader(spec: &WideSpec, read: &[f32]) -> Result<Vec<f32>, GpuError> {
+        expect(spec, "read factors", read)?;
+        Ok(read.iter().map(|&f| rnd(f, spec.bf16)).collect())
     }
 
-    /// A writer's factors from its `write_logit[streams]` and `retention_logit[streams]`: the
-    /// `streams` write factors `2 sigmoid(w)`, then the `streams` keep factors
-    /// `1 - max_forget · sigmoid(-r)` (one FMA, as the reference computes it).
-    pub fn writer(
-        spec: &WideSpec,
-        write_logit: &[f32],
-        retention_logit: &[f32],
-    ) -> Result<Vec<f32>, GpuError> {
-        expect(spec, "write_logit", write_logit)?;
-        expect(spec, "retention_logit", retention_logit)?;
-        let write = write_logit.iter().map(|&l| sigmoid(l) * 2.0);
-        let keep = retention_logit
-            .iter()
-            .map(|&l| sigmoid(-l).mul_add(-spec.max_forget, 1.0));
-        Ok(write.chain(keep).collect())
+    /// A writer's factors: `write[streams]`, then `keep[streams]`.
+    pub fn writer(spec: &WideSpec, write: &[f32], keep: &[f32]) -> Result<Vec<f32>, GpuError> {
+        expect(spec, "write factors", write)?;
+        expect(spec, "keep factors", keep)?;
+        Ok([write, keep].concat())
     }
 }
 
-/// `logits` holds one finite value a stream.
-fn expect(spec: &WideSpec, what: &'static str, logits: &[f32]) -> Result<(), GpuError> {
-    if logits.len() != spec.streams || logits.iter().any(|l| !l.is_finite()) {
+/// `factors` holds one finite value a stream.
+fn expect(spec: &WideSpec, what: &'static str, factors: &[f32]) -> Result<(), GpuError> {
+    if factors.len() != spec.streams || factors.iter().any(|l| !l.is_finite()) {
         return Err(GpuError::shape(
             "mistral5::Coef",
             format!(
                 "{what}: {} values, want {} finite ones (one a stream)",
-                logits.len(),
+                factors.len(),
                 spec.streams
             ),
         ));

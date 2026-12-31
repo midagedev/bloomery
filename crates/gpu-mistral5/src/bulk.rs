@@ -7,7 +7,8 @@
 //! once a pass. On an `E` block the chunks run their fronts and mixers first, the routing on its
 //! way to the host meanwhile; then the experts the card holds, over every chunk; then the hottest of
 //! the others as their copies land; then, chunk by chunk, the join with what the host summed. An
-//! expert no row reaches costs nothing.
+//! expert no row reaches costs nothing. The experts are MXFP4 blocks, on the MXFP8 tile, or
+//! i-quants, on the grouped GEMM.
 //!
 //! A chunk keeps its carry between blocks ([`Carry`]) and its routed rows inside one ([`Routed`]);
 //! the scratch ([`BulkRows`]) is one chunk's. They and the copies' ring lie in the stage card's
@@ -27,6 +28,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use bloomery_gpu::card_slots::CardSlotKernels;
 use bloomery_gpu::gemm::{BulkKernels, GEMM_MAX_SLOTS, GemmRoute};
 use bloomery_gpu::head::Head;
 use bloomery_gpu::host::bulk::{
@@ -37,9 +39,11 @@ use bloomery_gpu::host::bulk_share::{BulkShare, ShareShape, ShareStats, copy_of}
 use bloomery_gpu::host::placed::PlacedHost;
 use bloomery_gpu::host::slots::{HOST, Slot};
 use bloomery_gpu::host::swap::SwapSource;
+use bloomery_gpu::joined::WideSites;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, PinnedStage, Window, is_card_oom};
 use cuda_core::DeviceBuffer;
+use gguf::GgmlType;
 use model::arch::mistral5::names;
 use runtime::bulk::{BulkLimits, BulkPass, passes};
 use runtime::xsplit::Constants;
@@ -74,8 +78,10 @@ pub const BULK_LIMITS: BulkLimits = BulkLimits {
 /// [`HostRun::widen_union`]: bloomery_gpu::host::run::HostRun::widen_union
 const SHARE_SLOTS: usize = 2;
 
-/// The bytes of the Nano's expert, which [`SHARE_PRICES`] and [`PART`] are stated for.
+/// The bytes of the Nano's expert in MXFP4, which [`SHARE_PRICES`] and [`PART`] are stated for, and
+/// its weights.
 const NANO_EXPERT: usize = 3_342_336;
+const NANO_WEIGHTS: usize = 2 * 768 * 4096;
 
 /// What the split of a pass's host experts prices them at. [derived] the lane's 27.9 GB/s; a host
 /// expert's 3.34 MB beside the lane's three passes over the same DRAM, 60 us, or 6.8 us a row at
@@ -94,11 +100,13 @@ const SHARE_PRICES: Constants = Constants {
     top_k: N_USED,
 };
 
-/// [`SHARE_PRICES`] for experts of `expert` bytes: the host's terms are passes over an expert's weights, so they grow with it.
-fn share_prices(expert: usize) -> Constants {
+/// [`SHARE_PRICES`] for experts of `expert` bytes and `weights` weights: what the host reads of an expert grows with its
+/// bytes, what it multiplies a row with its weights, whatever the file spends on one.
+fn share_prices(expert: usize, weights: usize) -> Constants {
     let x = expert as f64 / NANO_EXPERT as f64;
+    let w = weights as f64 / NANO_WEIGHTS as f64;
     Constants {
-        host_us_per_col: SHARE_PRICES.host_us_per_col * x,
+        host_us_per_col: SHARE_PRICES.host_us_per_col * w,
         host_us_fixed: SHARE_PRICES.host_us_fixed * x,
         ..SHARE_PRICES
     }
@@ -151,6 +159,9 @@ pub(crate) struct Bulk {
     widths: BulkWidths,
     tile: BulkKernels,
     lin: Lin,
+    slot_places: CardSlotKernels,
+    /// The types of each block's routed stacks ([`Body::expert_tys`]).
+    tys: Vec<Option<[GgmlType; 2]>>,
     route: GemmRoute,
     words: DeviceBuffer<u32>,
     words_host: PinnedStage<u32>,
@@ -246,8 +257,11 @@ struct Block<'a> {
     w: &'a Weights,
     tile: &'a BulkKernels,
     lin: &'a Lin,
+    slot_places: &'a CardSlotKernels,
     prog: &'a Program,
     b: usize,
+    /// The types of the block's routed stacks, up and down.
+    tys: [GgmlType; 2],
     /// Rows a chunk, in order.
     rows: &'a [usize],
 }
@@ -259,6 +273,7 @@ impl Block<'_> {
             w: self.w,
             tile: self.tile,
             lin: self.lin,
+            places: self.slot_places,
             b: self.b,
             m,
             fault: self.gpu.layer_sink(self.b)?,
@@ -291,6 +306,7 @@ impl Block<'_> {
         let s = Streamed {
             up: seg.stack(self.b, 0)?,
             down: seg.stack(self.b, 1)?,
+            tys: self.tys,
             places,
             n,
         };
@@ -332,8 +348,10 @@ impl Bulk {
         if (0..blocks).any(|b| body.walk[b].moe && body.prog.n_card(b) == 1) {
             return Ok(Err("a block with one card expert"));
         }
-        if !body.prog.bulk_runs(w) {
-            return Ok(Err("the card's experts are not MXFP4 file blocks"));
+        if !body.prog.bulk_runs(w, &body.expert_tys) {
+            return Ok(Err(
+                "a block's experts are neither MXFP4 file blocks nor the grouped GEMM's i-quants",
+            ));
         }
         if part.is_some_and(|p| p < 2) {
             return Err(GpuError::shape(
@@ -351,7 +369,12 @@ impl Bulk {
                 ),
             ));
         }
-        let widths = body.prog.bulk_widths(w, body.mixers.bulk_widths());
+        let widths = (body.prog).bulk_widths(w, body.mixers.bulk_widths(), &body.expert_tys);
+        let drafted = body.draft.as_ref().and_then(|d| d.lin().wide().cloned());
+        let wide = match (body.prog.lin().wide().cloned(), drafted) {
+            (Some(trunk), Some(draft)) => Some(trunk.and(draft)),
+            (trunk, draft) => trunk.or(draft),
+        };
         let widest = BulkPass::of(limits.pass_rows, &limits);
         let lenders: Vec<LoanLayer> = (0..blocks)
             .filter(|&b| body.walk[b].moe && body.prog.n_card(b) > 0)
@@ -364,7 +387,12 @@ impl Bulk {
             .collect();
         let expert = expert_bytes(body, |b| source.part_bytes(b));
         let part = part.unwrap_or_else(|| part_of(expert));
-        let need = need(body, |b| source.part_bytes(b), (part, &widest, &widths));
+        let need = need(
+            body,
+            |b| source.part_bytes(b),
+            (part, &widest),
+            (&widths, wide.as_ref()),
+        )?;
         let loan = Loan::new(gpu.stream(), w, &lenders, |l| source.part_bytes(l), need)?;
         let Some(loan) = loan else {
             return Ok(Err(NO_ROOM));
@@ -393,7 +421,9 @@ impl Bulk {
             part,
             widths,
             tile,
-            lin: Lin::new(gpu, limits.chunk_rows)?,
+            lin: Lin::lent(gpu, wide, limits.chunk_rows)?,
+            slot_places: CardSlotKernels::load(gpu.context())?,
+            tys: body.expert_tys.clone(),
             route: GemmRoute::new(stream, limits.chunk_rows * N_USED, N_EXPERT)?,
             words: DeviceBuffer::zeroed(stream, words)?,
             words_host: PinnedStage::new(gpu.context(), words)?,
@@ -405,7 +435,7 @@ impl Bulk {
             share: BulkShare::new(
                 gpu,
                 share,
-                share_prices(expert),
+                share_prices(expert, 2 * widths.latent * widths.expert_ff),
                 (limits.chunk_rows, widest.chunks()),
             )?,
             held: None,
@@ -479,7 +509,7 @@ impl Bulk {
             carries.push(Carry::cut(room, rows, wide)?);
             routed.push(Routed::cut(room, rows, &self.widths)?);
         }
-        let rows = BulkRows::cut(room, shape.chunk, &self.widths)?;
+        let rows = BulkRows::cut(room, shape.chunk, &self.widths, self.lin.wide())?;
         let views = Views {
             carries,
             routed,
@@ -579,6 +609,7 @@ impl Bulk {
                     w,
                     tile: &self.tile,
                     lin: &self.lin,
+                    places: &self.slot_places,
                     b,
                     m,
                     fault,
@@ -628,6 +659,7 @@ impl Bulk {
                     w,
                     tile: &self.tile,
                     lin: &self.lin,
+                    places: &self.slot_places,
                     b,
                     m,
                     fault,
@@ -655,6 +687,7 @@ impl Bulk {
                 w,
                 tile: &self.tile,
                 lin: &self.lin,
+                places: &self.slot_places,
                 b: blocks - 1,
                 m,
                 fault: gpu.layer_sink(blocks - 1)?,
@@ -696,6 +729,8 @@ impl Bulk {
         let Bulk {
             tile,
             lin,
+            slot_places,
+            tys,
             route,
             places,
             share,
@@ -706,8 +741,13 @@ impl Bulk {
             w,
             tile,
             lin,
+            slot_places,
             prog,
             b,
+            tys: tys.get(b).copied().flatten().ok_or(GpuError::State {
+                what: WHAT,
+                missing: "the types of the block's experts",
+            })?,
             rows,
         };
         let map = |i: usize| Window::<u32>::of(places, i * N_EXPERT * 4, N_EXPERT);
@@ -789,18 +829,19 @@ fn segment_bytes<'a>(body: &Body, parts: impl Fn(usize) -> &'a [usize], part: us
 }
 
 /// The card bytes a pass of `shape` borrows with copies of `part` experts: the ring's segments, the carries, the routed rows and
-/// one chunk's scratch.
+/// one chunk's scratch, the rows of the dense sites `wide` among it.
 fn need<'a>(
     body: &Body,
     parts: impl Fn(usize) -> &'a [usize],
-    (part, shape, widths): (usize, &BulkPass, &BulkWidths),
-) -> usize {
+    (part, shape): (usize, &BulkPass),
+    (widths, wide): (&BulkWidths, Option<&WideSites>),
+) -> Result<usize, GpuError> {
     let row = Carry::row_bytes(body.dim, body.prog.streams()) + Routed::row_bytes(widths);
-    PARTS * (segment_bytes(body, parts, part) + 256)
+    Ok(PARTS * (segment_bytes(body, parts, part) + 256)
         + shape.rows * row
         + shape.chunks() * 12 * 256
-        + BulkRows::bytes(shape.chunk, widths)
-        + SLACK
+        + BulkRows::bytes(shape.chunk, widths, wide)?
+        + SLACK)
 }
 
 impl Body {
@@ -877,6 +918,23 @@ impl Body {
                 },
                 Err(why) => return Ok(Err(why)),
             }
+        }
+    }
+
+    /// Make the bulk prompt's buffers again where a draft armed after them reads rows of its own: a
+    /// chunk's scratch is cut for the dense sites of both ([`Lin::wide`]). Refused by name where the
+    /// card's experts no longer lend the room.
+    pub(crate) fn refit_bulk(&mut self, gpu: &Gpu, w: &Weights) -> Result<(), GpuError> {
+        let reads = (self.draft.as_ref()).is_some_and(|d| d.lin().wide().is_some());
+        let Some(limits) = self.bulk.as_ref().map(|b| b.limits).filter(|_| reads) else {
+            return Ok(());
+        };
+        match self.fit_bulk(gpu, w, limits, None)? {
+            Ok(_) => Ok(()),
+            Err(why) => Err(GpuError::shape(
+                WHAT,
+                format!("with the draft's rows: {why}"),
+            )),
         }
     }
 
@@ -1031,8 +1089,9 @@ impl Body {
         let bytes = need(
             self,
             |b| host.lane.part_bytes(b),
-            (bulk.part, &shapes[0], &bulk.widths),
-        );
+            (bulk.part, &shapes[0]),
+            (&bulk.widths, bulk.lin.wide()),
+        )?;
         let room = host.open(machine, gpu.stream(), bytes)?;
         // Launches run from here on: the state is the call's end or a reset's.
         self.verified = None;
@@ -1132,18 +1191,27 @@ mod tests {
         assert_eq!(part_of(1 << 30), 2, "a copy holds two at least");
     }
 
-    /// The rows an expert needs before its copy is the cheaper side are the same at every size: both sides are its bytes.
+    /// The rows an expert needs before its copy is the cheaper side are the same at every size of one type: both sides
+    /// grow with its weights. A type of fewer bits turns at fewer rows, as its copy is shorter and its products are not.
     #[test]
-    fn the_split_turns_at_the_same_rows_at_every_expert() {
-        let turn = |bytes: usize| {
-            let c = share_prices(bytes);
+    fn the_split_turns_at_the_same_rows_at_every_expert_of_a_type() {
+        let turn = |bytes: usize, weights: usize| {
+            let c = share_prices(bytes, weights);
             (bytes as f64 / c.lane_b_per_us - c.host_us_fixed) / c.host_us_per_col
         };
+        let (nano, flash) = (6_291_456, 22_020_096);
         assert_eq!(
-            share_prices(3_342_336).host_us_per_col,
+            share_prices(3_342_336, nano).host_us_per_col,
             SHARE_PRICES.host_us_per_col
         );
-        assert!((turn(11_698_176) - turn(3_342_336)).abs() < 1e-9);
+        let mxfp4 = turn(3_342_336, nano);
+        assert!((turn(11_698_176, flash) - mxfp4).abs() < 1e-9);
+        // IQ3_XXS: 98 bytes a 256-value super-block, beside MXFP4's 136.
+        let iq3_xxs = turn(nano / 256 * 98, nano);
+        assert!(
+            (iq3_xxs / mxfp4 - 98.0 / 136.0).abs() < 1e-9,
+            "{iq3_xxs} rows beside {mxfp4}"
+        );
     }
 
     /// A block that lent nothing stands between two that did: the copies queued ahead at its turn

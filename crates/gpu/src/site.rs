@@ -91,6 +91,7 @@ use crate::gemm::{
     BlockOrder, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput,
     GemmKernels, GemmRoute, GemmWeight, MmaForm, ProductOut, SwigluSlots,
 };
+use crate::host::bulk::Rooms;
 use crate::kquant::Act;
 use crate::model::fit::{act_col_bytes, act32_col_bytes, fp4_col_bytes, mxfp8_col_bytes};
 use crate::mxfp4::Nvfp4Kernels;
@@ -1591,6 +1592,53 @@ impl ByName {
         m: usize,
         out: Out<'_>,
     ) -> Result<(), GpuError> {
+        self.part_on(gpu, stream, (k, g32), (w, name), (fault, false), x, m, out)
+    }
+
+    /// [`ByName::gemv_on`] of the resident weights `parts` of one width over the same rows `x`:
+    /// each writes its rows, from the first `parts` gives it, of the `stride`-value columns of
+    /// `y`. The rows are quantized once for every part that reads them so.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the card, the stream, the kernels, the parts, the sink, the rows, their count and the joined output (rust-quality R8)"
+    )]
+    pub fn gemv_parts_on(
+        &mut self,
+        gpu: &Gpu,
+        stream: &cuda_core::CudaStream,
+        kernels: (Option<&ByNameKernels>, Option<&Gemm32Kernels>),
+        (w, parts): (&Weights, &[(String, usize)]),
+        fault: FaultSink,
+        x: &DeviceBuffer<f32>,
+        m: usize,
+        (y, stride): (&mut DeviceBuffer<f32>, usize),
+    ) -> Result<(), GpuError> {
+        let mut held = false;
+        for (name, at) in parts {
+            let out = Out::part(y, *at, stride);
+            self.part_on(gpu, stream, kernels, (w, name), (fault, held), x, m, out)?;
+            held |= resident_type(w, "site::ByName::gemv_parts", name)?.reads() == Form::Q8x128;
+        }
+        Ok(())
+    }
+
+    /// [`ByName::gemv_on`], where `held` says the q8_1 form of the weight's width holds `x`'s `m`
+    /// columns already.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the card, the stream, the kernels, the site, the sink, the rows, their count and the output (rust-quality R8)"
+    )]
+    fn part_on(
+        &mut self,
+        gpu: &Gpu,
+        stream: &cuda_core::CudaStream,
+        (k, g32): (Option<&ByNameKernels>, Option<&Gemm32Kernels>),
+        (w, name): (&Weights, &str),
+        (fault, held): (FaultSink, bool),
+        x: &DeviceBuffer<f32>,
+        m: usize,
+        out: Out<'_>,
+    ) -> Result<(), GpuError> {
         const WHAT: &str = "site::ByName::gemv";
         let weight = w.resident(WHAT, name)?;
         let ty = resident_ty(WHAT, (None, weight, name))?;
@@ -1639,18 +1687,10 @@ impl ByName {
             }
             Form::Q8x128 => {
                 let k = k.ok_or(GpuError::state(WHAT, "the by-name kernels"))?;
-                let wk = weight.k();
-                let act = self
-                    .acts
-                    .iter_mut()
-                    .find(|a| a.k() == wk && a.m() == m)
-                    .ok_or_else(|| {
-                        GpuError::shape(
-                            WHAT,
-                            format!("{name}: no q8_1 form of {m} columns of {wk} values was made"),
-                        )
-                    })?;
-                gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
+                let act = act_of(&mut self.acts, (m, weight.k()), name)?;
+                if !held {
+                    gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
+                }
                 let key = (ty, w, name);
                 let row_major = kgemv_order(ty) == Some(Order::RowMajor) && m > 1;
                 if m == 1 && !whole {
@@ -1678,7 +1718,38 @@ impl ByName {
     }
 }
 
+/// The q8_1 form of `m` columns of `k` values among `acts`, or a named error of the site `name`.
+fn act_of<'a>(
+    acts: &'a mut [Q8Act],
+    (m, k): (usize, usize),
+    name: &str,
+) -> Result<&'a mut Q8Act, GpuError> {
+    acts.iter_mut()
+        .find(|a| a.k() == k && a.m() == m)
+        .ok_or_else(|| {
+            GpuError::shape(
+                "site::ByName::gemv",
+                format!("{name}: no q8_1 form of {m} columns of {k} values was made"),
+            )
+        })
+}
+
 impl ByName {
+    /// Enqueue the quantization of the `m` rows of `k` values `x` on `stream` for a launch of the
+    /// site `name` that the caller makes: the form it writes. A fault raises into `fault`.
+    pub(crate) fn quantized(
+        &mut self,
+        (gpu, stream): (&Gpu, &cuda_core::CudaStream),
+        name: &str,
+        x: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        fault: FaultSink,
+    ) -> Result<&Q8Act, GpuError> {
+        let act = act_of(&mut self.acts, (m, k), name)?;
+        gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
+        Ok(act)
+    }
+
     /// Whether `gate` and `up` are NVFP4 sites of one shape: the pair [`ByName::gate_up_swiglu`] runs
     /// as one launch at one column. Any other pair, or a name `w` does not hold, is no such pair (the
     /// caller runs the two projections and the SwiGLU, which name a missing weight themselves).
@@ -2004,6 +2075,38 @@ impl WideActs {
                 .then(|| DeviceBuffer::zeroed(stream, cols * k))
                 .transpose()?,
         })
+    }
+
+    /// [`WideActs::new`]'s q8 forms (`forms.q128`, `forms.q32`) as views of `room`. Refused by name:
+    /// a form past those two, and a room that ends before them.
+    pub fn cut(
+        room: &mut Rooms,
+        forms: WideForms,
+        cols: usize,
+        k: usize,
+    ) -> Result<WideActs, GpuError> {
+        if forms != WideForms::q8(forms.q128, forms.q32) {
+            return Err(GpuError::shape(
+                "WideActs::cut",
+                format!("{forms:?}: a room holds the q8 forms alone"),
+            ));
+        }
+        Ok(WideActs {
+            q128: (forms.q128)
+                .then(|| GemmAct::cut(room, cols, k))
+                .transpose()?,
+            q32: (forms.q32)
+                .then(|| GemmAct32::cut(room, cols, k))
+                .transpose()?,
+            f32: None,
+        })
+    }
+
+    /// The bytes [`WideActs::cut`] takes of a room.
+    pub fn room_bytes(forms: WideForms, cols: usize, k: usize) -> Result<usize, GpuError> {
+        let q128 = forms.q128.then(|| GemmAct::room_bytes(cols, k));
+        let q32 = forms.q32.then(|| GemmAct32::room_bytes(cols, k));
+        Ok(q128.transpose()?.unwrap_or(0) + q32.transpose()?.unwrap_or(0))
     }
 
     pub fn bytes(&self) -> usize {

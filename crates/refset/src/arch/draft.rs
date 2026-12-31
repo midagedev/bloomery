@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 
 use super::ling33;
 use super::mimo2;
+use super::mistral5;
 use super::qwen4exp;
 
 /// The lever the MTP rows name their draft file by.
@@ -869,7 +870,8 @@ pub static MIMO2_BESIDE: BesideDraft = BesideDraft {
 
 /// Every family's beside-file draft: the rows a `--hf` resolve looks for in a
 /// repo.
-static BESIDE_DRAFTS: &[&BesideDraft] = &[&qwen4exp::mtp::BESIDE, &ling33::BESIDE];
+static BESIDE_DRAFTS: &[&BesideDraft] =
+    &[&qwen4exp::mtp::BESIDE, &ling33::BESIDE, &mistral5::BESIDE];
 
 /// Every beside-file draft row.
 #[must_use]
@@ -976,17 +978,19 @@ mod tests {
     }
 
     /// An architecture with no row has no draft to fetch or open: every
-    /// family of the table but qwen4exp and Ling 3.3 (bailingmoe3), and a string no
+    /// family of the table but qwen4exp, Ling 3.3 (bailingmoe3) and Mistral 5, and a string no
     /// family states ([`MIMO2_BESIDE`] is not in the table; its doc says why).
     // PIN(2026-12-26): bailingmoe3 gained a row, its DSpark draft, so `--hf` and a start
     // by name fetch it beside the set.
+    // PIN(2026-12-31): mistral5 gained a row, its next-token block as a file of its own, so a
+    // `--hf` start of the GGUF fetches it beside the trunk.
     #[test]
     fn a_family_without_a_row_has_no_beside_draft() {
         for f in all() {
             let Some(arch) = f.arch else { continue };
             assert_eq!(
                 beside_draft(arch).is_some(),
-                matches!(arch, "qwen4exp" | "bailingmoe3"),
+                matches!(arch, "qwen4exp" | "bailingmoe3" | "mistral5"),
                 "{}: the row's presence for {arch}",
                 f.name
             );

@@ -71,6 +71,16 @@ impl GemmAct {
         })
     }
 
+    /// The bytes [`GemmAct::cut`] takes of a room at `cols` columns of `k` values.
+    pub fn room_bytes(cols: usize, k: usize) -> Result<usize, GpuError> {
+        let [q3, q4, q6, s8, d8] = Self::lens(cols, k)?;
+        Ok(Rooms::taken::<u64>(q3)
+            + [q4, q6, s8, d8]
+                .map(Rooms::taken::<u32>)
+                .iter()
+                .sum::<usize>())
+    }
+
     /// The planes' lengths at `cols` columns of `k` values.
     fn lens(cols: usize, k: usize) -> Result<[usize; 5], GpuError> {
         let what = "GemmAct::new";

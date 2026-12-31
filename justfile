@@ -6105,6 +6105,13 @@ gate-gpu-mistral5-stream:
 # (ref_mistral5_real) and, beside six-bit words, over the eight-bit ones. Real tier only; one 32 GB card (the 5090).
 gate-gpu-mistral5-real:
     ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-real && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_real --bin generate_mistral5 && draft=$(bash tools/ref/mistral5/draft-file.sh /models/NemoChonk-Nano-95B-A7B-Preview) && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real /models/NemoChonk-Nano-95B-A7B-Preview "$draft"'
+
+# A published quantized Mistral 5 Nano file (BLOOMERY_NEMOCHONK_GGUF, its mtp- file beside it) placed on one card and the
+# host: gate_mistral5_real's `gguf` arm, the bulk prompt over the file's i-quants against the same load's small passes, the
+# drafts off it, the steps after it and the slots its loan gives back. Refused by name (exit 67) with the variable unset.
+# Real tier only; one 32 GB card (the 5090).
+gate-gpu-mistral5-gguf:
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-gguf && bash tools/ref/needs-env.sh gate-gpu-mistral5-gguf BLOOMERY_NEMOCHONK_GGUF && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_real && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real "$BLOOMERY_NEMOCHONK_GGUF" gguf'
 # --- end mistral5-body ---
 
 # --- mistral5-vision (round chonk-vision) ---

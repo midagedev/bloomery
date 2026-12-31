@@ -433,7 +433,7 @@ fn companion_err(path: &Path, detail: impl Into<String>) -> LoadError {
 }
 
 /// `first`'s directory, as a path that can be read.
-fn dir_of(first: &Path) -> &Path {
+pub(crate) fn dir_of(first: &Path) -> &Path {
     first
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -490,7 +490,7 @@ fn dates_of(meta: &[(String, Value)]) -> Vec<&str> {
 
 /// The tensor count the GGUF file at `path` states in its first 16 bytes;
 /// `None` for a file that is no GGUF.
-fn stated_tensors(path: &Path) -> std::io::Result<Option<u64>> {
+pub(crate) fn stated_tensors(path: &Path) -> std::io::Result<Option<u64>> {
     let mut head = [0u8; 16];
     match std::fs::File::open(path)?.read_exact(&mut head) {
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
