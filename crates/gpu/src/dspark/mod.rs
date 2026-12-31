@@ -314,7 +314,7 @@ pub fn planes_to_card(
             cuda_core::memory::memcpy_htod_async(
                 p.cu_deviceptr(),
                 m.as_ptr(),
-                size_of_val(&m[..]),
+                size_of_val(m),
                 stream.cu_stream(),
             )
         }

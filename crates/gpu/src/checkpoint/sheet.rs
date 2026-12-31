@@ -303,7 +303,7 @@ impl<'a> Sheet<'a> {
             Err(short) => return Ok(Err(short)),
         };
         let base = staged.rows_ptr();
-        // SAFETY (each closure): every slot lies in the extent, which is lent to these planes alone
+        // SAFETY: every slot lies in the extent, which is lent to these planes alone
         // and neither read nor returned before the copy lands: the end event is held with it below,
         // and a failure in `run` waits for the lane's stream first.
         let at = |p: usize| unsafe { base.add(self.planes[p].at) };
@@ -311,9 +311,9 @@ impl<'a> Sheet<'a> {
             after,
             keeps.map(|n| (n, self.front.iter().map(Read::bytes).sum())),
             self.bytes() as u64,
-            // SAFETY: above.
+            // SAFETY: `at`'s reasons, for the plane it points into.
             |stream| unsafe { enqueue(stream, &self.planes, &self.front, at) },
-            // SAFETY: above.
+            // SAFETY: `at`'s reasons, for the plane it points into.
             |stream| unsafe { enqueue(stream, &self.planes, &self.rest, at) },
         )?;
         staged.hold(Arc::clone(copy.end()));
