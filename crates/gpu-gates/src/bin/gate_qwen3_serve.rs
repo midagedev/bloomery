@@ -2290,6 +2290,7 @@ mod gate {
                     ubatch: ubatch_size()?,
                     kv: KvQ8::F16,
                     media: false,
+                    weights: bloomery_levers::PassWeights::File,
                 };
                 let q = q3place::PlaceQ3::qwen35(&split, Place::parse("cuda0")?, o)?;
                 q.budget_for_card_experts(ctx, want, bloomery_levers::parse_bytes(PLACED_BUDGET)?)

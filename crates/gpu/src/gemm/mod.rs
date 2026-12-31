@@ -77,6 +77,7 @@ mod nvfp4mma;
 #[macro_use]
 mod gemm32;
 mod remap;
+mod twin;
 
 // After `gemm32`, for the same reason.
 mod kernels32;
@@ -111,6 +112,8 @@ pub use kernels32::Gemm32Kernels;
 pub use remap::place_map;
 pub use route::{BlockOrder, GemmRoute, GemmTile, RouteSet};
 pub use swiglu32::SwigluSlots;
+pub(crate) use twin::TwinPlanes;
+pub use twin::{Nvfp4Twin, TWIN_ROWS, slot_bytes as twin_slot_bytes};
 pub use wide::DenseForm;
 
 /// Slots one route table and one GEMM take: an 8,192-token unit at sixteen

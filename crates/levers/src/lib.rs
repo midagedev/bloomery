@@ -36,10 +36,11 @@ pub use registry::{
     AUTOTUNE, BULK_PROMPT, BULK_SHARE, BULK_SHARE_MAX, ELASTIC, INK2_DENSE, INK2_LOOPCD,
     INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES, INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES,
     INK2_PASSES_MAX, METAL_MX8, MXFP6, NL_WEIGHTS, NL_WEIGHTS_MAX, NL_WEIGHTS_MIN,
-    NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS, PREPARE_Q8, PROJ_ACT,
-    PROMPT_YIELD, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, RESEAT, RESEAT_MAX, ROUTE_CENSUS,
-    ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES,
-    ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP, SLOT_ROWS, SPLIT_WALK, XSTREAM,
+    NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS, PASS_WEIGHTS, PREPARE_Q8,
+    PROJ_ACT, PROMPT_YIELD, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, RESEAT, RESEAT_MAX,
+    ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX,
+    ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP, SLOT_ROWS, SPLIT_WALK,
+    XSTREAM,
 };
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
@@ -817,6 +818,27 @@ pub enum PassMlp {
     Fused,
     /// One, its blocks ordered by the prompt's rows.
     FusedTiles,
+}
+
+/// The words of `BLOOMERY_PASS_WEIGHTS`'s row: what a long prompt unit's products read of a low-bit
+/// matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassWeights {
+    /// The file's values.
+    File,
+    /// Its NVFP4 rounding, made on the card a unit at a time.
+    Fp4,
+}
+
+impl PassWeights {
+    /// The word as the row spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PassWeights::File => "file",
+            PassWeights::Fp4 => "fp4",
+        }
+    }
 }
 
 /// The words of `BLOOMERY_INK2_PASS_ACT`'s row: which of the Inkling 2 prompt pass's routed-expert
@@ -2294,6 +2316,17 @@ impl Levers {
             "fused" => PassMlp::Fused,
             "fused-tiles" => PassMlp::FusedTiles,
             other => panic!("{PASS_MLP} holds {other:?}, a word its row does not take"),
+        })
+    }
+
+    /// `BLOOMERY_PASS_WEIGHTS`: what a long prompt unit's products read of a low-bit matrix; `None`
+    /// unset.
+    #[must_use]
+    pub fn pass_weights(&self) -> Option<PassWeights> {
+        self.word(PASS_WEIGHTS).map(|w| match w {
+            "file" => PassWeights::File,
+            "fp4" => PassWeights::Fp4,
+            other => panic!("{PASS_WEIGHTS} holds {other:?}, a word its row does not take"),
         })
     }
 

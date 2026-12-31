@@ -106,6 +106,7 @@ fn options(mma: bool) -> Open35 {
         ubatch: U_GATE,
         kv: KvQ8::F16,
         media: false,
+        weights: bloomery_levers::PassWeights::File,
     }
 }
 

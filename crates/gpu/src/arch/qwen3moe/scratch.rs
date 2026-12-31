@@ -1971,6 +1971,8 @@ pub(super) struct Forms {
     pub(super) cols: usize,
     pub(super) apart: Option<ApartForms>,
     pub(super) out_gate: bool,
+    /// The native FP4 columns the fused gate·up launch of a dense FFN's NVFP4 twin writes, on the wide arm.
+    pub(super) fused: bool,
 }
 
 /// What a chain whose layer keeps its shared expert apart from its routed
@@ -1996,6 +1998,7 @@ impl Forms {
         cols: 0,
         apart: None,
         out_gate: false,
+        fused: false,
     };
 }
 

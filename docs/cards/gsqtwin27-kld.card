@@ -1,0 +1,21 @@
+# Quality of reading the Qwen3.8-27B's low-bit file through NVFP4 made on the card (BLOOMERY_PASS_WEIGHTS=fp4), before it is the default: gsqtwin-kld.card's
+# question on the Body35 chain, where every projection of the 48 delta layers and the 16 attention layers and every dense block is low-bit (no Q8_0 site), so
+# the K/V rows and the recurrent states are read through the rounding too. generate_qwen3moe through tools/quality.sh, --path warm: the document's prompt by
+# the prompt pass, then 128 ids by the step. Untimed: no lease, the card's gate lock only.
+# Set: 54 documents, 6 each of English, Korean and code at 512, 4,096 and 16,384 prompt ids by the model's own tokenizer.
+# Arms, one binary: file = no lever, the reference; fp4 = BLOOMERY_PASS_WEIGHTS=fp4.
+# Prediction [derived]: gsqtwin-kld.card's 0.007 to 0.018 for the same rounding of the same types over 64 layers beside its 60; the recurrent state adds its
+#   projections' rounding to every later row where a K/V row's stays its own, so the upper half and past it: 0.010 to 0.030.
+# The rule: gsqtwin-kld.card's (mean KLD under 0.02, the PPL ratio's 95 % interval in 0.98..1.02, no domain-and-length group over 0.06); past it the user
+#   decides, on the number.
+kind: calibration
+question: what does reading a low-bit Qwen3.8-27B prompt through NVFP4 made on the card cost in KLD, top-1 and PPL?
+term: mean KLD of fp4 against file over 54 documents of 128 scored rows (512, 4096 and 16384 prompt ids), Qwen3.8-27B GSQ-RCO IQ3_XXS, RTX 5090
+unit: nat
+predict: 0.010..0.030
+condition: one binary for every arm, the same token set (quality.sh's .sig holds both), the prompt fed by the pass and the scored rows by steps; the load
+  line of each arm's log names its word (pass_weights=file, pass_weights=fp4)
+reason: the default of BLOOMERY_PASS_WEIGHTS on the Body35 chain
+decide-in: under 0.02 fp4 becomes the unset word where the load can run it; from 0.02 to 0.03 the user decides on the number
+decide-below: the same as under 0.02; the state does not gather the rounding, say so in the report
+decide-above: rerun with the delta layers' qkv read from the file's values (twin_sites without it): if that arm is under 0.02 it is the default's shape

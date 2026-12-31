@@ -2525,7 +2525,7 @@ pub static LISTENING_DECIDE: Kind = Kind {
 pub static LOAD_QWEN3: Kind = Kind {
     name: "load_qwen3",
     head: "load",
-    doc: "The Qwen3 seat's model on device 0: its architecture, resident bytes (every resident sequence's), the K/V planes' format and what chose it (`cache_from`: flag, lever or default, as `setup38`'s), the cache rows the model was loaded with (`ctx`; `slot_ctx` the same number, each resident sequence's), the resident sequences it holds (`slots`; 1 when the server's slots take one sequence in turns), layers, the prompt ubatch and the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's pin took (`pinned`), and the load's wall.",
+    doc: "The Qwen3 seat's model on device 0: its architecture, resident bytes (every resident sequence's), the K/V planes' format and what chose it (`cache_from`: flag, lever or default, as `setup38`'s), the cache rows the model was loaded with (`ctx`; `slot_ctx` the same number, each resident sequence's), the resident sequences it holds (`slots`; 1 when the server's slots take one sequence in turns), layers, the prompt ubatch, what the prompt's long units read of a low-bit matrix (`pass_weights`, `BLOOMERY_PASS_WEIGHTS`'s word) and the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's pin took (`pinned`), and the load's wall.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2536,6 +2536,7 @@ pub static LOAD_QWEN3: Kind = Kind {
         key("slot_ctx", U64, "positions"),
         key("layers", U64, ""),
         key("ubatch", U64, "positions"),
+        opt("pass_weights", Word, ""),
         key("graph_nodes", U64, ""),
         key("pin_main", Word, ""),
         key("pinned", Bool, ""),
@@ -2624,7 +2625,7 @@ pub static LISTENING_SOLAR2: Kind = Kind {
 pub static LOAD_HYBRID: Kind = Kind {
     name: "load_hybrid",
     head: "load",
-    doc: "A hybrid seat's architecture, resident bytes, per-slot context, resident slots, layers, host and card expert counts, captured step nodes, prompt group, caller pin, the rows of the prompt pass the loaded body holds (pass_rows; absent for a body loaded with none, whose prompt is stepped or batched), the arms of a pass that has a choice of them (proj_act, `BLOOMERY_PROJ_ACT`'s word for its attention projections, pass_attn, `BLOOMERY_PASS_ATTN`'s for its attention, pass_mlp, `BLOOMERY_PASS_MLP`'s for its dense blocks, and pass_join, `BLOOMERY_PASS_JOIN`'s for its joins, each followed by why where the lever is unset and the load does not run the faster word) and load wall.",
+    doc: "A hybrid seat's architecture, resident bytes, per-slot context, resident slots, layers, host and card expert counts, captured step nodes, prompt group, caller pin, the rows of the prompt pass the loaded body holds (pass_rows; absent for a body loaded with none, whose prompt is stepped or batched), the arms of a pass that has a choice of them (proj_act, `BLOOMERY_PROJ_ACT`'s word for its attention projections, pass_attn, `BLOOMERY_PASS_ATTN`'s for its attention, pass_mlp, `BLOOMERY_PASS_MLP`'s for its dense blocks, pass_join, `BLOOMERY_PASS_JOIN`'s for its joins, and pass_weights, `BLOOMERY_PASS_WEIGHTS`'s for its low-bit weights, each followed by why where the lever is unset and the load does not run the faster word) and load wall.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2646,6 +2647,7 @@ pub static LOAD_HYBRID: Kind = Kind {
         opt("pass_mlp_why", Word, ""),
         opt("pass_join", Word, ""),
         opt("pass_join_why", Word, ""),
+        opt("pass_weights", Word, ""),
         opt("slot_rows", Word, ""),
         lit(" in "),
         pos("load_s", F64(1), "s"),

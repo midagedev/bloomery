@@ -6,11 +6,13 @@
 //! K-quant site's the q8_1 blocks of 128 through the grouped GEMM's own sum order). At a verify's 2..=`BY_NAME_COLS` rows
 //! on a load whose dense sites are all NVFP4 the three products read the rows as BF16 instead ([`site::gated_w4a16`]).
 
-use bloomery_gpu::gemm::{BlockOrder, Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute};
+use bloomery_gpu::gemm::{
+    BlockOrder, Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute, Nvfp4Twin,
+};
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::site::{
-    self, BY_NAME_COLS, ByNameKernels, Gated, GatedIo, SiteTy, SiteWeight, SwigluRows, WideActs,
-    WideKernels, of_resident,
+    self, BY_NAME_COLS, ByNameKernels, Gated, GatedIo, SiteTy, SiteWeight, SwigluRows, TwinBlock,
+    WideActs, WideForms, WideKernels, of_resident,
 };
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError};
@@ -72,6 +74,8 @@ pub(crate) struct FfnWide {
     w4a16: Option<DeviceBuffer<f32>>,
     /// The W4A16 arm's layer runs since the last [`FfnWide::take_runs_w4a16`].
     runs_w4a16: u64,
+    /// The NVFP4 twin of the low-bit sites, on an arm that reads every site as NVFP4 ([`FfnWide::over_twin`]).
+    twin: Option<Nvfp4Twin>,
 }
 
 impl FfnWide {
@@ -83,7 +87,6 @@ impl FfnWide {
         (rows, ff_rows): (usize, usize),
         (hidden, ff): (usize, usize),
     ) -> Result<FfnWide, GpuError> {
-        let stream = gpu.stream();
         let tys = layers
             .iter()
             .map(|l| {
@@ -95,11 +98,55 @@ impl FfnWide {
                 Ok([ty(&l.sites[0])?, ty(&l.sites[1])?, ty(&l.sites[2])?])
             })
             .collect::<Result<Vec<_>, GpuError>>()?;
+        FfnWide::over(gpu, tys, (rows, ff_rows), (hidden, ff))
+    }
+
+    /// The arm for units of [`TWIN_ROWS`](bloomery_gpu::gemm::TWIN_ROWS) to `rows` rows that reads every site as
+    /// NVFP4: a low-bit one's planes written into the twin before its product ([`site::gated_twin`]), the gate's
+    /// and the down's in one slot, the up's in another. It runs the fused launch alone. Load-time only. Refused by
+    /// name: a site with no twin that is not NVFP4, layers whose every site is, and a width the fused launch does
+    /// not take.
+    pub(crate) fn over_twin(
+        gpu: &Gpu,
+        w: &Weights,
+        layers: &[Layer],
+        rows: usize,
+        (hidden, ff): (usize, usize),
+    ) -> Result<FfnWide, GpuError> {
+        let mut slots = [Vec::new(), Vec::new()];
+        for l in layers {
+            for (name, slot) in l.sites.iter().zip([0, 1, 0]) {
+                if of_resident(w.resident(WHAT, name)?) != Some(SiteTy::Nvfp4) {
+                    slots[slot].push(name.as_str());
+                }
+            }
+        }
+        let twin = Nvfp4Twin::new(gpu, w, &slots)?;
+        let tys = vec![[SiteTy::Nvfp4; 3]; layers.len()];
+        let mut arm = FfnWide::over(gpu, tys, (rows, 0), (hidden, ff))?;
+        if arm.fused.is_none() {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("a dense block of {ff} values: the fused gate and up does not take it"),
+            ));
+        }
+        arm.twin = Some(twin);
+        Ok(arm)
+    }
+
+    /// The arm over layers of site types `tys`: the split launches' SwiGLU rows for `ff_rows` rows, none at 0.
+    fn over(
+        gpu: &Gpu,
+        tys: Vec<[SiteTy; 3]>,
+        (rows, ff_rows): (usize, usize),
+        (hidden, ff): (usize, usize),
+    ) -> Result<FfnWide, GpuError> {
+        let stream = gpu.stream();
         let gate_up: Vec<SiteTy> = tys.iter().flat_map(|t| [t[0], t[1]]).collect();
         let down: Vec<SiteTy> = tys.iter().map(|t| t[2]).collect();
         let native = bloomery_gpu::NATIVE_FP4 && tys.iter().flatten().all(|&t| t == SiteTy::Nvfp4);
         let all: Vec<SiteTy> = tys.iter().flatten().copied().collect();
-        let w4a16 = (site::w4a16_fits(&all, hidden) && site::w4a16_fits(&all, ff))
+        let w4a16 = (ff_rows > 0 && site::w4a16_fits(&all, hidden) && site::w4a16_fits(&all, ff))
             .then(|| DeviceBuffer::zeroed(stream, FfnWide::stage_words(rows, (hidden, ff))))
             .transpose()?;
         let fused = (native && Gemm32Kernels::gate_up_fused_takes(ff, BlockOrder::Tiles))
@@ -114,7 +161,11 @@ impl FfnWide {
             gemm: GemmKernels::load(gpu.context())?,
             route: GemmRoute::new(stream, rows, 1)?,
             x: WideActs::new(stream, WideActs::wants_of(&gate_up), rows, hidden)?,
-            h: WideActs::new(stream, WideActs::wants_of(&down), ff_rows, ff)?,
+            h: if ff_rows > 0 {
+                WideActs::new(stream, WideActs::wants_of(&down), ff_rows, ff)?
+            } else {
+                WideActs::new(stream, WideForms::NONE, 1, ff)?
+            },
             tys,
             rows,
             hidden,
@@ -122,6 +173,7 @@ impl FfnWide {
             native,
             w4a16,
             runs_w4a16: 0,
+            twin: None,
         })
     }
 
@@ -207,7 +259,7 @@ impl FfnWide {
     /// order.
     pub(crate) fn holds(&self, arm: DenseArm) -> bool {
         match arm {
-            DenseArm::Split => true,
+            DenseArm::Split => self.twin.is_none(),
             DenseArm::Fused(order) => {
                 self.fused.is_some() && Gemm32Kernels::gate_up_fused_takes(self.ff, order)
             }
@@ -270,6 +322,7 @@ impl FfnWide {
             + self.h.bytes()
             + self.fused.as_ref().map_or(0, GemmAct32::bytes)
             + self.w4a16.as_ref().map_or(0, DeviceBuffer::num_bytes)
+            + self.twin.as_ref().map_or(0, Nvfp4Twin::bytes)
     }
 
     /// The one-expert table for the next walk's `m` rows: one launch a walk, before its first layer, so a captured walk
@@ -340,6 +393,32 @@ impl FfnWide {
         };
         if std::mem::take(&mut self.staged) != m {
             self.x.quantize(gpu, &kernels, fault, x, m, &[gate, up])?;
+        }
+        if let Some(twin) = self.twin.as_mut() {
+            let (DenseArm::Fused(order), Some(act)) = (self.arm, self.fused.as_mut()) else {
+                return Err(GpuError::shape(
+                    WHAT,
+                    "the split launches over the NVFP4 twin of a dense block",
+                ));
+            };
+            self.runs_fused += 1;
+            let block = TwinBlock {
+                w,
+                route: &self.route,
+                sites: sites.each_ref().map(String::as_str),
+                ff: self.ff,
+                hidden: self.hidden,
+            };
+            let input = self.x.input(x);
+            return site::gated_twin(
+                gpu,
+                &kernels,
+                (&block, twin),
+                (&input, m),
+                (act, order),
+                y,
+                fault,
+            );
         }
         let block = Gated {
             w,

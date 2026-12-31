@@ -29,6 +29,13 @@
 //! whole-card GEMM prefill's (`ubatch.rs`, through [`neox_128_rows`]) both
 //! lend them their rows.
 //!
+//! A load under `PassWeights::Fp4` holds an NVFP4 twin of the chain's low-bit
+//! matrices ([`Wide::twin`]): a unit of [`TWIN_ROWS`] rows or more reads each of
+//! them as the planes the card writes before its product, over the native FP4
+//! columns, and its dense FFN's gate, up and SwiGLU run as one launch
+//! ([`site::gated_twin`]). A shorter unit, and every gemv, reads the file's
+//! values.
+//!
 //! Numeric class. A wide op computes a token's values from that token's
 //! inputs alone — the GEMM accumulates each (slot, row) on its own, the
 //! flash walks a row's keys in fixed tiles whatever the rows beside it — so
@@ -56,21 +63,28 @@ use crate::card_leg::RouteIo;
 use crate::flash_gqa::{HEAD, HEAD_256, partials_ms_len, partials_v_len, partials_v_len_256};
 use crate::flash_gqa_prefill::QueryNorm;
 use crate::gated_quant::GateLayout;
-use crate::gemm::{GEMM_MAX_SLOTS, Gemm32Kernels, GemmInput, GemmRoute};
+use crate::gemm::{
+    BlockOrder, GEMM_MAX_SLOTS, Gemm32Kernels, GemmAct32, GemmInput, GemmRoute, Nvfp4Twin,
+    TWIN_ROWS,
+};
 use crate::hybrid::HOST;
 use crate::kquant::Act;
+use crate::linear::norm_gate::{NormGateArgs, NormGateKernels, NormGateTail};
 use crate::linear::{self, LinearShape};
 use crate::model::fit::{act_col_bytes, route_bytes};
 use crate::model::lookup::{f32_gain, f32_tensor};
 use crate::model::{GpuModel, MAX_PASS_ROWS};
 use crate::q38::OutGateArgs;
 use crate::route_softmax::MAX_TOKENS;
-use crate::site::{self, Gated, GatedIo, SiteWeight, WideActs, WideActsMut, WideIn, WideKernels};
+use crate::site::{
+    self, Gated, GatedIo, SiteWeight, TwinBlock, WideActs, WideActsMut, WideIn, WideKernels,
+};
 use crate::tensor::WindowMut;
 use crate::weights::Weights;
 use crate::{FaultSink, Gpu, GpuError};
 use chain::arch::qwen3moe::walk;
 use cuda_core::{CudaStream, DeviceBuffer};
+use model::placement::kernels::gate_up_fp4_col_bytes;
 
 /// The most rows an op runs through its gemv arm — ik's matrix-vector cut
 /// (`ne[1] <= 8`), and the rows of a captured pass. Past it, the wide arm.
@@ -91,6 +105,9 @@ pub(super) struct Wide {
     act_attn: WideActs,
     /// The slots' SwiGLU, one column per slot: the down's input.
     act_h: WideActs,
+    /// The SwiGLU rows the fused launch of a dense FFN's twin writes, in the
+    /// native FP4 columns: its down's input ([`Forms::fused`]).
+    act_fused: Option<GemmAct32>,
     /// The up rows, per slot `ff` values; the gate rows are the arena's `h`.
     up: DeviceBuffer<f32>,
     /// The output projection's rows; the residual add reads them.
@@ -105,6 +122,9 @@ pub(super) struct Wide {
     /// What a layer that keeps its shared expert apart reads
     /// (`Forms::apart`); `None` on a chain whose every layer joins it.
     apart: Option<WideApart>,
+    /// The chain's low-bit matrices as NVFP4, a slot at a time, which units of
+    /// [`TWIN_ROWS`] rows or more read; `None` on a load on the file's values.
+    pub(super) twin: Option<Nvfp4Twin>,
 }
 
 /// The wide part's buffers of a layer that keeps its shared expert apart
@@ -193,6 +213,10 @@ impl Wide {
             act_hid: WideActs::new(stream, forms.hid, rows, d.hidden)?,
             act_attn: WideActs::new(stream, forms.attn, rows, d.attn_len())?,
             act_h: WideActs::new(stream, forms.h, slots, d.ff)?,
+            act_fused: forms
+                .fused
+                .then(|| GemmAct32::new_gate_up_output(stream, rows, d.ff))
+                .transpose()?,
             up: f(slots * d.ff)?,
             attn_o: f(rows * d.hidden)?,
             dense: GemmRoute::new(stream, rows, 1)?,
@@ -204,14 +228,16 @@ impl Wide {
                 .apart
                 .map(|a| WideApart::new(stream, d, rows, a))
                 .transpose()?,
+            twin: None,
         })
     }
 
-    /// Device bytes.
+    /// Device bytes, the twin's aside (the load counts those by its sites).
     pub(super) fn bytes(&self) -> usize {
         self.act_hid.bytes()
             + self.act_attn.bytes()
             + self.act_h.bytes()
+            + self.act_fused.as_ref().map_or(0, GemmAct32::bytes)
             + self.up.num_bytes()
             + self.attn_o.num_bytes()
             + self.dense.bytes()
@@ -272,6 +298,7 @@ pub(super) fn arena_bytes(d: &Dims, rows: usize, forms: Forms) -> usize {
         forms.hid.bytes(rows, d.hidden)
             + forms.attn.bytes(rows, att)
             + forms.h.bytes(s, d.ff)
+            + usize::from(forms.fused) * rows * gate_up_fp4_col_bytes(d.ff as u64) as usize
             + (s * d.ff + rows * d.hidden) * 4
             + route_bytes(rows, 1)
             + d.router.map_or(0, |r| route_bytes(s, r.logits()))
@@ -327,6 +354,42 @@ fn gemm(
     y: &mut DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
     gemm_site((c.gpu, c.w, c.k), (ty, name), rows, x, (route, input), m, y)
+}
+
+/// The type a unit of `m` rows reads site `(ty, name)` as: NVFP4 where the
+/// unit is long enough for a twin and `twin` holds the site, else the file's.
+fn read_ty(twin: Option<&Nvfp4Twin>, (ty, name): (SiteTy, &str), m: usize) -> SiteTy {
+    if m >= TWIN_ROWS && twin.is_some_and(|t| t.holds(name)) {
+        SiteTy::Nvfp4
+    } else {
+        ty
+    }
+}
+
+/// [`gemm`] of a dense site over its unit's one-expert table `dense`: over the
+/// planes `twin` writes for it first where the unit reads it as NVFP4
+/// ([`read_ty`]), else over the file's values.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one site's context, twin, weight, rows, inputs, table, width and output (rust-quality R8)"
+)]
+fn gemm_read(
+    c: &Ctx<'_>,
+    twin: &mut Option<Nvfp4Twin>,
+    (ty, name): (SiteTy, &str),
+    rows: usize,
+    x: &WideIn<'_>,
+    dense: &GemmRoute,
+    m: usize,
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    let table = (dense, GemmInput::PerSlot);
+    let Some(twin) = twin.as_mut().filter(|t| m >= TWIN_ROWS && t.holds(name)) else {
+        return gemm(c, (ty, name), rows, x, table, m, y);
+    };
+    twin.write(c.gpu, c.w, name)?;
+    let w = (SiteTy::Nvfp4, c.w, SiteWeight::of_twin(name, twin));
+    site::gemm(c.gpu, &wide_kernels(c.k), w, rows, x, table, m, y)
 }
 
 /// The GEMM kernels a wide site launches: the grouped GEMM always, the
@@ -457,7 +520,6 @@ fn gated_256_in(c: &Ctx<'_>, n: &GqaPlan, s: &mut Arena, m: usize) -> Result<(),
         wide,
         ..
     } = s;
-    let wd = wide_of(wide, WHAT_GATED)?;
     c.gpu.elem().enqueue_rms_norm(
         c.gpu.stream(),
         x,
@@ -467,19 +529,25 @@ fn gated_256_in(c: &Ctx<'_>, n: &GqaPlan, s: &mut Arena, m: usize) -> Result<(),
         m,
         normed,
     )?;
-    wd.act_hid.quantize(
-        c.gpu,
-        &wide_kernels(c.k),
-        c.sink,
-        normed,
-        m,
-        &[n.q_ty, n.k_ty, n.v_ty],
-    )?;
-    let table = (&wd.dense, GemmInput::PerSlot);
-    let hid = wd.act_hid.input(normed);
-    gemm(c, (n.q_ty, &n.attn_q), d.q_rows, &hid, table, m, q)?;
-    gemm(c, (n.k_ty, &n.attn_k), d.kv_len(), &hid, table, m, kr)?;
-    gemm(c, (n.v_ty, &n.attn_v), d.kv_len(), &hid, table, m, v)
+    let Wide {
+        act_hid,
+        dense,
+        twin,
+        ..
+    } = wide_of(wide, WHAT_GATED)?;
+    let sites: [(SiteTy, &str); 3] = [
+        (n.q_ty, &n.attn_q),
+        (n.k_ty, &n.attn_k),
+        (n.v_ty, &n.attn_v),
+    ];
+    let tys = sites.map(|s| read_ty(twin.as_ref(), s, m));
+    act_hid.quantize(c.gpu, &wide_kernels(c.k), c.sink, normed, m, &tys)?;
+    let hid = act_hid.input(normed);
+    let outs = [(d.q_rows, q), (d.kv_len(), kr), (d.kv_len(), v)];
+    for (site, (rows, y)) in sites.into_iter().zip(outs) {
+        gemm_read(c, twin, site, rows, &hid, dense, m, y)?;
+    }
+    Ok(())
 }
 
 /// Whether the head-256 half's prompt flash takes the `[q | gate]` rows
@@ -529,6 +597,7 @@ fn gated_256_core(
         "the arena's buffer of gated queries",
     ))?;
     let gates = flash_gates(n);
+    let o_ty = read_ty(wd.twin.as_ref(), (n.o_ty, &n.attn_output), m);
     let gq = f32_gain(w, &n.attn_q_norm)?;
     // SAFETY: the layer program embeds consecutive positions before attention;
     // saturation is outside the cache. Each call uses one sequence's row window
@@ -580,7 +649,7 @@ fn gated_256_core(
         )?;
         return wd
             .act_attn
-            .quantize(gpu, &wide_kernels(k), c.sink, attn, m, &[n.o_ty]);
+            .quantize(gpu, &wide_kernels(k), c.sink, attn, m, &[o_ty]);
     }
     kv.prefill_256(
         &k.prefill,
@@ -599,7 +668,7 @@ fn gated_256_core(
         n.flash,
     )?;
     let act_attn = &mut wd.act_attn;
-    if n.o_ty.kquant() {
+    if o_ty.kquant() {
         let a = act_attn.q128.as_mut().ok_or(GpuError::state(
             WHAT_GATED,
             "the wide part's q8_1 blocks of the attention rows",
@@ -632,7 +701,7 @@ fn gated_256_core(
             y: gated,
         },
     )?;
-    act_attn.quantize(gpu, &wide_kernels(k), c.sink, gated, m, &[n.o_ty])
+    act_attn.quantize(gpu, &wide_kernels(k), c.sink, gated, m, &[o_ty])
 }
 
 /// The head-256 half's output side ([`attn_out`]): `ffn_inp = x + W_o ·
@@ -653,21 +722,24 @@ fn gated_256_out(c: &Ctx<'_>, n: &GqaPlan, s: &mut Arena, m: usize) -> Result<()
         act_attn,
         dense,
         attn_o,
+        twin,
         ..
     } = wide_of(wide, WHAT_GATED)?;
-    let gated: &DeviceBuffer<f32> = if n.o_ty.kquant() || flash_gates(n) {
+    let o_ty = read_ty(twin.as_ref(), (n.o_ty, &n.attn_output), m);
+    let gated: &DeviceBuffer<f32> = if o_ty.kquant() || flash_gates(n) {
         attn
     } else {
         gated_rows
             .as_ref()
             .ok_or(GpuError::state(WHAT_GATED, "the arena's gated rows"))?
     };
-    gemm(
+    gemm_read(
         c,
+        twin,
         (n.o_ty, &n.attn_output),
         d.hidden,
         &act_attn.input(gated),
-        (dense, GemmInput::PerSlot),
+        dense,
         m,
         attn_o,
     )?;
@@ -949,7 +1021,12 @@ pub(super) fn delta_in(
         wide,
         ..
     } = s;
-    let wd = wide_of(wide, WHAT_IN)?;
+    let Wide {
+        act_hid,
+        dense,
+        twin,
+        ..
+    } = wide_of(wide, WHAT_IN)?;
     let g: &mut GdnArena = gdn
         .as_mut()
         .ok_or(GpuError::state(WHAT_IN, "the arena's delta intermediates"))?;
@@ -962,43 +1039,68 @@ pub(super) fn delta_in(
         m,
         normed,
     )?;
-    wd.act_hid.quantize(
-        c.gpu,
-        &wide_kernels(c.k),
-        c.sink,
-        normed,
-        m,
-        &[d.qkv_ty, d.gate_ty, d.beta_ty, d.alpha_ty],
-    )?;
-    let (a, t) = (wd.act_hid.input(normed), (&wd.dense, GemmInput::PerSlot));
+    let sites: [(SiteTy, &str); 4] = [
+        (d.qkv_ty, &d.qkv),
+        (d.beta_ty, &d.beta),
+        (d.alpha_ty, &d.alpha),
+        (d.gate_ty, &d.gate),
+    ];
+    let tys = sites.map(|s| read_ty(twin.as_ref(), s, m));
+    act_hid.quantize(c.gpu, &wide_kernels(c.k), c.sink, normed, m, &tys)?;
+    let a = act_hid.input(normed);
     let (ch, nv) = (d.shape.channels(), d.shape.n_v);
-    gemm(c, (d.qkv_ty, &d.qkv), ch, &a, t, m, &mut g.x)?;
-    gemm(c, (d.beta_ty, &d.beta), nv, &a, t, m, &mut g.b)?;
-    gemm(c, (d.alpha_ty, &d.alpha), nv, &a, t, m, &mut g.a)
+    let outs = [(ch, &mut g.x), (nv, &mut g.b), (nv, &mut g.a)];
+    for (site, (rows, y)) in sites.into_iter().zip(outs) {
+        gemm_read(c, twin, site, rows, &a, dense, m, y)?;
+    }
+    Ok(())
 }
 
 /// A delta layer's gate projection and gated norm at `m` rows over the
 /// normed input's forms [`delta_in`] wrote: `attn_gate` into `z`, then the
 /// norm of the delta output under the layer's SiLU gate (`tail`) into the
 /// arena's `attn`, in the forms `ssm_out` reads, through the shared site owner
-/// (`site::resident_gemm_norm_gate`).
+/// (`site::resident_gemm_norm_gate`); where the unit reads either site as
+/// NVFP4, the product, the norm and the rounding as three launches.
 pub(super) fn delta_gate(
     c: &Ctx<'_>,
     d: &DeltaPlan,
     (normed, wide): (&DeviceBuffer<f32>, &mut Option<Wide>),
-    (norm, z, tail): (
-        &crate::linear::norm_gate::NormGateKernels,
-        &mut DeviceBuffer<f32>,
-        crate::linear::norm_gate::NormGateTail<'_>,
-    ),
+    (norm, z, tail): (&NormGateKernels, &mut DeviceBuffer<f32>, NormGateTail<'_>),
     m: usize,
 ) -> Result<(), GpuError> {
+    const WHAT_GATE: &str = "qwen3moe::wide::delta_gate";
     let Wide {
         act_hid,
         act_attn,
         dense,
+        twin,
         ..
-    } = wide_of(wide, "qwen3moe::wide::delta_gate")?;
+    } = wide_of(wide, WHAT_GATE)?;
+    let gate = (d.gate_ty, d.gate.as_str());
+    let out = (d.out_ty, d.ssm_out.as_str());
+    let [gate_ty, out_ty] = [gate, out].map(|s| read_ty(twin.as_ref(), s, m));
+    if (gate_ty, out_ty) != (d.gate_ty, d.out_ty) {
+        // The norm of a long unit on a twin load: its own launch between the
+        // two products, its rows then rounded into the form the output reads.
+        let rows = c.w.resident(WHAT_GATE, &d.gate)?.rows();
+        tail.check_rows(WHAT_GATE, rows, m, z.len())?;
+        gemm_read(c, twin, gate, rows, &act_hid.input(normed), dense, m, z)?;
+        let y = tail.y;
+        let args = NormGateArgs {
+            o: tail.o,
+            z,
+            w: tail.w,
+            gate: tail.gate,
+            eps: tail.eps,
+            n_v: rows / linear::HEAD,
+            m,
+            fault: tail.fault,
+            y: &mut *y,
+        };
+        norm.enqueue_norm_gate(c.gpu.stream(), args)?;
+        return act_attn.quantize(c.gpu, &wide_kernels(c.k), c.sink, y, m, &[out_ty]);
+    }
     site::resident_gemm_norm_gate(
         c.gpu,
         &wide_kernels(c.k),
@@ -1036,14 +1138,16 @@ pub(super) fn delta_out(
         act_attn,
         dense,
         attn_o,
+        twin,
         ..
     } = wd;
-    gemm(
+    gemm_read(
         c,
+        twin,
         (d.out_ty, &d.ssm_out),
         hidden,
         &act_attn.input(attn),
-        (dense, GemmInput::PerSlot),
+        dense,
         m,
         attn_o,
     )?;
@@ -1137,11 +1241,13 @@ pub(super) fn ffn_front(c: &Ctx<'_>, n: &FfnPlan, s: &mut Arena, m: usize) -> Re
         normed,
     )?;
     let sh = n.apart();
+    let reads = |ty, name| read_ty(wd.twin.as_ref(), (ty, name), m);
+    let (gate, up) = (reads(n.gate_ty, &n.gate), reads(n.up_ty, &n.up));
     let hid_tys = [
-        n.gate_ty,
-        n.up_ty,
-        sh.map_or(n.gate_ty, |a| a.gate_ty),
-        sh.map_or(n.up_ty, |a| a.up_ty),
+        gate,
+        up,
+        sh.map_or(gate, |a| a.gate_ty),
+        sh.map_or(up, |a| a.up_ty),
     ];
     wd.act_hid
         .quantize(c.gpu, &wide_kernels(c.k), c.sink, normed, m, &hid_tys)?;
@@ -1194,13 +1300,14 @@ fn ffn_joined(
     let Wide {
         act_hid,
         act_h,
+        act_fused,
         up,
         dense,
         moe,
+        twin,
         ..
     } = wd;
     let hid = act_hid.input(normed);
-    let rows = (act_h, &mut *h, &mut *up, &mut *down);
     let y = match out {
         Some(y) => y,
         None => x,
@@ -1217,7 +1324,35 @@ fn ffn_joined(
         }
         FfnRoute::Dense => (&*dense, GemmInput::PerSlot),
     };
-    slots_gemm(c, n, &d, table, &hid, rows, m)?;
+    match twin.as_mut().filter(|t| m >= TWIN_ROWS && t.holds(&n.gate)) {
+        Some(twin) => {
+            let block = TwinBlock {
+                w: c.w,
+                route: table.0,
+                sites: [&n.gate, &n.up, &n.down],
+                ff: d.ff,
+                hidden: d.hidden,
+            };
+            let act = act_fused.as_mut().ok_or(GpuError::state(
+                WHAT_FFN,
+                "the fused launch's native FP4 columns of a load with an NVFP4 twin",
+            ))?;
+            let to = (act, BlockOrder::Rows);
+            site::gated_twin(
+                gpu,
+                &wide_kernels(k),
+                (&block, twin),
+                (&hid, m),
+                to,
+                down,
+                c.sink,
+            )?;
+        }
+        None => {
+            let rows = (act_h, &mut *h, &mut *up, &mut *down);
+            slots_gemm(c, n, &d, table, &hid, rows, m)?;
+        }
+    }
     k.experts.enqueue_combine_tokens(
         stream,
         CombineArgs {
@@ -1659,9 +1794,14 @@ impl GpuModel<Body35> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dims, FfnRoute, Forms, GEMV_COLS, GqaKind, SiteTy, arena_bytes};
+    use super::{
+        Dims, FfnRoute, Forms, GEMV_COLS, GqaKind, GqaPlan, SiteTy, TWIN_ROWS, arena_bytes,
+        flash_gates, gate_up_fp4_col_bytes,
+    };
     use crate::arch::qwen3moe::plan::fixtures::layer;
+    use crate::arch::qwen3moe::plan::{LayerPlan, MixerPlan};
     use crate::flash_gqa::{HEAD, HEAD_256, partials_ms_len, partials_v_len, partials_v_len_256};
+    use bloomery_levers::PassWeights;
     use model::placement::workstation::SCRATCH;
 
     /// The decode flash's partials a load's step arena (one row) and pass
@@ -1717,6 +1857,83 @@ mod tests {
             bytes(SiteTy::Q8_0) + 2 * GEMV_COLS * (fp4[0] + fp4[1])
         );
         assert!(bytes(SiteTy::Q5K) > bytes(SiteTy::Nvfp4));
+    }
+
+    /// A load on NVFP4 twins of the Qwen3.8-27B's gated layer: its low-bit sites take turns in two
+    /// slots of the FFN's size, each counted once with its frame and peak, a Q8_0 one is not among
+    /// them, the arena holds the native columns of all three row widths, and what cannot run the
+    /// twins is refused in its own words.
+    #[test]
+    fn a_twin_load_counts_its_slots_and_columns_and_says_what_it_refuses() {
+        use super::super::body35::{load_forms, twin_need, twin_sites, twin_why_not};
+        use crate::model::fit::{act32_col_bytes, fp4_col_bytes};
+        let d = Dims {
+            hidden: 5120,
+            n_head: 24,
+            n_kv: 4,
+            head: HEAD_256,
+            q_rows: 2 * 24 * HEAD_256,
+            ff: 17408,
+            router: None,
+            lin: None,
+            ctx: 4096,
+        };
+        let plan = |kind, attn, ffn| {
+            let mut p = layer(kind, attn);
+            p.ffn.route = FfnRoute::Dense;
+            [p.ffn.gate_ty, p.ffn.up_ty, p.ffn.down_ty] = [ffn; 3];
+            p
+        };
+        let low = plan(GqaKind::Gated256, [SiteTy::Q4K; 4], SiteTy::Q4K);
+        let kv8 = [SiteTy::Q4K, SiteTy::Q8_0, SiteTy::Q8_0, SiteTy::Q4K];
+        let kv8 = plan(GqaKind::Gated256, kv8, SiteTy::Q4K);
+        let mut routed = plan(GqaKind::Gated256, [SiteTy::Q4K; 4], SiteTy::Q4K);
+        routed.ffn.route = layer(GqaKind::Neox128, [SiteTy::Q4K; 4]).ffn.route;
+        let neox = plan(GqaKind::Neox128, [SiteTy::Q4K; 4], SiteTy::Q4K);
+        let bf16 = plan(GqaKind::Gated256, [SiteTy::Q4K; 4], SiteTy::Bf16);
+        let why = |p: &LayerPlan, u| twin_why_not(std::slice::from_ref(p), &d, u);
+        if !crate::NATIVE_FP4 {
+            assert!(why(&low, 4096).is_some_and(|w| w.contains("no native FP4 product")));
+            return;
+        }
+        assert_eq!(why(&low, 4096), None);
+        assert_eq!(why(&kv8, 4096), None);
+        for (p, u, word) in [
+            (&routed, 4096, "routes experts"),
+            (&neox, 4096, "256-value heads"),
+            (&bf16, 4096, "no NVFP4 twin"),
+            (&low, TWIN_ROWS - 1, "shorter"),
+        ] {
+            assert!(why(p, u).is_some_and(|w| w.contains(word)), "{word}");
+        }
+        // An E2M1 half byte a value and a scale byte a sixteen, an f32 frame and peak a site.
+        let slot = d.ff * d.hidden * 9 / 16;
+        let plans = [low, kv8];
+        let names = twin_sites(&plans, &d).map(|s| s.len());
+        assert_eq!(names, [6 + 4, 2]);
+        assert_eq!(twin_need(&plans, &d), 2 * slot + 12 * 8);
+        let rows = 2 * TWIN_ROWS;
+        let need = |w| arena_bytes(&d, rows, load_forms(w, &plans[..1], &d));
+        let col = |k| act32_col_bytes(k) + fp4_col_bytes(k);
+        let gated = if flash_gates(gqa(&plans[0])) {
+            0
+        } else {
+            4 * d.attn_len()
+        };
+        assert_eq!(
+            need(PassWeights::Fp4) - need(PassWeights::File),
+            rows * (col(d.hidden)
+                + col(d.attn_len())
+                + gate_up_fp4_col_bytes(d.ff as u64) as usize
+                + gated)
+        );
+    }
+
+    fn gqa(p: &LayerPlan) -> &GqaPlan {
+        match &p.mixer {
+            MixerPlan::Gqa(g) => g,
+            _ => panic!("not an attention layer"),
+        }
     }
 
     /// FP8_B128 attention beside an NVFP4 FFN: on a build with the native FP8 product the hidden

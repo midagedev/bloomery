@@ -1,7 +1,7 @@
 //! The teacher-forced logits walk of Muse Glimmer 1.5 for `tools/quality.sh`: every document of `--score-docs` from a reset,
 //! its rows written by `shared/score_walk.rs` for `tools/logits-kld.py --boot`. `--score-path warm` runs a document's prompt
 //! by the prompt pass and then one step a token, so its rows show what the pass's arms (`BLOOMERY_PROJ_ACT`, `BLOOMERY_PASS_ATTN`,
-//! `BLOOMERY_PASS_ROWS`, `BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_JOIN`, each unset as a load serves it) leave in the K/V; `decode`
+//! `BLOOMERY_PASS_ROWS`, `BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_JOIN`, `BLOOMERY_PASS_WEIGHTS`, each unset as a load serves it) leave in the K/V; `decode`
 //! steps every token. `--rows-exact` holds the pass to the step's arms (`set_rows_exact`, each lever's slower word unless one is
 //! named), the reference arm.
 //!
@@ -74,6 +74,7 @@ mod score {
             bloomery_levers::PASS_ROWS,
             bloomery_levers::PASS_MLP,
             bloomery_levers::PASS_JOIN,
+            bloomery_levers::PASS_WEIGHTS,
         ])?;
         let path_of = Path::new(&folder);
         let (mut inputs, file): (_, Model) = if path_of.is_file() {
@@ -86,7 +87,9 @@ mod score {
         };
         inputs.room = (PLAN_ROOM, HostRead::Given);
         // Unset under --rows-exact: the split launches, whose unit holds the step's gate and up rows.
-        let named = levers.pass_rows().is_some() || levers.pass_mlp().is_some();
+        let named = levers.pass_rows().is_some()
+            || levers.pass_mlp().is_some()
+            || levers.pass_weights().is_some();
         let shape = if exact && !named {
             PassShape::SPLIT
         } else {
@@ -125,11 +128,12 @@ mod score {
         m.capture_step()?;
         let (act, attn) = (arms.proj_act(), arms.pass_attn());
         let head = format!(
-            "arch=glimmer model={folder} vocab={} path={path} proj_act={act} pass_attn={attn} pass_rows={} pass_mlp={} pass_join={} rows_exact={exact}",
+            "arch=glimmer model={folder} vocab={} path={path} proj_act={act} pass_attn={attn} pass_rows={} pass_mlp={} pass_join={} pass_weights={} rows_exact={exact}",
             inputs.spec.vocab,
             shape.rows,
             shape.dense.word(),
-            arms.pass_join()
+            arms.pass_join(),
+            shape.weights.as_str()
         );
         println!("score: {head}");
         let mut dump = score_walk::Dump::open(Path::new(&out), &head, top, &docs)?;

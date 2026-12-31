@@ -94,6 +94,7 @@ pub fn open_seated(
         ubatch,
         kv: KvQ8::F16,
         media,
+        weights: bloomery_levers::PassWeights::File,
     };
     open_options(path, o, seat)
 }
@@ -151,6 +152,7 @@ pub fn open_shape(ctx: usize, media: bool) -> Open35 {
         ubatch: UBATCH.min(ctx),
         kv: KvQ8::F16,
         media,
+        weights: bloomery_levers::PassWeights::File,
     }
 }
 

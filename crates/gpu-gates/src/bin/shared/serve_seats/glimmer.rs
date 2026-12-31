@@ -84,11 +84,11 @@ use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::{GateError, llama_launch};
 use bloomery_gpu_glimmer::pass::Pass;
 use bloomery_gpu_glimmer::{
-    GlimmerBody, GlimmerSeq, HostHead, HostSeq, HostShape, PASS_ROWS, PassShape, PrefillMode,
-    VERIFY_ROWS, attach_host, attach_pass_shaped, attach_stream, dense_fallback, pass_shape,
-    prefill_inputs_shaped, prefill_mode, price_slots, prompt, seq_bytes, seq_mark, seq_prompt_end,
-    seq_resume, seq_resume_prefix, seq_save, set_draft_taps, set_prompt_arms, set_slots_exact,
-    stream_bytes, unit_rows,
+    DenseArm, GlimmerBody, GlimmerSeq, HostHead, HostSeq, HostShape, PASS_ROWS, PassShape,
+    PrefillMode, VERIFY_ROWS, attach_host, attach_pass_shaped, attach_stream, dense_fallback,
+    pass_shape, prefill_inputs_shaped, prefill_mode, price_slots, prompt, seq_bytes, seq_mark,
+    seq_prompt_end, seq_resume, seq_resume_prefix, seq_save, set_draft_taps, set_prompt_arms,
+    set_slots_exact, stream_bytes, unit_rows,
 };
 use bloomery_levers::{Levers, ResidencyPick};
 use gguf::Split;
@@ -144,7 +144,8 @@ const USAGE: &str = "usage: bloomery-serve --model glimmer [-m PATH | --hf <repo
 /// The levers this seat acts on: the draft (`BLOOMERY_DRAFT`, `BLOOMERY_MTP_WIDTH`), the plan's
 /// card budget; how a prompt is fed (`BLOOMERY_PREFILL`) and the rows its attention
 /// projections read (`BLOOMERY_PROJ_ACT`), its attention walks (`BLOOMERY_PASS_ATTN`), the rows of its units
-/// (`BLOOMERY_PASS_ROWS`) and the launches of its dense blocks and joins (`BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_JOIN`);
+/// (`BLOOMERY_PASS_ROWS`), the launches of its dense blocks and joins (`BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_JOIN`) and what
+/// their products read of a low-bit matrix (`BLOOMERY_PASS_WEIGHTS`);
 /// the rows of a pass of several busy slots (`BLOOMERY_SLOT_ROWS`); the placed load's page-cache drops
 /// (`BLOOMERY_CARD_DONTNEED`); the engine thread's pin ([`pin::engine`]); the host legs' lane
 /// rule, which the common run sets; the start screen and the schema jump. The host set's load
@@ -158,6 +159,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::PASS_ATTN,
     bloomery_levers::PASS_JOIN,
     bloomery_levers::PASS_MLP,
+    bloomery_levers::PASS_WEIGHTS,
     bloomery_levers::PASS_ROWS,
     bloomery_levers::SLOT_ROWS,
     bloomery_levers::CARD_DONTNEED,
@@ -315,7 +317,7 @@ fn shape_of(inputs: &PlanInputs<<Glimmer as Tiered>::H>) -> Result<PassShape, Ga
 }
 
 /// Refuse `BLOOMERY_PREFILL=steps` beside a lever that needs the prompt pass: a draft, whose verify pass walks the pass's
-/// buffers, a named `BLOOMERY_PASS_ROWS`, `BLOOMERY_PASS_MLP` or `BLOOMERY_PASS_JOIN` (any word), and a named
+/// buffers, a named `BLOOMERY_PASS_ROWS`, `BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_JOIN` or `BLOOMERY_PASS_WEIGHTS` (any word), and a named
 /// `BLOOMERY_PROJ_ACT=fp4` or `BLOOMERY_PASS_ATTN=tiles`, which only a pass's units read (unset, both levers fall back to the
 /// steps' arms).
 fn refuse_beside_steps() -> Result<(), GateError> {
@@ -333,9 +335,10 @@ fn refuse_beside_steps() -> Result<(), GateError> {
     if levers.pass_rows().is_some()
         || levers.pass_mlp().is_some()
         || levers.pass_join_fused().is_some()
+        || levers.pass_weights().is_some()
     {
         return Err(
-            "BLOOMERY_PREFILL=steps with BLOOMERY_PASS_ROWS, BLOOMERY_PASS_MLP or BLOOMERY_PASS_JOIN: they shape \
+            "BLOOMERY_PREFILL=steps with BLOOMERY_PASS_ROWS, BLOOMERY_PASS_MLP, BLOOMERY_PASS_JOIN or BLOOMERY_PASS_WEIGHTS: they shape \
              the prompt pass, which this load makes none of; serve BLOOMERY_PREFILL=batch (default) or unset them"
                 .into(),
         );
@@ -471,8 +474,8 @@ impl Glimmer {
         set_slots_exact(&mut m, levers.slot_rows_exact())?;
         // Why an unset `BLOOMERY_PASS_MLP` runs `split`, one word for the load line.
         let mlp_why = match levers.pass_mlp() {
-            None => dense_fallback(&inputs)?,
-            Some(_) => None,
+            None if shape.dense == DenseArm::Split => dense_fallback(&inputs)?,
+            _ => None,
         };
         // Open the DFlash2 draft and arm the target's feature taps BEFORE capturing the step graph
         // so the captured step and verify graphs record the tap copies.
@@ -594,10 +597,10 @@ impl Glimmer {
                     r = r.w("pass_mlp_why", why);
                 }
                 r = r.w("pass_join", arms.pass_join());
-                match arms.join_fallback {
-                    Some(why) => r.w("pass_join_why", why),
-                    None => r,
+                if let Some(why) = arms.join_fallback {
+                    r = r.w("pass_join_why", why);
                 }
+                r.w("pass_weights", shape.weights.as_str())
             }
             None => r,
         };

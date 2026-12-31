@@ -1116,7 +1116,7 @@ pub(crate) fn spread2(x: u32) -> u32 {
 /// The four values `code − 1` (`-1..=2`) of the low byte of `x`, one a byte
 /// lane: 1 taken off each code under a guard bit no borrow passes.
 #[inline(always)]
-fn q2_0_values(x: u32) -> u32 {
+pub(crate) fn q2_0_values(x: u32) -> u32 {
     ((spread2(x) | 0x8080_8080) - 0x0101_0101) ^ 0x8080_8080
 }
 
