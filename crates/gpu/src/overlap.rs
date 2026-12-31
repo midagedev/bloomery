@@ -8,10 +8,17 @@
 //! names the entries written so. An entry that does not wait would read what is not written yet, so no other kernel gets
 //! such an edge, and a lib test holds the table to the compiled code both ways.
 //!
+//! The wait orders plain `ld.global` loads only. A slice the kernel only reads is compiled to `ld.global.nc`, outside the
+//! memory model, and the assembler lifts those over the wait, so an early entry hands every slice a launch before it may
+//! write to `cores::still_written`. [`EARLY`] says of each slice an entry reads which kind it is, and a second lib test
+//! traces every load of the compiled entries to its slice: one of a written slice that is `.nc`, or ahead of the wait, is
+//! red. A third says when an edge may be made at all ([`set_up_early`]).
+//!
 //! An entry that only waits, before its first load, is not worth the edge: with every entry of the engine so,
 //! Qwen4's drafted round gained a little more and Mistral 5's lost more than that (`docs/perf-tried.md`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -22,51 +29,94 @@ use crate::graph::{cu, node_info};
 
 const WHAT: &str = "overlap";
 
-/// The entries that ask for weights and then wait: the ones launched behind a programmatic edge.
-const EARLY: &[&str] = &[
-    "bf16_gemv_mcol_vec",
-    "hc_narrow_down_4",
-    "hc_narrow_up_mix_4",
-    "iq1_m_cols4",
-    "iq1_m_cols4_two",
-    "iq1_m_down_join",
-    "iq1_s_cols4",
-    "iq1_s_cols4_two",
-    "iq1_s_down_join",
-    "iq2_s_cols4",
-    "iq2_s_cols4_two",
-    "iq2_s_down_join",
-    "iq2_xs_cols4",
-    "iq2_xs_cols4_two",
-    "iq2_xs_down_join",
-    "iq2_xxs_cols4",
-    "iq2_xxs_cols4_two",
-    "iq2_xxs_down_join",
-    "iq3_s_cols4",
-    "iq3_s_cols4_two",
-    "iq3_s_down_join",
-    "iq3_xxs_cols4",
-    "iq3_xxs_cols4_two",
-    "iq3_xxs_down_join",
-    "iq4_xs_cols4",
-    "iq4_xs_cols4_two",
-    "iq4_xs_down_join",
-    "q2_0_cols4",
-    "q2_0_cols4_two",
-    "q2_k_cols4",
-    "q2_k_cols4_two",
-    "q2_k_down_join",
-    "q5_k_cols4",
-    "q5_k_cols4_two",
-    "q8_0_w8a16",
-    "qwen35moe_router_pairs",
-    "qwen35moe_router_pairs_512",
-    "qwen35moe_router_pairs_512_bf16",
-    "qwen35moe_router_pairs_bf16",
+/// An entry launched behind a programmatic edge, with the slices it reads by their places among the ones of its signature.
+struct Early {
+    entry: &'static str,
+    /// Weights, and in a join what a launch before the joined ones wrote ([`JOINS`]): nothing writes them from the
+    /// moment the entry may start, so it may read them ahead of its wait.
+    settled: &'static [usize],
+    /// What a launch it waits for may write: handed to `cores::still_written` and read behind the wait.
+    written: &'static [usize],
+}
+
+const fn early(entry: &'static str, settled: &'static [usize], written: &'static [usize]) -> Early {
+    Early {
+        entry,
+        settled,
+        written,
+    }
+}
+
+/// The entries that ask for weights and then wait: the ones launched behind a programmatic edge, by name.
+const EARLY: &[Early] = &[
+    early("bf16_gemv_mcol_vec", &[0], &[1]),
+    early("dense_join_wide_2", &[0, 1], &[2]),
+    early("dense_join_wide_4", &[0, 1, 2, 3], &[4]),
+    early("hc_narrow_down_4", &[0, 1, 2], &[3, 4]),
+    early("hc_narrow_up_mix_4", &[0, 1], &[2, 3, 4]),
+    early("iq1_m_cols4", &[0], &[1, 3]),
+    early("iq1_m_cols4_two", &[0], &[1, 3]),
+    early("iq1_m_down_join", &[0, 3, 4], &[1, 2, 5]),
+    early("iq1_s_cols4", &[0], &[1, 3]),
+    early("iq1_s_cols4_two", &[0], &[1, 3]),
+    early("iq1_s_down_join", &[0, 3, 4], &[1, 2, 5]),
+    early("iq2_s_cols4", &[0], &[1, 3]),
+    early("iq2_s_cols4_two", &[0], &[1, 3]),
+    early("iq2_s_down_join", &[0, 3, 4], &[1, 2, 5]),
+    early("iq2_xs_cols4", &[0], &[1, 3]),
+    early("iq2_xs_cols4_two", &[0], &[1, 3]),
+    early("iq2_xs_down_join", &[0, 3, 4], &[1, 2, 5]),
+    early("iq2_xxs_cols4", &[0], &[1, 3]),
+    early("iq2_xxs_cols4_two", &[0], &[1, 3]),
+    early("iq2_xxs_down_join", &[0, 3, 4], &[1, 2, 5]),
+    early("iq3_s_cols4", &[0], &[1, 3]),
+    early("iq3_s_cols4_two", &[0], &[1, 3]),
+    early("iq3_s_down_join", &[0, 3, 4], &[1, 2, 5]),
+    early("iq3_xxs_cols4", &[0], &[1, 3]),
+    early("iq3_xxs_cols4_two", &[0], &[1, 3]),
+    early("iq3_xxs_down_join", &[0, 3, 4], &[1, 2, 5]),
+    early("iq4_xs_cols4", &[0], &[1, 3]),
+    early("iq4_xs_cols4_two", &[0], &[1, 3]),
+    early("iq4_xs_down_join", &[0, 3, 4], &[1, 2, 5]),
+    early("q2_0_cols4", &[0], &[1, 3]),
+    early("q2_0_cols4_two", &[0], &[1, 3]),
+    early("q2_k_cols4", &[0], &[1, 3]),
+    early("q2_k_cols4_two", &[0], &[1, 3]),
+    early("q2_k_down_join", &[0, 3, 4], &[1, 2, 5]),
+    early("q5_k_cols4", &[0], &[1, 2, 3]),
+    early("q5_k_cols4_two", &[0], &[1, 2, 3]),
+    early("q8_0_w8a16", &[0, 1], &[2]),
+    early("qwen35moe_router_pairs", &[0], &[1]),
+    early("qwen35moe_router_pairs_512", &[0], &[1]),
+    early("qwen35moe_router_pairs_512_bf16", &[0], &[1]),
+    early("qwen35moe_router_pairs_bf16", &[0], &[1]),
 ];
 
+// An early entry waits for something it reads, and a slice is in one of its lists.
+const _: () = {
+    let mut e = 0;
+    while e < EARLY.len() {
+        let (settled, written) = (EARLY[e].settled, EARLY[e].written);
+        assert!(
+            !written.is_empty(),
+            "an early entry with nothing to wait for"
+        );
+        let mut i = 0;
+        while i < settled.len() * written.len() {
+            assert!(
+                settled[i / written.len()] != written[i % written.len()],
+                "a slice in both lists"
+            );
+            i += 1;
+        }
+        e += 1;
+    }
+};
+
 /// Of [`EARLY`], the entries that join paths: each edge into one becomes programmatic where every one comes from a kernel,
-/// and its wait is for all of them. The card sets it up once each has let its dependents start or has ended.
+/// and its wait is for all of them. The card sets it up once each has let its dependents start or has ended. Which weights
+/// it asks for is what a launch wrote (the router's places), so that one has to have ended by then: one of the joined
+/// launches is behind ordinary edges alone, started once everything before it had ended, or the join is not set up early.
 const JOINS: &[&str] = &[
     "iq1_m_down_join",
     "iq1_s_down_join",
@@ -171,36 +221,67 @@ pub(crate) fn edges(graph: sys::CUgraph) -> Result<Vec<Edge>, GpuError> {
         .collect())
 }
 
-/// Whether `kernel`, behind `edges` edges from kernels, is set up while those run.
+/// Whether `kernel`, behind `edges` edges from kernels, may be set up while those run.
 fn starts_early(kernel: &str, edges: usize) -> bool {
-    EARLY.contains(&kernel) && (edges == 1 || JOINS.contains(&kernel))
+    EARLY.iter().any(|e| e.entry == kernel) && (edges == 1 || JOINS.contains(&kernel))
+}
+
+/// The nodes set up while the ones before them run, of a graph with `edges` (from, to, whether the driver reports it an
+/// ordinary one) whose kernels launch `entries`; a node that is no kernel has none there. All edges into one of them
+/// come from kernels. A join stays with its edges as captured where every launch it joins may itself start early.
+fn set_up_early<N: Copy + Eq + Hash>(
+    edges: &[(N, N, bool)],
+    entries: &HashMap<N, String>,
+) -> HashSet<N> {
+    // The edges into a node, and whether each is an ordinary one from a kernel.
+    let mut into: HashMap<N, (usize, bool)> = HashMap::new();
+    for (from, to, ordinary) in edges {
+        let (n, plain) = into.entry(*to).or_insert((0, true));
+        *n += 1;
+        *plain &= *ordinary && entries.contains_key(from);
+    }
+    let may: HashSet<N> = into
+        .iter()
+        .filter(|(to, (n, plain))| *plain && entries.get(to).is_some_and(|k| starts_early(k, *n)))
+        .map(|(to, _)| *to)
+        .collect();
+    let settled = |to: &N| {
+        !JOINS.contains(&entries[to].as_str())
+            || edges
+                .iter()
+                .any(|(from, t, _)| t == to && !may.contains(from))
+    };
+    may.iter().copied().filter(settled).collect()
 }
 
 /// Make the edge into every [`EARLY`] kernel of the live, not yet instantiated template `graph` programmatic where it is
-/// the kernel's one edge and comes from a kernel, and every edge into one of [`JOINS`] where all of them do. Returns the
-/// edges made. Any other kernel that joins two paths, or one that follows a copy or a stream memory operation, starts
-/// after them as captured, and so does every kernel of a build below sm_90, which has no such wait.
+/// the kernel's one edge and comes from a kernel, and every edge into one of [`JOINS`] where all of them do and one of
+/// the launches it joins starts behind ordinary edges ([`set_up_early`]). Returns the edges made. Any other kernel that
+/// joins two paths, or one that follows a copy or a stream memory operation, starts after them as captured, and so does
+/// every kernel of a build below sm_90, which has no such wait.
 pub(crate) fn overlap(graph: sys::CUgraph) -> Result<usize, GpuError> {
     if !cfg!(bloomery_grid_wait) || !asked()? {
         return Ok(0);
     }
     let edges = edges(graph)?;
-    // The edges into a node, and whether each is an ordinary one from a kernel.
-    let mut into: HashMap<sys::CUgraphNode, (usize, bool)> = HashMap::new();
-    for e in &edges {
-        let plain = !e.programmatic() && entry(e.from)?.is_some();
-        let (n, all) = into.entry(e.to).or_insert((0, true));
-        *n += 1;
-        *all &= plain;
-    }
-    let (mut from, mut to, mut was) = (Vec::new(), Vec::new(), Vec::new());
-    for e in &edges {
-        let (n, plain) = into[&e.to];
-        if plain && entry(e.to)?.is_some_and(|k| starts_early(&k, n)) {
-            from.push(e.from);
-            to.push(e.to);
-            was.push(e.data);
+    let mut entries: HashMap<sys::CUgraphNode, String> = HashMap::new();
+    for node in edges.iter().flat_map(|e| [e.from, e.to]) {
+        if !entries.contains_key(&node)
+            && let Some(name) = entry(node)?
+        {
+            entries.insert(node, name);
         }
+    }
+    let shape: Vec<_> = edges
+        .iter()
+        .map(|e| (e.from, e.to, !e.programmatic()))
+        .collect();
+    let early = set_up_early(&shape, &entries);
+    let (mut from, mut to, mut was) = (Vec::new(), Vec::new(), Vec::new());
+    for e in edges.iter().filter(|e| early.contains(&e.to)) {
+        from.push(e.from);
+        to.push(e.to);
+        was.push(e.data);
     }
     let n = from.len();
     if n == 0 {
@@ -226,12 +307,13 @@ pub(crate) fn overlap(graph: sys::CUgraph) -> Result<usize, GpuError> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{EARLY, JOINS, LETS, starts_early};
+    use super::{EARLY, Early, JOINS, LETS, set_up_early, starts_early};
     use crate::graph::Graph;
     use crate::q8f32::{Bf16GemvMcolArgs, GemvOut};
     use crate::{DeviceBufferRaw, DeviceTensor, Gpu, GpuError};
     use cuda_core::{CudaStream, DeviceBuffer};
     use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
 
     /// The side of the slow launch's matrix in [`behind_a_slow_launch`], and its columns.
     const SIDE: usize = 4096;
@@ -426,13 +508,45 @@ pub(crate) mod tests {
     #[test]
     fn a_kernel_behind_several_starts_early_where_it_is_a_join() {
         for k in JOINS {
-            assert!(EARLY.contains(k), "{k} waits for nothing");
+            assert!(starts_early(k, 1), "{k} waits for nothing");
         }
-        for k in EARLY {
+        for k in EARLY.iter().map(|e| e.entry) {
             assert!(starts_early(k, 1), "{k}");
-            assert_eq!(starts_early(k, 2), JOINS.contains(k), "{k}");
+            assert_eq!(starts_early(k, 2), JOINS.contains(&k), "{k}");
         }
         assert!(!starts_early("q8_1_quantize_sel", 1));
+    }
+
+    /// Which nodes of a graph are set up early, node 0 what starts it: an early entry behind its one edge from a kernel,
+    /// a join behind several while one of the launches it joins, or the one alone, starts behind ordinary edges, and no
+    /// kernel behind a copy (node 9, which launches nothing) or behind an edge that is programmatic already. Mutants: the
+    /// `settled` filter of [`set_up_early`] taken out; its `entries.contains_key(from)`; its `*ordinary`.
+    #[test]
+    fn a_join_is_set_up_early_behind_a_launch_that_is_not() {
+        const GATE_UP: &str = "iq4_xs_gate_up_q8";
+        const SHARED: &str = "q8_0_w8a16";
+        const JOIN: &str = "iq4_xs_down_join";
+        let set = |names: &[&str], edges: &[(usize, usize, bool)]| {
+            let entries: HashMap<usize, String> = names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (i, (*n).to_owned()))
+                .collect();
+            set_up_early(edges, &entries)
+        };
+        let on = |to: &[usize]| to.iter().copied().collect::<HashSet<_>>();
+        let fork = [(0, 1, true), (0, 2, true), (1, 3, true), (2, 3, true)];
+        assert_eq!(set(&["q", GATE_UP, SHARED, JOIN], &fork), on(&[2, 3]));
+        assert_eq!(set(&["q", SHARED, SHARED, JOIN], &fork), on(&[1, 2]));
+        assert_eq!(set(&["q", GATE_UP, SHARED, SHARED], &fork), on(&[2]));
+        let row = [(0, 1, true), (1, 2, true)];
+        assert_eq!(set(&["q", GATE_UP, JOIN], &row), on(&[2]));
+        assert_eq!(set(&["q", SHARED, JOIN], &row), on(&[1]));
+        assert_eq!(set(&["q", SHARED, SHARED], &row), on(&[1, 2]));
+        let copied = [(0, 1, true), (1, 2, true), (9, 2, true)];
+        assert_eq!(set(&["q", GATE_UP, JOIN], &copied), on(&[]));
+        assert_eq!(set(&["q", SHARED], &[(9, 1, true)]), on(&[]));
+        assert_eq!(set(&["q", SHARED], &[(0, 1, false)]), on(&[]));
     }
 
     /// The tables and the compiled code agree both ways: every entry of the crate's PTX that waits is in [`EARLY`], and
@@ -474,12 +588,268 @@ pub(crate) mod tests {
         waiting.sort();
         letting.sort();
         if cfg!(bloomery_grid_wait) {
-            assert_eq!(waiting, EARLY);
+            let early: Vec<_> = EARLY.iter().map(|e| e.entry).collect();
+            assert_eq!(waiting, early);
             assert_eq!(letting, LETS);
         } else {
             assert!(waiting.is_empty(), "{waiting:?}");
             assert!(letting.is_empty(), "{letting:?}");
         }
+    }
+
+    /// The bit in [`Load::of`] for one of the module's own arrays: a table, or where a refused vector view points.
+    const TABLE: u64 = 1 << 63;
+
+    /// A load from the card's memory in an entry's PTX.
+    #[derive(Debug, PartialEq)]
+    struct Load {
+        /// What its address is made of: a bit for each slice, by its place among the signature's, or [`TABLE`].
+        of: u64,
+        /// Whether it is `ld.global.nc`, which no wait orders.
+        nc: bool,
+        /// Whether it stands behind the entry's first wait.
+        waited: bool,
+    }
+
+    /// The loads of the entry `text`, from its name to the end of its body, in order. An address is followed back over
+    /// the 64-bit registers to the parameters it comes from, over every assignment of each register.
+    fn loads(text: &str) -> Vec<Load> {
+        let (signature, body) = text.split_once("\n{").expect("an entry's body");
+        let slices: Vec<&str> = signature
+            .lines()
+            .filter(|l| l.contains(" .ptr "))
+            .map(|l| l.trim_end_matches(',').rsplit(' ').next().expect("a name"))
+            .collect();
+        assert!(slices.len() < 63, "a bit a slice");
+        let names = |s: &str| -> Vec<String> {
+            s.split(|c: char| !(c.is_ascii_alphanumeric() || "%_$".contains(c)))
+                .filter(|t| t.starts_with(|c: char| !c.is_ascii_digit()))
+                .map(str::to_owned)
+                .collect()
+        };
+        // Per line: the register it writes with what that is made of, or the address it loads from.
+        let (mut writes, mut reads) = (Vec::new(), Vec::new());
+        let mut waited = false;
+        for line in body.lines() {
+            let mut l = line.trim_start();
+            if l.starts_with('@') {
+                l = l
+                    .split_once([' ', '\t'])
+                    .map_or("", |(_, l)| l.trim_start());
+            }
+            let (op, args) = l.split_once([' ', '\t']).unwrap_or((l, ""));
+            let kind = |k: &str| op.starts_with(k);
+            if op.starts_with("griddepcontrol.wait") {
+                waited = true;
+            } else if kind("ld.global") {
+                let at = args.find('[').expect("an address");
+                let nc = op.split('.').any(|p| p == "nc");
+                reads.push((names(&args[at..]), nc, waited));
+            } else if kind("ld.param") {
+                let regs = names(args);
+                if let [to, from] = &regs[..]
+                    && let Some(i) = slices.iter().position(|s| s == from)
+                {
+                    writes.push((to.clone(), Vec::new(), 1u64 << i));
+                }
+            } else if !(kind("ld.") || kind("st.") || kind("bra") || kind("setp") || kind("//")) {
+                let mut regs = names(args).into_iter();
+                if let Some(to) = regs.next().filter(|r| r.starts_with("%rd")) {
+                    let (from, own): (Vec<_>, Vec<_>) = regs.partition(|r| r.starts_with('%'));
+                    writes.push((to, from, if own.is_empty() { 0 } else { TABLE }));
+                }
+            }
+        }
+        let mut of: HashMap<&str, u64> = HashMap::new();
+        let made = |of: &HashMap<&str, u64>, regs: &[String]| {
+            let bits = regs.iter().map(|r| match of.get(r.as_str()) {
+                Some(b) => *b,
+                None if r.starts_with('%') => 0,
+                None => TABLE,
+            });
+            bits.fold(0, |a, b| a | b)
+        };
+        loop {
+            let mut more = false;
+            for (to, from, own) in &writes {
+                let bits = own | made(&of, from);
+                let held = of.entry(to).or_insert(0);
+                more |= *held | bits != *held;
+                *held |= bits;
+            }
+            if !more {
+                break;
+            }
+        }
+        reads
+            .iter()
+            .map(|(regs, nc, waited)| Load {
+                of: made(&of, regs),
+                nc: *nc,
+                waited: *waited,
+            })
+            .collect()
+    }
+
+    /// What is wrong with the loads of the early entry `e`, whose PTX is `text`. A load whose address is made of a slice
+    /// from each group is the settled one's, its index taken over from the other: the written one has a load of its own.
+    fn faults(e: &Early, text: &str) -> Vec<String> {
+        let mask = |s: &[usize]| s.iter().fold(0u64, |m, i| m | 1 << i);
+        let (settled, written) = (mask(e.settled), mask(e.written));
+        let loads = loads(text);
+        let mut wrong = Vec::new();
+        for (i, l) in loads.iter().enumerate() {
+            let what = if l.of == 0 {
+                "from an address that is followed to nothing"
+            } else if l.of & !(settled | written | TABLE) != 0 {
+                "of a slice the table does not name"
+            } else if l.of & written == 0 || l.of & settled != 0 {
+                continue;
+            } else if l.nc {
+                "of a written slice that no wait orders"
+            } else if !l.waited {
+                "of a written slice ahead of the wait"
+            } else {
+                continue;
+            };
+            wrong.push(format!("{}: load {i} is one {what}: {l:?}", e.entry));
+        }
+        for i in e.written {
+            if !loads.iter().any(|l| l.of & !TABLE == 1 << i) {
+                wrong.push(format!("{}: no load of slice {i}", e.entry));
+            }
+        }
+        wrong
+    }
+
+    /// A small early entry over a weight and a written slice in the forms the compiler gives them, and what is found in
+    /// it with one line another. Mutants: the fixpoint of [`loads`] run once (the loop's second address is then followed
+    /// to nothing); `nc` false; `waited` true from the start.
+    #[test]
+    fn a_load_is_followed_to_its_slice() {
+        const TEXT: &str = "tiny(
+\t.param .u64 .ptr .align 4 tiny_param_0,
+\t.param .u64 tiny_param_1,
+\t.param .u64 .ptr .align 4 tiny_param_2,
+\t.param .u64 tiny_param_3,
+\t.param .u32 tiny_param_4
+)
+.reqntid 128, 1, 1
+{
+\t.reg .b64 \t%rd<10>;
+\tld.param.b64 \t%rd1, [tiny_param_0];
+\tld.param.b64 \t%rd2, [tiny_param_2];
+\tld.param.b64 \t%rd7, [tiny_param_3];
+\tgriddepcontrol.launch_dependents;
+\t// %rd2 is written while this grid runs
+\tcvta.to.global.u64 \t%rd3, %rd1;
+$L__BB0_1:
+\tadd.s64 \t%rd6, %rd5, 16;
+\tld.global.nc.b128 \t%rq1, [%rd3+16];
+@%p1 bra \t$L__BB0_2;
+\tgriddepcontrol.wait;
+$L__BB0_2:
+\tcvta.to.global.u64 \t%rd4, %rd2;
+\tmul.wide.u32 \t%rd8, %r1, 4;
+\tadd.s64 \t%rd5, %rd4, %rd8;
+\tld.global.v4.b32 \t{%r2, %r3, %r4, %r5}, [%rd5];
+\tld.global.b32 \t%r6, [%rd6];
+\tmov.b64 \t%rd9, __device_global_0;
+\tld.global.nc.b32 \t%r7, [%rd9+4];
+@!%p2 bra \t$L__BB0_1;
+\tret;";
+        const TINY: Early = super::early("tiny", &[0], &[1]);
+        let load = |of, nc, waited| Load { of, nc, waited };
+        assert_eq!(
+            loads(TEXT),
+            [
+                load(1, true, false),
+                load(2, false, true),
+                load(2, false, true),
+                load(TABLE, true, true),
+            ]
+        );
+        let with = |a: &str, b: &str| {
+            assert_eq!(TEXT.matches(a).count(), 1, "{a}");
+            faults(&TINY, &TEXT.replace(a, b)).join("\n")
+        };
+        assert_eq!(with("tiny(", "tiny("), "");
+        assert!(with("ld.global.b32 \t%r6", "ld.global.nc.b32 \t%r6").contains("no wait orders"));
+        assert!(with("\tgriddepcontrol.wait;\n", "").contains("ahead of the wait"));
+        assert!(with("%rd3, %rd1", "%rd3, %rd7").contains("followed to nothing"));
+        assert_eq!(
+            with(
+                "mul.wide.u32 \t%rd8, %r1, 4",
+                "mov.b64 \t%rd8, __device_global_1"
+            ),
+            ""
+        );
+        let swapped = Early {
+            settled: &[0, 1],
+            written: &[],
+            ..TINY
+        };
+        assert!(
+            faults(&swapped, TEXT).is_empty(),
+            "a settled slice is read anywhere"
+        );
+        let short = Early {
+            settled: &[],
+            ..TINY
+        };
+        assert!(
+            faults(&short, TEXT)
+                .join("")
+                .contains("the table does not name")
+        );
+        let unread = Early {
+            settled: &[1],
+            written: &[0],
+            ..TINY
+        };
+        assert!(faults(&unread, &TEXT.replace(".nc", "")).len() == 1);
+    }
+
+    /// In the compiled early entries every load of a slice that a launch before may still write is one the wait orders,
+    /// and stands behind it. Mutants: a `still_written` out of any early entry (its loads turn `ld.global.nc`); the wait
+    /// of `cols4`'s walk behind its first pass; a slice moved to the other list of [`EARLY`].
+    #[test]
+    fn the_early_entries_read_what_a_launch_writes_behind_their_wait() {
+        use cuda_host::embedded::{ArtifactPayloadKind, artifact_bundles_from_current_exe};
+        if !cfg!(bloomery_grid_wait) {
+            eprintln!("skip: no kernel of this build is set up early");
+            return;
+        }
+        let bundles = artifact_bundles_from_current_exe().expect("the test binary's bundles");
+        let (mut entries, mut seen, mut wrong) = (0, HashSet::new(), Vec::new());
+        for b in &bundles {
+            let Some(text) = b.payload(ArtifactPayloadKind::Ptx) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(text);
+            for part in text.split("\n.visible .entry ").skip(1) {
+                entries += 1;
+                let name = &part[..part.find('(').expect("an entry's signature")];
+                if let Some(e) = EARLY.iter().find(|e| e.entry == name) {
+                    seen.insert(e.entry);
+                    wrong.extend(faults(
+                        e,
+                        &part[..part.find("\n}").expect("an entry's end")],
+                    ));
+                }
+            }
+        }
+        if entries == 0 {
+            eprintln!("skip: the binary was packed, so it carries no PTX to read");
+            return;
+        }
+        assert_eq!(seen.len(), EARLY.len(), "early entries read");
+        assert!(
+            wrong.is_empty(),
+            "{} loads:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 
     /// A chain of products, each over the one before's output, replayed from a graph whose every kernel but the first is

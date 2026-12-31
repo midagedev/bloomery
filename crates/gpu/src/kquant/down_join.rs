@@ -225,7 +225,9 @@ unsafe fn q6k_rows(
 /// A warp asks for its rows (`ask`) before it reads the slot's columns (`dot`).
 /// An `EARLY` entry waits between the two for the launches before it
 /// ([`crate::overlap`]), so it may be set up while they run: it has read its
-/// places by then, and none of those launches may be their writer.
+/// places by then, and none of those launches may be their writer. What they do
+/// write, the slots' columns and `sh`, it hands to
+/// [`still_written`](crate::cores::still_written) first.
 ///
 /// # Safety
 /// The lengths of the entries' launch contracts, `sel` a row of `sel_pitch >=

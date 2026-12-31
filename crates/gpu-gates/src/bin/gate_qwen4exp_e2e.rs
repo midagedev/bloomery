@@ -586,7 +586,11 @@ mod gate {
     /// arrival: 1141.
     /// PIN(2026-12-23): unmoved: the step's joined conv and delta step is its
     /// own, a verify runs the two.
-    const REAL_NODES_VERIFY: usize = 1141;
+    /// PIN(2026-12-31): the indexer's key and query (BF16 over rows of 2,560
+    /// values) are one launch at every row count (`site::join_wide_fits`), one
+    /// less a selecting layer: 1141 − 12. The step's [`REAL_NODES_DECODE`] is
+    /// unmoved: its five joined sites hold the two.
+    const REAL_NODES_VERIFY: usize = 1129;
 
     /// PIN(2026-11-01): the nodes one more busy slot adds to a captured pass
     /// of several slots' rows: the launches bound to one sequence that run
@@ -629,7 +633,8 @@ mod gate {
     /// PIN(2026-12-23): the step's [`REAL_NODES_DECODE`]: 1105 + 5·48.
     /// PIN(2026-12-30): the step's [`REAL_NODES_DECODE`]: 1057 + 5·48.
     const REAL_NODES_DECODE_CARD: usize = 1297;
-    const REAL_NODES_VERIFY_CARD: usize = 1381;
+    /// PIN(2026-12-31): the verify's [`REAL_NODES_VERIFY`]: 1129 + 5·48.
+    const REAL_NODES_VERIFY_CARD: usize = 1369;
 
     // PIN(2026-10-11): the split prompt walk moves none of the counts
     // above: it orders the eager ubatch walk's parts (`GROUP_WALK_ORDER`), and

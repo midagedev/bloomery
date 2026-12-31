@@ -11,12 +11,13 @@
 //! The entries are early ones ([`crate::overlap`]): a warp asks for its rows' blocks, then waits for
 //! the launches before it, the gate·up and the shared expert's down, and reads what they wrote. The
 //! places it needs for the first are the router's, or of a launch behind it, which end before the
-//! gate·up starts.
+//! gate·up starts: it reads the same places and waits for nothing itself, so its edge is an ordinary
+//! one, and without such a launch among the joined ones the join starts after all of them.
 //!
 //! One entry a type whose down reads 128-value q8_1 columns, declared in one table
 //! ([`raw_down_join_module`]); IQ2_XXS's fills the block's shared table ([`Iq2XxsTab`]) first.
 
-use crate::cores::next_may_start;
+use crate::cores::{next_may_start, still_written};
 use crate::fault::FaultSink;
 use crate::iq::{ActCols, IQ2XXS_TAB_WORDS, Iq2XxsTab};
 use crate::iq_sel::{Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q2k, RawSb};
@@ -158,6 +159,10 @@ macro_rules! raw_down_join_module {
                 ) {
                     static mut WS: SharedArray<f32, { ROWS * SLOTS }> = SharedArray::UNINIT;
                     next_may_start();
+                    // The launches this one joins write the slots' columns and the shared rows.
+                    still_written(q);
+                    still_written(d8);
+                    still_written(sh);
                     // SAFETY: the launch contract's lengths; a place below n_card names an expert's
                     // n rows, n a multiple of ROWS; WS is this block's.
                     unsafe {
@@ -223,6 +228,10 @@ macro_rules! raw_down_join_module {
                     static mut TAB: SharedArray<u32, IQ2XXS_TAB_WORDS> = SharedArray::UNINIT;
                     static mut WS: SharedArray<f32, { ROWS * SLOTS }> = SharedArray::UNINIT;
                     next_may_start();
+                    // The launches this one joins write the slots' columns and the shared rows.
+                    still_written(q);
+                    still_written(d8);
+                    still_written(sh);
                     // SAFETY: TAB is this block's alone; every thread of the 256-thread block fills
                     // it here, before any return.
                     let tab = unsafe { Iq2XxsTab::fill(SharedArray::as_raw_mut_ptr(&raw mut TAB)) };

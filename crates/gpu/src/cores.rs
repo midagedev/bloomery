@@ -142,7 +142,8 @@ pub(crate) fn next_may_start() {
 /// Hold this thread until the grids this one depends on have ended and their writes are there. An entry that calls it is
 /// launched early (`crate::overlap`), so the call stands before the first read of anything a launch writes and before
 /// the first write, on every path that has one; ahead of it stand loads of weights, and of what names them where the
-/// launch that writes that has ended before any grid this one depends on starts.
+/// launch that writes that has ended before any grid this one depends on starts. It orders only the loads of slices
+/// handed to [`still_written`].
 #[inline(always)]
 pub(crate) fn wait_for_last() {
     // SAFETY: the instruction waits and orders memory; it has no operand and no effect behind an ordinary edge.
@@ -150,6 +151,24 @@ pub(crate) fn wait_for_last() {
     unsafe {
         cuda_device::grid::dependency::wait()
     };
+}
+
+/// Take `x` as memory that grids write while this one already runs: an early entry (`crate::overlap`) hands it every slice
+/// one of the grids it waits for may write, ahead of its loads. A slice of a kernel's arguments that the kernel only
+/// reads is compiled as memory nothing writes for as long as the kernel runs, to `ld.global.nc`. The memory model leaves
+/// that load out (PTX ISA, 8.1), and the assembler lifts it over `griddepcontrol.wait`: a whole first pass then reads
+/// what the grid before is still writing, whatever the order in the source. The address given to an opaque instruction
+/// withdraws the promise, the loads are plain `ld.global`, and the wait holds them. It is a comment in the PTX and no
+/// instruction.
+#[inline(always)]
+pub(crate) fn still_written<T>(x: &[T]) {
+    #[cfg(bloomery_grid_wait)]
+    // SAFETY: the text is a comment: nothing is read, written or executed.
+    unsafe {
+        ptx_asm!("// %0 is written while this grid runs", in("l") x.as_ptr())
+    };
+    #[cfg(not(bloomery_grid_wait))]
+    let _ = x;
 }
 
 /// Ask L2 for the 128-byte lines that hold the `bytes` bytes of `w` from byte

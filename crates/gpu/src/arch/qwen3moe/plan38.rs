@@ -204,6 +204,46 @@ pub(super) struct QsaPlan {
     /// Whether one launch runs the five sites that read the mix's rows, at
     /// one row on the f32 arm ([`dense::join_fits`]).
     pub(super) joined: bool,
+    /// The BF16 sites over the mix's rows that share a launch wherever
+    /// [`QsaPlan::joined`] does not.
+    pub(super) wide: WideJoin,
+}
+
+/// The BF16 sites of a selecting layer that read the mix's rows in one launch
+/// ([`dense::join_wide_on`]), at every row count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WideJoin {
+    /// Each site its own launch.
+    #[default]
+    None,
+    /// The indexer's key and query.
+    Index,
+    /// k, v and the indexer's two.
+    All,
+}
+
+impl WideJoin {
+    /// The form `p`'s resident types allow.
+    fn of(w: &Weights, p: &QsaPlan) -> Result<WideJoin, GpuError> {
+        Ok(
+            if dense::join_wide_fits(w, &[&p.k, &p.v, &p.idx_k, &p.idx_q])? {
+                WideJoin::All
+            } else if dense::join_wide_fits(w, &[&p.idx_k, &p.idx_q])? {
+                WideJoin::Index
+            } else {
+                WideJoin::None
+            },
+        )
+    }
+
+    /// The launches the form goes without.
+    fn saves(self) -> usize {
+        match self {
+            WideJoin::None => 0,
+            WideJoin::Index => 1,
+            WideJoin::All => 3,
+        }
+    }
 }
 
 /// What a layer mixes its tokens with.
@@ -353,13 +393,14 @@ impl Layer38 {
         usize::from(self.attn_hc.enters) + usize::from(self.ffn_hc.enters)
     }
 
-    /// The launches a walk goes without at one row on the f32 arm beside its
-    /// mixes' ([`Layer38::entries`]): a selecting mixer's whose sites that read
-    /// the mix's rows are one ([`QsaPlan::joined`]).
-    pub(super) fn one_row_saves(&self) -> usize {
+    /// The launches a walk goes without where a selecting mixer's sites that
+    /// read the mix's rows share one: all five at one row on the f32 arm
+    /// (`one`, [`QsaPlan::joined`]), else the BF16 ones ([`QsaPlan::wide`]).
+    pub(super) fn joined_saves(&self, one: bool) -> usize {
         match &self.mixer {
-            Mixer38::Qsa(p) if p.joined => p.input_sites().len() - 1,
-            _ => 0,
+            Mixer38::Qsa(p) if one && p.joined => p.input_sites().len() - 1,
+            Mixer38::Qsa(p) => p.wide.saves(),
+            Mixer38::Gdn(_) => 0,
         }
     }
 
@@ -758,6 +799,7 @@ pub(super) fn plans(
                         idx_q_norm: model::arch::qwen35moe::names::indexer_q_norm(l),
                         narrow: NarrowIo::default(),
                         joined: false,
+                        wide: WideJoin::None,
                     };
                     projected_shape(w, &p.q, q_rows, hidden)?;
                     projected_shape(w, &p.k, KV, hidden)?;
@@ -771,6 +813,7 @@ pub(super) fn plans(
                     f32_len(w, &p.idx_q_norm, IDX_DIM)?;
                     p.narrow = NarrowIo::of(w, &p.input_sites(), &p.out)?;
                     p.joined = dense::join_fits(w, [&p.q, &p.k, &p.v], [&p.idx_k, &p.idx_q])?;
+                    p.wide = WideJoin::of(w, &p)?;
                     Mixer38::Qsa(p)
                 }
             };

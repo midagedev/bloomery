@@ -989,6 +989,49 @@ pub fn join_on(
     kernels.enqueue(stream, [q8(a)?, q8(b)?, q8(c)?], [bf16(d)?, bf16(e)?], x)
 }
 
+/// Whether [`join_wide_on`] runs the sites `names` of one input in one launch with the bits of
+/// their own products: every one resident as BF16, all of one width in whole steps of 256 values,
+/// their words 16-byte aligned (the vector walk of `enqueue_bf16_gemv_mcol`). A name `w` does not
+/// hold is a named error.
+pub fn join_wide_fits(w: &Weights, names: &[&str]) -> Result<bool, GpuError> {
+    const WHAT: &str = "site::join_wide_fits";
+    let mut width = None;
+    for name in names {
+        let weight = w.resident(WHAT, name)?;
+        let k = weight.k();
+        let DevWeight::Bf16 { w, .. } = weight else {
+            return Ok(false);
+        };
+        let aligned = w.buf().cu_deviceptr().is_multiple_of(16);
+        if !aligned || k == 0 || !k.is_multiple_of(256) || width.is_some_and(|other| other != k) {
+            return Ok(false);
+        }
+        width = Some(k);
+    }
+    Ok(width.is_some())
+}
+
+/// The products over the first `m` (1..=8) columns of `x` of two or four BF16 sites in one launch,
+/// token-major, each output bit for bit its own gemv's ([`crate::dense_join`]). Sites
+/// [`join_wide_fits`] does not hold are refused by name.
+pub fn join_wide_on<const N: usize>(
+    stream: &cuda_core::CudaStream,
+    kernels: &DenseJoinKernels,
+    w: &Weights,
+    (x, m): (&DeviceBuffer<f32>, usize),
+    sites: [JoinSite<'_>; N],
+) -> Result<(), GpuError> {
+    const WHAT: &str = "site::join_wide";
+    let mut wide = Vec::with_capacity(N);
+    for (name, y) in sites {
+        match w.resident(WHAT, name)? {
+            DevWeight::Bf16 { w, .. } => wide.push(Bf16Site { w, y }),
+            _ => return Err(GpuError::tensor(WHAT, name, "a BF16 weight")),
+        }
+    }
+    kernels.enqueue_wide(stream, &mut wide, x, m)
+}
+
 /// The BF16 columns [`a16_on`] and [`w4a16_quad_on`] read: `out` holds `x`'s first `n` values as
 /// BF16 pairs in f32 storage (`Nvfp4Kernels::enqueue_bf16_pairs`); a value that is not finite
 /// raises the F32 product fault into `fault`.
