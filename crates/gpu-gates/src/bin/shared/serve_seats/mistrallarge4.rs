@@ -263,7 +263,7 @@ struct MistralLarge4 {
     vision: Option<vision_seat::Resident>,
 }
 
-/// The DSpark draft's file (`$BLOOMERY_DSPARK_MODEL`) opened, and the target layers its header
+/// The DSpark draft's file ([`crate::dspark::draft_path`]) opened, and the target layers its header
 /// names: the layers the target's feature tap reads.
 struct SparkFile {
     path: PathBuf,
@@ -272,8 +272,8 @@ struct SparkFile {
 }
 
 impl SparkFile {
-    fn read() -> Result<SparkFile, GateError> {
-        let path = crate::dspark::draft_path()?;
+    fn read(target: &Path) -> Result<SparkFile, GateError> {
+        let path = crate::dspark::draft_path(target)?;
         let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let taps = dspark::taps(&split)?;
         Ok(SparkFile { path, split, taps })
@@ -360,7 +360,7 @@ impl MistralLarge4 {
             Some(Drafting {
                 word: Draft::Dspark,
                 ..
-            }) => Some(SparkFile::read()?),
+            }) => Some(SparkFile::read(&a.path)?),
             _ => None,
         };
         let file = Split::open(&a.path).map_err(|e| format!("open {}: {e}", a.path.display()))?;
@@ -813,11 +813,11 @@ impl Tiered for MistralLarge4 {
         })
     }
 
-    /// The DSpark draft's card bytes beside the target `split` ([`spark_bytes`] over
-    /// `$BLOOMERY_DSPARK_MODEL`'s header), which every plan of the run reserves on the draft's
+    /// The DSpark draft's card bytes beside the target `split` at `path` ([`spark_bytes`] over the
+    /// draft file's header), which every plan of the run reserves on the draft's
     /// card.
-    fn dspark_bytes(_path: &Path, split: &Split) -> Result<DraftCardBytes, GateError> {
-        spark_bytes(&SparkFile::read()?.split, split)
+    fn dspark_bytes(path: &Path, split: &Split) -> Result<DraftCardBytes, GateError> {
+        spark_bytes(&SparkFile::read(path)?.split, split)
     }
 
     /// The tier's prompt-batch bytes of the file's widths and down forms ([`place::tier_batch`]),

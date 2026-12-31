@@ -362,12 +362,28 @@ suite; Inkling 2 Mini UD-Q4_K_XL on an RTX 5090). `BLOOMERY_DRAFT` chooses the d
 
 | `BLOOMERY_DRAFT` | What drafts |
 |---|---|
-| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); on Hy4.1-Flash, its DFly2.1 draft where the folder is beside the model; on Ling-3.3-flash, its DSpark draft where the file is beside the model; no draft on V4.1 |
+| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); on Hy4.1-Flash, its DFly2.1 draft where the folder is beside the model; on Ling-3.3-flash, its DSpark draft where the file is beside the model; on V4.1, its DSpark draft where the file is beside the model |
 | `mtp` | the MTP draft, kept on whatever the context |
 | `off` | nothing |
-| `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target; on Hy4.1-Flash, its DFly2.1 draft beside the model; on Ling-3.3-flash, its DSpark draft (`--draft-model`, or a `dspark-*.gguf` beside the model) |
+| `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it, else the one `dspark-*.gguf` beside the model); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target; on Hy4.1-Flash, its DFly2.1 draft beside the model; on Ling-3.3-flash, its DSpark draft (`--draft-model`, or a `dspark-*.gguf` beside the model) |
 | `lookup` | the n-gram lookup draft (Qwen3.8, Hy4-Flash, Hy4.1-Flash and Ling-3.3-flash, and on the qwen3 seat a whole-card verifying load) |
 | `recall` | the recall draft: the ids that followed the longest earlier match of the context's tail (Inkling 2's whole-card load, and on the qwen3 seat a whole-card verifying load); no file |
+
+**The draft beside a V4.1 file.** V4.1 Flash's DSpark draft is a file of its own, `dspark-*.gguf` (8.5 GB) in
+[ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF).
+In the model file's folder it drafts with no word said; its header, not its name, says it is this model's draft:
+
+```
+hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "dspark-*" --local-dir <the model's folder>
+```
+
+It scores its proposals with the target's own `output.weight`, whatever type that is in, and takes 8 GB of the card from
+the target's experts. It serves one slot. Beside `--parallel` above 1 or `auto`, a served image encoder (one found beside the model too: `--no-mmproj` leaves it
+out) or a route trace,
+where the draft leaves a slot half the context or less, and where two drafts or another model's lie there, the seat runs
+plain steps and a `draft unset draft=off` or `draft yield` record says why; a start with no draft file prints the first
+with where to get one. `BLOOMERY_DRAFT=dspark` refuses those starts by name instead, and `BLOOMERY_DRAFT=off` leaves the
+draft out.
 
 **The yield rule (Qwen3.8, GLM-5.3 and the qwen3 seat).** Unset, the MTP draft yields to the context. It goes off when the plan with it leaves a slot half
 the positions of the plan without it or fewer, or holds no context at all, a set `--ctx-size` included. A `draft
@@ -606,8 +622,10 @@ the picks are not the file's own. Set `BLOOMERY_ROUTE_RESIDENT_BONUS` for a stri
 By kind of text 0.3 read 0.017 on code, 0.046 on English and 0.036 on Korean, where 90.2 % of the first picks are the same. The older
 `bq3km` file loses more: its perplexity rose 7.1 % at 0.3 and 1.5 % at 0.2 (`docs/research/route-dials.md`). A pyramid file
 (`PyramidB`) keeps its own bonus, 0.15 on the first routed layer to 0.70 on the last. Beside an expert tier card
-(`--place bp`) the unset bonus is 0.1. A load with a draft takes none, and a card that holds every expert picks what it
-would without it.
+(`--place bp`) the unset bonus is 0.1. A load with a draft takes the same bonus, and a card that holds every expert picks
+what it would without it. V4.1's DSpark draft takes room from the experts, and the bonus favours the ones the card
+still holds, so its text can part from a start without the draft; at `BLOOMERY_ROUTE_RESIDENT_BONUS=0` neither load's
+picks depend on what the card holds. The table was measured without a draft.
 
 Ling 3.3 Flash takes no bonus unless you set one, because its answers move much more. Against the file's own routing, over 1,020
 positions of each text, 0.05 read a KL of 0.100 on Korean (the same first pick at 91.9 %) and 0.237 on code (81.6 %), where the
@@ -1908,7 +1926,7 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
 
 ### 9.3 Drafts by seat
 
-- **V4.1 (DSpark).** `BLOOMERY_DRAFT=dspark` sits on the tier card under `--place bp`, else on the smallest visible
+- **V4.1 (DSpark).** The draft (unset with its file beside the model, or `BLOOMERY_DRAFT=dspark`) sits on the tier card under `--place bp`, else on the smallest visible
   card: the stage itself (which then holds fewer experts), or a smaller card that joins the plan to hold the draft and
   no expert. `-devd` or `BLOOMERY_DSPARK_CARD` names the card. `--parallel` above 1 with DSpark is refused.
 - **The qwen3 seat.** Unset or `mtp`, `BLOOMERY_DRAFT` drafts a `qwen35moe` or `qwen35` file's own next-token layer on

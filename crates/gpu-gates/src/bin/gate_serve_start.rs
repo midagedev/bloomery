@@ -85,8 +85,8 @@
 //!   (V4.1's), the fixture's plan holding some of its experts on the card and some on the host: (s1)'s plain start,
 //!   every lever unset, prints one `route bonus` record, the family's bonus (`S11_BONUS`) `why=default`, and its decode
 //!   step's graph holds one launch more per routed layer than a start under `BLOOMERY_ROUTE_RESIDENT_BONUS=0` (which prints no `route
-//!   bonus` record); a start under `BLOOMERY_DRAFT=lookup` listens and prints `lambda=0.000 why=draft` (the family's
-//!   default was measured on plain decode, so an unset one is not applied beside a draft); a start with no card budget (the
+//!   bonus` record); a start under `BLOOMERY_DRAFT=lookup` listens and prints the plain start's record (a verify row
+//!   picks as the step at its position does, over the same card experts); a start with no card budget (the
 //!   card holds every expert, so no layer keeps only some) prints `lambda=0.000 why=no_hot_subset`; a bonus set
 //!   beside the draft listens and prints `why=set` (the verify pair's rows take it as the step does), and a top-k cut
 //!   beside the draft is refused by name.
@@ -1251,9 +1251,13 @@ impl Gate {
         );
         let drafted = picks(&draft)?;
         println!("s11: draft lookup: route bonus {drafted:?}");
+        // PIN(2026-12-31): an unset bonus beside a draft is the plain start's; it was 0. The family's
+        // default was measured on plain decode, and a verify row picks as the step at its position does
+        // (`walk_pair` runs the step's own front, bonus launch included), so over the same card experts,
+        // which a lookup draft leaves in place, the drafted picks are the plain run's.
         ok &= check(
-            "s11_unset_beside_a_draft_runs_0_and_listens",
-            matches!(drafted.as_slice(), [(l, w)] if l.abs() < 1e-9 && w == "draft"),
+            "s11_unset_beside_a_draft_runs_the_plain_starts_bonus_and_listens",
+            drafted == default,
         );
         let whole = self.log_under("s11_whole", (&[], &[CARD_BUDGET]))?;
         let whole = record::Log::of(&whole, kinds);

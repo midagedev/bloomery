@@ -1596,9 +1596,8 @@ pub static ROUTE_BONUS: Kind = Kind {
     head: "route bonus",
     doc: "The resident bonus the load's decode runs (BLOOMERY_ROUTE_RESIDENT_BONUS): \
           lambda (0 when none runs) and why: set (a value above 0 was given), default (unset, and the \
-          load keeps some of a layer's experts on the stage card with no draft: the lever's unset \
-          value, which its registry row states), draft (unset \
-          beside a draft, where the family's default was not measured: none), no_default (unset, in a \
+          load keeps some of a layer's experts on the stage card: the lever's unset \
+          value, which its registry row states), no_default (unset, in a \
           family that states no default: none) or no_hot_subset (unset, \
           and no layer keeps some, and not all, of its experts on the stage card: none) or off (set \
           to 0 while the cut, the mask or the census is set; none). Printed after the load line by a \
@@ -2660,7 +2659,8 @@ pub static DRAFT_UNSET_HYBRID: Kind = Kind {
     doc: "A hybrid seat that drafts by default, with its file's MTP layer or a block draft found \
           beside the model, and runs plain instead, before the plan or after its refusal: the word \
           off and why (the file carries no MTP layer, no draft lies there, the found draft is not the model's, --parallel \
-          above 1 or auto, the draft's reserve refused, or no room for a prompt pass beside it).",
+          above 1 or auto, the draft's reserve refused, or no room for a prompt pass beside it). The V4.1 seat's too, for \
+          the DSpark draft beside its model file.",
     parts: &[key("draft", Word, ""), key("why", Text, "")],
 };
 
@@ -3115,7 +3115,7 @@ pub static DRAFT_UNSET_GLM: Kind = Kind {
     parts: &[key("draft", Word, ""), key("why", Text, "")],
 };
 
-/// An unset MTP draft yielding to the context
+/// An unset draft yielding to the context
 /// ([`bloomery_levers::RungCost`]): the card bytes it reserves at the
 /// context it denied, and the positions a slot gets with it and without
 /// it. The seats print it where the
@@ -3124,7 +3124,7 @@ pub static DRAFT_UNSET_GLM: Kind = Kind {
 pub static DRAFT_YIELD: Kind = Kind {
     name: "draft_yield",
     head: "draft yield",
-    doc: "An unset MTP draft yielding to the context, before the ctx line of the plain rule it \
+    doc: "An unset draft yielding to the context, before the ctx line of the plain rule it \
           fell to: the draft's card bytes at the context it denied, the positions a slot gets \
           with the draft and without it.",
     parts: &[
@@ -3796,7 +3796,7 @@ pub static BLOOMERY_SERVE_DS41: &[&Kind] = kinds![
     groups::host_tier::ARENA,
     &[&HELPER],
     groups::ds41_draft::LOAD,
-    &[&CAPTURE, &CAPTURE_PAIR],
+    &[&DRAFT_UNSET_HYBRID, &DRAFT_YIELD, &CAPTURE, &CAPTURE_PAIR],
     groups::vision_seat::RECORDS,
     &[&LISTENING],
     groups::bind::CACHE,

@@ -3240,8 +3240,9 @@ mod gate {
         };
         let plain_ids = read_ids(COMPLETION_IDS)?;
         let plain_probe = read_ids(PROBE_IDS)?;
-        let (_, hp) = dspark::draft_hparams()?;
-        let draft_path = dspark::draft_path()?;
+        let target = ref_model_path()?;
+        let (_, hp) = dspark::draft_hparams(&target)?;
+        let draft_path = dspark::draft_path(&target)?;
         let draft_card = dspark::draft_card(Place::Gate)?.spec;
         let draft_device = format!(
             "GPU{}",
@@ -3527,9 +3528,9 @@ mod gate {
     fn tiered(a: &Args, levers: &PlanLevers) -> Result<(), GateError> {
         let reference = gen_tokens(&a.gen_log)?;
         let reference_picks = gen_picks(&a.gen_log)?;
-        let (draft, _) = dspark::draft_hparams()?;
-        let draft_path = dspark::draft_path()?;
         let path = ref_model_path()?;
+        let (draft, _) = dspark::draft_hparams(&path)?;
+        let draft_path = dspark::draft_path(&path)?;
         let on = dspark::draft_seat(Place::Bp, &draft, &path)?;
         let reserve = on.reserve.bytes;
         let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;

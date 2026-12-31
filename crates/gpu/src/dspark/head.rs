@@ -39,8 +39,9 @@
 //! cap on the sum, `super::rnn`'s anchor form); a shape of another form is
 //! refused by name.
 //!
-//! Five heads run: the target's Q6_K matrix over the target's vocabulary
-//! (V4.1's draft), the target's resident Q8_0 or BF16 matrix in place over
+//! Five heads run: the target's K-quant, i-quant or NVFP4 matrix over the
+//! target's vocabulary (V4.1's draft reads whichever its target holds), the
+//! target's resident Q8_0, BF16 or E4M3 matrix in place over
 //! its first `n_head` rows (Inkling 2's draft over the target's unpadded
 //! ids; the f32 rows go straight to the row kernel, no quantizer), the
 //! draft's own Q8_0 rows over the same vocabulary, and
@@ -120,6 +121,7 @@ use crate::q8f32::{
     Bf16GemvIdsArgs, Bf16GemvMcolArgs, E4m3Scales, E4m3Weight, F32GemvMcolArgs, GemvOut,
     Mxfp8GemvIdsArgs, Q8_0GemvIdsArgs, Q8_0GemvMcolArgs,
 };
+use crate::quant_sel::QuantSelKernels;
 use crate::token_major::TokenMajor;
 use crate::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, GpuError, Q8Act, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -127,6 +129,7 @@ use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, launch_cont
 use cuda_host::cuda_module;
 use std::sync::Arc;
 
+use gguf::GgmlType;
 use model::embed::EmbedTable;
 use runtime::dspark::confidence::ConfidenceHead;
 use runtime::dspark::{BaseHead, DraftVocab, HeadKind, RnnCap, RnnOut, RnnRow, RnnStart};
@@ -337,6 +340,78 @@ struct Own4Projection {
 struct Q4kProjection {
     gemv: Nvfp4Kernels,
     xb: DeviceBuffer<f32>,
+}
+
+/// The projection of a matrix read as one expert ([`TargetHead::OneExpertInPlace`]): the `_sel`
+/// module, the expert's id, 0, for each row, and past one row the copy of its token-major output
+/// into the logits' row-major layout.
+struct OneExpertProjection {
+    gemv: QuantSelKernels,
+    ids: DeviceBuffer<u32>,
+    turn: Option<Turn>,
+}
+
+/// A block's token-major logits, `rows · n_head` values, and the copy that turns them.
+struct Turn {
+    tm: TokenMajor,
+    stage: DeviceBuffer<f32>,
+}
+
+impl OneExpertProjection {
+    /// The projection of blocks of up to `rows` rows over `n_head` ids. Load-time only.
+    fn new(gpu: &Gpu, rows: usize, n_head: usize) -> Result<OneExpertProjection, GpuError> {
+        let s = gpu.stream();
+        let turn = if rows > 1 {
+            Some(Turn {
+                tm: TokenMajor::load(gpu.context())?,
+                stage: DeviceBuffer::zeroed(s, rows * n_head)?,
+            })
+        } else {
+            None
+        };
+        Ok(OneExpertProjection {
+            gemv: QuantSelKernels::load(gpu.context(), gpu.fault_word())?,
+            ids: DeviceBuffer::zeroed(s, rows)?,
+            turn,
+        })
+    }
+
+    /// `y = w · act`, row-major over `act`'s columns. A block of Q5_K rows past one takes the entry
+    /// that reads each weight once for all of them; another type's blocks and a single row take the
+    /// down over the matrix as one expert.
+    fn enqueue(
+        &mut self,
+        s: &CudaStream,
+        (ty, w): (GgmlType, &DeviceTensor<u32>),
+        act: &Q8Act,
+        fault: FaultSink,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let m = act.m();
+        if m == 1 {
+            return self
+                .gemv
+                .enqueue_gemv_one_expert(s, ty, (w, act, &self.ids), fault, y);
+        }
+        let turn = self.turn.as_mut().ok_or(GpuError::State {
+            what: WHAT,
+            missing: "the one-expert projection's stage (a head of more than one row holds it)",
+        })?;
+        if ty == GgmlType::Q5_K {
+            self.gemv
+                .enqueue_gemv_q5k_mcol(s, w, act, &mut turn.stage)?;
+        } else {
+            let dense = (w, act, &self.ids);
+            self.gemv
+                .enqueue_gemv_one_expert(s, ty, dense, fault, &mut turn.stage)?;
+        }
+        turn.tm.enqueue(s, &turn.stage, m, w.rows(), y)
+    }
+
+    fn bytes(&self) -> u64 {
+        let stage = self.turn.as_ref().map_or(0, |t| t.stage.num_bytes());
+        (self.ids.num_bytes() + stage) as u64
+    }
 }
 
 /// The correction loop's kernels and its buffers, a correction head's alone.
@@ -1142,6 +1217,8 @@ pub struct Head {
     own4: Option<Own4Projection>,
     /// A Q4_K matrix's W4A16 projection kernels and BF16 staging buffer (`rows * hidden / 2` words).
     q4k: Option<Q4kProjection>,
+    /// The projection of a matrix read as one expert.
+    one: Option<OneExpertProjection>,
     /// The Q6_K projection of listed rows, for a selector over such a matrix.
     q6k_ids: Option<Q6kIdsKernels>,
     /// The head's context row, `hidden` values: a recurrent head whose joint
@@ -1251,6 +1328,17 @@ impl Head {
                         }
                         p.w.rows()
                     }
+                    TargetHead::Q3KInPlace(p) | TargetHead::OneExpertInPlace { w: p, .. } => {
+                        if p.w.rows() == 0 || !hidden.is_multiple_of(256) {
+                            return Err(refuse(format!(
+                                "a {:?} target matrix of {} rows under rows of {hidden} values \
+                                 (whole super-blocks of 256)",
+                                base.matrix,
+                                p.w.rows()
+                            )));
+                        }
+                        p.w.rows()
+                    }
                     TargetHead::Q8_0InPlace { qs, d } => {
                         let (qs, d) = (&qs.w, &d.w);
                         if qs.rows() == 0
@@ -1283,25 +1371,21 @@ impl Head {
                         }
                         p.w.rows()
                     }
-                    TargetHead::Mxfp8InPlace { qs, e } => {
-                        let (qs, e) = (&qs.w, &e.w);
-                        if qs.rows() == 0
-                            || qs.rows() != e.rows()
-                            || qs.cols() * 4 != hidden
-                            || e.cols() * 128 != hidden
-                        {
+                    TargetHead::E4m3InPlace { qs, e, scales } => {
+                        let w = E4m3Weight {
+                            qs: &qs.w,
+                            e: &e.w,
+                            scales: *scales,
+                        };
+                        let (rows, k) = w.dimensions(WHAT)?;
+                        if rows == 0 || k != hidden {
                             return Err(refuse(format!(
-                                "an MXFP8 target matrix of {}x{} words and {}x{} scales; \
-                                 {hidden}-wide rows need n x {} words and n x {} scales",
-                                qs.rows(),
-                                qs.cols(),
-                                e.rows(),
-                                e.cols(),
-                                hidden / 4,
-                                hidden / 128
+                                "a {:?} target matrix of {rows} rows of {k} values; the head's \
+                                 rows hold {hidden}",
+                                base.matrix
                             )));
                         }
-                        qs.rows()
+                        rows
                     }
                     TargetHead::Q8_0(_) => {
                         return Err(refuse(format!(
@@ -1445,6 +1529,12 @@ impl Head {
             }),
             _ => None,
         };
+        let one = match &w.source {
+            HeadSource::Target(TargetHead::OneExpertInPlace { .. }) => {
+                Some(OneExpertProjection::new(gpu, rows, n_head)?)
+            }
+            _ => None,
+        };
         let q6k_ids = match &w.source {
             HeadSource::Target(t) if sel.is_some() && t.q6k().is_some() => {
                 Some(Q6kIdsKernels::load(gpu.context())?)
@@ -1479,6 +1569,7 @@ impl Head {
             nv,
             own4,
             q4k,
+            one,
             q6k_ids,
             ctx,
             w,
@@ -1496,11 +1587,16 @@ impl Head {
         self.ctx.as_mut()
     }
 
-    /// Launches of the norm and the projection: the quantizer between them
-    /// on a matrix read over q8_1 rows (Q6_K, Q4_K, NVFP4; an NVFP4 block of
-    /// more than one row adds its layout copy), none on a Q8_0 or BF16 one.
-    fn logit_launches(&self) -> usize {
+    /// Launches of the norm and the projection over `m` rows: the quantizer
+    /// between them on a matrix read over q8_1 rows (a K-quant, an i-quant,
+    /// NVFP4; an NVFP4 block of more than one row adds its layout copy), none
+    /// on a Q8_0, BF16 or E4M3 one. A block of more than one row of a matrix
+    /// read as one expert is turned by one more ([`OneExpertProjection`]).
+    fn logit_launches(&self, m: usize) -> usize {
         match &self.w.source {
+            HeadSource::Target(TargetHead::OneExpertInPlace { .. }) => {
+                Head::LOGIT_LAUNCHES + usize::from(m > 1)
+            }
             HeadSource::Target(t) if t.reads_q8_1() => Head::LOGIT_LAUNCHES,
             HeadSource::Target(_) | HeadSource::Own(_) => Head::LOGIT_LAUNCHES - 1,
             // The norm, the columns, the product (and its spans' sum) and the turn.
@@ -1532,25 +1628,25 @@ impl Head {
         Head::LOGIT_LAUNCHES + 2 * m
     }
 
-    /// Launches of a block of `m` rows of this head's kind: [`Head::launches`]
-    /// for the Markov kind, the selector's four after the projection
-    /// otherwise.
+    /// Launches of a block of `m` rows of this head's kind and matrix:
+    /// [`Head::launches`] for the Markov kind on a Q6_K matrix, the selector's
+    /// four after the projection.
     #[must_use]
     pub fn launches_of(&self, m: usize) -> usize {
         match &self.w.tail {
-            HeadTail::Markov(_) => Head::launches(m),
-            HeadTail::Selector(_) if m == 1 => self.logit_launches(),
+            HeadTail::Markov(_) => self.logit_launches(m) + 2 * m,
+            HeadTail::Selector(_) if m == 1 => self.logit_launches(m),
             HeadTail::Selector(_) => {
-                self.logit_launches() + selector::launches(m) + (m.div_ceil(Head::NARROW_ROWS) - 1)
+                self.logit_launches(m) + selector::launches(m) + (m.div_ceil(Head::NARROW_ROWS) - 1)
             }
             HeadTail::MarkovRnn(t) if t.row == RnnTail::ANCHOR => {
-                self.logit_launches() + rnn::ROW_LAUNCHES * m.saturating_sub(t.start())
+                self.logit_launches(m) + rnn::ROW_LAUNCHES * m.saturating_sub(t.start())
             }
             HeadTail::MarkovRnn(t) => {
                 Head::LOGIT_LAUNCHES + usize::from(t.softcap.is_some()) + rnn::ROW_LAUNCHES * m
             }
             HeadTail::Correction(_) => {
-                self.logit_launches()
+                self.logit_launches(m)
                     + correction::BLOCK_LAUNCHES
                     + correction::PASS_LAUNCHES * correction::PASSES.min(m)
             }
@@ -1585,10 +1681,12 @@ impl Head {
             HeadSource::Target(
                 TargetHead::Q6KInPlace(_)
                 | TargetHead::Q4KInPlace(_)
+                | TargetHead::Q3KInPlace(_)
+                | TargetHead::OneExpertInPlace { .. }
                 | TargetHead::Nvfp4InPlace { .. }
                 | TargetHead::Q8_0InPlace { .. }
                 | TargetHead::Bf16InPlace(_)
-                | TargetHead::Mxfp8InPlace { .. },
+                | TargetHead::E4m3InPlace { .. },
             ) => {}
             HeadSource::Own4(q) => out.extend(q.buffers()),
             HeadSource::Target(TargetHead::Q8_0(q)) | HeadSource::Own(q) => {
@@ -1640,6 +1738,7 @@ impl Head {
                 p.w4.bytes() + (p.x.buf.num_bytes() + p.stage.num_bytes()) as u64
             })
             + self.q4k.as_ref().map_or(0, |q| q.xb.num_bytes() as u64)
+            + self.one.as_ref().map_or(0, OneExpertProjection::bytes)
             + self.ctx.as_ref().map_or(0, |c| c.num_bytes() as u64)
     }
 
@@ -1654,10 +1753,11 @@ impl Head {
                 HeadSource::Own4(_) => false,
                 HeadSource::Target(t) => match t {
                     TargetHead::Q6K(_) | TargetHead::Q6KInPlace(_) => self.q6k_ids.is_some(),
-                    TargetHead::Q8_0InPlace { .. }
-                    | TargetHead::Bf16InPlace(_)
-                    | TargetHead::Mxfp8InPlace { .. } => true,
+                    TargetHead::Q8_0InPlace { .. } | TargetHead::Bf16InPlace(_) => true,
+                    TargetHead::E4m3InPlace { scales, .. } => *scales == E4m3Scales::Mxfp8,
                     TargetHead::Q4KInPlace(_)
+                    | TargetHead::Q3KInPlace(_)
+                    | TargetHead::OneExpertInPlace { .. }
                     | TargetHead::Nvfp4InPlace { .. }
                     | TargetHead::Q8_0(_) => false,
                 },
@@ -1690,14 +1790,14 @@ impl Head {
                     fault,
                 );
             }
-            HeadSource::Target(TargetHead::Mxfp8InPlace { qs, e }) => {
+            HeadSource::Target(TargetHead::E4m3InPlace { qs, e, scales }) => {
                 return gpu.q8f32().enqueue_mxfp8_gemv_ids(
                     s,
                     Mxfp8GemvIdsArgs {
                         w: E4m3Weight {
                             qs: &qs.w,
                             e: &e.w,
-                            scales: E4m3Scales::Mxfp8,
+                            scales: *scales,
                         },
                         ids: map,
                         rows,
@@ -1855,14 +1955,14 @@ impl Head {
                     y: &mut self.logits,
                 },
             ),
-            HeadSource::Target(TargetHead::Mxfp8InPlace { qs, e }) => {
+            HeadSource::Target(TargetHead::E4m3InPlace { qs, e, scales }) => {
                 gpu.q8f32().enqueue_e4m3_gemv(
                     s,
                     crate::q8f32::E4m3GemvArgs {
                         w: E4m3Weight {
                             qs: &qs.w,
                             e: &e.w,
-                            scales: E4m3Scales::Mxfp8,
+                            scales: *scales,
                         },
                         x: &self.normed,
                         m,
@@ -1933,6 +2033,20 @@ impl Head {
                 gpu.enqueue_quantize_q8_1(&self.normed, act)?;
                 nv.gemv.enqueue_gemv(s, w, act, &mut nv.stage)?;
                 nv.tm.enqueue(s, &nv.stage, m, ids, &mut self.logits)
+            }
+            HeadSource::Target(TargetHead::Q3KInPlace(p)) => {
+                let act = &mut self.acts[m - 1];
+                gpu.enqueue_quantize_q8_1(&self.normed, act)?;
+                gpu.enqueue_gemv_q3k(&p.w, act, &mut self.logits)
+            }
+            HeadSource::Target(TargetHead::OneExpertInPlace { ty, w, .. }) => {
+                let act = &mut self.acts[m - 1];
+                gpu.enqueue_quantize_q8_1(&self.normed, act)?;
+                let one = self.one.as_mut().ok_or(GpuError::State {
+                    what: WHAT,
+                    missing: "the one-expert projection's kernels",
+                })?;
+                one.enqueue(s, (*ty, &w.w), act, gpu.unlabelled_sink(), &mut self.logits)
             }
             HeadSource::Target(target) => {
                 let proj = target.q6k().ok_or(GpuError::State {

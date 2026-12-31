@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use bloomery_gpu_gates::{GateError, checks_failed, data_dir, exit_with, ref_model_path, verdict};
 use gguf::quant::{GgmlType, dequant_row};
 use gguf::{Gguf, Split};
-use model::arch::dspark::{self, Borrow, DraftHparams, DraftInventory, Group};
+use model::arch::dspark::{self, Borrow, DraftHparams, DraftInventory, Group, HeadAt};
 
 const NAME: &str = "gate_dspark_read";
 
@@ -106,7 +106,7 @@ fn run() -> Result<(), GateError> {
 
     let target_path = ref_model_path()?;
     let target = Split::open(&target_path)?;
-    let inv = dspark::inventory(&draft, &hp, &target)?;
+    let inv = dspark::inventory(&draft, &hp, &target, HeadAt::Own)?;
     tensors(&inv, &mut c);
     tiling(file, &path, &mut c)?;
     dequant(file, &mut c)?;
@@ -406,7 +406,7 @@ fn byte_table(inv: &DraftInventory) {
     for b in &inv.borrowed {
         let on_card = match b.borrow {
             Borrow::Copied => b.bytes,
-            Borrow::RowSource => 0,
+            Borrow::RowSource | Borrow::InPlace => 0,
         };
         head += on_card;
         println!(

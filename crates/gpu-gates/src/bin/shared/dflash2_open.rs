@@ -23,6 +23,7 @@ use bloomery_gpu::dspark::{
 };
 use bloomery_gpu::model::{ChainBody, Rollback, Rows};
 use bloomery_gpu::mxfp4::{NV_BLOCK_VALUES, ue4m3_half};
+use bloomery_gpu::q8f32::E4m3Scales;
 use bloomery_gpu::to_host;
 use bloomery_gpu::weights::{DevWeight, Weights};
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
@@ -762,11 +763,12 @@ fn owner_weights<B: ChainBody>(
             // SAFETY: `w` lives in `m` on this card for the session's lifetime.
             TargetHead::Bf16InPlace(unsafe { InPlace::new(w, gpu.context()) })
         }
-        Some(DevWeight::Mxfp8 { qs, e, k }) if *k == n_embd => TargetHead::Mxfp8InPlace {
+        Some(DevWeight::Mxfp8 { qs, e, k }) if *k == n_embd => TargetHead::E4m3InPlace {
             // SAFETY: `qs` lives in `m` on this card for the session's lifetime.
             qs: unsafe { InPlace::new(qs, gpu.context()) },
             // SAFETY: `e` lives in `m` on this card for the session's lifetime.
             e: unsafe { InPlace::new(e, gpu.context()) },
+            scales: E4m3Scales::Mxfp8,
         },
         other => {
             return Err(format!(

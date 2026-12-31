@@ -334,7 +334,8 @@ mod gate {
              --draft (the V4.1 profile's DSPARK_MODEL, as the recipe passes it)",
         )?;
         let draft = Split::open(path).map_err(|e| format!("open {path}: {e}"))?;
-        let bytes = dspark::card_bytes(&draft, target, workstation::GRANULE)
+        // The tier card does not hold the target's head: the draft keeps a copy.
+        let bytes = dspark::card_bytes(&draft, target, dspark::HeadAt::Own, workstation::GRANULE)
             .map_err(|e| format!("the DSpark draft's card bytes: {e}"))?;
         println!(
             "DSpark draft {path}: {} B reserved on the tier card",

@@ -941,8 +941,6 @@ pub enum BonusAsk {
 /// What a load found that its family's default bonus does not cover ([`BonusAsk::pick`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BonusDeclined {
-    /// A draft runs: the family's default was measured on plain decode.
-    Draft,
     /// The family states no default: no bonus of its own has been scored.
     NoDefault,
     /// No routed layer keeps some, and not all, of its experts on the stage card: the bonus would
@@ -971,7 +969,6 @@ impl BonusWhy {
             BonusWhy::Set => "set",
             BonusWhy::Off => "off",
             BonusWhy::Default => "default",
-            BonusWhy::Declined(BonusDeclined::Draft) => "draft",
             BonusWhy::Declined(BonusDeclined::NoDefault) => "no_default",
             BonusWhy::Declined(BonusDeclined::NoHotSubset) => "no_hot_subset",
         }

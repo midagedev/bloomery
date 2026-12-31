@@ -1426,7 +1426,7 @@ impl FfnPiece {
     /// are not masked. The census counts the picks of both. An unset bonus takes
     /// [`ROUTE_BONUS_DEFAULT`] (beside an expert tier card [`ROUTE_BONUS_TIER_DEFAULT`]) when some
     /// layer keeps some, not all and not none, of its experts
-    /// on the stage card ([`RouteDials::pick_bonus`], which also holds a draft's decline) and no
+    /// on the stage card ([`RouteDials::pick_bonus`]) and no
     /// bonus otherwise; [`FfnPiece::route_bonus`] says which and why. Refused by name above the
     /// model's `k`, beside what `beside` says, and a mask line on a layer this piece does not
     /// route. Returns the cut as a slot count (`None`: the model's own `k`), which the host tier

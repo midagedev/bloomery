@@ -101,9 +101,7 @@ use bloomery_gpu::{
     HostYielder, KvBacking, KvGiveback, KvRoomBody, PartedBuffer, RoomTensor, capturing, fit_rooms,
     free_for_card, give_back_at_reset, kv_backing, window,
 };
-use bloomery_levers::{
-    BonusDeclined, BonusPick, ChurnHosting, HostCfg, KvHost, PrefillBulk, ResidencyAt,
-};
+use bloomery_levers::{BonusPick, ChurnHosting, HostCfg, KvHost, PrefillBulk, ResidencyAt};
 use cuda_core::{CudaStream, DeviceBuffer, DeviceCopy, IntoResult, PinnedHostBuffer, sys};
 use gguf::Split;
 use model::arch::Arch;
@@ -389,13 +387,11 @@ impl OpenCfg {
         prefill::check_bulk(bulk)?;
         let hoststream = hoststream_under(levers.hoststream(), residency)?;
         let draft = levers.draft().is_some_and(|w| w != "off");
-        let mut route = RouteDials::from_levers(levers);
-        if draft {
-            // A draft's verify pair takes the bonus row by row as two steps would (`walk_pair` runs
-            // each row's `FfnPiece::enqueue_go_front`), so a set one runs beside it. The family's
-            // default was measured on plain decode, so an unset one is not applied.
-            route = route.declined(BonusDeclined::Draft);
-        }
+        // A draft's verify pair takes the bonus row by row as two steps would (`walk_pair` runs each
+        // row's `FfnPiece::enqueue_go_front`), so its picks are the plain steps' over the same card
+        // experts at the same bonus, set or the family's own. A draft that takes card room leaves
+        // fewer of them, which moves the picks under any bonus but 0.
+        let route = RouteDials::from_levers(levers);
         let body = BodyLevers {
             ced: levers.ced(),
             prefill,
