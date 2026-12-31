@@ -104,9 +104,10 @@ fn dense(spec: &ModelSpec) -> bool {
         .all(|l| matches!(l.ffn, Ffn::Dense { .. }))
 }
 
-/// Body35's decode flash from the file's head shape. The existing pair
-/// kernel (27B: 24 query heads / 4 KV heads) has a scalar pass only; the
-/// group-of-eight and quad entries retain the tensor-core default.
+/// Body35's decode flash from the file's head shape: the pairs' layout (the
+/// 27B's 24 query heads over 4 KV heads) opens on its scalar pass, whose
+/// tensor-core one `BLOOMERY_QWEN35_FLASH=rows` picks after the load; the
+/// group-of-eight and quad entries on their tensor-core one.
 pub fn decode_mma(head: usize, group: usize) -> Result<bool, GateError> {
     let row = gqa_row(u32::try_from(head)?, u32::try_from(group)?)
         .ok_or_else(|| format!("no Qwen decode flash for head {head}, group {group}"))?;

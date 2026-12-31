@@ -1490,6 +1490,24 @@ pub fn tile35(m: &mut Qwen35moeModel, levers: &Levers) -> Result<Option<String>,
     Ok(Some(format!("load tile_from={from} tile_sites={sites}")))
 }
 
+/// `BLOOMERY_QWEN35_FLASH=rows` on a Body35 load ([`GpuModel::set_row_flash`]) and the line that
+/// says so; `None`, and nothing changed, where it is unset or `pairs`. Called before the load's
+/// captures.
+///
+/// # Errors
+/// The setter's refusal: a file of another head shape, and a q8_0 cache.
+#[allow(
+    dead_code,
+    reason = "the serve seat and the CLI read it; the gates include the planner without it"
+)]
+pub fn flash35(m: &mut Qwen35moeModel, levers: &Levers) -> Result<Option<String>, GateError> {
+    if !levers.qwen35_row_flash() {
+        return Ok(None);
+    }
+    let layers = m.set_row_flash(true)?;
+    Ok(Some(format!("load row_flash_layers={layers}")))
+}
+
 /// Whether every layer of `spec` is a GQA layer: a trunk whose stores are K/V planes alone, with
 /// no recurrent state to checkpoint.
 fn attention_only(spec: &ModelSpec) -> bool {

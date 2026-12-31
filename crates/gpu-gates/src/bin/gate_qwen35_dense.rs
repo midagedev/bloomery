@@ -10,12 +10,13 @@
 //!
 //! The fixture tier's model is the NVFP4 cut of `nvidia/Qwen3.8-27B-NVFP4` (`tools/fixture-cuts/qwen38nv.json`: layers 0 to
 //! 3, a folder in its stored bits) and its GGUF twin, which mainline's converter makes of the cut (`tools/ref/models/
-//! qwen38nv.sh`); the twin is the file mainline reads, as it reads no folder and ik reads no NVFP4. Three fixture-oracle
+//! qwen38nv.sh`); the twin is the file mainline reads, as it reads no folder and ik reads no NVFP4. Four fixture-oracle
 //! clauses (module `nv`) hold that route: G3, ours on the twin against mainline's forced-logits rows, within bands that are
 //! multiples of the oracle's own CPU floor; G4, ours on the folder with its FP8 projections read as Q8_0 equal bit for bit
 //! to ours on the twin, which is the folder map's bytes held to the converter's; G5, ours on the folder as a server opens
 //! it, which on a card with FP8 products keeps those projections as FP8, against ours on the twin within a derived band,
-//! and bit for bit on any other. Clauses (a) to (f) run on the real file in the real tier only (the
+//! and bit for bit on any other; G6, ours on the twin with its attention on the tensor-core pass of two rows a block
+//! (`BLOOMERY_QWEN35_FLASH=rows`), within G3's bands of mainline and a pass of five rows its five steps. Clauses (a) to (f) run on the real file in the real tier only (the
 //! family's rotation schedules them); the fixture tier holds no run of them on any file.
 
 #[cfg(feature = "gpu")]
@@ -101,8 +102,8 @@ mod gate {
     /// sets or the twin moved, not the engine.
     const OTHER_ROWS: [usize; 2] = [20, 17];
 
-    /// The Qwen3.8-27B's row: the scalar flash (the file's group of 6 runs the pairs' pass, which has no tensor-core
-    /// form).
+    /// The Qwen3.8-27B's row: the scalar flash (the file's group of 6 opens on the pairs' pass; its tensor-core pass is
+    /// the fixture tier's G6).
     const ROW: Row = Row {
         gate: "gate_qwen35_dense",
         model: MODEL,
@@ -154,7 +155,8 @@ mod nv {
     const G3: &str = "g3_twin_against_mainline";
     const G4: &str = "g4_folder_is_twin";
     const G5: &str = "g5_served_folder_against_twin";
-    const DECLARED: usize = 3;
+    const G6: &str = "g6_row_flash_against_mainline";
+    const DECLARED: usize = 4;
 
     /// The cache both clauses load with: the sets' context (a 4,096-id prompt and 31 forced steps fit) at the real
     /// file's gate ubatch, f16 K/V, the scalar flash (the model's group of 6 query heads runs the pairs' pass).
@@ -220,7 +222,7 @@ mod nv {
 
     /// The real tier leaves the clauses to the fixture tier, each a [`tier::FIXTURE_ONLY`] line the batch counts.
     pub fn declare() -> Result<(), GateError> {
-        for clause in [G3, G4, G5] {
+        for clause in [G3, G4, G5, G6] {
             tier::run_clause(clause, Tag::FixtureOracle)?;
         }
         tier::expect_fixture_oracle(GATE, DECLARED)?;
@@ -251,12 +253,12 @@ mod nv {
             )
             .into());
         }
-        // `--only g3|g4|g5` runs one clause (the FAIL-first mutants' loop); no flag runs all.
+        // `--only g3|g4|g5|g6` runs one clause (the FAIL-first mutants' loop); no flag runs all.
         let only = std::env::args().skip_while(|a| a != "--only").nth(1);
         if let Some(o) = &only
-            && !["g3", "g4", "g5"].contains(&o.as_str())
+            && !["g3", "g4", "g5", "g6"].contains(&o.as_str())
         {
-            return Err(format!("--only {o}: a clause is one of g3, g4, g5").into());
+            return Err(format!("--only {o}: a clause is one of g3, g4, g5, g6").into());
         }
         let want = |c: &str| only.as_deref().is_none_or(|o| o == c);
         let sets = [(NV_P64, 64usize), (NV_P4096, 4096usize)];
@@ -287,6 +289,9 @@ mod nv {
             within_budget("the served folder", &served, budget)?;
             ok &= g5(&served, &twin_side, sets)?;
         }
+        if want("g6") && tier::run_clause(G6, Tag::FixtureOracle)? {
+            ok &= g6(twin, sets)?;
+        }
         if only.is_none() {
             tier::expect_fixture_oracle(GATE, DECLARED)?;
         }
@@ -304,6 +309,14 @@ mod nv {
 
     fn load_twin(path: &Path) -> Result<Qwen35moeModel, GateError> {
         super::qwen35_open::open_options(path, options(), &|_| {}).map(|(m, _)| m)
+    }
+
+    /// The twin with its attention on the two-row tensor-core pass.
+    fn load_row_flash(path: &Path) -> Result<Qwen35moeModel, GateError> {
+        let mut m = load_twin(path)?;
+        let layers = m.set_row_flash(true)?;
+        println!("  attention layers on the two-row pass: {layers}");
+        Ok(m)
     }
 
     /// The checkpoint folder at `path` with every FP8 projection read as Q8_0, as the twin stores them.
@@ -432,6 +445,25 @@ mod nv {
             ok &= dense_e2e::oracle(ours, bands, (*name, *prompt), (set, cpu), i)?;
         }
         Ok(ok)
+    }
+
+    /// G6: the twin with its attention on the two-row tensor-core pass. A pass of five rows, which that pass takes as two
+    /// pairs and a row alone, leaves the logits, the tokens and the stores of its five steps bit for bit, eager and in the
+    /// graph; and both sets' rows are within G3's bands of mainline's. The queries' rounding to f16 is at
+    /// most 2^-11 of a value (4.9e-4), a twentieth of the least of those bands' terms: in quadrature it adds nothing.
+    fn g6(twin: &Path, sets: [(&str, usize); 2]) -> Result<bool, GateError> {
+        println!("(G6) the twin with its attention on the two-row pass");
+        let toks: Vec<u32> = NvForcedLogits::open(&data_dir().join(NV_P64))?
+            .prompt
+            .iter()
+            .take(5)
+            .copied()
+            .collect();
+        let paths = {
+            let mut m = load_row_flash(twin)?;
+            super::q35_clauses::paths(&mut m, &toks)?.0
+        };
+        Ok(g3(&run_side(twin, load_row_flash)?, sets)? && paths)
     }
 
     /// Where two runs of the same rows differ, bit for bit. A NaN in either reads as a difference unless both bit patterns

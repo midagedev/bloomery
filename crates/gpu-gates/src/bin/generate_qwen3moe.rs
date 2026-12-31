@@ -1917,6 +1917,7 @@ mod cli {
             bloomery_levers::QWEN38_NARROW,
             bloomery_levers::QWEN38_HC,
             bloomery_levers::QWEN35_TILE,
+            bloomery_levers::QWEN35_FLASH,
             bloomery_levers::QWEN3_KV,
             bloomery_levers::KV_FLOOR,
             bloomery_levers::KV_HOST,
@@ -2321,6 +2322,14 @@ mod cli {
             return Err(format!(
                 "BLOOMERY_QWEN35_TILE={from} runs a qwen35 or qwen35moe file's passes on the BF16 \
                  tile; a {} file's have none",
+                family.name()
+            )
+            .into());
+        }
+        if levers.qwen35_row_flash() && family != Family::Qwen35 {
+            return Err(format!(
+                "BLOOMERY_QWEN35_FLASH=rows runs a qwen35 or qwen35moe file's attention; a {} \
+                 file's has its own pass",
                 family.name()
             )
             .into());
@@ -3206,6 +3215,9 @@ mod cli {
             }
         };
         if let Some(line) = q3place::tile35(&mut m, levers)? {
+            println!("{line}");
+        }
+        if let Some(line) = q3place::flash35(&mut m, levers)? {
             println!("{line}");
         }
         let placed = m.body("generate_qwen3moe")?.placed().is_some();

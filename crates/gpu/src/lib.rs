@@ -68,6 +68,7 @@ mod flash_gqa_h128_prefill;
 pub mod flash_gqa_h128_swa;
 pub mod flash_gqa_prefill;
 pub mod flash_gqa_prefill_512;
+pub mod flash_gqa_rows;
 pub mod folder;
 pub mod fused;
 pub mod gate_up_pair;
