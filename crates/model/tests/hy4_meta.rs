@@ -1138,7 +1138,7 @@ fn the_published_stacks_open_or_are_refused_by_name() {
 fn a_whole_load_takes_the_plans_formats() {
     use model::arch::hy4::roles;
     use model::placement::file_card_format;
-    let gsq = gsq_header("hy41-gsq-formats", &GSQ_FILES[0], routed_runs);
+    let gsq = gsq_header("hy41-gsq-formats", &GSQ_FILES[0], |_, _| None);
     for split in [header("hy4-formats"), converted_header("hy41-formats"), gsq] {
         let hp = Hparams::read(&split).unwrap_or_else(|e| panic!("hparams: {e}"));
         let model = roles::classify(&split, &hp).unwrap_or_else(|e| panic!("roles: {e}"));
@@ -1254,70 +1254,34 @@ fn a_trunk_block_in_bf16_loads_as_the_planes_its_kernels_read() {
     }
 }
 
-/// The types of a published file's routed stacks and head that stand in for the ones whose kernels are
-/// another owner's to add: Q1_0, Q2_K and Q3_K gates and ups, Q1_0 and Q2_K downs, and the head's three.
-fn routed_runs(stem: &str, ty: &str) -> Option<&'static str> {
-    match (stem, ty) {
-        ("ffn_gate_exps" | "ffn_up_exps", "Q1_0" | "Q2_K" | "Q3_K") => Some("IQ1_S"),
-        ("ffn_down_exps", "Q1_0" | "Q2_K") => Some("IQ1_S"),
-        ("output", "IQ3_S" | "IQ4_XS" | "Q3_K") => Some("Q4_K"),
-        _ => None,
-    }
-}
-
-/// Every published `Hy4.1-flash-GSQ-RCO-*` file, its tables' file attached: the tables, the BF16
-/// embedding, per-head matrices, indexer and dense block, and the IQ4_XS and Q4_K projections read, are
-/// covered and plan on one card with a host share. What a file is refused for is a routed stack or the
-/// head in a type its kernels do not run, by that tensor's name or the head's feature. Mutants: BF16
-/// out of the table's `TABLE`, `EMBED` or `PER_HEAD`; IQ4_XS out of its `DENSE`; `hy_v4_flash.ple.file`
-/// out of `READ` (the key is listed as unread).
+/// Every published `Hy4.1-flash-GSQ-RCO-*` file, its tables' file attached, reads, is covered and plans on one card with a
+/// host share in the types it holds: the tables, the BF16 embedding, per-head matrices, indexer and dense block, the
+/// IQ4_XS and Q4_K projections, the routed stacks and the head. Nothing of a file is refused. Mutants: BF16 out of the
+/// table's `TABLE`, `EMBED` or `PER_HEAD`; IQ4_XS out of its `DENSE`; `hy_v4_flash.ple.file` out of `READ` (the key is
+/// listed as unread); no `head` for IQ3_S in `gguf::qtype` (the `IQ2_XXS` file is refused by its head).
 #[test]
 fn the_published_gsq_files_read_and_plan() {
     const GIB: u64 = 1 << 30;
     for file in &GSQ_FILES {
         let what = file.0;
-        let split = gsq_header(&format!("hy41-gsq-{what}"), file, routed_runs);
+        let split = gsq_header(&format!("hy41-gsq-{what}"), file, |_, _| None);
         let unread = unread_keys(&split);
         assert!(!unread.iter().any(|k| k.contains("ple.")), "{unread:?}");
         let hp = Hparams::read(&split).unwrap_or_else(|e| panic!("{what}: {e}"));
         let g = hp.engram.as_ref().expect("the sites");
         assert_eq!((g.rows, g.row_bytes), (660_006_416, 2 * 96), "{what}");
-        let mut inputs = PlanInputs::describe(&split)
-            .and_then(|i| i.runnable())
-            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let head = split.find("output.weight").expect("the head").1.ty;
+        let runs = model::placement::kernels::head(head).is_some();
+        assert!(runs, "{what}: no head kernel reads {head}");
+        let mut inputs = PlanInputs::describe(&split).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let refused = inputs.unimplemented();
+        assert!(refused.is_empty(), "{what}: {refused:?}");
         inputs.room = (workstation::HOST_USABLE, workstation::HostRead::Given);
         let machine = workstation::plan_on(card_of(32 * GIB), inputs.model.layers);
         let plan = inputs
             .plan(&machine, 32_768, &PlanLevers::default())
             .unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!(plan.n_l.iter().sum::<u64>() > 0, "{what}");
-
-        // The head in the file's own type is refused by its own rule where no head kernel reads it.
-        let head = gsq_header(&format!("hy41-gsq-head-{what}"), file, |stem, ty| {
-            routed_runs(stem, ty).filter(|_| stem != "output")
-        });
-        let ty = head.find("output.weight").expect("the head").1.ty;
-        let read = model::arch::hy4::spec::read(&head).unwrap_or_else(|e| panic!("{what}: {e}"));
-        let missing = model::arch::coverage::check(&read.spec, &read.tensors);
-        let runs = model::placement::kernels::head(ty).is_some();
-        assert_eq!(missing.is_empty(), runs, "{what}: head {ty}: {missing:?}");
-
-        // The file's own types: read whole, or refused for a stack or the head alone.
-        let own = gsq_header(&format!("hy41-gsq-own-{what}"), file, |_, _| None);
-        let refused: Vec<String> = match PlanInputs::describe(&own) {
-            Ok(i) => model::arch::coverage::check(&i.spec, &i.model)
-                .iter()
-                .map(|u| u.feature.clone())
-                .collect(),
-            Err(e) => e.to_string().split(", blk.").map(str::to_string).collect(),
-        };
-        for r in &refused {
-            assert!(
-                r.contains("_exps.weight") || r.contains("routed") || r.contains("head"),
-                "{what}: {r}"
-            );
-        }
-        println!("{what}: {} refusals left", refused.len());
     }
 }
 
