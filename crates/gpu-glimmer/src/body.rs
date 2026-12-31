@@ -1221,7 +1221,7 @@ pub fn pass_take_arm_sites(m: &mut GlimmerModel) -> Result<ArmSites, GpuError> {
 }
 
 /// The dense block's W4A16 layer runs ([`crate::wide`]: a served unit or verify of 2..=`BY_NAME_COLS` rows on a load
-/// whose dense sites are all NVFP4 at widths of whole 128-value steps) the load's prompt pass enqueued since the last
+/// whose dense sites all have an entry that reads BF16 rows) the load's prompt pass enqueued since the last
 /// call, and zero them: zero on a load without the pass.
 pub fn pass_take_ffn_w4a16(m: &mut GlimmerModel) -> Result<u64, GpuError> {
     let (_, _, body) = m.body_parts(WHAT)?;

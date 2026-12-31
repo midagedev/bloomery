@@ -362,12 +362,19 @@ suite; Inkling 2 Mini UD-Q4_K_XL on an RTX 5090). `BLOOMERY_DRAFT` chooses the d
 
 | `BLOOMERY_DRAFT` | What drafts |
 |---|---|
-| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); on Hy4.1-Flash, its DFly2.1 draft where the folder is beside the model; on Ling-3.3-flash, its DSpark draft where the file is beside the model; no draft on V4.1 |
+| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); on Hy4.1-Flash, its DFly2.1 draft where the folder is beside the model; on Ling-3.3-flash, its DSpark draft where the file is beside the model; on a Muse Glimmer 1.5 GGUF file, its DFlash 2 draft where the file is beside the model; no draft on V4.1 |
 | `mtp` | the MTP draft, kept on whatever the context |
 | `off` | nothing |
-| `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target; on Hy4.1-Flash, its DFly2.1 draft beside the model; on Ling-3.3-flash, its DSpark draft (`--draft-model`, or a `dspark-*.gguf` beside the model) |
+| `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target; on Hy4.1-Flash, its DFly2.1 draft beside the model; on Ling-3.3-flash, its DSpark draft (`--draft-model`, or a `dspark-*.gguf` beside the model); on Muse Glimmer 1.5, its DFlash 2 draft (`BLOOMERY_DSPARK_MODEL`, a GGUF file or the NVFP4 assistant folder, or the one DFlash GGUF beside the model) |
 | `lookup` | the n-gram lookup draft (Qwen3.8, Hy4-Flash, Hy4.1-Flash and Ling-3.3-flash, and on the qwen3 seat a whole-card verifying load) |
 | `recall` | the recall draft: the ids that followed the longest earlier match of the context's tail (Inkling 2's whole-card load, and on the qwen3 seat a whole-card verifying load); no file |
+
+**The draft beside a Muse Glimmer 1.5 file.** The published `dflash-*.gguf` in the model file's folder drafts with no
+word said; its header, not its name, says it is this model's draft. It serves one slot beside a trunk the card holds
+whole. Where the start asks for something else (`--parallel` above 1 or `auto`, `--host-layers` above 0,
+`BLOOMERY_PREFILL=steps`), where the card holds the trunk only without it, and where two drafts or another model's lie
+there, the seat runs plain steps and a `draft unset draft=off` record says why. `BLOOMERY_DRAFT=dspark` refuses those
+starts by name instead, and `BLOOMERY_DRAFT=off` leaves the draft out.
 
 **The yield rule (Qwen3.8, GLM-5.3 and the qwen3 seat).** Unset, the MTP draft yields to the context. It goes off when the plan with it leaves a slot half
 the positions of the plan without it or fewer, or holds no context at all, a set `--ctx-size` included. A `draft

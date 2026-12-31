@@ -123,6 +123,9 @@
 //!   [`MIXED_HOST`] layers the host runs, within [`MIXED_HOST_BAND`]: the attention's sites and the embedding.
 //!   `mixed_graph_is_eager`, `mixed_pass_is_steps_a`, `mixed_rows_are_steps_a`, `mixed_narrow_is_wide_a`, `mixed_arm_sites_a`
 //!   and `mixed_served_rows_are_steps_a` are the clauses of those names above on this file.
+//! - `gguf_served_sites_<set>`, `mixed_served_sites_a`: the attention projections and dense blocks that ran on BF16 rows
+//!   (`pass_take_arm_sites`, `pass_take_ffn_w4a16`): all five and the one a layer of every served unit of two rows or more,
+//!   whatever the layer's types, and none in the walks held to the steps.
 //! - `refusals`: an id past the vocabulary refused by name before any unit or step, an empty prompt, and the model steps after them.
 //! - `slots_together_<load>_<arm>`: the next rows of several resident sequences as one pass (`GpuModel::step_slots`,
 //!   `bloomery_gpu_glimmer::slots`), [`ROUNDS`] rounds of [`TOGETHER`]'s passes: two, four and eight slots, slot 0 first and not
@@ -359,8 +362,9 @@ mod gate {
     /// (`rows_are_steps_<set>`); the band holds the served block's own defects, [measured, FAIL-first 2026-12-19] gate and
     /// up swapped in the wide arm read 2.337e1 (set b) to 4.124e1 (set d), 130 times the band at least, and every served
     /// clause red with the twin's green; the arm never taken leaves the rows the steps' bit for bit, which the clause
-    /// refuses. A load whose sites' GEMM is not the native FP4 product (the GGUF cut's Q4_K) takes the gemv at a
-    /// verify's rows, and its served rows are held to the steps bit for bit.
+    /// refuses. A load whose dense sites all have an entry that reads BF16 rows (the GGUF cut's Q4_K, the mixed variant's
+    /// types) runs it at a verify's rows and is held to this band; one that takes the gemv there is held to the steps bit for
+    /// bit.
     ///
     /// The whole-unit passes share the bands of the served rows. [measured 2026-12-22, `pass_served_q8`'s walk] against the
     /// steps 8.423e-2 (a), 8.348e-2 (b), 9.462e-2 (c), 1.270e-1 (d), 2.472e-2 (e); against the oracle at most 1.250e-1 at a tap
@@ -1296,6 +1300,8 @@ mod gate {
         // A sixth, the seat's passes of a verify's rows as served (`set_rows_exact` off), held to the steps.
         let mut walks = Vec::new();
         let mut arms = Vec::new();
+        // The W4A16 arm's attention projections and dense blocks of each walk's units.
+        let mut bf16 = Vec::new();
         let mut served_wide = false;
         for (walk, narrow, exact) in [
             (Walk::Steps, true, true),
@@ -1312,6 +1318,8 @@ mod gate {
                 served_wide = rows_wide(g, VERIFY_ROWS)? && ids.len() > 1;
             }
             attention_take_arm_sites(g)?;
+            pass_take_arm_sites(g)?;
+            pass_take_ffn_w4a16(g)?;
             let fed = feed(
                 g,
                 health,
@@ -1321,6 +1329,7 @@ mod gate {
                 (vocab, hidden),
             )?;
             arms.push(attention_take_arm_sites(g)?);
+            bf16.push((pass_take_arm_sites(g)?.w4a16, pass_take_ffn_w4a16(g)?));
             let Some((man, held)) = oracle.filter(|_| narrow && walk != Walk::Rows) else {
                 walks.push(fed);
                 continue;
@@ -1452,6 +1461,23 @@ mod gate {
             &format!("{route}_served_rows_are_steps_{name}"),
             (steps, &walks[5]),
             served_wide,
+        );
+        // Every dense site of both files has an entry that reads BF16 rows, so every layer of a served unit of two rows or
+        // more runs them; the rows stay within the served band whichever arm ran, so only this count sees one skipped.
+        let units = ids.len() / VERIFY_ROWS + usize::from(ids.len() % VERIFY_ROWS > 1);
+        let blocks = (units * layers.len()) as u64;
+        let (exact, served) = (&bf16[..5], bf16[5]);
+        check(
+            ok,
+            &format!("{route}_served_sites_{name}"),
+            &format!(
+                "{} projections and {} dense blocks on BF16 rows (want {} and {blocks}: {units} units of 2 to {VERIFY_ROWS} \
+                 rows), the exact walks {exact:?}",
+                served.0,
+                served.1,
+                5 * blocks
+            ),
+            blocks > 0 && served == (5 * blocks, blocks) && exact.iter().all(|&n| n == (0, 0)),
         );
         Ok(walks)
     }

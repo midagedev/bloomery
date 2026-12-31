@@ -57,6 +57,7 @@ use crate::mxfp4::{Nvfp4Kernels, W4A16_COLS};
 use crate::q5::Q8Blocks32;
 use crate::q8f32::{E4m3GemvArgs, E4m3Weight, GemvOut};
 use crate::quant_sel::QuantSelKernels;
+use crate::raw_a16::{A16Order, RawA16Kernels};
 use crate::site::{self, Form, KGemvKernels, SiteTy};
 use crate::tensor::{DeviceTensor, Q8Act};
 use crate::token_major::TokenMajor;
@@ -697,6 +698,8 @@ pub struct Head {
     nvfp4: Option<Nvfp4Head>,
     /// Loaded W4A16 kernels for a served Q4_K multi-row head (zero device bytes).
     q4k_w4: Option<Nvfp4Kernels>,
+    /// A served one-expert or Q3_K head's BF16 arm, past one row (zero device bytes).
+    raw_a16: Option<RawHead>,
     /// Whether `set_served(true)` is enabled for multi-row W4A16 heads.
     served: bool,
     /// The head of a plan that reads it on the host ([`Head::host`]): the card holds the input
@@ -713,6 +716,51 @@ struct OneExpertHead {
     kernels: QuantSelKernels,
     one: DeviceBuffer<u32>,
     rows: Option<TokenRows>,
+}
+
+/// The BF16 arm of a head in the file's own low-bit blocks: the normed rows' pairs and the entry
+/// that reads the matrix once for all of them.
+struct RawHead {
+    pairs: Nvfp4Kernels,
+    raw: RawA16Kernels,
+}
+
+impl RawHead {
+    /// The arm of a head of `m` rows over `out`; `None` where one row leaves nothing to share, no
+    /// entry reads the matrix, or the head norms no rows of its own (the pairs take its input row's
+    /// buffer once the norm has read it). Load-time only.
+    fn new(
+        gpu: &Gpu,
+        out: &OutW<'_>,
+        (m, hidden): (usize, usize),
+        norm: HeadNorm,
+    ) -> Result<Option<RawHead>, GpuError> {
+        let raw = matches!(out, OutW::Q3K(_) | OutW::OneExpert { .. });
+        if !raw || m < 2 || norm != HeadNorm::Rms || !RawA16Kernels::takes(out.ty(), hidden) {
+            return Ok(None);
+        }
+        Ok(Some(RawHead {
+            pairs: Nvfp4Kernels::load(gpu.context())?,
+            raw: RawA16Kernels::load(gpu.context())?,
+        }))
+    }
+
+    /// The row-major logits `y` of the `m` normed rows of `hidden` values over `weight`, the rows'
+    /// BF16 pairs through `stage`.
+    fn enqueue(
+        &self,
+        stream: &CudaStream,
+        weight: (GgmlType, &DeviceTensor<u32>),
+        (normed, stage): (&DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
+        (m, hidden): (usize, usize),
+        fault: FaultSink,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        self.pairs
+            .enqueue_bf16_pairs(stream, normed, m * hidden, fault, stage)?;
+        self.raw
+            .enqueue(stream, weight, stage, (m, hidden), A16Order::RowMajor, y)
+    }
 }
 
 /// The kernels an NVFP4 head's projection launches (the site's: [`site::kgemv`],
@@ -836,6 +884,7 @@ impl Head {
             OutW::Q4K(_) if m > 1 => Some(Nvfp4Kernels::load(gpu.context())?),
             _ => None,
         };
+        let raw_a16 = RawHead::new(gpu, &out_w, (m, hidden), norm)?;
         let x = DeviceBuffer::zeroed(stream, m * hidden)?;
         let fin = match norm {
             HeadNorm::Rms => Final::Rms {
@@ -867,6 +916,7 @@ impl Head {
             one_sel,
             nvfp4,
             q4k_w4,
+            raw_a16,
             served: false,
             host: None,
         })
@@ -904,6 +954,7 @@ impl Head {
             one_sel: None,
             nvfp4: None,
             q4k_w4: None,
+            raw_a16: None,
             served: false,
             host: Some(host),
         })
@@ -963,11 +1014,12 @@ impl Head {
             .map_err(|e| GpuError::shape(WHAT, e.to_string()))
     }
 
-    /// Whether an NVFP4 or Q4_K head of 2..=[`W4A16_COLS`] rows reads its normed rows as BF16
-    /// on the tensor cores (W4A16, [`site::w4a16_rm_on`]): a served arm, its logits the gemv's
-    /// within the rows' BF16 rounding and the tensor cores' order. Off (as made) the head keeps
-    /// the gemv's rule; other heads hold no such arm and ignore it. For a served Q4_K head with
-    /// [`HeadNorm::Rms`], `self.x` is reused as the BF16 stage after `rms_norm` writes `normed`.
+    /// Whether a head of 2..=[`W4A16_COLS`] rows in NVFP4, Q4_K, Q3_K or an i-quant reads its normed
+    /// rows as BF16 on the tensor cores (W4A16, [`site::w4a16_rm_on`], [`crate::raw_a16`]), the
+    /// matrix once for all of them: a served arm, its logits the gemv's within the BF16 rounding
+    /// and the tensor cores' order. Off (as made) the head keeps
+    /// the gemv's rule; other heads hold no such arm and ignore it. For a served K-quant or i-quant head
+    /// with [`HeadNorm::Rms`], `self.x` is reused as the BF16 stage after `rms_norm` writes `normed`.
     pub fn set_served(&mut self, on: bool) {
         self.served = on;
         if let Some(n) = self.nvfp4.as_mut() {
@@ -1126,13 +1178,37 @@ impl Head {
                 false
             }
             OutW::Q3K(out_w) => {
-                let rows = match &self.fin {
-                    Final::Rms { normed } => normed,
-                    Final::Mixed => &self.x,
-                };
-                let act = held(&mut self.act)?;
-                gpu.enqueue_quantize_q8_1_head(rows, act)?;
-                gpu.enqueue_gemv_q3k(out_w, &*act, &mut self.logits)?;
+                if self.served
+                    && let (Some(k), Final::Rms { normed }) = (&self.raw_a16, &self.fin)
+                {
+                    let rows = (normed, &mut self.x);
+                    let dims = (self.m, self.hidden);
+                    k.enqueue(
+                        stream,
+                        (GgmlType::Q3_K, out_w),
+                        rows,
+                        dims,
+                        fault,
+                        &mut self.logits,
+                    )?;
+                } else {
+                    let rows = match &self.fin {
+                        Final::Rms { normed } => normed,
+                        Final::Mixed => &self.x,
+                    };
+                    let act = held(&mut self.act)?;
+                    gpu.enqueue_quantize_q8_1_head(rows, act)?;
+                    gpu.enqueue_gemv_q3k(out_w, &*act, &mut self.logits)?;
+                }
+                false
+            }
+            OutW::OneExpert { ty, w: out_w }
+                if self.served
+                    && let (Some(k), Final::Rms { normed }) = (&self.raw_a16, &self.fin) =>
+            {
+                let rows = (normed, &mut self.x);
+                let dims = (self.m, self.hidden);
+                k.enqueue(stream, (ty, out_w), rows, dims, fault, &mut self.logits)?;
                 false
             }
             OutW::OneExpert { ty, w: out_w } => {

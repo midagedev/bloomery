@@ -171,7 +171,7 @@ impl Fixed<'_> {
             }
             let fuse_attn_ffn = can_fuse_join
                 && self.bindings[l].w4a16_ready(&walk.b.attention, walk.m)
-                && walk.wide.as_deref().is_some_and(|w| w.has_w4a16(walk.m));
+                && walk.wide.as_deref().is_some_and(|w| w.has_w4a16(l, walk.m));
             if fuse_attn_ffn {
                 self.attention_fused_to_ffn(walk, l, attn_input)?;
                 let dest = if l + 1 == n { head_in.take() } else { None };

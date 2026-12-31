@@ -4,7 +4,8 @@
 //! [`BY_NAME_COLS`](bloomery_gpu::site::BY_NAME_COLS) columns and the column cost grows with the rows; the wide arm's rows
 //! are not the step's bit for bit (an NVFP4 site's GEMM reads its activation in the native FP4 form on a native build, a
 //! K-quant site's the q8_1 blocks of 128 through the grouped GEMM's own sum order). At a verify's 2..=`BY_NAME_COLS` rows
-//! on a load whose dense sites are all NVFP4 the three products read the rows as BF16 instead ([`site::gated_w4a16`]).
+//! on a load whose every dense site has a BF16 entry ([`site::a16_fits`]) the three products read the rows as BF16 instead,
+//! each weight once for all of them ([`site::gated_w4a16`]).
 
 use bloomery_gpu::gemm::{BlockOrder, Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute};
 use bloomery_gpu::kquant::Act;
@@ -67,8 +68,8 @@ pub(crate) struct FfnWide {
     ff: usize,
     /// Whether every site's GEMM is the native FP4 product ([`FfnWide::takes`]).
     native: bool,
-    /// The W4A16 arm's BF16 stage ([`FfnWide::stage_words`]), where every site is NVFP4 at widths
-    /// of whole 128-value steps: walks of 2..=[`BY_NAME_COLS`] rows take it.
+    /// The BF16 arm's stage ([`FfnWide::stage_words`]), where [`FfnWide::reads_bf16`] holds every layer: walks of
+    /// 2..=[`BY_NAME_COLS`] rows take it.
     w4a16: Option<DeviceBuffer<f32>>,
     /// The W4A16 arm's layer runs since the last [`FfnWide::take_runs_w4a16`].
     runs_w4a16: u64,
@@ -98,8 +99,8 @@ impl FfnWide {
         let gate_up: Vec<SiteTy> = tys.iter().flat_map(|t| [t[0], t[1]]).collect();
         let down: Vec<SiteTy> = tys.iter().map(|t| t[2]).collect();
         let native = bloomery_gpu::NATIVE_FP4 && tys.iter().flatten().all(|&t| t == SiteTy::Nvfp4);
-        let all: Vec<SiteTy> = tys.iter().flatten().copied().collect();
-        let w4a16 = (site::w4a16_fits(&all, hidden) && site::w4a16_fits(&all, ff))
+        let w4a16 = (tys.iter())
+            .all(|&t| FfnWide::reads_bf16(t, (hidden, ff)))
             .then(|| DeviceBuffer::zeroed(stream, FfnWide::stage_words(rows, (hidden, ff))))
             .transpose()?;
         let fused = (native && Gemm32Kernels::gate_up_fused_takes(ff, BlockOrder::Tiles))
@@ -125,6 +126,14 @@ impl FfnWide {
         })
     }
 
+    /// Whether a block of gate, up and down types `tys` runs on BF16 rows: each site's own entry reads them
+    /// ([`site::a16_fits`]), a Q8_0 site aside, which stays on its GEMM.
+    fn reads_bf16([gate, up, down]: [SiteTy; 3], (hidden, ff): (usize, usize)) -> bool {
+        [(gate, hidden), (up, hidden), (down, ff)]
+            .into_iter()
+            .all(|(ty, k)| ty != SiteTy::Q8_0 && site::a16_fits(ty, k))
+    }
+
     /// Exchange the first layer's site types: the walk of one layer that is not the arm's own
     /// ([`crate::stream`]) runs as its layer 0.
     pub(crate) fn set_first(&mut self, tys: [SiteTy; 3]) -> [SiteTy; 3] {
@@ -139,14 +148,16 @@ impl FfnWide {
 
     /// Whether a unit of `m` rows takes this arm: past [`BY_NAME_COLS`] rows always (the gemv reads each weight once
     /// every [`BY_NAME_COLS`] columns), and at two to [`BY_NAME_COLS`] rows where every site's GEMM is the native FP4
-    /// product or the arm holds a W4A16 BF16 stage (NVFP4 or Q4_K).
+    /// product or the arm holds the BF16 stage.
     pub(crate) fn takes(&self, m: usize) -> bool {
         m > BY_NAME_COLS || (m > 1 && (self.native || self.w4a16.is_some()))
     }
 
-    /// Whether a walk of `m` rows takes the W4A16 BF16 stage on this arm.
-    pub(crate) fn has_w4a16(&self, m: usize) -> bool {
-        self.w4a16.is_some() && (2..=BY_NAME_COLS).contains(&m)
+    /// Whether layer `l`'s block over a walk of `m` rows runs on the BF16 stage.
+    pub(crate) fn has_w4a16(&self, l: usize, m: usize) -> bool {
+        self.w4a16.is_some()
+            && (2..=BY_NAME_COLS).contains(&m)
+            && (self.tys.get(l)).is_some_and(|&t| FfnWide::reads_bf16(t, (self.hidden, self.ff)))
     }
 
     /// Writable W4A16 BF16 stage buffer, when allocated, for a fused
@@ -156,8 +167,8 @@ impl FfnWide {
     }
 
     /// Run layer `l`'s W4A16 dense block when `self.w4a16` already holds the `m`
-    /// normed rows as BF16 pairs (written by `gated_join_rms_bf16`): only 2
-    /// launches (`*_w4a16_gate_up_act_bf16` + `*_w4a16` down).
+    /// normed rows as BF16 pairs (written by `gated_join_rms_bf16`): the launches
+    /// [`site::gated_w4a16_bf16`] makes of the layer's types.
     pub(crate) fn run_bf16_ready(
         &mut self,
         gpu: &Gpu,
@@ -180,16 +191,16 @@ impl FfnWide {
         })?;
         let stage = self
             .w4a16
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| GpuError::shape(WHAT, "run_bf16_ready without W4A16 stage"))?;
         site::gated_w4a16_bf16(
-            gpu.stream(),
+            gpu,
             by_k,
             site::GatedW4Bf16Args {
                 w,
                 sites: [(gate, &sites[0]), (up, &sites[1]), (down, &sites[2])],
                 act: Act::SiluMul,
-                xb: stage,
+                stage,
                 m,
                 hidden: self.hidden,
                 ff: self.ff,
@@ -315,11 +326,12 @@ impl FfnWide {
                 format!("layer {l} of a wide arm of {}", self.tys.len()),
             )
         })?;
-        if let Some(stage) = self.w4a16.as_mut()
-            && (2..=BY_NAME_COLS).contains(&m)
+        // A streamed layer ([`FfnWide::set_first`]) may be of a type the stage's entries do not read.
+        if self.has_w4a16(l, m)
+            && let Some(stage) = self.w4a16.as_mut()
         {
             site::gated_w4a16(
-                gpu.stream(),
+                gpu,
                 by_k,
                 (
                     w,

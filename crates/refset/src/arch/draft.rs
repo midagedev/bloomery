@@ -725,6 +725,58 @@ pub fn dspark_beside(target: &Path) -> Result<Option<PathBuf>, DsparkBeside> {
     Ok(None)
 }
 
+/// The DFlash draft beside the GGUF `target` that a start with no draft word may serve: the one file
+/// of [`dspark_beside`], held to the model whose header `model` is. `Err` says why a file lying there
+/// is not served, for the start's line; the start itself goes on without a draft.
+pub fn dflash_beside_unset(target: &Path, model: &gguf::Split) -> Result<Option<PathBuf>, String> {
+    let Some(path) = dspark_beside(target).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let draft = gguf::Split::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    match dflash_misfit(&draft, model) {
+        None => Ok(Some(path)),
+        Some(why) => Err(format!("{}: {why}", path.display())),
+    }
+}
+
+/// Why the DFlash draft `draft` was not made for `model`, by the two headers: its width, its
+/// vocabulary, or a tapped layer the model has not got. A count either header leaves out is not held.
+fn dflash_misfit(draft: &gguf::Split, model: &gguf::Split) -> Option<String> {
+    if !is_dflash_gguf(draft) {
+        return Some(format!(
+            "a {} file, not a DFlash draft",
+            draft.architecture().unwrap_or("nameless")
+        ));
+    }
+    let of = TargetFacts::from_header(model);
+    let of_draft = |key: &str| {
+        draft
+            .value(&format!("dflash.{key}"))
+            .and_then(gguf::Value::as_unsigned)
+    };
+    let width = of_draft("target_hidden_size").or_else(|| of_draft("embedding_length"));
+    if let (Some(d), Some(m)) = (width, of.hidden)
+        && d != m
+    {
+        return Some(format!("reads rows of {d} values, the model's have {m}"));
+    }
+    if let (Some(d), Some(m)) = (gguf_vocab_len(draft), of.vocab)
+        && d != m
+    {
+        return Some(format!("scores {d} tokens, the model {m}"));
+    }
+    let taps = match draft.value("dflash.target_layers") {
+        Some(gguf::Value::Array(taps)) => taps.iter().filter_map(gguf::Value::as_unsigned).max(),
+        _ => None,
+    };
+    if let (Some(d), Some(m)) = (taps, model.arch_get_u64("block_count"))
+        && d > m
+    {
+        return Some(format!("reads layer {d}'s rows, the model has {m} layers"));
+    }
+    None
+}
+
 /// The DSpark draft a run of `target` opens: `set` when given (the lever, [`dspark_lever`]), else
 /// [`dspark_beside`]'s, with where it came from ([`DraftFrom::Lever`], [`DraftFrom::Beside`] for a
 /// GGUF target's, [`DraftFrom::Folder`] for a checkpoint folder's own). `None`: neither.
@@ -837,7 +889,7 @@ mod tests {
     use super::{
         BesideDraft, BesideFolder, Candidate, DSPARK_FOLDER_FILE, DSPARK_LEVER, DraftFile,
         DraftFrom, DsparkBeside, DsparkForm, MIMO2_BESIDE, MTP_LEVER, UnknownCheckpoint,
-        beside_draft, beside_drafts, dspark_beside, dspark_pick,
+        beside_draft, beside_drafts, dflash_beside_unset, dspark_beside, dspark_pick,
     };
     use crate::arch::all;
     use std::path::{Path, PathBuf};
@@ -1408,6 +1460,88 @@ mod tests {
         out.extend_from_slice(hdr.as_bytes());
         out.extend_from_slice(&[0u8; 8]);
         std::fs::write(path, out).expect("write tiny safetensors");
+    }
+
+    /// A start with no draft word serves the DFlash file beside a model made for it, by the headers
+    /// and whatever its name: none lies there, then the published name, then one header fact wrong at
+    /// a time, each refused with its two numbers, and two files refused with both names.
+    #[test]
+    fn an_unset_word_serves_the_dflash_file_made_for_the_model() {
+        use gguf::Value::{Array, String as Text, U32};
+        let root =
+            std::env::temp_dir().join(format!("bloomery-dflash-unset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("the test's folder");
+        let tokens = |n: usize| Array(vec![Text("a".into()); n]);
+        let target = root.join("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf");
+        write_tiny_gguf(
+            &target,
+            &[
+                ("general.architecture".into(), Text("muse-glimmer".into())),
+                ("muse-glimmer.embedding_length".into(), U32(6144)),
+                ("muse-glimmer.block_count".into(), U32(52)),
+                ("tokenizer.ggml.tokens".into(), tokens(3)),
+            ],
+            &["blk.0.attn_q.weight"],
+        );
+        let model = gguf::Split::open(&target).expect("the target's header");
+        let beside = || dflash_beside_unset(&target, &model);
+        assert_eq!(beside(), Ok(None));
+
+        let draft = root.join("dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf");
+        let write = |arch: &str, width: u32, vocab: usize, tap: u32| {
+            write_tiny_gguf(
+                &draft,
+                &[
+                    ("general.architecture".into(), Text(arch.into())),
+                    (format!("{arch}.embedding_length"), U32(width)),
+                    (
+                        format!("{arch}.target_layers"),
+                        Array(vec![U32(2), U32(tap)]),
+                    ),
+                    ("tokenizer.ggml.tokens".into(), tokens(vocab)),
+                ],
+                &["fc.weight"],
+            );
+        };
+        write("dflash", 6144, 3, 52);
+        assert_eq!(beside(), Ok(Some(draft.clone())));
+        for ((width, vocab, tap), said) in [
+            (
+                (4096, 3, 52),
+                "reads rows of 4096 values, the model's have 6144",
+            ),
+            ((6144, 2, 52), "scores 2 tokens, the model 3"),
+            (
+                (6144, 3, 53),
+                "reads layer 53's rows, the model has 52 layers",
+            ),
+        ] {
+            write("dflash", width, vocab, tap);
+            assert_eq!(beside(), Err(format!("{}: {said}", draft.display())));
+        }
+        write("dflash", 6144, 3, 52);
+        let second = root.join("another.gguf");
+        std::fs::copy(&draft, &second).expect("a second draft");
+        let why = beside().expect_err("two drafts are no one's pick");
+        assert!(
+            why.contains("another.gguf") && why.contains("dflash-Muse"),
+            "{why}"
+        );
+        std::fs::remove_file(&draft).expect("the first draft");
+        // A file of the DSpark name is found by it, so its header must still say it is a draft.
+        let named = root.join("dspark-other.gguf");
+        std::fs::rename(&second, &named).expect("a draft by name");
+        assert_eq!(beside(), Ok(Some(named.clone())));
+        std::fs::copy(&target, &named).expect("another model by the draft's name");
+        assert_eq!(
+            beside(),
+            Err(format!(
+                "{}: a muse-glimmer file, not a DFlash draft",
+                named.display()
+            ))
+        );
+        std::fs::remove_dir_all(&root).expect("the test's folder");
     }
 
     #[test]

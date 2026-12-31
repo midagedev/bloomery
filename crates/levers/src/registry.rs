@@ -919,7 +919,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              the plain path (the seat drafts only under `mtp`: its saved state does not carry \
              the draft's store); `mtp` at `DEFAULT_DRAFT_DEPTH` drafts a window on one slot where the model's \
              next-token block is found (`bloomery_gpu_mistral5::body::walk::draft_source`), with \
-             a `load draft=mtp` record, else the plain path",
+             a `load draft=mtp` record, else the plain path; the Glimmer seat of `bloomery-serve`: the \
+             DFlash2 draft found beside a GGUF file, on one slot beside a trunk the card holds whole, \
+             else the plain path, a `draft unset` record naming why where one was found and not used",
         ),
         doc: "`generate_ds41` and `bloomery-serve-ds41`: `lookup` serves an n-gram lookup \
               draft, `dspark` the DSpark draft (`$BLOOMERY_DSPARK_MODEL`), through the skewed \
