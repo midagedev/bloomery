@@ -13,7 +13,7 @@
 //! quantization and [`ListedGemv`]) and the argmax with its probability among the listed rows
 //! ([`MtpKernels::enqueue_argmax_p_rows_fault`]).
 
-use bloomery_gpu::head::read_tokens;
+use bloomery_gpu::head::TokenReadback;
 use bloomery_gpu::joined_gemv::ListedGemv;
 use bloomery_gpu::mtp::{ArgmaxPArgs, MtpKernels};
 use bloomery_gpu::q8f32::{Bf16GemvIdsArgs, Mxfp8GemvIdsArgs};
@@ -28,6 +28,8 @@ const WHAT: &str = "mistral5::RowHead";
 pub const FIRST_IDS: usize = 65_536;
 /// Slots for ids past them that a context used.
 pub const SEEN_IDS: usize = 2_048;
+/// Words of a launch's result: the id, its probability's bits, the fault word and its site mask.
+const OUT_WORDS: usize = 4;
 /// Rows of the list.
 pub const LIST_ROWS: usize = SEEN_IDS + FIRST_IDS;
 
@@ -79,6 +81,10 @@ pub struct RowHead {
     list: DeviceBuffer<u32>,
     stage: PinnedStage<u32>,
     logits: DeviceBuffer<f32>,
+    /// `out` on the host, copied behind each launch ([`RowHead::send`]).
+    read: TokenReadback,
+    /// Whether a copy was sent that [`RowHead::token`] has not read.
+    sent: bool,
     /// The id, its probability's bits and the fault's two words.
     out: DeviceBuffer<u32>,
     done: DeviceBuffer<u32>,
@@ -123,7 +129,9 @@ impl RowHead {
             list: DeviceBuffer::from_host(stream, &list)?,
             stage: PinnedStage::new(gpu.context(), SEEN_IDS)?,
             logits: DeviceBuffer::zeroed(stream, LIST_ROWS)?,
-            out: DeviceBuffer::zeroed(stream, 4)?,
+            read: TokenReadback::new(gpu, OUT_WORDS)?,
+            sent: false,
+            out: DeviceBuffer::zeroed(stream, OUT_WORDS)?,
             done: DeviceBuffer::zeroed(stream, 1)?,
             no_map: DeviceBuffer::zeroed(stream, 1)?,
             coded,
@@ -238,9 +246,26 @@ impl RowHead {
         )
     }
 
-    /// The id of the last launch and its probability among the listed rows: waits for the card.
-    pub fn token(&self, gpu: &Gpu) -> Result<(u32, f32), GpuError> {
-        match read_tokens(gpu, &self.out)?.as_slice() {
+    /// Enqueue the copy of the last launch's id and probability to the host, right behind the launch
+    /// or its replay and never inside a capture: [`RowHead::token`] then waits for that launch alone,
+    /// not for what the stream was given after it. Asynchronous.
+    pub fn send(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        self.read.send(gpu, &self.out)?;
+        self.sent = true;
+        Ok(())
+    }
+
+    /// The id and the probability among the listed rows that [`RowHead::send`] copied, once: waits
+    /// for the copy. Refused by name with no copy sent since the last read, whose words are an earlier
+    /// draft's.
+    pub fn token(&mut self) -> Result<(u32, f32), GpuError> {
+        if !std::mem::take(&mut self.sent) {
+            return Err(GpuError::state(
+                WHAT,
+                "a copy of the last launch's id (RowHead::send): none waits to be read",
+            ));
+        }
+        match self.read.read(WHAT)? {
             [id, p] => Ok((*id, f32::from_bits(*p))),
             words => Err(GpuError::shape(
                 WHAT,

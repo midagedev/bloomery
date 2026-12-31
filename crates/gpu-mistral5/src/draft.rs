@@ -530,8 +530,12 @@ impl Draft {
             Some(_) => None,
         };
         match captured.filter(|_| same).and_then(|i| self.replays.get(i)) {
-            Some(graph) => graph.launch(stream),
-            None => self.launches(gpu, w_head, (m, head)),
+            Some(graph) => graph.launch(stream)?,
+            None => self.launches(gpu, w_head, (m, head))?,
+        }
+        match (self.head_of, self.row_head.as_mut()) {
+            (DraftHead::Rows, Some(rows)) if head => rows.send(gpu),
+            _ => Ok(()),
         }
     }
 
@@ -655,8 +659,8 @@ impl Draft {
     /// The argmax of the head the last [`Draft::rows`] enqueued and, off the listed head, its
     /// probability: waits for the card.
     fn token(&mut self, gpu: &Gpu) -> Result<(u32, Option<f32>), GpuError> {
-        if let (DraftHead::Rows, Some(rows)) = (self.head_of, self.row_head.as_ref()) {
-            let (id, p) = rows.token(gpu)?;
+        if let (DraftHead::Rows, Some(rows)) = (self.head_of, self.row_head.as_mut()) {
+            let (id, p) = rows.token()?;
             return Ok((id, Some(p)));
         }
         let ids = self.head.tokens(gpu)?;
