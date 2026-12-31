@@ -1,0 +1,26 @@
+# gsqdraft-tile-ab: the 27B's drafted round with the verify's low-bit sites on the BF16 tile (BLOOMERY_QWEN35_TILE).
+# Base, the width chooser's round costs at 1/2/3/4 rows: 8.43 / 11.2 / 13.4 / 15.5 ms, of which the draft is 0.8 to
+# 0.95 ms an id, so the verify alone is 8.1 / 10.2 / 11.6 / 12.95 ms.
+# The tile's rate by type, from Glimmer's 7 to 8 row launches (2 us of ramp, then ~2.6 Gweights a ms), over this
+# file's 407 launches: 9.7 ms of matrices, and the 1.0 ms of short launches the round has today: 10.6 to 10.7 ms a
+# verify at any 2 to 8 rows [derived]. Rounds: 11.6 / 12.4 / 13.2 ms at 2 / 3 / 4 rows, so it loses at two rows and
+# wins from three: the lever's value is 3.
+# At four rows 15.5 -> 13.2 ms is +17 %, 14.2 to 12.5 ms the band: +9 to +24 % [derived].
+kind: ab
+question: does reading and decoding each weight once for every row make the 27B's four-row verify 2.3 ms cheaper, as
+  the tile's rates on Glimmer say?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, the code prompt, bloomery-serve on
+  Qwen3.8-27B IQ3_XXS-mtp with BLOOMERY_MTP_WIDTH=fixed, 32,768 positions, RTX 5090; changed arm
+  BLOOMERY_QWEN35_TILE=3, base arm the lever unset, one binary
+unit: %
+predict: 9..24
+rounds: 4
+condition: one lease, the 5090 alone, every weight on the card (the plan print names no host byte); the changed
+  arm's load prints `load tile_from=3 tile_sites=<n>` with n over 300; no row is [cpu-busy], [other-busy] or
+  [cold]; the two arms' accepted ids a round are read beside the rate, for the texts may part
+decide-in: measure the KLD and the top-1 (tools/quality.sh --path rows), then the chooser unset on all four
+  prompts, then a wider draft window (5 to 8 rows), whose rows the tile makes nearly free
+decide-below: one nsys window of the changed arm: per type, the tile's launch against its Glimmer rate and the pack
+  launches' sum; where a type misses, it keeps its gemv, and the hoisted activation loads of raw_cols are the
+  other road
+decide-above: the short launches hid under the second stream too: refit the table and try the lever at 2

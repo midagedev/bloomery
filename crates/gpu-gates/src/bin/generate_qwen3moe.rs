@@ -878,7 +878,26 @@ mod cli {
         fn capture_slot_prompt(_m: &mut GpuModel<Self>) -> Result<(), GateError> {
             Ok(())
         }
+
+        /// `--score-path rows`: every document of the quality tool's token set in passes of
+        /// [`SCORE_ROWS`] rows, each row's logits into `dump`; refused by name by a body whose
+        /// verify passes it does not walk.
+        fn score_rows(
+            _m: &mut GpuModel<Self>,
+            _docs: &[score_walk::Doc],
+            _dump: &mut score_walk::Dump,
+        ) -> Result<(), GateError> {
+            Err(format!(
+                "--score-path rows walks a qwen35 or qwen35moe file's passes; a {} file has \
+                 --score-path decode and warm",
+                Self::arch().name()
+            )
+            .into())
+        }
     }
+
+    /// The rows of a `--score-path rows` pass: a verify of three drafted ids.
+    const SCORE_ROWS: usize = 4;
 
     impl Prompted for Body {
         type Path = PrefillPath;
@@ -1106,6 +1125,39 @@ mod cli {
         /// `gemm` the prompt call.
         fn path(arg: Option<&str>) -> Result<PrefillPath, GateError> {
             prefill_path(arg)
+        }
+
+        /// Every document from a reset in passes of [`SCORE_ROWS`] rows, all of them kept, the ids
+        /// past the last whole pass as steps.
+        fn score_rows(
+            m: &mut Qwen35moeModel,
+            docs: &[score_walk::Doc],
+            dump: &mut score_walk::Dump,
+        ) -> Result<(), GateError> {
+            let mut row = vec![0f32; m.n_vocab()?];
+            let mut progress = score_walk::Progress::new(docs, dump.done);
+            for (k, d) in docs.iter().enumerate().skip(dump.done) {
+                m.reset()?;
+                dump.seq(k, &d.ids)?;
+                let (passes, tail) = d.ids.as_chunks::<SCORE_ROWS>();
+                for (i, ids) in passes.iter().enumerate() {
+                    m.step_rows(*ids)?;
+                    let rows: [Vec<f32>; SCORE_ROWS] = m.rows_logits()?;
+                    for (r, row) in rows.iter().enumerate() {
+                        let pos = i * SCORE_ROWS + r;
+                        dump.row(k, pos, row, d.ids.get(pos + 1).copied())?;
+                    }
+                }
+                for (r, id) in tail.iter().enumerate() {
+                    let pos = passes.len() * SCORE_ROWS + r;
+                    m.step(&[*id])?;
+                    m.logits_into(&mut row)?;
+                    dump.row(k, pos, &row, d.ids.get(pos + 1).copied())?;
+                }
+                dump.close_seq()?;
+                progress.doc("rows", k, docs);
+            }
+            Ok(())
         }
 
         fn plan(m: &Qwen35moeModel, n: usize, path: PrefillPath) -> Result<Units, GateError> {
@@ -1756,8 +1808,37 @@ mod cli {
         out: PathBuf,
         top: usize,
         model: String,
-        /// `--score-path warm`: each document's prompt by the prompt pass, then steps.
-        warm: bool,
+        walk: ScoreWalk,
+    }
+
+    /// `--score-path`: how the quality tool's documents are fed.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ScoreWalk {
+        /// One step an id.
+        Decode,
+        /// Each document's prompt by the prompt pass, then steps.
+        Warm,
+        /// Passes of [`SCORE_ROWS`] rows, as a verify runs them.
+        Rows,
+    }
+
+    impl ScoreWalk {
+        fn parse(word: Option<&str>) -> Result<ScoreWalk, GateError> {
+            match word {
+                None | Some("decode") => Ok(ScoreWalk::Decode),
+                Some("warm") => Ok(ScoreWalk::Warm),
+                Some("rows") => Ok(ScoreWalk::Rows),
+                Some(o) => Err(format!("--score-path is decode, warm or rows, got {o:?}").into()),
+            }
+        }
+
+        fn word(self) -> &'static str {
+            match self {
+                ScoreWalk::Decode => "decode",
+                ScoreWalk::Warm => "warm",
+                ScoreWalk::Rows => "rows",
+            }
+        }
     }
 
     /// What every arm of the run shares.
@@ -1833,6 +1914,7 @@ mod cli {
             bloomery_levers::STEP_STATS,
             bloomery_levers::QWEN38_EXPERTS,
             bloomery_levers::QWEN38_NARROW,
+            bloomery_levers::QWEN35_TILE,
             bloomery_levers::QWEN3_KV,
             bloomery_levers::KV_FLOOR,
             bloomery_levers::KV_HOST,
@@ -2218,6 +2300,14 @@ mod cli {
             )
             .into());
         }
+        if let Some(from) = levers.qwen35_tile().filter(|_| family != Family::Qwen35) {
+            return Err(format!(
+                "BLOOMERY_QWEN35_TILE={from} runs a qwen35 or qwen35moe file's passes on the BF16 \
+                 tile; a {} file's have none",
+                family.name()
+            )
+            .into());
+        }
         if family != Family::Qwen38 && levers.kv_floor_set() != bloomery_levers::KvFloor::Unset {
             return Err(format!(
                 "BLOOMERY_KV_FLOOR spreads a qwen4exp plan's experts at a KV floor; a {} file's \
@@ -2371,13 +2461,7 @@ mod cli {
                         .into(),
                     top: options.flag("--score-top").map_or(Ok(1024), str::parse)?,
                     model: ref_model_path()?.display().to_string(),
-                    warm: match options.flag("--score-path") {
-                        None | Some("decode") => false,
-                        Some("warm") => true,
-                        Some(o) => {
-                            return Err(format!("--score-path is decode or warm, got {o:?}").into());
-                        }
-                    },
+                    walk: ScoreWalk::parse(options.flag("--score-path"))?,
                 })
             }
             None => None,
@@ -3107,6 +3191,9 @@ mod cli {
                 }
             }
         };
+        if let Some(line) = q3place::tile35(&mut m, levers)? {
+            println!("{line}");
+        }
         let placed = m.body("generate_qwen3moe")?.placed().is_some();
         m.set_mode(mode);
         let body = m.body("generate_qwen3moe")?;
@@ -3602,18 +3689,20 @@ mod cli {
         {
             return Err(format!("--score-docs: id {bad} is past the vocabulary of {vocab}").into());
         }
-        let walk = if score.warm { "warm" } else { "decode" };
         let head = format!(
-            "arch={} model={} vocab={vocab} path={walk}",
+            "arch={} model={} vocab={vocab} path={}",
             B::arch().name(),
-            score.model
+            score.model,
+            score.walk.word()
         );
         println!("score: {head}");
         let mut dump = score_walk::Dump::open(&score.out, &head, score.top, &docs)?;
-        if score.warm {
-            score_walk::walk_warm(&mut m, &docs, &mut dump, |m, ids| B::prefill(m, ids, path))?;
-        } else {
-            score_walk::walk_decode(&mut m, &docs, &mut dump)?;
+        match score.walk {
+            ScoreWalk::Decode => score_walk::walk_decode(&mut m, &docs, &mut dump)?,
+            ScoreWalk::Warm => {
+                score_walk::walk_warm(&mut m, &docs, &mut dump, |m, ids| B::prefill(m, ids, path))?;
+            }
+            ScoreWalk::Rows => B::score_rows(&mut m, &docs, &mut dump)?,
         }
         println!("score: {} documents in {}", docs.len(), score.out.display());
         Ok(())

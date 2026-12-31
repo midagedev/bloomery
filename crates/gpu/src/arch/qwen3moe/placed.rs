@@ -83,7 +83,7 @@
 //! so each column is that slot's own step.
 
 use super::body::{Kernels, stack_tys};
-use super::dispatch::{self, Ctx, PassCtx, SharedDenseBufs};
+use super::dispatch::{self, Ctx, PassCtx, SharedDenseBufs, SiteIn};
 use super::hostleg::{HostCombineArgs, HostLegKernels, PlacesArgs};
 use super::plan::{
     FfnPlan, FfnRoute, GateUpEntry, LayerPlan, SharedPlan, SharedSites, SiteTy, down_entry,
@@ -2044,7 +2044,7 @@ fn shared_sites(
         c,
         sh,
         (d.ff, d.hidden),
-        (&act_ffn[i], normed.unwrap_or(&*own)),
+        SiteIn::gemv(&act_ffn[i], normed.unwrap_or(&*own)),
         m,
         cols.as_mut(),
         SharedDenseBufs {

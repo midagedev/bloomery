@@ -52,13 +52,13 @@
 //! the conv and the delta step (3–4) are the same launches, and the gated
 //! norm (5) follows the gate projection (`wide::delta_gate`).
 
-use super::dispatch::{self, Ctx, site_launches};
+use super::dispatch::{self, Ctx, SiteIn, site_launches};
 use super::plan::{
     DeltaPlan, SiteTy, beta_alpha, beta_alpha_fold, beta_alpha_stack, input_fused, out_fused,
 };
 use super::program38::beta_alpha_rows;
 use super::proj::{OResidArgs, QkvArgs, QkvQ6kArgs};
-use super::scratch::{Arena, Beside, Io, RecStore};
+use super::scratch::{Arena, Beside, Io, RecStore, Tile, TileAt};
 use super::wide::{self, GEMV_COLS};
 use crate::GpuError;
 use crate::linear;
@@ -81,8 +81,15 @@ use cuda_core::DeviceBuffer;
 /// projections read, the four, the five middle launches (the conv, the
 /// prompt form's three and the gated norm writing the one q8 form the output
 /// projection reads; an FP8 one's form is a launch of its own), the output
-/// projection and the residual add — thirteen for K-quants.
-pub(super) fn launches(d: &DeltaPlan, m: usize, arena_rows: usize) -> usize {
+/// projection and the residual add — thirteen for K-quants. `hidden` and
+/// `tile` are [`dispatch::pass_launches_on`]'s: with a site of a group on the
+/// BF16 tile the group's rows are packed first, and the site is one launch.
+pub(super) fn launches(
+    d: &DeltaPlan,
+    m: usize,
+    arena_rows: usize,
+    (hidden, tile): (usize, Option<(TileAt, usize)>),
+) -> usize {
     if m > GEMV_COLS {
         return 1 + dispatch::wide_quants(&[d.qkv_ty, d.gate_ty, d.beta_ty, d.alpha_ty]) + 4
             - usize::from(beta_alpha_stack(d))
@@ -90,6 +97,14 @@ pub(super) fn launches(d: &DeltaPlan, m: usize, arena_rows: usize) -> usize {
             + usize::from(d.out_ty == SiteTy::Fp8B128 && crate::NATIVE_FP4)
             + 2;
     }
+    let packs = |tys: &[SiteTy], k: usize| tile.is_some_and(|(at, _)| at.takes(m, tys, k));
+    let site = |ty: SiteTy| {
+        if packs(&[ty], hidden) {
+            1
+        } else {
+            site_launches(ty, m)
+        }
+    };
     let input = if input_fused(d) {
         if beta_alpha_fold(d) && m == 1 && arena_rows == 1 {
             1
@@ -104,18 +119,51 @@ pub(super) fn launches(d: &DeltaPlan, m: usize, arena_rows: usize) -> usize {
         }
     } else {
         let ba = if beta_alpha_stack(d) {
-            site_launches(d.beta_ty, m)
+            site(d.beta_ty)
         } else {
-            site_launches(d.beta_ty, m) + site_launches(d.alpha_ty, m)
+            site(d.beta_ty) + site(d.alpha_ty)
         };
-        site_launches(d.qkv_ty, m) + site_launches(d.gate_ty, m) + ba
+        usize::from(packs(&input_tys(d), hidden)) + site(d.qkv_ty) + site(d.gate_ty) + ba
     };
     let output = if out_fused(d) {
         2
+    } else if packs(&[d.out_ty], d.shape.n_v * linear::HEAD) {
+        // The pairs, the projection and the add.
+        3
     } else {
         usize::from(dispatch::reads_q8_1(d.out_ty)) + dispatch::out_resid_launches(d.out_ty, m)
     };
     1 + input + 3 + output
+}
+
+/// The types of the four input projections, which read one set of rows.
+fn input_tys(d: &DeltaPlan) -> [SiteTy; 4] {
+    [d.qkv_ty, d.gate_ty, d.beta_ty, d.alpha_ty]
+}
+
+/// How many of the projections of `d` a pass of `at.from` rows runs on the BF16 tile
+/// ([`dispatch::tile_sites`]).
+pub(super) fn tile_sites(d: &DeltaPlan, at: TileAt, hidden: usize) -> usize {
+    let takes = |ty: SiteTy, k: usize| usize::from(at.takes(at.from, &[ty], k));
+    let input = if input_fused(d) {
+        0
+    } else {
+        input_tys(d).into_iter().map(|t| takes(t, hidden)).sum()
+    };
+    input + usize::from(!out_fused(d)) * takes(d.out_ty, d.shape.n_v * linear::HEAD)
+}
+
+/// The `m` normed rows of `hidden` values as the input projections read them, once [`project`] has
+/// run: their q8_1 and f32 forms, and the pairs it packed where one of them runs on the tile.
+pub(super) fn input_rows<'a>(
+    d: &DeltaPlan,
+    (act, x): (&'a Q8Act, &'a DeviceBuffer<f32>),
+    tile: Option<&'a Tile>,
+    m: usize,
+    hidden: usize,
+) -> SiteIn<'a> {
+    let tile = tile.and_then(|t| t.rows(m, &input_tys(d), hidden));
+    SiteIn { act, x, tile }
 }
 
 /// The mixer's input half at `m` rows (module doc, 1–2): the arena checked
@@ -169,6 +217,7 @@ pub(super) fn delta_core(
     let q35 = k.q35(WHAT)?;
     let stream = gpu.stream();
     let i = s.col(m.min(GEMV_COLS))?;
+    let hidden = s.dims.hidden;
     let Arena {
         pos,
         attn,
@@ -177,6 +226,7 @@ pub(super) fn delta_core(
         act_x,
         cols,
         beside,
+        tile,
         wide,
         ..
     } = s;
@@ -249,7 +299,8 @@ pub(super) fn delta_core(
         core()?;
     } else {
         let to = (cols.as_mut(), &mut *g.z);
-        gate_beside(c, d, beside.as_mut(), (&act_x[i], normed), m, to, core)?;
+        let x = input_rows(d, (&act_x[i], normed), tile.as_ref(), m, hidden);
+        gate_beside(c, d, beside.as_mut(), x, m, to, core)?;
     }
     let gain = f32_gain(w, &d.ssm_norm)?;
     if m > GEMV_COLS {
@@ -287,7 +338,7 @@ pub(super) fn gate_beside(
     c: &Ctx<'_>,
     d: &DeltaPlan,
     b: Option<&mut Beside>,
-    x: (&Q8Act, &DeviceBuffer<f32>),
+    x: SiteIn<'_>,
     m: usize,
     (cols, z): (Option<&mut DeviceBuffer<f32>>, &mut DeviceBuffer<f32>),
     core: impl FnOnce() -> Result<(), GpuError>,
@@ -346,6 +397,7 @@ pub(super) fn project(c: &Ctx<'_>, d: &DeltaPlan, s: &mut Arena, m: usize) -> Re
     let (gpu, w, k) = (c.gpu, c.w, c.k);
     let stream = gpu.stream();
     let i = s.col(m)?;
+    let hidden = s.dims.hidden;
     let Arena {
         x,
         normed,
@@ -353,6 +405,7 @@ pub(super) fn project(c: &Ctx<'_>, d: &DeltaPlan, s: &mut Arena, m: usize) -> Re
         gdn,
         cols,
         beside,
+        tile,
         ..
     } = s;
     let g = gdn
@@ -370,7 +423,11 @@ pub(super) fn project(c: &Ctx<'_>, d: &DeltaPlan, s: &mut Arena, m: usize) -> Re
     let act = &act_x[i];
     if !input_fused(d) {
         let (ch, nv) = (d.shape.channels(), d.shape.n_v);
-        let x = (act, &*normed);
+        let x = SiteIn {
+            act,
+            x: normed,
+            tile: dispatch::pack_rows(c, tile.as_mut(), normed, (m, hidden), &input_tys(d))?,
+        };
         return dispatch::beside(
             c,
             beside.as_mut(),
@@ -492,7 +549,8 @@ pub(super) fn project(c: &Ctx<'_>, d: &DeltaPlan, s: &mut Arena, m: usize) -> Re
 pub(super) fn output(c: &Ctx<'_>, d: &DeltaPlan, s: &mut Arena, m: usize) -> Result<(), GpuError> {
     let (gpu, w, k) = (c.gpu, c.w, c.k);
     let i = s.col(m)?;
-    let hidden = s.dims.hidden;
+    let (hidden, values) = (s.dims.hidden, d.shape.n_v * linear::HEAD);
+    let tiled = !out_fused(d) && s.tiles(m, d.out_ty, values);
     let Arena {
         x,
         normed,
@@ -500,9 +558,10 @@ pub(super) fn output(c: &Ctx<'_>, d: &DeltaPlan, s: &mut Arena, m: usize) -> Res
         act_attn,
         ffn_inp,
         cols,
+        tile,
         ..
     } = s;
-    if dispatch::reads_q8_1(d.out_ty) {
+    if dispatch::reads_q8_1(d.out_ty) && !tiled {
         gpu.enqueue_quantize_q8_1_layer(attn, &mut act_attn[i], c.layer)?;
     }
     if out_fused(d) {
@@ -520,7 +579,11 @@ pub(super) fn output(c: &Ctx<'_>, d: &DeltaPlan, s: &mut Arena, m: usize) -> Res
         c,
         (d.out_ty, &d.ssm_out),
         hidden,
-        (&act_attn[i], attn),
+        SiteIn {
+            act: &act_attn[i],
+            x: attn,
+            tile: dispatch::pack_rows(c, tile.as_mut(), attn, (m, values), &[d.out_ty])?,
+        },
         m,
         (x, normed, cols.as_mut()),
         ffn_inp,

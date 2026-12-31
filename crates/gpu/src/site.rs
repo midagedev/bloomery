@@ -1011,13 +1011,26 @@ pub fn bf16_pairs_on(
 pub fn a16_on(
     gpu: &Gpu,
     kk: &KGemvKernels,
+    site: (SiteTy, &Weights, &str),
+    xb: &DeviceBuffer<f32>,
+    dims: (usize, usize),
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    a16_beside(gpu, gpu.stream(), kk, site, xb, dims, y)
+}
+
+/// [`a16_on`] on `stream`, which the caller orders after the columns' writer and before the
+/// output's readers.
+pub fn a16_beside(
+    gpu: &Gpu,
+    stream: &cuda_core::CudaStream,
+    kk: &KGemvKernels,
     (ty, w, name): (SiteTy, &Weights, &str),
     xb: &DeviceBuffer<f32>,
     (m, k): (usize, usize),
     y: &mut DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
     const WHAT: &str = "site::a16";
-    let stream = gpu.stream();
     if !a16_fits(ty, k) {
         return Err(GpuError::shape(
             WHAT,

@@ -50,8 +50,9 @@ pub use registry::{
     OVERLAP, PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_DEFAULT,
     PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT,
     PREFILL_GROUP_MAX, PROMPT_ATTENTION, PROMPT_ATTENTION_UNSET, PROMPT_LAST, PROMPT_LAST_UNSET,
-    QWEN3_KV, QWEN38_EXPERTS, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS,
-    THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
+    QWEN3_KV, QWEN35_TILE, QWEN35_TILE_MAX, QWEN38_EXPERTS, QWEN38_NARROW, R8, RESIDENCY,
+    ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE,
+    WORD_OPS,
 };
 
 /// The trunk (layers, hidden width) whose DFlash 2 loads take the BF16 arm with
@@ -1936,6 +1937,18 @@ impl Levers {
     pub fn qwen38_narrow_bf16(&self, trunk: (usize, usize), dflash2: bool) -> bool {
         self.word(QWEN38_NARROW)
             .map_or_else(|| qwen38_narrow_unset(trunk, dflash2), |w| w == "bf16")
+    }
+
+    /// `BLOOMERY_QWEN35_TILE`: the least rows of a pass whose low-bit sites run on the BF16 tile;
+    /// `None` for `off` and unset, where every pass runs its gemvs.
+    #[must_use]
+    pub fn qwen35_tile(&self) -> Option<usize> {
+        match self.entry(QWEN35_TILE).value {
+            None | Some(Value::Word(_)) => None,
+            // At most `QWEN35_TILE_MAX`.
+            Some(Value::Count(n)) => Some(n as usize),
+            ref v => panic!("{QWEN35_TILE} holds {v:?}, not a count or a word"),
+        }
     }
 
     /// `BLOOMERY_QWEN3_KV` as set: the K/V planes' format, `f16` or `q8_0`;

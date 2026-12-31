@@ -783,6 +783,13 @@ impl Body3 for Body {
         if vision.is_some() {
             return Err("a qwen3moe load takes no image input".into());
         }
+        if let Some(from) = levers.qwen35_tile() {
+            return Err(format!(
+                "BLOOMERY_QWEN35_TILE={from} runs a qwen35 or qwen35moe file's passes on the BF16 \
+                 tile; a qwen3moe file's have none"
+            )
+            .into());
+        }
         let opts = Qwen3moeModel::lever_opts(ctx, kv)?;
         match load {
             Q3Load::Whole(on) => Ok(Qwen3moeModel::open(
@@ -926,6 +933,9 @@ impl Body3 for Body35 {
                 }
             }
         };
+        if let Some(line) = q3place::tile35(&mut m, levers)? {
+            eprintln!("{line}");
+        }
         // The seat keeps prefixes, so its prompt calls take the checkpoints
         // of their marks.
         let (_, _, body) = m.body_parts(NAME)?;
@@ -1783,6 +1793,9 @@ impl Q35Mtp {
                 return Err(format!("BLOOMERY_DRAFT=mtp: {}", placed_no_verify()).into());
             }
         };
+        if let Some(line) = q3place::tile35(&mut m, levers)? {
+            eprintln!("{line}");
+        }
         {
             let (_, _, body) = m.body_parts(NAME)?;
             body.set_checkpoints(true);
@@ -2863,6 +2876,7 @@ fn acts_on(args: &[String]) -> Vec<&'static str> {
     let mut acts_on = vec![
         bloomery_levers::DRAFT,
         bloomery_levers::MTP_WIDTH,
+        bloomery_levers::QWEN35_TILE,
         bloomery_levers::QWEN3_KV,
         bloomery_levers::STEP_STATS,
         bloomery_levers::SCREEN,

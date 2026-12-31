@@ -101,7 +101,7 @@ use super::prefill::{PrefillPath, PrefillPlan, PrefillStep, WIDE_FROM};
 use super::program::{Program, Tail};
 use super::scratch::{
     ApartForms, Arena, Dims, Forms, KvPlanes, LANE, LayerStore, PassRecord, RecStore, RopeRows,
-    StepParams,
+    StepParams, TileAt,
 };
 use super::slot_pass::SlotIn;
 use super::swap35;
@@ -1705,7 +1705,8 @@ impl Body35 {
     /// ([`HeadLaunches::at`](crate::head::HeadLaunches::at) past the norm).
     #[must_use]
     pub fn pass_launches(&self, m: usize) -> usize {
-        dispatch::pass_launches(&self.plans, m, (self.s.dims.hidden, self.s.dims.ff))
+        let dims = (self.s.dims.hidden, self.s.dims.ff);
+        dispatch::pass_launches_on(&self.plans, m, m, dims, self.a.tile_count())
     }
 
     /// The flash pass this body runs: `true` for the tensor-core pass.
@@ -2414,6 +2415,50 @@ impl Body35 {
 }
 
 impl GpuModel<Body35> {
+    /// Run the passes of at least `from` rows — a verify of drafted rows, a pass of several slots —
+    /// with their low-bit sites on the BF16 tile (`site::a16_beside`), each weight read and decoded
+    /// once for every row, from the next pass on; `None` puts every pass on its gemvs. The step and
+    /// a shorter pass keep their gemvs, so a row on the tile is not its step's bit for bit: its
+    /// weights and activations are rounded to BF16, where the gemv rounds the activations to q8_1.
+    /// The number of the chain's sites on the tile, 0 for `None`. Captured graphs are dropped first.
+    /// Load-time allocation. Refused by name: `from` outside 2 to [`MAX_PASS_ROWS`], a placed
+    /// load, and a file none of whose sites the tile reads.
+    pub fn set_tile(&mut self, from: Option<usize>) -> Result<usize, GpuError> {
+        const WHAT_T: &str = "qwen35moe::set_tile";
+        let at = match from {
+            None => None,
+            Some(from) if (2..=MAX_PASS_ROWS).contains(&from) => Some(TileAt { from }),
+            Some(from) => {
+                return Err(GpuError::shape(
+                    WHAT_T,
+                    format!("passes of {from} rows on; a pass runs 2 to {MAX_PASS_ROWS}"),
+                ));
+            }
+        };
+        let sites = {
+            let body = self.body(WHAT_T)?;
+            if at.is_some() && body.placed.is_some() {
+                return Err(GpuError::shape(
+                    WHAT_T,
+                    "a placed load, whose passes keep their gemvs",
+                ));
+            }
+            let d = &body.a.dims;
+            let k = (d.hidden, d.attn_len(), d.ff);
+            at.map_or(0, |at| dispatch::tile_sites(&body.plans, at, k))
+        };
+        if at.is_some() && sites == 0 {
+            return Err(GpuError::shape(
+                WHAT_T,
+                "a file with no site launched alone of a type the BF16 tile reads",
+            ));
+        }
+        self.drop_captures();
+        let (gpu, _, body) = self.body_parts(WHAT_T)?;
+        body.a.set_tile(gpu.stream(), at)?;
+        Ok(sites)
+    }
+
     /// The prompt call's ubatch size: the most tokens one ubatch takes.
     pub fn ubatch(&self) -> Result<usize, GpuError> {
         Ok(self.body("qwen35moe::ubatch")?.ubatch.get())

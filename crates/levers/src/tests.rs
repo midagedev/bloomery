@@ -670,6 +670,7 @@ fn accessors_read_their_rows() {
             (RESIDENCY, "mid-p40-s1"),
             (QWEN38_EXPERTS, "card"),
             (QWEN38_NARROW, "f32"),
+            (QWEN35_TILE, "3"),
             (HOSTSTREAM, "on"),
             (XSTREAM, "split"),
             (SPLIT_WALK, "off"),
@@ -754,6 +755,7 @@ fn accessors_read_their_rows() {
     assert!(set.prepare_q8());
     assert_eq!(set.qwen38_narrow_set(), Some("f32"));
     assert!(!set.qwen38_narrow_bf16(QWEN38_NARROW_MEASURED, true));
+    assert_eq!(set.qwen35_tile(), Some(3));
     assert!(!set.autotune());
     assert!(set.replay_poison());
     assert_eq!(set.ink2_loopcd().map(f32::to_bits), Some(0.2f32.to_bits()));
@@ -821,6 +823,7 @@ fn accessors_read_their_rows() {
             NODE_LEND,
             QWEN38_EXPERTS,
             QWEN38_NARROW,
+            QWEN35_TILE,
             HOSTSTREAM,
             XSTREAM,
             ELASTIC,

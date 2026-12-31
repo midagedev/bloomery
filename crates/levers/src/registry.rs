@@ -56,6 +56,7 @@ pub const ROUTE_TRACE: &str = "BLOOMERY_ROUTE_TRACE";
 pub const WARM_PROFILE: &str = "BLOOMERY_WARM_PROFILE";
 pub const QWEN38_EXPERTS: &str = "BLOOMERY_QWEN38_EXPERTS";
 pub const QWEN38_NARROW: &str = "BLOOMERY_QWEN38_NARROW";
+pub const QWEN35_TILE: &str = "BLOOMERY_QWEN35_TILE";
 pub const QWEN3_KV: &str = "BLOOMERY_QWEN3_KV";
 pub const KV_FLOOR: &str = "BLOOMERY_KV_FLOOR";
 pub const KV_HOST: &str = "BLOOMERY_KV_HOST";
@@ -149,6 +150,8 @@ pub const PREFILL_BULK_MAX: u64 = 65_536;
 
 /// The largest `BLOOMERY_BULK_SHARE`: the ids of the widest walk.
 pub const BULK_SHARE_MAX: u64 = 16_384;
+/// The largest `BLOOMERY_QWEN35_TILE`: the rows of the widest pass (`gpu::model::MAX_PASS_ROWS`).
+pub const QWEN35_TILE_MAX: u64 = 8;
 /// The largest `BLOOMERY_RESEAT`: past an answer's length a move pays for itself on any difference.
 pub const RESEAT_MAX: u64 = 4_096;
 
@@ -1543,6 +1546,29 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               too, unless the lever names one arm for both. The prompt's ubatches run their own GEMMs either \
               way, and a site of another type keeps its launch. `generate_qwen3moe` refuses it \
               set on another family's file by name.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: QWEN35_TILE,
+        class: Class::A,
+        kind: Kind::CountOr {
+            min: 2,
+            max: QWEN35_TILE_MAX,
+            word: "off",
+        },
+        default: Unset::Means("`off`: every pass on its q8_1 gemvs"),
+        doc: "The least rows of a whole-card qwen35 or qwen35moe pass (a verify of drafted rows, a \
+              pass of several slots) whose low-bit sites run on the BF16 tensor cores \
+              (`site::a16_beside`): each weight is read and decoded once for every row, so a pass's \
+              cost hardly depends on its rows. The tile rounds a row's values and the weights' \
+              scales to BF16 where the gemv rounds the row to q8_1, so a row of such a pass is not \
+              its step's bit for bit, and a drafted run's text can part from the plain one's. The \
+              step, a shorter pass and the prompt's ubatches keep their launches, as a site of a type \
+              the tile does not read and one folded into its neighbour's launch do. Refused by name: \
+              a placed load, a file with no site the tile reads, and a qwen3moe file.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

@@ -1473,6 +1473,23 @@ pub fn serve_open35(split: &Split, ctx: usize, kv: KvQ8, media: bool) -> Result<
     })
 }
 
+/// `BLOOMERY_QWEN35_TILE` on a Body35 load ([`GpuModel::set_tile`]) and the line that says so;
+/// `None`, and nothing changed, where it is unset or `off`. Called before the load's captures.
+///
+/// # Errors
+/// The setter's refusal: a placed load, and a file with no site the tile reads.
+#[allow(
+    dead_code,
+    reason = "the serve seat and the CLI read it; the gates include the planner without it"
+)]
+pub fn tile35(m: &mut Qwen35moeModel, levers: &Levers) -> Result<Option<String>, GateError> {
+    let Some(from) = levers.qwen35_tile() else {
+        return Ok(None);
+    };
+    let sites = m.set_tile(Some(from))?;
+    Ok(Some(format!("load tile_from={from} tile_sites={sites}")))
+}
+
 /// Whether every layer of `spec` is a GQA layer: a trunk whose stores are K/V planes alone, with
 /// no recurrent state to checkpoint.
 fn attention_only(spec: &ModelSpec) -> bool {

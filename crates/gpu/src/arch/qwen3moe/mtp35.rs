@@ -70,7 +70,7 @@
 
 use super::PrefillPath;
 use super::body::Kernels;
-use super::dispatch::{self, Ctx, PassCtx, embed_into};
+use super::dispatch::{self, Ctx, PassCtx, SiteIn, embed_into};
 use super::mtp38::BorrowedPlanes;
 use super::plan::{DeltaPlan, FfnPlan, GqaKind, GqaPlan, LayerPlan, MixerPlan};
 use super::program::{OneLayer, Program, Tail};
@@ -667,7 +667,7 @@ impl Mtp35 {
             )?,
             (self.eh_ty, &self.names.eh),
             self.hidden,
-            (&self.act, &self.pack),
+            SiteIn::gemv(&self.act, &self.pack),
             1,
             None,
             &mut self.s.x,
