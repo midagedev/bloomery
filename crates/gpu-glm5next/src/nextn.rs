@@ -57,7 +57,7 @@ use bloomery_gpu::draft::{
     WalkMode, chain_rows, refuse_own, refuse_rows,
 };
 use bloomery_gpu::hc::HC_STREAMS;
-use bloomery_gpu::head::{Head, HeadNorm, read_tokens};
+use bloomery_gpu::head::{Head, HeadNorm, TokenReadback};
 use bloomery_gpu::host::BatchLeg;
 use bloomery_gpu::host::shell::TierShell;
 use bloomery_gpu::latent::{
@@ -166,10 +166,13 @@ struct Arena {
     /// head's argmax words ([`Head::token_words`]): a chain's proposal at
     /// its pair, then the round's last fault word and site mask.
     round: DeviceBuffer<u32>,
+    /// The round's readback on the host.
+    round_read: TokenReadback,
 }
 
 impl Arena {
-    fn new(stream: &CudaStream, n: usize, stack: usize) -> Result<Arena, GpuError> {
+    fn new(gpu: &Gpu, n: usize, stack: usize) -> Result<Arena, GpuError> {
+        let stream = gpu.stream();
         let r = WALK_ROWS;
         let ctx = stream.context();
         let z = |len: usize| DeviceBuffer::<f32>::zeroed(stream, len);
@@ -192,6 +195,7 @@ impl Arena {
             out: z(n)?,
             hsum: z(n)?,
             round: DeviceBuffer::zeroed(stream, ROUND_PAIRS + 2)?,
+            round_read: TokenReadback::new(gpu, ROUND_PAIRS + 2)?,
         })
     }
 
@@ -575,7 +579,7 @@ impl Nextn {
                 [(block, block_ff)],
                 row_by_name,
             )?,
-            a: Arena::new(stream, n, d.stack())?,
+            a: Arena::new(gpu, n, d.stack())?,
             by_name: walk_by_name,
             pair0: DeviceBuffer::zeroed(stream, HC_STREAMS * n)?,
             head,
@@ -1567,7 +1571,8 @@ impl SlotDraft<GlmArena> for Body {
     }
 
     fn read_chains(&mut self, gpu: &Gpu, blocks: &[ChainBlock]) -> Result<Vec<Proposal>, GpuError> {
-        let ids = read_tokens(gpu, &layer(&mut self.nextn)?.a.round)?;
+        let a = &mut layer(&mut self.nextn)?.a;
+        let ids = a.round_read.fetch(gpu, &a.round, WHAT)?;
         blocks
             .iter()
             .map(|b| {

@@ -734,6 +734,19 @@ impl TokenReadback {
         refuse_readback_fault(*word, *sites)?;
         Ok(tokens)
     }
+
+    /// [`TokenReadback::send`] of `words`, then [`TokenReadback::read`]: the
+    /// results of everything queued so far, for a reader with nothing to do
+    /// meanwhile.
+    pub fn fetch(
+        &mut self,
+        gpu: &Gpu,
+        words: &DeviceBuffer<u32>,
+        what: &'static str,
+    ) -> Result<&[u32], GpuError> {
+        self.send(gpu, words)?;
+        self.read(what)
+    }
 }
 
 impl Drop for TokenReadback {
@@ -1914,7 +1927,7 @@ impl Head {
     /// The readback words on the card: the `m` argmax tokens, then the fault
     /// words ([`Head::tokens`]). A step chained behind a run reads its token
     /// from word 0; a round of several runs copies them on the stream into one
-    /// buffer of that layout and reads it back once ([`read_tokens`]).
+    /// buffer of that layout and reads it back once ([`TokenReadback`]).
     #[must_use]
     pub fn token_words(&self) -> &DeviceBuffer<u32> {
         &self.token_out
@@ -1961,8 +1974,7 @@ impl Head {
         read: impl FnOnce(&[u32]) -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
         let mut rb = self.copied.lock().unwrap_or_else(PoisonError::into_inner);
-        rb.send(gpu, &self.token_out)?;
-        read(rb.read("Head::tokens")?)
+        read(rb.fetch(gpu, &self.token_out, "Head::tokens")?)
     }
 
     /// The argmax tokens of the last run, one per row.
@@ -1999,24 +2011,11 @@ impl Head {
 }
 
 /// The tokens of `words`, a buffer laid out as a head's argmax words
-/// ([`Head::token_words`]): tokens, then the fault word and its site mask.
-/// Blocking read: the engine stream waited for within
-/// [`crate::host::ENGINE_BOUND`] ([`crate::host::await_done`], past it
-/// [`GpuError::Stalled`]), then the words copied back; a raised fault is
-/// [`GpuError::Fault`], and a readback no argmax ever wrote a state error,
-/// as [`Head::token`].
-pub fn read_tokens(gpu: &Gpu, words: &DeviceBuffer<u32>) -> Result<Vec<u32>, GpuError> {
-    let stream = gpu.stream();
-    crate::host::await_done("Head::tokens", || stream.query())?;
-    let mut out = words.to_host_vec(stream)?;
-    let (Some(sites), Some(word)) = (out.pop(), out.pop()) else {
-        return Err(GpuError::state(
-            "Head::tokens",
-            "the readback buffer holds no fault words",
-        ));
-    };
-    refuse_readback_fault(word, sites)?;
-    Ok(out)
+/// ([`Head::token_words`]), through a twin of its own: a test's read.
+#[cfg(test)]
+pub(crate) fn read_tokens(gpu: &Gpu, words: &DeviceBuffer<u32>) -> Result<Vec<u32>, GpuError> {
+    let mut twin = TokenReadback::new(gpu, words.len())?;
+    Ok(twin.fetch(gpu, words, "Head::tokens")?.to_vec())
 }
 
 impl Drop for Head {

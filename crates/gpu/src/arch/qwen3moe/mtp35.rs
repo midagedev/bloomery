@@ -81,7 +81,7 @@ use super::wide::{gemm_site, wide_kernels};
 use crate::DeviceBufferRaw;
 use crate::draft::{self, DraftHead, Feed, Hidden, WalkBounds, WalkMode};
 use crate::gemm::{GemmInput, GemmRoute};
-use crate::head::{Head, HeadNorm};
+use crate::head::{Head, HeadNorm, TokenReadback};
 use crate::head_rows::HeadRows;
 use crate::kv_format::KvQ8;
 use crate::model::lookup::f32_gain;
@@ -117,7 +117,7 @@ pub const MTP35_WIDTH: usize = 3;
 pub const MTP35_WALK_ROWS: usize = MTP35_WIDTH + 1;
 
 /// The words of a chain's readback: each place of the proposal, then the last
-/// head's fault word and site mask ([`crate::head::read_tokens`]' layout).
+/// head's fault word and site mask ([`Head::token_words`]' layout).
 const CHAIN_WORDS: usize = MTP35_WIDTH + 2;
 
 /// The draft layer's tensor names in its file.
@@ -195,6 +195,8 @@ pub struct Mtp35 {
     /// A chain's readback ([`CHAIN_WORDS`]): each row's id as the row ends,
     /// then the last head's fault word and site mask.
     chain: DeviceBuffer<u32>,
+    /// The chain's readback on the host.
+    chain_read: TokenReadback,
 }
 
 /// Where a row's token comes from.
@@ -461,6 +463,7 @@ impl Mtp35 {
             held: 0,
             own_at: None,
             chain: DeviceBuffer::zeroed(stream, CHAIN_WORDS)?,
+            chain_read: TokenReadback::new(gpu, CHAIN_WORDS)?,
         })
     }
 
@@ -804,7 +807,7 @@ impl Mtp35 {
     /// the layer and the head. Each row's id is copied into the chain's
     /// readback as the next row starts, the last row's and the last head's
     /// fault words after the loop, so one read of [`Mtp35::chain`] holds the
-    /// proposal ([`crate::head::read_tokens`]). Nothing is read back here.
+    /// proposal ([`TokenReadback`]). Nothing is read back here.
     fn enqueue_own(
         &mut self,
         gpu: &Gpu,
@@ -1384,7 +1387,7 @@ fn chain_rows(
     }
     let table = crate::media::rope_table(rope, seq_rope.as_ref());
     mtp.enqueue_own(gpu, w, (k, table, *mma), (end, own), head)?;
-    let read = crate::head::read_tokens(gpu, &mtp.chain)?;
+    let read = mtp.chain_read.fetch(gpu, &mtp.chain, WHAT)?;
     let proposal = read.get(..ids).ok_or(GpuError::state(
         WHAT,
         "a chain readback of every proposed id",
