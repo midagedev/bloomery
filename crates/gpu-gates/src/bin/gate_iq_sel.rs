@@ -295,9 +295,12 @@ mod gate {
     /// gate's own rows, columns and ids by the module rule in f64: 5.698e-3 (K =
     /// 4,096) and 6.829e-3 (2,304), rounded up. The two Q2_K rows are DERIVED
     /// from rows of the harness's kinds (64 quantized, 16 of random codes) of
-    /// three seeds, 5.9e-3 to 1.10e-2 over both K, rounded up. Re-pin from the
-    /// first run's printed larger-of-sweep if it exceeds these; the assertion is
-    /// the composed bound.
+    /// three seeds, 5.9e-3 to 1.10e-2 over both K, rounded up.
+    /// PIN(2026-12-31): Q2_K at K = 2,304, from the first run on the harness's own
+    /// rows: 1.6005e-2 against the 1.3e-2 the three seeds gave, which did not hold
+    /// those rows. The card's values equal the module rule's on the host bit for bit
+    /// (`host_rule_bits`) and lie in the f64 band, so the value is the rule's on these
+    /// rows, not the kernel's error; rounded up. The assertion is the composed bound.
     const REL_PIN_GU: [(IqFormat, usize, f64); 21] = [
         (IqFormat::Iq3Xxs, 2560, 1.2e-2),
         (IqFormat::Iq3Xxs, 2304, 2.0e-2),
@@ -319,7 +322,7 @@ mod gate {
         (IqFormat::Q1_0, 4096, 7.0e-3),
         (IqFormat::Q1_0, 2304, 8.0e-3),
         (IqFormat::Q2K, 4096, 1.3e-2),
-        (IqFormat::Q2K, 2304, 1.3e-2),
+        (IqFormat::Q2K, 2304, 1.7e-2),
     ];
     /// PIN(2026-10-06): the down's, both K, the dot-level 0.4 % class
     /// widened by the sampled rows' spread.
