@@ -661,7 +661,8 @@ pub static MTP_HEAD38: Kind = Kind {
     head: "mtp head",
     doc: "A drafted Qwen3.8 load's MTP head, after its load draft=mtp line: list or full, the \
           rows it scores, what picked it (shipped: BLOOMERY_MTP_HEAD_ROWS unset and the target's \
-          tokenizer the shipped list's; other-tokenizer: unset on a target of another tokenizer, \
+          tokenizer the shipped list's; shipped-wide: the same, that list and every id below 100,000, \
+          over a Q4_K, Q5_K or IQ4_XS output; other-tokenizer: unset on a target of another tokenizer, \
           the full head; whole-output: unset on a target whose output no row-list launch reads, the \
           full head; set: the lever's value) and why.",
     parts: &[

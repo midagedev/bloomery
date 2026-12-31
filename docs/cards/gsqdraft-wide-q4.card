@@ -1,0 +1,18 @@
+# gsqdraft-wide-q4: Qwen4-35B-A3B's MTP draft over the widened list (132,956 rows) against the shipped 76,000.
+# The shipped list misses .0996 of the ids of a recorded blast-furnace answer (`furnace`, `limestone`, ` gases`), .0491
+# of an MMLU-Pro tape's, .0195 of an LRU-cache answer's and .0042 of a Korean one's; the widened list at most .0038.
+# A row costs 1,680 B of Q6_K at 1.55 TB/s (`q6k_gemv_ids` 82.5 us for 76,000): 144 us a draft id, +0.19 ms a round of
+# three. Kept ids a round 1.02, 2.12, .50, 1.83 (prose, code, Korean, 8.4k), one keep rate a draft:
+#   prose +5.1 %, code -1.2 %, Korean -4.2 %, 8.4k +2.0 % [derived].
+kind: ab
+question: what does the shipped list's English gap cost Qwen4 on the prose prompt?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, the prose prompt, bloomery-serve on Qwen4-35B-A3B
+  GSQ-RCO IQ3_XXS with its MTP draft, RTX 5090; changed arm BLOOMERY_MTP_HEAD_ROWS=wide, base arm unset, one binary
+unit: %
+predict: 2.5..8
+rounds: 6
+condition: one lease, the 5090 alone; the changed arm's load prints `mtp head list rows=132956 from=set`, the base
+  arm's `rows=76000 from=shipped`; the two arms' texts are equal; no row is [cpu-busy], [other-busy] or [cold]
+decide-in: re-rank the list with technical English in its build sources at a size between the two, then one list for all
+decide-below: this answer's ids are inside the shipped list, so count them; the default stays
+decide-above: the misses cost more than one keep rate a draft says: take the widened list as the default and re-rank after

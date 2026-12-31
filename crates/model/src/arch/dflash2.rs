@@ -33,11 +33,10 @@ use crate::placement::PlacementError;
 /// The tensor whose presence makes a `dflash` file a DFlash2 draft.
 const SELECTOR: &str = "selector_hidden.weight";
 
-/// Keys that would change the block pass or the head's logits (M-RoPE
-/// sections, scales, a soft cap); this reader serves none of them and
-/// refuses a file that carries one.
-const UNSERVED: [&str; 6] = [
-    "rope.dimension_sections",
+/// Keys that would change the block pass or the head's logits (scales, a soft
+/// cap); this reader serves none of them and refuses a file that carries one.
+/// M-RoPE sections have a rule of their own ([`one_axis`]).
+const UNSERVED: [&str; 5] = [
     "embedding_scale",
     "attention.scale",
     "attention.value_scale",
@@ -190,6 +189,7 @@ impl Hparams {
                 return Err(metadata(split, key, "is set; this reader serves none"));
             }
         }
+        one_axis(split, head_dim)?;
         let conv = Conv {
             kernel: positive(split, "conv_kernel_size")?,
             group: positive(split, "conv_group_size")?,
@@ -285,6 +285,22 @@ fn windowed(split: &Split, n_layer: usize) -> Result<(), PlacementError> {
         return Err(metadata(split, key, detail));
     }
     Ok(())
+}
+
+/// `rope.dimension_sections`, where the file writes it: every pair of the head
+/// on the first axis. llama.cpp's converter writes that for a draft whose
+/// target ropes on several axes (Qwen3.8-Flash-Next's), since the draft itself
+/// ropes on the token's one position; those are the pairs a file without the
+/// key turns. Sections that give another axis a pair are refused by name.
+fn one_axis(split: &Split, head_dim: usize) -> Result<(), PlacementError> {
+    match super::rope_sections(split, head_dim)? {
+        None | Some([_, 0, 0, 0]) => Ok(()),
+        Some(s) => Err(metadata(
+            split,
+            "rope.dimension_sections",
+            format!("is {s:?}; the draft turns every pair by the token's one position"),
+        )),
+    }
 }
 
 /// `target_feature_tap`: absent, `layer_input` or `attn_input`; any other
@@ -511,7 +527,8 @@ pub fn check(split: &Split, hp: &Hparams) -> Result<(), PlacementError> {
 #[cfg(test)]
 mod tests {
     use super::{Conv, FeatureTap, Hparams, Selector, Ty, tensors};
-    use gguf::GgmlType;
+    use gguf::write::{Layout, TensorDecl};
+    use gguf::{GgmlType, Split, Value};
 
     /// A matrix is read from Q8_0 as stored or from any dequantizable GGUF matrix type
     /// (including Meta's Q4_K/BF16 and Unsloth's mixed Q4_K/Q5_K/Q6_K/IQ4 drafts); unsupported
@@ -607,6 +624,76 @@ mod tests {
         );
         for other in [(48, 2048), (40, 2560), (4, 2560)] {
             assert_eq!(FeatureTap::of_qwen4exp(other.0, other.1), None, "{other:?}");
+        }
+    }
+
+    /// The header llama.cpp's converter gives the Qwen3.8-Flash-Next draft
+    /// (`incoai/Qwen3.8-Flash-Next-DFlash2`), with `sections` as its M-RoPE
+    /// sections where given.
+    fn flash_next(sections: Option<[i32; 4]>) -> Split {
+        let ints = |v: &[i32]| Value::Array(v.iter().map(|&n| Value::I32(n)).collect());
+        let mut kvs: Vec<(&str, Value)> = vec![
+            ("general.architecture", Value::String("dflash".into())),
+            ("dflash.block_count", Value::U32(5)),
+            ("dflash.context_length", Value::U32(262_144)),
+            ("dflash.embedding_length", Value::U32(2560)),
+            ("dflash.feed_forward_length", Value::U32(7680)),
+            ("dflash.attention.head_count", Value::U32(32)),
+            ("dflash.attention.head_count_kv", Value::U32(8)),
+            ("dflash.rope.freq_base", Value::F32(1e4)),
+            ("dflash.attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+            ("dflash.attention.key_length", Value::U32(128)),
+            ("dflash.attention.value_length", Value::U32(128)),
+            ("dflash.block_size", Value::U32(8)),
+            ("dflash.conv_kernel_size", Value::U32(2)),
+            ("dflash.conv_group_size", Value::U32(16)),
+            ("dflash.selector_rank", Value::U32(256)),
+            ("dflash.selector_top_k", Value::U32(16)),
+            ("dflash.target_layers", ints(&[6, 16, 26, 36, 46])),
+            ("dflash.attention.sliding_window", Value::U32(2048)),
+            (
+                "dflash.attention.sliding_window_pattern",
+                Value::Array(vec![Value::Bool(true); 5]),
+            ),
+            ("dflash.attention.causal", Value::Bool(false)),
+            ("dflash.vocab_size", Value::U32(248_320)),
+            ("tokenizer.ggml.mask_token_id", Value::U32(248_077)),
+        ];
+        if let Some(s) = sections {
+            kvs.push(("dflash.rope.dimension_sections", ints(&s)));
+        }
+        let kvs: Vec<(String, Value)> = kvs.into_iter().map(|(k, v)| (k.into(), v)).collect();
+        let selector = TensorDecl {
+            name: super::SELECTOR.into(),
+            dims: vec![2560, 256],
+            type_id: GgmlType::F32.as_u32(),
+            nbytes: 2560 * 256 * 4,
+        };
+        let layout = Layout::new(&kvs, vec![selector]).expect("a layout");
+        Split::header_only("flash-next-draft.gguf".into(), &layout).expect("a header")
+    }
+
+    /// The Flash-Next draft's header reads with the converter's one-axis
+    /// sections as it does without the key, and its taps are the stream mean's
+    /// layers; a section on a second axis, and sections that do not fill the
+    /// head, are refused by the key's name.
+    #[test]
+    fn one_axis_sections_are_the_plain_rotation() {
+        let plain = Hparams::read(&flash_next(None)).expect("no sections");
+        assert_eq!(plain.target_layers, [6, 16, 26, 36, 46]);
+        assert_eq!(
+            (plain.block_size, plain.causal, plain.fc_in()),
+            (8, false, 12_800)
+        );
+        assert_eq!(
+            Hparams::read(&flash_next(Some([64, 0, 0, 0]))).expect("one axis"),
+            plain
+        );
+        for bad in [[32, 32, 0, 0], [0, 64, 0, 0], [32, 0, 0, 0]] {
+            let e = Hparams::read(&flash_next(Some(bad)))
+                .expect_err("another axis")
+                .to_string();
+            assert!(e.contains("rope.dimension_sections"), "{bad:?}: {e}");
         }
     }
 

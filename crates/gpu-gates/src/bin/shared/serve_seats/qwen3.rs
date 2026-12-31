@@ -786,12 +786,19 @@ impl Body3 for Body {
         if vision.is_some() {
             return Err("a qwen3moe load takes no image input".into());
         }
-        if let Some(from) = levers.qwen35_tile() {
+        if let bloomery_levers::Qwen35Tile::From(from) = levers.qwen35_tile() {
             return Err(format!(
                 "BLOOMERY_QWEN35_TILE={from} runs a qwen35 or qwen35moe file's passes on the BF16 \
                  tile; a qwen3moe file's have none"
             )
             .into());
+        }
+        if levers.qwen35_row_flash() {
+            return Err(
+                "BLOOMERY_QWEN35_FLASH=rows runs a qwen35 or qwen35moe file's attention; a \
+                        qwen3moe file's has its own pass"
+                    .into(),
+            );
         }
         let opts = Qwen3moeModel::lever_opts(ctx, kv)?;
         match load {
@@ -936,7 +943,12 @@ impl Body3 for Body35 {
                 }
             }
         };
-        if let Some(line) = q3place::tile35(&mut m, levers)? {
+        // The lookup proposes one id a round, and several slots share a pass.
+        let long_rounds = verifying && slots == 1 && levers.draft() != Some("lookup");
+        if let Some(line) = q3place::tile35(&mut m, levers, long_rounds)? {
+            eprintln!("{line}");
+        }
+        if let Some(line) = q3place::flash35(&mut m, levers)? {
             eprintln!("{line}");
         }
         // The seat keeps prefixes, so its prompt calls take the checkpoints
@@ -1804,7 +1816,10 @@ impl Q35Mtp {
                 return Err(format!("BLOOMERY_DRAFT=mtp: {}", placed_no_verify()).into());
             }
         };
-        if let Some(line) = q3place::tile35(&mut m, levers)? {
+        if let Some(line) = q3place::tile35(&mut m, levers, true)? {
+            eprintln!("{line}");
+        }
+        if let Some(line) = q3place::flash35(&mut m, levers)? {
             eprintln!("{line}");
         }
         {
@@ -2895,6 +2910,7 @@ fn acts_on(args: &[String]) -> Vec<&'static str> {
         bloomery_levers::MTP_WIDTH,
         bloomery_levers::MTP_HEAD_ROWS,
         bloomery_levers::QWEN35_TILE,
+        bloomery_levers::QWEN35_FLASH,
         bloomery_levers::QWEN3_KV,
         bloomery_levers::STEP_STATS,
         bloomery_levers::SCREEN,

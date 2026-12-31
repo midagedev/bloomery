@@ -6,6 +6,7 @@
 
 use crate::GateError;
 use crate::model_file::refuse_decision_model;
+use bloomery_levers::Qwen35Tile;
 use gguf::Split;
 use model::arch::models::shape::gqa_row;
 use model::arch::models::{Ffn, ModelSpec};
@@ -104,19 +105,55 @@ fn dense(spec: &ModelSpec) -> bool {
         .all(|l| matches!(l.ffn, Ffn::Dense { .. }))
 }
 
-/// Body35's decode flash from the file's head shape. The existing pair
-/// kernel (27B: 24 query heads / 4 KV heads) has a scalar pass only; the
-/// group-of-eight and quad entries retain the tensor-core default.
+/// Body35's decode flash from the file's head shape: the pairs' layout (the
+/// 27B's 24 query heads over 4 KV heads) opens on its scalar pass, whose
+/// tensor-core one `BLOOMERY_QWEN35_FLASH=rows` picks after the load; the
+/// group-of-eight and quad entries on their tensor-core one.
 pub fn decode_mma(head: usize, group: usize) -> Result<bool, GateError> {
     let row = gqa_row(u32::try_from(head)?, u32::try_from(group)?)
         .ok_or_else(|| format!("no Qwen decode flash for head {head}, group {group}"))?;
     Ok(row.pack != 2)
 }
 
+/// The least rows of a pass `BLOOMERY_QWEN35_TILE` unset puts on the BF16 tile: the least verify of
+/// a proposal of two ids. A pass of two rows costs its two gemvs no more than the tile's one read.
+pub const TILE_FROM: usize = 3;
+
+/// Which passes of a Body35 load run their low-bit sites on the BF16 tile, and by whose word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TilePick {
+    /// The passes of at least `rows` rows; `set` where the lever names them, and then the model's
+    /// setter refuses a load the tile does not serve.
+    From { rows: usize, set: bool },
+    /// Every pass on its gemvs, and why; `None` on a load that verifies no long round.
+    Gemv(Option<&'static str>),
+}
+
+/// [`TilePick`] of `asked`: the lever's word where it is set, else the passes of [`TILE_FROM`] rows
+/// on where the load verifies `long_rounds` (a draft of two ids a round or more, on one slot: a pass
+/// of several slots' rows would tie a request's text to its neighbours') and its file has `sites`
+/// sites the tile reads.
+#[must_use]
+pub fn tile_pick(asked: Qwen35Tile, long_rounds: bool, sites: usize) -> TilePick {
+    match asked {
+        Qwen35Tile::From(rows) => TilePick::From { rows, set: true },
+        Qwen35Tile::Off => TilePick::Gemv(Some("set")),
+        Qwen35Tile::Unset if !long_rounds => TilePick::Gemv(None),
+        Qwen35Tile::Unset if sites == 0 => {
+            TilePick::Gemv(Some("unset: no site of a type the BF16 tile reads"))
+        }
+        Qwen35Tile::Unset => TilePick::From {
+            rows: TILE_FROM,
+            set: false,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Family, Program, decode_mma};
+    use super::{Family, Program, TilePick, decode_mma, tile_pick};
     use crate::model_file::test_header;
+    use bloomery_levers::Qwen35Tile;
     use gguf::Value;
 
     /// A file of Clef's layout carries its decision type in its header, and the seat refuses it
@@ -139,6 +176,36 @@ mod tests {
             err,
             "a clef file declares clef.decision.type = clef: a decision model is the decide seat's, not generation"
         );
+    }
+
+    /// Unset, a drafted load of one slot verifies on the tile from three rows on; a load with no
+    /// long round and a file the tile reads nothing of keep their gemvs, the second with a reason.
+    /// A set word stands whatever the load is.
+    #[test]
+    fn an_unset_tile_is_three_rows_under_a_draft() {
+        let unset = |long, sites| tile_pick(Qwen35Tile::Unset, long, sites);
+        assert_eq!(
+            unset(true, 304),
+            TilePick::From {
+                rows: 3,
+                set: false
+            }
+        );
+        assert_eq!(unset(false, 304), TilePick::Gemv(None));
+        assert_eq!(
+            unset(true, 0),
+            TilePick::Gemv(Some("unset: no site of a type the BF16 tile reads"))
+        );
+        for (long, sites) in [(true, 304), (false, 304), (true, 0)] {
+            assert_eq!(
+                tile_pick(Qwen35Tile::Off, long, sites),
+                TilePick::Gemv(Some("set"))
+            );
+            assert_eq!(
+                tile_pick(Qwen35Tile::From(2), long, sites),
+                TilePick::From { rows: 2, set: true }
+            );
+        }
     }
 
     #[test]

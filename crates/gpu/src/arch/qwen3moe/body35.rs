@@ -109,6 +109,7 @@ use super::ubatch::UBATCH;
 use super::wide::{self, GEMV_COLS, arena_bytes};
 use super::wide38::STREAM_FLOOR;
 use crate::checkpoint::{self, Checkpoints};
+use crate::flash_gqa_rows::GROUP_6;
 use crate::folder::{Model, Origin};
 use crate::head::Head;
 use crate::host::prompt_stream::PromptStream;
@@ -966,14 +967,7 @@ impl Pre35 {
                 .any(|k| matches!(k, Kind35::Gqa(_, f) if *f == flash))
         };
         if mma && has(Flash::Pairs) {
-            return Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "the tensor-core decode flash at {}/{} heads: the pairs' pass is scalar only \
-                     (open with mma false)",
-                    d.n_head, d.n_kv
-                ),
-            ));
+            row_flash_serves(WHAT, d.n_head, d.n_kv)?;
         }
         if !mma && has(Flash::Seven) {
             return Err(GpuError::shape(
@@ -2431,7 +2425,35 @@ impl Body35 {
     }
 }
 
+/// Whether the pairs' tensor-core pass takes `n_head` query heads over `n_kv` key heads: a group of
+/// six alone, any other refused by name.
+fn row_flash_serves(what: &'static str, n_head: usize, n_kv: usize) -> Result<(), GpuError> {
+    if n_kv != 0 && n_head == n_kv * GROUP_6 {
+        return Ok(());
+    }
+    Err(GpuError::shape(
+        what,
+        format!(
+            "the tensor-core decode flash at {n_head}/{n_kv} heads: the pairs' layout has one for \
+             six query heads a key head alone (open with mma false)"
+        ),
+    ))
+}
+
 impl GpuModel<Body35> {
+    /// How many sites [`GpuModel::set_tile`] would put on the BF16 tile from passes of `from` rows
+    /// on: 0 on a placed load, whose passes keep their gemvs, and on a file none of whose sites the
+    /// tile reads.
+    pub fn tile_sites(&self, from: usize) -> Result<usize, GpuError> {
+        let body = self.body("qwen35moe::tile_sites")?;
+        if body.placed.is_some() {
+            return Ok(0);
+        }
+        let d = &body.a.dims;
+        let k = (d.hidden, d.attn_len(), d.ff);
+        Ok(dispatch::tile_sites(&body.plans, TileAt { from }, k))
+    }
+
     /// Run the passes of at least `from` rows — a verify of drafted rows, a pass of several slots —
     /// with their low-bit sites on the BF16 tile (`site::a16_beside`), each weight read and decoded
     /// once for every row, from the next pass on; `None` puts every pass on its gemvs. The step and
@@ -2452,18 +2474,13 @@ impl GpuModel<Body35> {
                 ));
             }
         };
-        let sites = {
-            let body = self.body(WHAT_T)?;
-            if at.is_some() && body.placed.is_some() {
-                return Err(GpuError::shape(
-                    WHAT_T,
-                    "a placed load, whose passes keep their gemvs",
-                ));
-            }
-            let d = &body.a.dims;
-            let k = (d.hidden, d.attn_len(), d.ff);
-            at.map_or(0, |at| dispatch::tile_sites(&body.plans, at, k))
-        };
+        if at.is_some() && self.body(WHAT_T)?.placed.is_some() {
+            return Err(GpuError::shape(
+                WHAT_T,
+                "a placed load, whose passes keep their gemvs",
+            ));
+        }
+        let sites = at.map_or(Ok(0), |at| self.tile_sites(at.from))?;
         if at.is_some() && sites == 0 {
             return Err(GpuError::shape(
                 WHAT_T,
@@ -2474,6 +2491,43 @@ impl GpuModel<Body35> {
         let (gpu, _, body) = self.body_parts(WHAT_T)?;
         body.a.set_tile(gpu.stream(), at)?;
         Ok(sites)
+    }
+
+    /// Run the attention of a step and of a verify on the group of six's tensor-core pass, two rows
+    /// a block over one staging of their keys ([`FlashGqaKernels::enqueue_pass_256_r2`]), from the
+    /// next pass on; `false` puts it back on the pairs' scalar pass. A query row is rounded to f16
+    /// where the scalar pass keeps it f32, as the prompt's pass rounds it, so the two arms' bits
+    /// differ; a row of a verify and its step run the one pass and keep their equality. The
+    /// attention layers it moved. Captured graphs are dropped first. Refused by name: a file with
+    /// no layer in the pairs' layout, a group other than six, and planes that are not f16.
+    ///
+    /// [`FlashGqaKernels::enqueue_pass_256_r2`]: crate::flash_gqa::FlashGqaKernels::enqueue_pass_256_r2
+    pub fn set_row_flash(&mut self, on: bool) -> Result<usize, GpuError> {
+        const WHAT_F: &str = "qwen35moe::set_row_flash";
+        let layers = {
+            let body = self.body(WHAT_F)?;
+            let mut layers = 0;
+            for (plan, store) in body.plans.iter().zip(&body.stores) {
+                let (MixerPlan::Gqa(g), LayerStore::Kv(planes)) = (&plan.mixer, store) else {
+                    continue;
+                };
+                if g.flash == Flash::Pairs {
+                    planes.serves_scalar(WHAT_F, g.flash)?;
+                    layers += 1;
+                }
+            }
+            if layers == 0 {
+                return Err(GpuError::shape(
+                    WHAT_F,
+                    "a file with no attention layer in the pairs' layout",
+                ));
+            }
+            row_flash_serves(WHAT_F, body.a.dims.n_head, body.a.dims.n_kv)?;
+            layers
+        };
+        self.drop_captures();
+        self.body_parts(WHAT_F)?.2.mma = on;
+        Ok(layers)
     }
 
     /// The prompt call's ubatch size: the most tokens one ubatch takes.

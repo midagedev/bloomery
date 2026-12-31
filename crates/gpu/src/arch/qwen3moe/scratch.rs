@@ -1231,7 +1231,7 @@ impl KvPlanes {
     }
 
     /// The head-256 decode flash of `s`'s rows over these planes, the pass
-    /// `flash` names (the pairs' pass scalar only), the f16 launches or, on
+    /// `flash` names (the pairs' tensor-core pass is the group of six's), the f16 launches or, on
     /// the eight-head or quad layout's tensor-core pass, its q8_0 twin's; any other
     /// pass on a q8_0 cache is refused by name.
     pub(super) fn flash_256(
@@ -1293,7 +1293,24 @@ impl KvPlanes {
                 n_head,
                 mma,
             ),
-            // The pairs' pass is scalar: the load refuses the tensor-core one.
+            (KvPlanes::F16 { k: kc, v: vc }, Flash::Pairs) if mma => k.enqueue_pass_256_r2(
+                stream,
+                GqaArgs {
+                    q,
+                    kc,
+                    vc,
+                    n_keys,
+                    scale,
+                    n_kv,
+                    ctx,
+                    m,
+                    part_v,
+                    part_ms,
+                    fault,
+                    y,
+                },
+                n_head,
+            ),
             (KvPlanes::F16 { k: kc, v: vc }, Flash::Pairs) => k.enqueue_pass_256_p2(
                 stream,
                 GqaArgs {

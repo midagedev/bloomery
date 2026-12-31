@@ -82,8 +82,9 @@
 //! scalar pass in blocks of [`PACK_2`] query heads — two warps — for a group
 //! that is a multiple of two and not of four (Qwen3.5-9B's 24/4): an
 //! instance of the same `seg_scalar_p`. The tensor-core body needs four warps
-//! a tile, so no `_p2` tensor-core pass exists and a call asking for one is
-//! refused by name.
+//! a tile, so no `_p2` tensor-core pass exists. A group of six has one of its
+//! own, two rows of a pass a block ([`FlashGqaKernels::enqueue_pass_256_r2`],
+//! `flash_gqa_rows`).
 //!
 //! The `_p12_sel` entry ([`FlashGqaKernels::enqueue_pass_256_p12_sel`]) walks
 //! each row's own list of cache rows (a token-pool selector's, `qsa`) instead
@@ -211,6 +212,7 @@ use crate::flash::{
     half_bits_to_f32, mma_row_words, online_fold,
 };
 use crate::flash_gqa_prefill::{OutGate, SigmoidGate, Ungated};
+use crate::flash_gqa_rows::{GROUP_6, RowsKernels, RowsSeg};
 use crate::kv_quant_gqa::{dequant_side_128_warp, dequant_side_256_warp, write_gqa_row_from_smem};
 use crate::launch_u32;
 use crate::rope_neox::{q8_block_warp, q8_plane_lens};
@@ -1864,7 +1866,7 @@ unsafe fn seg_mma<const HEAD: usize, const QW: usize, const PACK: usize, S: KvSr
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-unsafe fn fold_tile_w_p<const HEAD: usize, const QW: usize>(
+pub(crate) unsafe fn fold_tile_w_p<const HEAD: usize, const QW: usize>(
     sc: f32,
     live: bool,
     mx: &mut f32,
@@ -8355,6 +8357,7 @@ fn check_listed_rows_256(
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.
 pub struct FlashGqaKernels {
     module: flash_gqa_kernels::LoadedModule,
+    rows: RowsKernels,
 }
 
 impl FlashGqaKernels {
@@ -8363,7 +8366,8 @@ impl FlashGqaKernels {
         // SAFETY: this package owns the embedded device bundle produced for
         // the module above; the launchers check its launch contracts.
         let module = unsafe { crate::shared_module!(flash_gqa_kernels, ctx)? };
-        Ok(FlashGqaKernels { module })
+        let rows = RowsKernels::load(ctx)?;
+        Ok(FlashGqaKernels { module, rows })
     }
 
     /// Enqueue `m` rows' attention for `PACK` query heads a key head
@@ -8812,6 +8816,82 @@ impl FlashGqaKernels {
             n_head,
             PackedSeg::Scalar2,
         )
+    }
+
+    /// The tensor-core pass of a group of [`GROUP_6`] query heads a key head
+    /// over an f16 cache, two rows a block over one staging of their key
+    /// head's tiles: `gqa_flash_seg_mma_256_r2g6` (`⌈m/2⌉ · n_kv ·
+    /// `[`SEGMENTS`]` blocks of 384 threads) and `gqa_flash_merge_256`: two
+    /// launches. Every row's bits are `enqueue_pass_256`'s tensor-core pass's
+    /// for the row alone. `n_head` other than `6 · n_kv` is refused by name;
+    /// a count of zero or past `ctx` raises [`FaultSite::KeyCount`] on
+    /// `args.fault` and its row is NaN. Asynchronous, allocation-free,
+    /// capturable.
+    pub fn enqueue_pass_256_r2(
+        &self,
+        stream: &CudaStream,
+        args: GqaArgs<'_>,
+        n_head: usize,
+    ) -> Result<(), GpuError> {
+        let what = "flash_gqa::enqueue_256_r2";
+        let GqaArgs {
+            q,
+            kc,
+            vc,
+            n_keys,
+            scale,
+            n_kv,
+            ctx,
+            m,
+            part_v,
+            part_ms,
+            fault,
+            y,
+        } = args;
+        if n_head == 0 || n_head != n_kv * GROUP_6 {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "the pass takes six query heads a key head; got {n_head} heads over {n_kv}"
+                ),
+            ));
+        }
+        crate::short(what, &[("y", y.len(), m * n_head * HEAD_256)])?;
+        let merge_grid = launch_u32(what, "merge grid", m * n_head)?;
+        self.rows.enqueue_seg(
+            what,
+            stream,
+            RowsSeg {
+                q,
+                kc,
+                vc,
+                n_keys,
+                scale,
+                n_kv,
+                ctx,
+                m,
+                part_v: &mut *part_v,
+                part_ms: &mut *part_ms,
+            },
+        )?;
+        let prep = self
+            .module
+            .prepare_gqa_flash_merge_256(LaunchConfig1D::new(merge_grid, MERGE_THREADS_256, 0))?;
+        self.module.gqa_flash_merge_256(
+            stream,
+            &prep,
+            part_v,
+            part_ms,
+            n_keys,
+            launch_u32(what, "n_head", n_head)?,
+            launch_u32(what, "ctx", ctx)?,
+            launch_u32(what, "segs", SEGMENTS)?,
+            launch_u32(what, "seg_keys", SEG_KEYS)?,
+            launch_u32(what, "m", m)?,
+            fault,
+            y,
+        )?;
+        Ok(())
     }
 
     /// The packed passes' one body: the group refused unless a nonzero

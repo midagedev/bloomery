@@ -122,9 +122,11 @@ draw is the plain one; the `samplers` echoed in `generation_settings` then lacks
 with `adaptive_p` is a 400 (the sampler is not implemented). Mirostat replaces the chain and ignores the others, as in
 llama.cpp. A request that sets none of these draws the ids it drew before they existed; with one on, the draw reads the
 whole logits row (one row copy per token). A drafted request draws the same ids as an undrafted one of the same seed.
-Three exceptions, where a text can part from the undrafted one, greedy ones too. DFlash 2 on Muse Glimmer 1.5 verifies its rows
+Four exceptions, where a text can part from the undrafted one, greedy ones too. DFlash 2 on Muse Glimmer 1.5 verifies its rows
 together, and a sum over several rows rounds otherwise than a step's own (several busy slots of that model do the same without a
-draft, section 3). The other two are on the Qwen3.8 seat. DFlash 2 on Qwen3.8 and
+draft, section 3). A `qwen35` or `qwen35moe` file (Qwen3.8-27B, Qwen3.6-35B-A3B) that drafts two ids a round or more
+verifies its rows on BF16 tensor cores by default (`BLOOMERY_QWEN35_TILE`, section 9.3); `off` keeps the
+plain text. The other two are on the Qwen3.8 seat. DFlash 2 on Qwen3.8 and
 Qwen4-35B-A3B runs the prompt's last id as a step of its own, where the plain and the MTP loads read it with the rest of the prompt: that
 row is rounded another way. And a Qwen4-35B-A3B GGUF that drafts by DFlash 2 runs its short passes' Q8_0 products over BF16 rows,
 where the plain and the MTP loads run them over f32 rows (`BLOOMERY_QWEN38_NARROW`; the load prints `load dense=bf16` or `f32`): the rows a draft's
@@ -407,10 +409,13 @@ same way: the record names the tensor and the model serves without the draft (`B
 load instead).
 
 **Which rows the draft scores (Qwen3.8 and Qwen4).** The MTP draft borrows the model's own `output` in every type the seat's
-head runs. On a Q8_0, Q6_K or BF16 one it can score a list of the rows instead of all of them (`BLOOMERY_MTP_HEAD_ROWS`),
-which costs a draft less; unset, a model of Qwen3.8's tokenizer takes the list that ships with the engine. On any other type,
-such as the Q5_K `output` of ISTA-DASLab's `IQ2_S` build, the draft scores the whole vocabulary: a list you name is refused
-by name, and unset the load's `mtp head` record says `from=whole-output`. An answer's tokens are the same either way.
+head runs. On a Q8_0, BF16, MXFP8, Q6_K, Q5_K, Q4_K or IQ4_XS one it can score a list of the rows instead of all of them
+(`BLOOMERY_MTP_HEAD_ROWS`), which costs a draft less; unset, a model of Qwen3.8's tokenizer takes the list that ships with
+the engine: 76,000 rows, or that list and every id below 100,000 (132,956 rows, the word `wide`) over a Q5_K, Q4_K or
+IQ4_XS `output`. A draft ends at an id outside its list, and the shorter list leaves out about one id in ten of a technical
+English answer, so try `wide` where a file's drafts stop early. On any other type the draft scores the whole vocabulary: a
+list you name is refused by name, and unset the load's `mtp head` record says `from=whole-output`. An answer's tokens are
+the same either way.
 
 **The draft's store grows with the sequence (Qwen3.8).** The MTP draft keeps its own K/V store, backed with card pages as a
 sequence's positions grow, past what the load backed. A request whose draft store the card cannot give pages for does
@@ -1964,6 +1969,13 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   place. The draft fits a target by its shapes, not its name, so fine-tunes with Qwen3.6's shapes (Sage-A1.5,
   Ornith-1.5) take it. A draft whose ids, mask or taps do not fit is refused before a weight is read.
   `BLOOMERY_DRAFT=lookup` serves the n-gram lookup draft on the same whole-card load.
+  A drafted load of one slot runs its verifies of three rows and more on the card's BF16 tensor cores, where a weight is
+  read once for all of a pass's rows. The load prints `load tile_from=3 tile_sites=<n> (unset)`, or `load tile=off (…)`
+  with the reason where the file has no weight of a type the tile reads. It is faster and not exact: on Qwen3.8-27B
+  IQ3_XXS the rows' mean KL divergence from the exact ones is 0.0013, with the same first id on 98.6 % of 8,695
+  positions.
+  `BLOOMERY_QWEN35_TILE=off` keeps the exact rows, so a greedy drafted text is the plain one. The lookup draft (one id a
+  round) and a load of several slots keep them unasked.
 - **The mistrallarge4 seat.** `BLOOMERY_DRAFT=lookup` serves the n-gram draft, one context a slot. `BLOOMERY_DRAFT=dspark`
   serves the DSpark draft of `BLOOMERY_DSPARK_MODEL` on the card `BLOOMERY_DSPARK_CARD` names (else the common placement
   rule picks), from one slot: `--parallel` above 1 and an image under it are refused by name. The draft's card bytes (its
