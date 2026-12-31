@@ -539,8 +539,9 @@ mod entries {
         }
     }
 
-    /// One thread's sub-block: sub-block `t` of the stack in value order, its codes and scale byte into `q` and
-    /// `e`; under `measure` nothing of them, and the bits of the stack's largest magnitude into `peak[at]`.
+    /// Thread `t`'s sub-block, sub-block `t` of the stack in value order: its codes and scale byte into `q` and
+    /// `e`; under `measure` nothing of them, and the bits of the stack's largest magnitude into `peak[at]`. The
+    /// entry reads `t`: a plain function's `thread::index_1d` is the host's stub.
     ///
     /// # Safety
     /// The entries' launch contract; `sh` is the block's [`SHARED`] words.
@@ -550,6 +551,7 @@ mod entries {
         reason = "an entry's arguments and its shared memory (rust-quality R8)"
     )]
     unsafe fn body<R: TwinRow>(
+        t: usize,
         w: &[u32],
         halves: usize,
         frame: f32,
@@ -560,7 +562,6 @@ mod entries {
         peak: &mut DisjointSlice<u32>,
         sh: *mut u32,
     ) {
-        let t = thread::index_1d().get();
         // A thread past the last half runs that half again and stores nothing: its warp's shuffles and the
         // block's barriers need it.
         let live = t / 8 < halves;
@@ -665,6 +666,7 @@ mod entries {
                         // SAFETY: the launch contract; `SH` is the block's.
                         unsafe {
                             body::<$R>(
+                                thread::index_1d().get(),
                                 w,
                                 halves as usize,
                                 frame,
