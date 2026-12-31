@@ -1860,7 +1860,7 @@ struct MtpArena {
     /// reads them ([`MTP_ROWS`] columns of the hidden width); `None` for a
     /// Q8_0, MXFP8 or BF16 head, whose projection reads the f32 rows.
     head_act: Option<Q8Act>,
-    /// A [`BorrowedHead::Site`] head's matmul.
+    /// A full [`BorrowedHead::Site`] head's matmul.
     head_site: Option<HeadSite>,
     /// The head's logits, `[row][m]` as the gemv writes them, for the full
     /// vocabulary.
@@ -1883,7 +1883,7 @@ struct MtpArena {
     vocab: usize,
 }
 
-/// What a [`BorrowedHead::Site`] head's projection holds beside its activation: the dense
+/// What a full [`BorrowedHead::Site`] head's projection holds beside its activation: the dense
 /// matmuls, and the logits as a token-major one writes them past one row, `MTP_ROWS · vocab`.
 struct HeadSite {
     k: ByNameKernels,
@@ -1902,12 +1902,15 @@ enum HeadNeeds {
 }
 
 impl HeadNeeds {
-    fn of(head: &BorrowedHead) -> HeadNeeds {
+    /// What `head` asks for over the whole matrix, or `listed`, over a list's rows, whose launch
+    /// writes the logits as they are read.
+    fn of(head: &BorrowedHead, listed: bool) -> HeadNeeds {
         match head {
             BorrowedHead::Q8_0(_) | BorrowedHead::Mxfp8(_) | BorrowedHead::Bf16(_) => {
                 HeadNeeds::Rows
             }
             BorrowedHead::Q6K { .. } => HeadNeeds::Act,
+            BorrowedHead::Site { .. } if listed => HeadNeeds::Act,
             BorrowedHead::Site { .. } => HeadNeeds::Site,
         }
     }
@@ -2209,7 +2212,7 @@ impl Mtp38 {
                 ));
             }
         }
-        let needs = HeadNeeds::of(&self.head_w);
+        let needs = HeadNeeds::of(&self.head_w, self.head_map().is_some());
         let a = MtpArena::new(gpu, self.geo, dims, vocab, needs, store_rows)?;
         let got = a.bytes() as u64;
         if got != arena {
@@ -3573,13 +3576,16 @@ impl Mtp38 {
                 )?;
             }
             HeadOut::Site { ty, weight } => {
-                let (Some(act), Some(site)) = (a.head_act.as_mut(), a.head_site.as_mut()) else {
-                    return Err(GpuError::state(WHAT, "the head's matmul (Mtp38::arm)"));
-                };
+                let act = a.head_act.as_mut().ok_or_else(|| {
+                    GpuError::state(WHAT, "the head's q8_1 activation (Mtp38::arm)")
+                })?;
                 act.take_cols(m)?;
                 gpu.enqueue_quantize_q8_1_head(&a.head_x, act)?;
                 match (map, weight) {
                     (None, _) => {
+                        let site = a.head_site.as_mut().ok_or_else(|| {
+                            GpuError::state(WHAT, "the full head's matmul (Mtp38::arm)")
+                        })?;
                         let name = model::arch::qwen35moe::names::output();
                         site::kgemv_rows(
                             gpu,

@@ -564,7 +564,7 @@ use refset::arch::qwen4exp::mtp::{DraftFrom, draft_file, draft_places};
 use runtime::Target as _;
 use runtime::prompt::CallEnd;
 use runtime::seqstate::pinned;
-use runtime::width::Mode as WidthMode;
+use runtime::width::{Mode as WidthMode, Rule as WidthRule, Seed as WidthSeed};
 #[cfg(feature = "vision")]
 use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{
@@ -3689,10 +3689,15 @@ impl Q38 {
                 eprintln!("load draft tap={tap:?}");
                 let step_nodes = s.model_mut().capture_step()?;
                 eprintln!("capture step (with dflash2 taps) nodes={step_nodes}");
-                let served = ServedSpark::open::<dflash2_open::Dflash2Draft, 8>(
+                let rule = if s.model().body(WHAT)?.has_host_leg() {
+                    WidthRule::hosted(WidthSeed::LINE)
+                } else {
+                    WidthRule::DEFAULT
+                };
+                let served = ServedSpark::open_by::<dflash2_open::Dflash2Draft, 8>(
                     &mut s,
                     spark,
-                    a.width,
+                    (a.width, rule),
                     &mut Captures,
                     Some(dpath),
                 )?;

@@ -113,6 +113,7 @@
 
 use crate::argmax_spread::ArgmaxSpread;
 use crate::elem::ElemKernels;
+use crate::head_rows::{RowListArgs, RowListKernels};
 use crate::mtp::{ArgmaxPArgs, MtpKernels};
 use crate::mxfp4::{NV_BLOCK_VALUES, Nvfp4Kernels, Nvfp4Weight};
 use crate::q6k_ids::{Q6kIdsArgs, Q6kIdsKernels};
@@ -120,12 +121,14 @@ use crate::q8f32::{
     Bf16GemvIdsArgs, Bf16GemvMcolArgs, E4m3Scales, E4m3Weight, F32GemvMcolArgs, GemvOut,
     Mxfp8GemvIdsArgs, Q8_0GemvIdsArgs, Q8_0GemvMcolArgs,
 };
+use crate::quant_sel::QuantSelKernels;
 use crate::raw_a16::{A16Order, RawA16Kernels};
 use crate::token_major::TokenMajor;
 use crate::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, GpuError, Q8Act, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread};
 use cuda_host::cuda_module;
+use gguf::quant::GgmlType;
 use std::sync::Arc;
 
 use model::embed::EmbedTable;
@@ -320,6 +323,19 @@ impl RnnTail {
 struct NvProjection {
     gemv: Nvfp4Kernels,
     tm: TokenMajor,
+    /// The gemv's output, token-major: `rows · n_head` values.
+    stage: DeviceBuffer<f32>,
+}
+
+/// A Q5_K matrix's projection: the gemv over the q8_1 rows (one weight read for up to eight columns)
+/// with the copy of its token-major output into the logits' row-major layout, and the launch that reads
+/// the rows a list names, row-major itself.
+struct Q5kProjection {
+    gemv: QuantSelKernels,
+    listed: RowListKernels,
+    tm: TokenMajor,
+    /// The expert a column's launch reads of the matrix as one: 0, a word a row of the block.
+    one: DeviceBuffer<u32>,
     /// The gemv's output, token-major: `rows · n_head` values.
     stage: DeviceBuffer<f32>,
 }
@@ -1141,6 +1157,8 @@ pub struct Head {
     /// An NVFP4 matrix's projection: its gemv, which writes token-major,
     /// and the copy of a block's columns into the logits' row-major layout.
     nv: Option<NvProjection>,
+    /// A Q5_K matrix's projection, over the whole matrix and over a list's rows.
+    q5k: Option<Q5kProjection>,
     /// The own NVFP4 rows' projection.
     own4: Option<Own4Projection>,
     /// A Q4_K matrix's W4A16 projection kernels and BF16 staging buffer (`rows * hidden / 2` words).
@@ -1249,17 +1267,21 @@ impl Head {
                         }
                         qs.rows()
                     }
-                    TargetHead::Q4KInPlace(p) => {
+                    TargetHead::Q4KInPlace(p) | TargetHead::Q5KInPlace(p) => {
+                        let (ty, words) = match target {
+                            TargetHead::Q5KInPlace(_) => ("Q5_K", 44),
+                            _ => ("Q4_K", 36),
+                        };
                         if p.w.rows() == 0
                             || !hidden.is_multiple_of(256)
-                            || p.w.cols() != 36 * (hidden / 256)
+                            || p.w.cols() != words * (hidden / 256)
                         {
                             return Err(refuse(format!(
-                                "a Q4_K target matrix of {}x{} words; {hidden}-wide rows need \
-                                 n x {} words (36 a super-block of 256)",
+                                "a {ty} target matrix of {}x{} words; {hidden}-wide rows need \
+                                 n x {} words ({words} a super-block of 256)",
                                 p.w.rows(),
                                 p.w.cols(),
-                                36 * (hidden / 256)
+                                words * (hidden / 256)
                             )));
                         }
                         p.w.rows()
@@ -1452,6 +1474,16 @@ impl Head {
             }),
             _ => None,
         };
+        let q5k = match &w.source {
+            HeadSource::Target(TargetHead::Q5KInPlace(_)) => Some(Q5kProjection {
+                gemv: QuantSelKernels::load(gpu.context(), gpu.fault_word())?,
+                listed: RowListKernels::load(gpu.context())?,
+                tm: TokenMajor::load(gpu.context())?,
+                one: DeviceBuffer::zeroed(s, rows)?,
+                stage: DeviceBuffer::zeroed(s, rows * n_head)?,
+            }),
+            _ => None,
+        };
         let own4 = match &w.source {
             HeadSource::Own4(_) => Some(Own4Projection {
                 w4: W4a16::load(gpu.context(), s, w4a16::part_len(n_head, hidden, rows))?,
@@ -1507,6 +1539,7 @@ impl Head {
             rnn,
             cor,
             nv,
+            q5k,
             own4,
             a16,
             q6k_ids,
@@ -1527,8 +1560,9 @@ impl Head {
     }
 
     /// Launches of the norm and the projection: the quantizer between them
-    /// on a matrix read over q8_1 rows (Q6_K, Q4_K, NVFP4; an NVFP4 block of
-    /// more than one row adds its layout copy), none on a Q8_0 or BF16 one.
+    /// on a matrix read over q8_1 rows (Q6_K, Q5_K, Q4_K, NVFP4; an NVFP4 or
+    /// Q5_K block of more than one row adds its layout copy), none on a Q8_0 or
+    /// BF16 one.
     fn logit_launches(&self) -> usize {
         match &self.w.source {
             HeadSource::Target(t) if t.reads_q8_1() => Head::LOGIT_LAUNCHES,
@@ -1615,6 +1649,7 @@ impl Head {
             HeadSource::Target(
                 TargetHead::Q6KInPlace(_)
                 | TargetHead::Q4KInPlace(_)
+                | TargetHead::Q5KInPlace(_)
                 | TargetHead::Nvfp4InPlace { .. }
                 | TargetHead::Q8_0InPlace { .. }
                 | TargetHead::Bf16InPlace(_)
@@ -1670,6 +1705,10 @@ impl Head {
             + self.own4.as_ref().map_or(0, |p| {
                 p.w4.bytes() + (p.x.buf.num_bytes() + p.stage.num_bytes()) as u64
             })
+            + self
+                .q5k
+                .as_ref()
+                .map_or(0, |p| (p.one.num_bytes() + p.stage.num_bytes()) as u64)
             + self.a16.as_ref().map_or(0, |q| q.xb.num_bytes() as u64)
             + self.ctx.as_ref().map_or(0, |c| c.num_bytes() as u64)
     }
@@ -1685,7 +1724,8 @@ impl Head {
                 HeadSource::Own4(_) => false,
                 HeadSource::Target(t) => match t {
                     TargetHead::Q6K(_) | TargetHead::Q6KInPlace(_) => self.q6k_ids.is_some(),
-                    TargetHead::Q8_0InPlace { .. }
+                    TargetHead::Q5KInPlace(_)
+                    | TargetHead::Q8_0InPlace { .. }
                     | TargetHead::Bf16InPlace(_)
                     | TargetHead::Mxfp8InPlace { .. } => true,
                     TargetHead::Q4KInPlace(_)
@@ -1738,6 +1778,28 @@ impl Head {
                         y,
                     },
                     fault,
+                );
+            }
+            HeadSource::Target(TargetHead::Q5KInPlace(p)) => {
+                let k = self.q5k.as_ref().ok_or(GpuError::State {
+                    what: WHAT,
+                    missing: "the Q5_K projection's kernels",
+                })?;
+                let act = &mut self.acts[m - 1];
+                gpu.enqueue_quantize_q8_1(x, act)?;
+                return k.listed.enqueue(
+                    s,
+                    GgmlType::Q5_K,
+                    RowListArgs {
+                        w: &p.w,
+                        act,
+                        map: Some(map),
+                        no_map: map,
+                        rows,
+                        m,
+                        y,
+                        fault,
+                    },
                 );
             }
             HeadSource::Own4(_) => {
@@ -1926,6 +1988,22 @@ impl Head {
                 let act = &mut self.acts[m - 1];
                 gpu.enqueue_quantize_q8_1(&self.normed, act)?;
                 gpu.enqueue_gemv_q4k(&p.w, act, &mut self.logits)
+            }
+            HeadSource::Target(TargetHead::Q5KInPlace(p)) => {
+                let k = self.q5k.as_mut().ok_or(GpuError::State {
+                    what: WHAT,
+                    missing: "the Q5_K projection's kernels",
+                })?;
+                let act = &mut self.acts[m - 1];
+                gpu.enqueue_quantize_q8_1(&self.normed, act)?;
+                let (read, fault) = ((&*p.w, &*act, &k.one), gpu.unlabelled_sink());
+                // One column is the same in both layouts.
+                if m == 1 {
+                    return (k.gemv).enqueue_gemv_q5k_dense(s, read, fault, &mut self.logits);
+                }
+                k.gemv
+                    .enqueue_gemv_q5k_dense(s, read, fault, &mut k.stage)?;
+                k.tm.enqueue(s, &k.stage, m, ids, &mut self.logits)
             }
             HeadSource::Target(TargetHead::LowBitInPlace { ty, w }) => {
                 let state = |missing| GpuError::State {

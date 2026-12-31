@@ -179,6 +179,7 @@ pub enum TapRow {
 pub enum HeadMatrix {
     Q6K,
     Q4K,
+    Q5K,
     Q8_0,
     Bf16,
     Mxfp8,
@@ -208,7 +209,7 @@ pub struct BaseHead {
 
 impl BaseHead {
     /// The head planned for `matrix` at `place`: a Q6_K matrix copied or in
-    /// place, a Q4_K, Q8_0, BF16, MXFP8, NVFP4 or low-bit matrix in place. A copy of any of
+    /// place, a Q4_K, Q5_K, Q8_0, BF16, MXFP8, NVFP4 or low-bit matrix in place. A copy of any of
     /// those is refused by name: the matrix is read where the target holds it, and
     /// a copy would only take the draft's card its bytes.
     pub fn plan(matrix: HeadMatrix, place: HeadPlace) -> Result<BaseHead, DsparkError> {
@@ -216,6 +217,7 @@ impl BaseHead {
             (HeadMatrix::Q6K, _) | (_, HeadPlace::InPlace) => Ok(BaseHead { matrix, place }),
             (
                 HeadMatrix::Q4K
+                | HeadMatrix::Q5K
                 | HeadMatrix::Q8_0
                 | HeadMatrix::Bf16
                 | HeadMatrix::Mxfp8
@@ -236,6 +238,7 @@ impl BaseHead {
             (HeadPlace::InPlace, _) | (HeadPlace::Copy, HeadMatrix::LowBit) => 0,
             (HeadPlace::Copy, HeadMatrix::Q6K) => values / 256 * 210,
             (HeadPlace::Copy, HeadMatrix::Q4K) => values / 256 * 144,
+            (HeadPlace::Copy, HeadMatrix::Q5K) => values / 256 * 176,
             (HeadPlace::Copy, HeadMatrix::Q8_0) => values / 32 * 34,
             (HeadPlace::Copy, HeadMatrix::Bf16) => values * 2,
             (HeadPlace::Copy, HeadMatrix::Mxfp8) => values + values / 32,
@@ -962,6 +965,7 @@ mod tests {
         for matrix in [
             HeadMatrix::Q6K,
             HeadMatrix::Q4K,
+            HeadMatrix::Q5K,
             HeadMatrix::Q8_0,
             HeadMatrix::Bf16,
             HeadMatrix::LowBit,
@@ -982,6 +986,7 @@ mod tests {
         );
         for matrix in [
             HeadMatrix::Q4K,
+            HeadMatrix::Q5K,
             HeadMatrix::Q8_0,
             HeadMatrix::Bf16,
             HeadMatrix::Nvfp4,

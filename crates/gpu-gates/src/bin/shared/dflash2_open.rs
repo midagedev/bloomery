@@ -322,6 +322,7 @@ pub fn own_head_bytes(target: &Split, hp: &Hparams) -> Result<u64, GateError> {
     let in_place = matches!(
         t.ty,
         GgmlType::Q6_K
+            | GgmlType::Q5_K
             | GgmlType::Q4_K
             | GgmlType::Q8_0
             | GgmlType::BF16
@@ -730,7 +731,7 @@ fn owned_weights(gpu: &Gpu, draft: &DraftFile, hp: &Hparams) -> Result<Owned, Ga
 }
 
 /// The draft's fc and head. The head's projection is the target's output read in place where the
-/// target holds it as a type the draft head reads: Q6_K, Q4_K, NVFP4, Q8_0, BF16 or MXFP8, and a
+/// target holds it as a type the draft head reads: Q6_K, Q5_K, Q4_K, NVFP4, Q8_0, BF16 or MXFP8, and a
 /// low-bit type for a head of more than [`Head::NARROW_ROWS`] rows `head_rows` (Muse Glimmer's
 /// IQ4_XS output: 0.76 GB read once a block). Another type the GGUF reader decodes, and a low-bit
 /// one under a narrower head, whose row lists read a part of the matrix, gives the draft its own
@@ -772,6 +773,14 @@ fn owner_weights<B: ChainBody>(
         }) if *k == n_embd => {
             // SAFETY: `w` lives in `m` on this card for the session's lifetime.
             TargetHead::Q4KInPlace(unsafe { InPlace::new(w, gpu.context()) })
+        }
+        Some(DevWeight::KQuant {
+            ty: GgmlType::Q5_K,
+            w,
+            k,
+        }) if *k == n_embd => {
+            // SAFETY: `w` lives in `m` on this card for the session's lifetime.
+            TargetHead::Q5KInPlace(unsafe { InPlace::new(w, gpu.context()) })
         }
         Some(DevWeight::KQuant { ty, w, k })
             if *k == n_embd
@@ -817,7 +826,7 @@ fn owner_weights<B: ChainBody>(
         },
         other => {
             return Err(format!(
-                "{WHAT}: the target's {out} is not a supported in-place head (Q6_K, Q4_K, NVFP4, \
+                "{WHAT}: the target's {out} is not a supported in-place head (Q6_K, Q5_K, Q4_K, NVFP4, \
                  Q8_0, BF16, MXFP8, or a low-bit type under a head of more than {} rows, with \
                  k={n_embd}; this head reads {head_rows}); got {}",
                 Head::NARROW_ROWS,

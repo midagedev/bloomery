@@ -2097,10 +2097,10 @@ const MTP_HEAD_ROWS: u64 = 8;
 
 /// Card bytes the borrowed head's walk adds to the program's arena beside
 /// [`mtp_arena_bytes`]: 0 for a Q8_0 or BF16 head, whose projection reads the
-/// f32 rows; for any other the head's input rows quantized to q8_1; and for one
+/// f32 rows; for any other the head's input rows quantized to q8_1; and for the full head
 /// of a [`BorrowedHead::Site`](mtp::BorrowedHead::Site) type the dense matmul's
 /// one-expert ids, a u32 a column, and the column-major logits it writes past one
-/// row, `MTP_HEAD_ROWS · vocab` f32. [derived: `Q8Act::with_k`
+/// row, `MTP_HEAD_ROWS · vocab` f32, which a row list's launch writes row-major itself. [derived: `Q8Act::with_k`
 /// at `MTP_HEAD_ROWS` columns of `hidden` values — per column, at n_sb =
 /// hidden/256 super-blocks, q3 `64 · ⌈n_sb/2⌉` u64, q4 `256 · ⌈n_sb/4⌉`
 /// u32, q6 `128 · ⌈n_sb/2⌉` u32, s8 `8 · n_sb` i32 and d8 `2 · n_sb` f32,
@@ -2109,12 +2109,15 @@ const MTP_HEAD_ROWS: u64 = 8;
 ///
 /// [`MtpArena::new`]: bloomery_gpu::arch::qwen3moe::Mtp38
 #[must_use]
-pub fn mtp_head_bytes(head: mtp::BorrowedHead, hidden: u64, vocab: u64) -> u64 {
+pub fn mtp_head_bytes(head: mtp::BorrowedHead, rows: &HeadSet, (hidden, vocab): (u64, u64)) -> u64 {
     let act = || crate::placement::kernels::q8_act_bytes(MTP_HEAD_ROWS, hidden);
     match head {
         mtp::BorrowedHead::Q8_0 | mtp::BorrowedHead::Bf16 => 0,
         mtp::BorrowedHead::Q6K => act(),
-        mtp::BorrowedHead::Site(_) => act() + 4 * MTP_HEAD_ROWS * (1 + vocab),
+        mtp::BorrowedHead::Site(_) => match rows {
+            HeadSet::List { .. } => act(),
+            HeadSet::Full => act() + 4 * MTP_HEAD_ROWS * (1 + vocab),
+        },
     }
 }
 
@@ -3621,8 +3624,8 @@ impl MtpInputs {
         mtp_arena_bytes_of(&self.draft, rows.rows())
             + mtp_head_bytes(
                 self.borrowed_head,
-                u64::from(self.draft.hidden),
-                u64::from(self.draft.vocab),
+                &self.draft.head_rows,
+                (u64::from(self.draft.hidden), u64::from(self.draft.vocab)),
             )
     }
 

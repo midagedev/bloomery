@@ -660,12 +660,7 @@ impl<D, const M: usize> BlockDraft<D, M> {
         serves_widths();
         record::require(record::groups::drafted::ROUNDS, "hybrid_draft::BlockDraft");
         let draft = Rounds::new(draft);
-        let rule = Rule {
-            seed: Some(seed),
-            cut_to_step: true,
-            follow_step: true,
-            ..Rule::DEFAULT
-        };
+        let rule = Rule::hosted(seed);
         let choosing =
             Chosen::<Session<B>>::choosing_by(draft, width, rule, Wall::new())?.on_window::<M>()?;
         Ok(BlockDraft {

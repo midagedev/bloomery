@@ -279,12 +279,16 @@ fn the_published_q5_k_output_drafts_with_the_files_own_layer() {
         assert_eq!(mtp.tensors.iter().filter(requant).count(), 17, "{what}");
         assert!(mtp.card_bytes(8192).expect("the draft plans") > 0, "{what}");
     }
-    // Eight columns of 2,048 values, 6,464 bytes each, then eight ids and eight columns of 248,320
-    // logits, four bytes a word.
-    assert_eq!(
-        mtp_head_bytes(BorrowedHead::Site(GgmlType::Q5_K), 2048, 248_320),
-        8 * 6464 + 4 * 8 + 4 * 8 * 248_320
-    );
+    // Eight columns of 2,048 values, 6,464 bytes each, then for the full head eight ids and eight
+    // columns of 248,320 logits, four bytes a word; a list's launch writes the logits where they are read.
+    let site =
+        |rows: &HeadSet| mtp_head_bytes(BorrowedHead::Site(GgmlType::Q5_K), rows, (2048, 248_320));
+    assert_eq!(site(&HeadSet::Full), 8 * 6464 + 4 * 8 + 4 * 8 * 248_320);
+    let list = HeadSet::List {
+        ids: vec![0u32].into(),
+        digest: [0; 32],
+    };
+    assert_eq!(site(&list), 8 * 6464);
 }
 
 /// An `output` no head launch reads refuses the layer by the matrix's name and type, and the file still

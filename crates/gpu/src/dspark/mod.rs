@@ -400,6 +400,9 @@ pub enum TargetHead {
     /// The target's resident Q4_K matrix, read in place: the super-blocks'
     /// words the K-quant gemv takes over the head's q8_1 rows.
     Q4KInPlace(InPlace),
+    /// The target's resident Q5_K matrix, read in place: the super-blocks'
+    /// words, over the head's q8_1 rows.
+    Q5KInPlace(InPlace),
     /// The target's resident NVFP4 matrix, read in place: its code and scale
     /// planes (`DevWeight::Nvfp4`) and the tensor's scale, which the NVFP4
     /// gemv takes over the head's q8_1 rows.
@@ -427,6 +430,7 @@ impl TargetHead {
             TargetHead::Q6K(w) => Some(w),
             TargetHead::Q6KInPlace(p) => Some(&p.w),
             TargetHead::Q4KInPlace(_)
+            | TargetHead::Q5KInPlace(_)
             | TargetHead::Nvfp4InPlace { .. }
             | TargetHead::Q8_0(_)
             | TargetHead::Q8_0InPlace { .. }
@@ -446,12 +450,15 @@ impl TargetHead {
     }
 
     /// Whether the projection reads the head's rows as q8_1 columns: a
-    /// K-quant matrix (Q6_K, Q4_K) or an NVFP4 one, whose gemv the quantizer
-    /// feeds.
+    /// K-quant matrix (Q6_K, Q5_K, Q4_K) or an NVFP4 one, whose gemv the
+    /// quantizer feeds.
     pub(crate) fn reads_q8_1(&self) -> bool {
         self.q6k().is_some()
             || self.q4k().is_some()
-            || matches!(self, TargetHead::Nvfp4InPlace { .. })
+            || matches!(
+                self,
+                TargetHead::Q5KInPlace(_) | TargetHead::Nvfp4InPlace { .. }
+            )
     }
 
     /// The target's output matrix `name` of `w`, rows of `k` values, read in place by a head in `ctx`,
@@ -482,6 +489,11 @@ impl TargetHead {
                 w,
                 k: n,
             } if *n == k => Ok(TargetHead::Q4KInPlace(words(w))),
+            DevWeight::KQuant {
+                ty: GgmlType::Q5_K,
+                w,
+                k: n,
+            } if *n == k => Ok(TargetHead::Q5KInPlace(words(w))),
             DevWeight::Nvfp4 {
                 qs, e, k: n, scale, ..
             } if *n == k => Ok(TargetHead::Nvfp4InPlace {
@@ -509,7 +521,7 @@ impl TargetHead {
                 WHAT,
                 format!(
                     "the target's {name} is no matrix of rows of {k} values a head reads in place (Q6_K, \
-                     Q8_0, BF16, MXFP8, Q4_K, NVFP4, or a low-bit type over rows of a multiple of 256)"
+                     Q5_K, Q8_0, BF16, MXFP8, Q4_K, NVFP4, or a low-bit type over rows of a multiple of 256)"
                 ),
             )),
         }
@@ -529,6 +541,7 @@ impl TargetHead {
             TargetHead::Q6K(_) => (HeadMatrix::Q6K, HeadPlace::Copy),
             TargetHead::Q6KInPlace(_) => (HeadMatrix::Q6K, HeadPlace::InPlace),
             TargetHead::Q4KInPlace(_) => (HeadMatrix::Q4K, HeadPlace::InPlace),
+            TargetHead::Q5KInPlace(_) => (HeadMatrix::Q5K, HeadPlace::InPlace),
             TargetHead::Nvfp4InPlace { .. } => (HeadMatrix::Nvfp4, HeadPlace::InPlace),
             TargetHead::Q8_0(_) => (HeadMatrix::Q8_0, HeadPlace::Copy),
             TargetHead::Q8_0InPlace { .. } => (HeadMatrix::Q8_0, HeadPlace::InPlace),

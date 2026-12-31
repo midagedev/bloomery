@@ -129,17 +129,31 @@ pub enum TilePick {
     Gemv(Option<&'static str>),
 }
 
+/// What [`tile_pick`] reads of a load.
+#[derive(Clone, Copy, Debug)]
+pub struct TileLoad {
+    /// A draft proposes two ids a round or more, on one slot: a pass of several slots' rows would tie a
+    /// request's text to its neighbours'.
+    pub long_rounds: bool,
+    /// A layer of the trunk routes experts: a row rounded another way can move a pick, and what that
+    /// costs is not the dense trunk's divergence.
+    pub routed: bool,
+    /// The sites the tile reads.
+    pub sites: usize,
+}
+
 /// [`TilePick`] of `asked`: the lever's word where it is set, else the passes of [`TILE_FROM`] rows
-/// on where the load verifies `long_rounds` (a draft of two ids a round or more, on one slot: a pass
-/// of several slots' rows would tie a request's text to its neighbours') and its file has `sites`
-/// sites the tile reads.
+/// on where the load verifies long rounds of a dense trunk that has a site the tile reads.
 #[must_use]
-pub fn tile_pick(asked: Qwen35Tile, long_rounds: bool, sites: usize) -> TilePick {
+pub fn tile_pick(asked: Qwen35Tile, load: TileLoad) -> TilePick {
     match asked {
         Qwen35Tile::From(rows) => TilePick::From { rows, set: true },
         Qwen35Tile::Off => TilePick::Gemv(Some("set")),
-        Qwen35Tile::Unset if !long_rounds => TilePick::Gemv(None),
-        Qwen35Tile::Unset if sites == 0 => {
+        Qwen35Tile::Unset if !load.long_rounds => TilePick::Gemv(None),
+        Qwen35Tile::Unset if load.routed => TilePick::Gemv(Some(
+            "unset: the trunk routes experts, and a row rounded on the tile can move a pick",
+        )),
+        Qwen35Tile::Unset if load.sites == 0 => {
             TilePick::Gemv(Some("unset: no site of a type the BF16 tile reads"))
         }
         Qwen35Tile::Unset => TilePick::From {
@@ -162,7 +176,7 @@ pub fn bonus_line(pick: BonusPick, layers: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Family, Program, TilePick, bonus_line, decode_mma, tile_pick};
+    use super::{Family, Program, TileLoad, TilePick, bonus_line, decode_mma, tile_pick};
     use crate::model_file::test_header;
     use bloomery_levers::BonusAsk;
     use bloomery_levers::Qwen35Tile;
@@ -190,31 +204,43 @@ mod tests {
         );
     }
 
-    /// Unset, a drafted load of one slot verifies on the tile from three rows on; a load with no
-    /// long round and a file the tile reads nothing of keep their gemvs, the second with a reason.
-    /// A set word stands whatever the load is.
+    /// Unset, a drafted load of one slot verifies a dense trunk on the tile from three rows on; a load
+    /// with no long round, a trunk that routes and a file the tile reads nothing of keep their gemvs,
+    /// the last two with a reason. A set word stands whatever the load is.
     #[test]
     fn an_unset_tile_is_three_rows_under_a_draft() {
-        let unset = |long, sites| tile_pick(Qwen35Tile::Unset, long, sites);
+        let load = |long_rounds, routed, sites| TileLoad {
+            long_rounds,
+            routed,
+            sites,
+        };
+        let unset = |long, routed, sites| tile_pick(Qwen35Tile::Unset, load(long, routed, sites));
         assert_eq!(
-            unset(true, 304),
+            unset(true, false, 304),
             TilePick::From {
                 rows: 3,
                 set: false
             }
         );
-        assert_eq!(unset(false, 304), TilePick::Gemv(None));
+        assert_eq!(unset(false, false, 304), TilePick::Gemv(None));
+        assert_eq!(unset(false, true, 304), TilePick::Gemv(None));
+        assert!(matches!(
+            unset(true, true, 304),
+            TilePick::Gemv(Some(why)) if why.contains("routes experts")
+        ));
         assert_eq!(
-            unset(true, 0),
+            unset(true, false, 0),
             TilePick::Gemv(Some("unset: no site of a type the BF16 tile reads"))
         );
-        for (long, sites) in [(true, 304), (false, 304), (true, 0)] {
+        for at in [
+            load(true, false, 304),
+            load(true, true, 304),
+            load(false, false, 304),
+            load(true, false, 0),
+        ] {
+            assert_eq!(tile_pick(Qwen35Tile::Off, at), TilePick::Gemv(Some("set")));
             assert_eq!(
-                tile_pick(Qwen35Tile::Off, long, sites),
-                TilePick::Gemv(Some("set"))
-            );
-            assert_eq!(
-                tile_pick(Qwen35Tile::From(2), long, sites),
+                tile_pick(Qwen35Tile::From(2), at),
                 TilePick::From { rows: 2, set: true }
             );
         }
