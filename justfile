@@ -5165,7 +5165,7 @@ gate-gpu-glimmer-host:
 # --- end glimmer-host ---
 
 # --- glimmer-dflash (round g5) ---------------------------------------------------------------------------------------------------------
-# Muse Glimmer's verify of 8 rows behind the session (gate_glimmer_dflash's doc): on the NVFP4 fixture cut, a replay draft that
+# Muse Glimmer's verify of 16 rows behind the session (gate_glimmer_dflash's doc): on the NVFP4 fixture cut, a replay draft that
 # proposes the plain run's own ids (one wrong every third pass) decodes the plain run's ids. Meta's DFlash2 draft beside the Q4_K
 # target is the real tier's: `gate_glimmer_dflash --target <gguf> --draft <dflash gguf> --prompt-ids <file>`.
 gate-gpu-glimmer-dflash:

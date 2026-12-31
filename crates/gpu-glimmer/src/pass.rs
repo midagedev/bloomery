@@ -5,8 +5,9 @@
 //! such chunks, its GEMMs over all its rows. A unit of more than one row takes the dense block's wide
 //! arm where it is the faster ([`crate::body::rows_wide`]), which reads a weight once for all its rows; held to the step's arms
 //! ([`crate::body::set_rows_exact`]) the dense block's sites run [`BY_NAME_COLS`] columns a launch, each column the step's
-//! one-column launch bit for bit. The attention projections take the by-name gemv up to [`BY_NAME_COLS`] rows (their
-//! fastest arm there) and their wide arm past it, under their own switch either way.
+//! one-column launch bit for bit. A unit of up to [`A16_COLS`] rows (a verify, a prompt's tail) reads each weight once on the
+//! BF16 arm in both sub-layers where the file's types have the entry; held to the step's arms the attention projections take
+//! the by-name gemv up to as many rows, and past them they take their wide arm, under their own switch.
 //!
 //! The pass's buffers are made once ([`attach_shaped`]) and counted before the plan by [`pass_bytes_of`],
 //! the plan's prompt reserve; a load refuses a pass the reserve does not hold, by that count
@@ -23,6 +24,7 @@ use bloomery_gpu::flash_gqa::window_segments;
 use bloomery_gpu::gemm::{BlockOrder, Gemm32Kernels};
 use bloomery_gpu::model::{SlotRange, refuse_reserve_past};
 use bloomery_gpu::pass_call::{PassCall, Unit};
+use bloomery_gpu::raw_a16::A16_COLS;
 use bloomery_gpu::site::{BY_NAME_COLS, ByName};
 use bloomery_gpu::{Gpu, GpuError, Window, WindowMut};
 use cuda_core::CudaStream;
@@ -123,11 +125,11 @@ impl PassShape {
         }
     }
 
-    /// The gate, up and SwiGLU rows held: the unit's, or the narrow arms' alone where a wider unit's dense blocks run the
-    /// fused launch, which writes none of them. They are the pass's widest rows.
+    /// The gate, up and SwiGLU rows held: the unit's, or the by-name and BF16 arms' alone where a wider unit's dense blocks
+    /// run the fused launch, which writes none of them. They are the pass's widest rows.
     fn ff_rows(self) -> usize {
         if self.rows > PASS_ROWS && self.dense != DenseArm::Split {
-            BY_NAME_COLS
+            A16_COLS
         } else {
             self.rows
         }

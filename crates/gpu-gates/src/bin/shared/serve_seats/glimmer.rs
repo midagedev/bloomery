@@ -614,7 +614,8 @@ impl Glimmer {
                     .w("card", spark.card())
                     .u(
                         "width",
-                        hp.block_size.saturating_sub(1).min(VERIFY_ROWS - 1),
+                        (hp.block_size.saturating_sub(1))
+                            .min(runtime::Draft::<Session<GlimmerBody>>::widest(&spark)),
                     )
                     .list("target_layers", &hp.target_layers)
                     .u("feature_width", hp.fc_in())

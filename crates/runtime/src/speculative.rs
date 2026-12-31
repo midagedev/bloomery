@@ -78,6 +78,13 @@ pub trait Draft<T: Verify> {
     /// handed its whole width, as every draft is by default.
     const CHAIN: bool = false;
 
+    /// The most ids this draft proposes as it was opened: [`Draft::WIDTH`], or 1 to it where what the
+    /// draft reads holds fewer (a block draft whose head reads a part of its block). Fixed for the
+    /// draft's life: the width chooser is made for it, and no verify of more rows is captured.
+    fn widest(&self) -> usize {
+        Self::WIDTH
+    }
+
     /// Holds when a proposal and the token before it fit one verify of `T`.
     /// [`Speculative`]'s pass reads it, so a draft wider than
     /// `T::WINDOW_ROWS − 1` fails to compile where it is driven.
@@ -183,11 +190,19 @@ pub trait Draft<T: Verify> {
     }
 }
 
+/// The most rows a captured pass of any target runs. A target's own bound is
+/// its [`Verify::MAX_ROWS`]: [`PASS_ROWS`] for most, up to this for one whose
+/// verify reads each weight once for that many rows.
+pub const CHAIN_ROWS: usize = 16;
+
 /// The verify widths of a window of at most `M` rows, the rows of a proposal
 /// of 1 to `M − 1` ids. A window of up to [`PASS_ROWS`] rows keys every
-/// width 2 to `M`, each a captured pass; a wider window ([`Window<24>`],
-/// [`Window<32>`]) keys those and its own widest, which the target walks as
-/// one wide pass ([`Verify::verify_wide`]): the widths between are not keyed.
+/// width 2 to `M`, each a captured pass, and one of [`CHAIN_ROWS`] those of
+/// [`PASS_ROWS`] and every second width past them: a row more costs such a
+/// pass little, and each width holds a graph and a head of its own. A wider
+/// window ([`Window<24>`], [`Window<32>`]) keys the widths up to [`PASS_ROWS`]
+/// and its own widest, which the target walks as one wide pass
+/// ([`Verify::verify_wide`]): the widths between are not keyed.
 /// [`Widths`] is implemented for these `M` and no other, so another window
 /// does not compile.
 #[derive(Clone, Copy, Debug)]
@@ -198,10 +213,10 @@ pub struct Window<const M: usize>;
 pub trait Width {
     type Error;
 
-    /// Act on the captured width `R`: 2 to [`PASS_ROWS`] rows.
+    /// Act on the captured width `R`: 2 to [`CHAIN_ROWS`] rows.
     fn run<const R: usize>(&mut self) -> Result<(), Self::Error>;
 
-    /// Act on the wide width `R`: more than [`PASS_ROWS`] rows, which the
+    /// Act on the wide width `R`: more than [`CHAIN_ROWS`] rows, which the
     /// target walks as one pass and never captures.
     fn run_wide<const R: usize>(&mut self) -> Result<(), Self::Error>;
 }
@@ -209,16 +224,15 @@ pub trait Width {
 /// A window's widths, each an instance of [`Width::run`] or
 /// [`Width::run_wide`] of its own.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}`: a verify window keys 2 to `runtime::stores::PASS_ROWS` rows, or those and 24 or 32",
+    message = "`{Self}`: a verify window holds 2 to `runtime::stores::PASS_ROWS` rows, `runtime::CHAIN_ROWS`, 24 or 32",
     label = "no window of this many rows"
 )]
 pub trait Widths {
     /// The window's widest pass.
     const ROWS: usize;
 
-    /// `w` of every width the window keys, ascending: the captured ones 2 to
-    /// [`PASS_ROWS`] by [`Width::run`], then the wide one by
-    /// [`Width::run_wide`].
+    /// `w` of every width the window keys, ascending: the captured ones by
+    /// [`Width::run`], then the wide one by [`Width::run_wide`].
     fn each<W: Width>(w: &mut W) -> Result<(), W::Error>;
 
     /// `w` of the width `rows`; `None` when `rows` is not one of the window's.
@@ -232,14 +246,14 @@ pub trait Widths {
 
 /// `Widths` for each window, its widths listed in full: the captured ones,
 /// then after `|` the wide ones. An arm names only widths up to its own `M`;
-/// a window wider than [`PASS_ROWS`] compiles for the targets whose
+/// a window wider than [`CHAIN_ROWS`] compiles for the targets whose
 /// [`Verify::WINDOW_ROWS`] reaches `M` (the draft's [`Draft::FITS`]).
 macro_rules! widths {
     ($($m:literal: $($r:literal)+ $(| $($w:literal)+)?;)+) => {$(
         const _: () = {
-            $(assert!($r <= PASS_ROWS, "a captured width past the captured pass");)+
+            $(assert!($r <= CHAIN_ROWS && $r <= $m, "a captured width past the captured pass");)+
             $($(assert!(
-                $w > PASS_ROWS && $w <= $m,
+                $w > CHAIN_ROWS && $w <= $m,
                 "a wide width is past the captured pass and within its window"
             );)+)?
         };
@@ -276,12 +290,14 @@ widths! {
     6: 2 3 4 5 6;
     7: 2 3 4 5 6 7;
     8: 2 3 4 5 6 7 8;
+    16: 2 3 4 5 6 7 8 10 12 14 16;
     24: 2 3 4 5 6 7 8 | 24;
     32: 2 3 4 5 6 7 8 | 32;
 }
 
-/// The widest captured window is a pass's own width.
+/// The windows of a pass's own width and of the widest captured one.
 const _: () = assert!(<Window<{ PASS_ROWS }> as Widths>::ROWS == PASS_ROWS);
+const _: () = assert!(<Window<{ CHAIN_ROWS }> as Widths>::ROWS == CHAIN_ROWS);
 
 /// A draft's proposals, verified in passes of at most `M` rows: `M` is the
 /// draft's [`Draft::WIDTH`] + 1, which its pass checks at compile time.
@@ -1913,6 +1929,33 @@ mod tests {
         assert!(Window::<4>::one(1, &mut s).is_none());
         assert!(Window::<4>::one(5, &mut s).is_none());
         assert_eq!(s.0, [3]);
+    }
+
+    /// The window of [`CHAIN_ROWS`] rows keys every width of a pass's own and
+    /// each second one past them, all captured: a proposal of 15 ids runs
+    /// whole, and a width between runs no pass.
+    #[test]
+    fn the_widest_captured_window_keys_every_second_width_past_a_pass() {
+        struct Seen(Vec<usize>);
+        impl Width for Seen {
+            type Error = ();
+            fn run<const R: usize>(&mut self) -> Result<(), ()> {
+                self.0.push(R);
+                Ok(())
+            }
+            fn run_wide<const R: usize>(&mut self) -> Result<(), ()> {
+                Err(())
+            }
+        }
+        let mut s = Seen(Vec::new());
+        Window::<16>::each(&mut s).unwrap();
+        assert_eq!(s.0, [2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16]);
+        for rows in 0..20 {
+            let ran = Window::<16>::one(rows, &mut Seen(Vec::new()));
+            assert_eq!(ran.is_some(), Window::<16>::has(rows), "{rows} rows");
+            assert_eq!(ran.is_some(), s.0.contains(&rows), "{rows} rows");
+        }
+        assert_eq!(Window::<16>::ROWS, 16);
     }
 
     /// A wide window keys the captured widths and its own widest and no

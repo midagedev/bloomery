@@ -10,7 +10,9 @@
 //!   takes [`TILE`] ids of every row (the tile in shared memory, read
 //!   coalesced), and warp `r` finds row `r`'s [`BEST`] best of them by
 //!   [`BEST`] rounds of a warp tournament ([`warp_best`]) and the tile's first
-//!   NaN id; for `m == 1`, [`best_kernels::best_part_1`] runs eight warps per
+//!   NaN id; for `m` past a block's eight warps ([`PART_ROWS`]),
+//!   [`best_kernels::best_part_rows`] runs the same over eight of the rows at a
+//!   time, the two launches once a group; for `m == 1`, [`best_kernels::best_part_1`] runs eight warps per
 //!   block over eight consecutive parts directly from global memory (coalesced,
 //!   no shared-memory tile, no barrier);
 //! - [`best_kernels::best_merge`] — one block a row: each of its eight warps
@@ -44,15 +46,17 @@ pub const BEST: usize = 64;
 /// The words of a row in the readback: the logits' bits, the ids, the first
 /// NaN id.
 pub const ROW_WORDS: usize = 2 * BEST + 1;
-/// The most rows one launch reads: a pass's rows.
-pub(crate) const MAX_ROWS: usize = crate::model::MAX_PASS_ROWS;
+/// The most rows one read takes: a pass's rows.
+pub(crate) const MAX_ROWS: usize = crate::model::MAX_CHAIN_ROWS;
+/// The rows one launch of the parts takes, a warp of its blocks each.
+const PART_ROWS: usize = 8;
 
 const THREADS: u32 = 256;
 const WARPS: usize = THREADS as usize / 32;
 /// Ids of every row a part block takes.
 const TILE: usize = 1024;
 const TILE_LANE: usize = TILE / 32;
-const TILE_FLOATS: usize = TILE * MAX_ROWS;
+const TILE_FLOATS: usize = TILE * PART_ROWS;
 /// New entries a lane takes into each merge batch, beside the running list's
 /// [`RUN_LANE`].
 const BATCH_LANE: usize = 16;
@@ -63,7 +67,7 @@ const LISTS: usize = WARPS * BEST;
 const LISTS_LANE: usize = LISTS / 32;
 
 const _: () = assert!(TILE.is_multiple_of(32) && BEST.is_multiple_of(32));
-const _: () = assert!(MAX_ROWS <= WARPS);
+const _: () = assert!(PART_ROWS == WARPS);
 
 // ------------------------------------------------------------------ cores
 
@@ -143,6 +147,68 @@ fn warp_min(mut x: u32) -> u32 {
     x
 }
 
+/// The words a part block writes: each row's lists and first NaN ids.
+struct PartOut {
+    cv: *mut f32,
+    ci: *mut u32,
+    nan: *mut u32,
+}
+
+/// Warp `r < m`'s share of a part block whose tile stands in shared memory
+/// (`tile[i · m + r]` is id `base + i` of row `r`, `−∞` past the vocabulary):
+/// the [`BEST`] best of the row's ids and their first NaN id, into the slot
+/// of the row and the part. Every thread of the block calls it past the
+/// tile's barrier; a warp past the rows returns.
+///
+/// # Safety
+///
+/// `tile` addresses `TILE · m` floats every thread sees; `out` addresses `m ·
+/// n_parts` slots ([`BEST`] entries each in `cv` and `ci`), those of `(r,
+/// part)` written by this block alone.
+#[inline(always)]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+)]
+unsafe fn part_best(tile: *const f32, n: usize, m: usize, part: usize, parts: usize, out: PartOut) {
+    let tid = thread::threadIdx_x() as usize;
+    let base = part * TILE;
+    let w = tid / 32;
+    if w >= m {
+        return; // warp-uniform; no barrier follows
+    }
+    let lane = tid % 32;
+    let mut v = [0.0f32; TILE_LANE];
+    let mut id = [0u32; TILE_LANE];
+    let mut first_nan = u32::MAX;
+    for j in 0..TILE_LANE {
+        thread::__unroll_config::<0>();
+        let at = base + lane + 32 * j;
+        // SAFETY: (lane + 32j) · m + w < TILE · m floats of the tile.
+        let x = unsafe { *tile.add((lane + 32 * j) * m + w) };
+        let named = at < n;
+        if named && x.is_nan() {
+            first_nan = first_nan.min(at as u32);
+        }
+        v[j] = if x.is_nan() { f32::NEG_INFINITY } else { x };
+        id[j] = if named { at as u32 } else { u32::MAX };
+    }
+    let first_nan = warp_min(first_nan);
+    let slot = w * parts + part;
+    if lane == 0 {
+        // SAFETY: slot < m · n_parts; the slot of (row w, this part) is this
+        // lane's alone.
+        unsafe { *out.nan.add(slot) = first_nan };
+    }
+    let (out_v, out_i) = (
+        out.cv.wrapping_add(slot * BEST),
+        out.ci.wrapping_add(slot * BEST),
+    );
+    // SAFETY: slot · BEST + BEST <= m · n_parts · BEST; the slots of (row w,
+    // this part) are this warp's alone.
+    unsafe { warp_best::<TILE_LANE, BEST>(v, id, out_v, out_i) };
+}
+
 // ---------------------------------------------------------------- kernels
 
 #[cuda_module]
@@ -206,42 +272,88 @@ mod best_kernels {
             i += THREADS as usize;
         }
         thread::sync_threads();
-        let w = tid / 32;
-        if w >= m {
-            return; // warp-uniform; no barrier follows
+        let out = PartOut {
+            cv: cv.as_mut_ptr(),
+            ci: ci.as_mut_ptr(),
+            nan: nan.as_mut_ptr(),
+        };
+        // SAFETY: the tile's TILE · m floats are written above and visible
+        // past the barrier; the slots are inside the lists by the launch
+        // contract, and those of this part this block's alone.
+        unsafe { part_best(tile, n, m, part as usize, n_parts as usize, out) };
+    }
+
+    /// [`best_part`] over `g` rows of a head of `m`, from row `first`: the
+    /// rows' lists take the slots of rows `0..g`.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            g >= 1,
+            g <= 8,
+            first + g <= m,
+            n >= 1,
+            n_parts >= 1,
+            n_parts * 1024 >= n,
+            x.len() >= n * m,
+            cv.len() >= g * n_parts * 64,
+            ci.len() >= g * n_parts * 64,
+            nan.len() >= g * n_parts
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    pub fn best_part_rows(
+        x: &[f32],
+        n: u32,
+        m: u32,
+        first: u32,
+        g: u32,
+        n_parts: u32,
+        mut cv: DisjointSlice<f32>,
+        mut ci: DisjointSlice<u32>,
+        mut nan: DisjointSlice<u32>,
+    ) {
+        static mut TILE_V: SharedArray<f32, TILE_FLOATS> = SharedArray::UNINIT;
+
+        let part = thread::blockIdx_x();
+        if part >= n_parts {
+            return; // block-uniform, before any barrier
         }
-        let lane = tid % 32;
-        let mut v = [0.0f32; TILE_LANE];
-        let mut id = [0u32; TILE_LANE];
-        let mut first_nan = u32::MAX;
-        for j in 0..TILE_LANE {
-            thread::__unroll_config::<0>();
-            let at = base + lane + 32 * j;
-            // SAFETY: (lane + 32j) · m + w < TILE · m <= TILE_FLOATS, a slot
-            // written above and visible past the barrier.
-            let x = unsafe { *tile.add((lane + 32 * j) * m + w) };
-            let named = at < n;
-            if named && x.is_nan() {
-                first_nan = first_nan.min(at as u32);
-            }
-            v[j] = if x.is_nan() { f32::NEG_INFINITY } else { x };
-            id[j] = if named { at as u32 } else { u32::MAX };
+        let (n, m, g) = (n as usize, m as usize, g as usize);
+        let base = part as usize * TILE;
+        // SAFETY: TILE_V is this block's own shared allocation; the raw form
+        // is the only way to reach it without a reference to a `static mut`.
+        let tile = unsafe { SharedArray::as_raw_mut_ptr(&raw mut TILE_V) };
+        let mut i = thread::threadIdx_x() as usize;
+        while i < TILE * g {
+            let id = base + i / g;
+            let v = if id < n {
+                // SAFETY: id < n and first + i % g < first + g <= m, so the
+                // index is below n · m <= x.len() by the launch contract.
+                unsafe { *x.get_unchecked(id * m + first as usize + i % g) }
+            } else {
+                f32::NEG_INFINITY
+            };
+            // SAFETY: i < TILE · g <= TILE_FLOATS; slot i is this thread's
+            // alone (i is its index mod THREADS).
+            unsafe { *tile.add(i) = v };
+            i += THREADS as usize;
         }
-        let first_nan = warp_min(first_nan);
-        let slot = w * n_parts as usize + part as usize;
-        if lane == 0 {
-            // SAFETY: slot < m · n_parts <= nan.len() by the launch contract;
-            // the slot of (row w, this part) is this lane's alone.
-            unsafe { *nan.get_unchecked_mut(slot) = first_nan };
-        }
-        let (out_v, out_i) = (
-            cv.as_mut_ptr().wrapping_add(slot * BEST),
-            ci.as_mut_ptr().wrapping_add(slot * BEST),
-        );
-        // SAFETY: slot · BEST + BEST <= m · n_parts · BEST <= cv.len(),
-        // ci.len() by the launch contract; the slots of (row w, this part)
-        // are this warp's alone.
-        unsafe { warp_best::<TILE_LANE, BEST>(v, id, out_v, out_i) };
+        thread::sync_threads();
+        let out = PartOut {
+            cv: cv.as_mut_ptr(),
+            ci: ci.as_mut_ptr(),
+            nan: nan.as_mut_ptr(),
+        };
+        // SAFETY: the tile's TILE · g floats are written above and visible
+        // past the barrier; the slots are inside the lists by the launch
+        // contract, and those of this part this block's alone.
+        unsafe { part_best(tile, n, g, part as usize, n_parts as usize, out) };
     }
 
     /// Single-row specialization of [`best_part`]: all eight warps per block
@@ -448,8 +560,8 @@ mod best_kernels {
 
 // ------------------------------------------------------------------- host
 
-/// The loaded launches and their scratch for one vocabulary: [`MAX_ROWS`]
-/// rows' parts and the readback.
+/// The loaded launches and their scratch for one vocabulary: [`PART_ROWS`]
+/// rows' parts and the readback of [`MAX_ROWS`].
 pub(crate) struct Best {
     module: best_kernels::LoadedModule,
     n: usize,
@@ -487,9 +599,9 @@ impl Best {
             module,
             n: n_vocab,
             parts,
-            cand_v: DeviceBuffer::zeroed(stream, MAX_ROWS * parts * BEST)?,
-            cand_i: DeviceBuffer::zeroed(stream, MAX_ROWS * parts * BEST)?,
-            nan: DeviceBuffer::zeroed(stream, MAX_ROWS * parts)?,
+            cand_v: DeviceBuffer::zeroed(stream, PART_ROWS * parts * BEST)?,
+            cand_i: DeviceBuffer::zeroed(stream, PART_ROWS * parts * BEST)?,
+            nan: DeviceBuffer::zeroed(stream, PART_ROWS * parts)?,
             out: DeviceBuffer::zeroed(stream, MAX_ROWS * ROW_WORDS)?,
             host: PinnedHostBuffer::zeroed(stream.context(), MAX_ROWS * ROW_WORDS)?,
             done: stream.context().new_event_with_flags(None)?,
@@ -497,8 +609,9 @@ impl Best {
     }
 
     /// Enqueue the best of `m` rows of `logits` (`[v · m + r]`, `n_vocab · m`
-    /// f32): the two launches, on `gpu`'s stream. Refused by name for `m`
-    /// outside `1..=MAX_ROWS` and for logits of another length.
+    /// f32): the two launches, on `gpu`'s stream, once for each
+    /// [`PART_ROWS`] rows. Refused by name for `m` outside `1..=MAX_ROWS` and
+    /// for logits of another length.
     pub(crate) fn enqueue(
         &mut self,
         gpu: &Gpu,
@@ -537,6 +650,8 @@ impl Best {
                 &mut self.cand_i,
                 &mut self.nan,
             )?;
+        } else if m > PART_ROWS {
+            return self.enqueue_groups(s, logits, m);
         } else {
             let prep = self
                 .module
@@ -566,6 +681,66 @@ impl Best {
             mm,
             &mut self.out,
         )?;
+        Ok(())
+    }
+
+    /// [`Best::enqueue`] past [`PART_ROWS`] rows: each group's parts and merge
+    /// in turn over the one set of lists, its rows' words after the last
+    /// group's.
+    fn enqueue_groups(
+        &mut self,
+        s: &CudaStream,
+        logits: &DeviceBuffer<f32>,
+        m: usize,
+    ) -> Result<(), GpuError> {
+        let (n, mm, parts) = (
+            launch_u32(WHAT, "n", self.n)?,
+            launch_u32(WHAT, "m", m)?,
+            launch_u32(WHAT, "n_parts", self.parts)?,
+        );
+        for first in (0..m).step_by(PART_ROWS) {
+            let g = PART_ROWS.min(m - first);
+            let (at, rows) = (launch_u32(WHAT, "first", first)?, launch_u32(WHAT, "g", g)?);
+            let prep = self
+                .module
+                .prepare_best_part_rows(LaunchConfig1D::new(parts, THREADS, 0))?;
+            self.module.best_part_rows(
+                s,
+                &prep,
+                logits,
+                n,
+                mm,
+                at,
+                rows,
+                parts,
+                &mut self.cand_v,
+                &mut self.cand_i,
+                &mut self.nan,
+            )?;
+            // SAFETY: first + g <= m <= MAX_ROWS, so the group's words lie
+            // inside `out`, which outlives the launch: this struct holds it
+            // and its drop waits for the last readback.
+            let mut out = unsafe {
+                crate::tensor::window::<u32>(
+                    self.out.cu_deviceptr() + (first * ROW_WORDS * size_of::<u32>()) as u64,
+                    g * ROW_WORDS,
+                    s.context(),
+                )
+            };
+            let prep = self
+                .module
+                .prepare_best_merge(LaunchConfig1D::new(rows, THREADS, 0))?;
+            self.module.best_merge(
+                s,
+                &prep,
+                &self.cand_v,
+                &self.cand_i,
+                &self.nan,
+                parts,
+                rows,
+                &mut out,
+            )?;
+        }
         Ok(())
     }
 
@@ -672,6 +847,9 @@ mod tests {
         let stream = gpu.stream();
         for (n, m) in [
             (248_320, 8),
+            (202_048, 16),
+            (1_025, 9),
+            (3_037, 14),
             (248_320, 1),
             (151_936, 5),
             (3_037, 3),
@@ -713,7 +891,11 @@ mod tests {
             }
         }
         let mut best = Best::new(&gpu, 40).expect("the launches");
-        let xb = DeviceBuffer::from_host(stream, &[0.0f32; 40 * 9]).expect("logits");
-        assert!(best.enqueue(&gpu, &xb, 9).is_err(), "nine rows are refused");
+        let past = MAX_ROWS + 1;
+        let xb = DeviceBuffer::from_host(stream, &vec![0.0f32; 40 * past]).expect("logits");
+        assert!(
+            best.enqueue(&gpu, &xb, past).is_err(),
+            "{past} rows are refused"
+        );
     }
 }

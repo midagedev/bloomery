@@ -1146,3 +1146,5 @@ generate_ds41 gemm_q6k_wide_bf16 0 0
 # PIN(2026-12-31): gemm_q8_0p's walk over a one-expert table's slots in the launch's own equal tiles (crates/gpu/src/gemm/gemm32.rs), at gemm_q8_0p's 0/0 [derived: the walk is the same, the tile's start and length come from two divisions before it]. Not measured.
 generate_ds41 gemm_q8_0p_even 0 0
 generate_ds41 gemm_q8_0p_even_bf16 0 0
+# PIN(2026-12-31): best_part_rows (crates/gpu/src/best.rs), best_part's body over a group of a wider head's rows: unmeasured on this arch/capability; strict 0/0 pins until a scan reads it, not a measured no-spill claim.
+generate_ds41 best_part_rows 0 0

@@ -1750,16 +1750,20 @@ impl<B: Prompt + Keep + Rows + Rollback> RowLogits for Session<B> {
     }
 }
 
-/// The capture of a verify pass of each width, `log` told of each.
+/// The capture of a verify pass of each width up to `most` rows, `log` told of each.
 struct CaptureRows<'a, B: ChainBody, L> {
     model: &'a mut GpuModel<B>,
     log: &'a mut L,
+    most: usize,
 }
 
 impl<B: Rows, L: RowsLog> Width for CaptureRows<'_, B, L> {
     type Error = SessionError;
 
     fn run<const R: usize>(&mut self) -> Result<(), SessionError> {
+        if R > self.most {
+            return Ok(());
+        }
         let before = self.model.card_free()?;
         self.model.capture_rows::<R>()?;
         let bytes = PhaseBytes::between(before, self.model.card_free()?);
@@ -1778,7 +1782,8 @@ impl<B: Prompt + Keep + Rows + Rollback> Session<B> {
     /// rows. In graph mode the window's captured widths are taken now with
     /// the heads they need (2 to `M` within a pass's rows; for a wider
     /// window, 2 to the captured pass's rows, its own width running eager,
-    /// [`Width::run_wide`]), and `log` told of each; in eager mode nothing is
+    /// [`Width::run_wide`]), none past the rows its widest proposal verifies
+    /// ([`Draft::widest`]), and `log` told of each; in eager mode nothing is
     /// captured and the first pass of each width makes its heads. A draft
     /// that reads the target's hidden rows has attached its taps on the
     /// [`Loaded`] model already. `M` past the body's [`Rows::WINDOW_ROWS`],
@@ -1803,6 +1808,7 @@ impl<B: Prompt + Keep + Rows + Rollback> Session<B> {
             Window::<M>::each(&mut CaptureRows {
                 model: &mut self.model,
                 log,
+                most: draft.widest() + 1,
             })?;
         }
         Ok(Speculative::new(draft))

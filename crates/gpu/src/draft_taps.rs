@@ -96,14 +96,31 @@ impl Drop for DraftTaps {
     }
 }
 
-/// The last walk's first rows, still on the card: a draft on the same card takes them with [`CardTaps::lay`] and no host copy.
+/// Rows of the last walk, its first or a run of them ([`CardTaps::past`]), still on the card: a draft on the same card takes
+/// them with [`CardTaps::lay`] and no host copy.
 pub struct CardTaps<'a> {
     taps: &'a mut DraftTaps,
     stream: &'a CudaStream,
+    from: usize,
     rows: usize,
 }
 
 impl CardTaps<'_> {
+    /// The rows after the first `n`. Refused by name where that leaves none.
+    pub fn past(self, n: usize) -> Result<Self, GpuError> {
+        if n >= self.rows {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("the rows past {n} of {} tapped rows", self.rows),
+            ));
+        }
+        Ok(CardTaps {
+            from: self.from + n,
+            rows: self.rows - n,
+            ..self
+        })
+    }
+
     /// The rows, and the floats of one.
     #[must_use]
     pub fn shape(&self) -> (usize, usize) {
@@ -114,7 +131,12 @@ impl CardTaps<'_> {
     /// position ([`DraftTaps::read_into`]'s layout). The walk's stream waits for the copy before its next work, so the next
     /// walk may lay its rows over these.
     pub fn lay(self, to: &CudaStream, dst: &mut DeviceBuffer<u32>) -> Result<(), GpuError> {
-        let CardTaps { taps, stream, rows } = self;
+        let CardTaps {
+            taps,
+            stream,
+            from,
+            rows,
+        } = self;
         let word = size_of::<f32>();
         let (row, width) = (taps.hidden * word, taps.width() * word);
         taps.copied.record(stream)?;
@@ -128,7 +150,7 @@ impl CardTaps<'_> {
         let laid = (0..taps.layers.len()).try_for_each(|slot| {
             dtod_2d(
                 to,
-                (&taps.buf, taps.offset(slot, 0)),
+                (&taps.buf, taps.offset(slot, from)),
                 (&mut *dst, slot * row),
                 shape,
             )
@@ -151,6 +173,7 @@ impl DraftTaps {
         Ok(CardTaps {
             taps: self,
             stream,
+            from: 0,
             rows,
         })
     }

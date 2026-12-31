@@ -1190,8 +1190,8 @@ fn attention_fp4_missing(
 
 /// Whether a pass unit or a verify of `rows` rows takes the dense block's wide arm ([`crate::wide`]): never while
 /// [`set_rows_exact`] holds the rows to the step's or with no prompt pass attached; else past
-/// [`BY_NAME_COLS`](bloomery_gpu::site::BY_NAME_COLS) rows, and at verify widths where every site's GEMM is the native FP4
-/// product.
+/// [`BY_NAME_COLS`](bloomery_gpu::site::BY_NAME_COLS) rows, and below them where every site has an entry that reads BF16
+/// rows or its GEMM is the native FP4 product.
 pub fn rows_wide(m: &GlimmerModel, rows: usize) -> Result<bool, GpuError> {
     let body = m.body(WHAT)?;
     Ok(!body.rows_exact && body.pass.as_ref().is_some_and(|p| p.wide.takes(rows)))
@@ -1220,7 +1220,7 @@ pub fn pass_take_arm_sites(m: &mut GlimmerModel) -> Result<ArmSites, GpuError> {
         .map_or_else(ArmSites::default, |p| p.b.attention.take_arm_sites()))
 }
 
-/// The dense block's W4A16 layer runs ([`crate::wide`]: a served unit or verify of 2..=`BY_NAME_COLS` rows on a load
+/// The dense block's W4A16 layer runs ([`crate::wide`]: a served unit or verify of 2 to 16 rows on a load
 /// whose dense sites all have an entry that reads BF16 rows) the load's prompt pass enqueued since the last
 /// call, and zero them: zero on a load without the pass.
 pub fn pass_take_ffn_w4a16(m: &mut GlimmerModel) -> Result<u64, GpuError> {

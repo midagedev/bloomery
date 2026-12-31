@@ -183,6 +183,8 @@ pub enum HeadMatrix {
     Bf16,
     Mxfp8,
     Nvfp4,
+    /// Q3_K, Q2_K or an I-quant, in the file's own blocks.
+    LowBit,
 }
 
 /// Where a draft's head reads the target's output matrix.
@@ -206,7 +208,7 @@ pub struct BaseHead {
 
 impl BaseHead {
     /// The head planned for `matrix` at `place`: a Q6_K matrix copied or in
-    /// place, a Q4_K, Q8_0, BF16, MXFP8 or NVFP4 matrix in place. A copy of any of
+    /// place, a Q4_K, Q8_0, BF16, MXFP8, NVFP4 or low-bit matrix in place. A copy of any of
     /// those is refused by name: the matrix is read where the target holds it, and
     /// a copy would only take the draft's card its bytes.
     pub fn plan(matrix: HeadMatrix, place: HeadPlace) -> Result<BaseHead, DsparkError> {
@@ -217,7 +219,8 @@ impl BaseHead {
                 | HeadMatrix::Q8_0
                 | HeadMatrix::Bf16
                 | HeadMatrix::Mxfp8
-                | HeadMatrix::Nvfp4,
+                | HeadMatrix::Nvfp4
+                | HeadMatrix::LowBit,
                 HeadPlace::Copy,
             ) => Err(DsparkError::HeadCopy(matrix)),
         }
@@ -225,12 +228,12 @@ impl BaseHead {
 
     /// The draft's own card bytes for a matrix of `rows` rows of `cols`
     /// values: none in place, the matrix's bytes for a copy (Q6_K: 210 bytes a
-    /// 256 values).
+    /// 256 values; a low-bit type has no one size and [`BaseHead::plan`] plans no copy of it).
     #[must_use]
     pub fn own_bytes(&self, rows: usize, cols: usize) -> u64 {
         let values = rows as u64 * cols as u64;
         match (self.place, self.matrix) {
-            (HeadPlace::InPlace, _) => 0,
+            (HeadPlace::InPlace, _) | (HeadPlace::Copy, HeadMatrix::LowBit) => 0,
             (HeadPlace::Copy, HeadMatrix::Q6K) => values / 256 * 210,
             (HeadPlace::Copy, HeadMatrix::Q4K) => values / 256 * 144,
             (HeadPlace::Copy, HeadMatrix::Q8_0) => values / 32 * 34,
@@ -961,6 +964,7 @@ mod tests {
             HeadMatrix::Q4K,
             HeadMatrix::Q8_0,
             HeadMatrix::Bf16,
+            HeadMatrix::LowBit,
         ] {
             let base = BaseHead::plan(matrix, HeadPlace::InPlace);
             assert_eq!(
@@ -981,6 +985,7 @@ mod tests {
             HeadMatrix::Q8_0,
             HeadMatrix::Bf16,
             HeadMatrix::Nvfp4,
+            HeadMatrix::LowBit,
         ] {
             assert_eq!(
                 BaseHead::plan(matrix, HeadPlace::Copy),
