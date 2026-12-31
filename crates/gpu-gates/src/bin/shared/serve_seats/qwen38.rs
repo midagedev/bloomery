@@ -3669,9 +3669,10 @@ impl Q38 {
                 let (dhp, mut spark) =
                     dflash2_open::open_bf16(dgpu, &dpath, &a.path, s.model(), a.ctx, card)?;
                 let (free, total) = spark.mem_info()?;
+                let (append, append_rows) = spark.append_path();
                 eprintln!(
                     "load draft=dflash2 card={} width={} target_layers={:?} feature_width={} \
-                     resident={} working={} reserve={} taken={} free={free}/{total} in {:.2} s",
+                     append={append} append_rows={append_rows} resident={} working={} reserve={} taken={} free={free}/{total} in {:.2} s",
                     spark.card(),
                     dhp.block_size - 1,
                     dhp.target_layers,

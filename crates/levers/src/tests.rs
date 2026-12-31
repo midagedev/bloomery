@@ -3503,19 +3503,20 @@ fn products_run_behind_only_when_told() {
     assert!(read(&env(&[(BEHIND, "on")]), NO_LEVER).is_ok());
 }
 
-/// K and V beside q ([`Scope::Overlap`]'s other row): on unless told off, a third value refused by name, and neither row
+/// K and V beside q ([`Scope::Overlap`]'s other row): off unless asked for, a third value refused by name, and neither row
 /// moves the other's.
 #[test]
-fn kv_beside_is_on_unless_told_off() {
+fn kv_beside_is_off_unless_asked_for() {
     let of = |pairs: &[(&str, &str)]| {
         read(&env(pairs), Scope::Overlap).map(|l| (kv_beside_of(&l), overlap_of(&l)))
     };
-    assert_eq!(of(&[]).unwrap(), (true, true));
+    assert_eq!(of(&[]).unwrap(), (false, true));
+    assert_eq!(of(&[(KV_BESIDE, "on")]).unwrap(), (true, true));
     assert_eq!(of(&[(KV_BESIDE, "off")]).unwrap(), (false, true));
-    assert_eq!(of(&[(OVERLAP, "off")]).unwrap(), (true, false));
+    assert_eq!(of(&[(OVERLAP, "off")]).unwrap(), (false, false));
     let e = of(&[(KV_BESIDE, "q")]).expect_err("a word the row does not take");
     assert!(e.to_string().contains(KV_BESIDE), "{e}");
-    assert!(read(&env(&[(KV_BESIDE, "off")]), NO_LEVER).is_ok());
+    assert!(read(&env(&[(KV_BESIDE, "on")]), NO_LEVER).is_ok());
 }
 
 /// The prompt attention's reading ([`Scope::PromptPass`]): unset is the registry's word, both words parse to

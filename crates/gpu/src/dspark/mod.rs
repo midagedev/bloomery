@@ -1236,6 +1236,19 @@ impl<L: DraftLayers> DsparkBody<L> {
         self.wide.is_some()
     }
 
+    /// The path a prompt's rows take into the layers, as a load's record names
+    /// it, and the most rows one append of it holds: `wide`, the tensor cores'
+    /// products over many rows ([`DraftLayers::append_wide`]), or `groups`, the
+    /// captured append of a group.
+    #[must_use]
+    pub fn append_path(&self) -> (&'static str, usize) {
+        if self.appends_wide() {
+            ("wide", self.capacity)
+        } else {
+            ("groups", L::APPEND_GROUP)
+        }
+    }
+
     fn wide_room(&self) -> usize {
         self.wide.as_ref().map_or(0, |_| self.layers.wide_room())
     }
@@ -1268,9 +1281,10 @@ impl<L: DraftLayers> DsparkBody<L> {
     }
 
     /// Context rows from tapped target rows (`shape.taps.len() * shape.hidden`
-    /// floats each, at most a window of rows), the first at position `first`,
-    /// which is the committed position. Returns the rows appended. Enqueues on the engine stream
-    /// and returns without waiting.
+    /// floats each), the first at position `first`, which is the committed
+    /// position: the rows [`DsparkBody::next_append`] gives, and never more than
+    /// a wide append holds, or than the window on a load without one. Returns the
+    /// rows appended. Enqueues on the engine stream and returns without waiting.
     pub fn append_as(&mut self, gpu: &Gpu, first: u32, taps: &[f32]) -> Result<usize, GpuError> {
         self.append_as_with(gpu, first, taps, Submit::Graph)
     }
@@ -1328,12 +1342,13 @@ impl<L: DraftLayers> DsparkBody<L> {
         submit: Submit,
         fill: impl FnOnce(&CudaStream, &mut Inbox) -> Result<(), GpuError>,
     ) -> Result<usize, GpuError> {
-        // Rows past the window would stand in slots the same call's earlier
-        // rows hold.
-        let limit = self
-            .shape
-            .window
-            .map_or(self.capacity, |w| w.min(self.capacity));
+        // No row of an append may stand in a slot an earlier row of it holds. A
+        // wide append's rows end inside the layers' ring, which may be longer
+        // than the window; without one the window bounds them.
+        let limit = match (&self.wide, self.shape.window) {
+            (None, Some(w)) => w.min(self.capacity),
+            (Some(_), _) | (None, None) => self.capacity,
+        };
         if n == 0 || n > limit {
             return Err(GpuError::shape(
                 WHAT,

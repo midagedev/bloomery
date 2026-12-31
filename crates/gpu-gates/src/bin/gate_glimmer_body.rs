@@ -236,6 +236,7 @@ mod gate_card;
 #[cfg(feature = "glimmer")]
 mod gate {
     use crate::gate_card;
+    use bloomery_gpu::GpuError;
     use bloomery_gpu::folder::{Folder, Model};
     use bloomery_gpu::gemm::BlockOrder;
     use bloomery_gpu::model::{SlotRange, SlotRows, StepMode};
@@ -1949,16 +1950,26 @@ mod gate {
             })?;
             m.reset()?;
             let to = m.body_parts(NAME)?.0.context().new_stream()?;
-            let mut laid = DeviceBuffer::<u32>::zeroed(&to, PASS_ROWS_MAX * width)?;
-            let (mut card_calls, mut card_rows) = (Vec::new(), Vec::new());
+            // A buffer a unit, made before the call, and no wait inside it: a unit whose rows the walk writes over before
+            // the second stream has copied them shows here.
+            let mut laid = (0..=WINDOW.div_ceil(PASS_ROWS))
+                .map(|_| DeviceBuffer::<u32>::zeroed(&to, WINDOW * width))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut card_calls = Vec::new();
             let card_next = prompt_on_card(m, ids, WINDOW, &mut |first, taps| {
                 let (n, _) = taps.shape();
-                taps.lay(&to, &mut laid)?;
+                let unit = laid.get_mut(card_calls.len()).ok_or_else(|| {
+                    GpuError::shape(NAME, format!("the unit at position {first} is one more than the {WINDOW} tapped rows span"))
+                })?;
+                taps.lay(&to, unit)?;
                 card_calls.push((first, n));
-                let got = laid.to_host_vec(&to)?;
-                card_rows.extend(got[..n * width].iter().map(|&v| f32::from_bits(v)));
                 Ok(())
             })?;
+            let mut card_rows = Vec::new();
+            for (unit, &(_, n)) in laid.iter().zip(&card_calls) {
+                let got = unit.to_host_vec(&to)?;
+                card_rows.extend(got[..n * width].iter().map(|&v| f32::from_bits(v)));
+            }
             set_draft_taps(m, &[])?;
             exact_again(m)?;
             Ok((

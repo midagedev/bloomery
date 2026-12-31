@@ -2842,7 +2842,9 @@ fn gemv(
 
 #[cfg(test)]
 mod tests {
-    use super::super::wide;
+    use super::super::head::{HeadTail, HeadWeights};
+    use super::super::selector::{self, SelectorTail};
+    use super::super::{DsparkBody, EmbedSource, FcWeights, HeadSource, wide};
     use super::*;
     use crate::rope_table::Direction;
     use runtime::dspark::append_cut;
@@ -3659,6 +3661,114 @@ mod tests {
             .append_wide(&gpu, &wide, 9)
             .expect_err("nothing staged");
         assert!(e.to_string().contains("stage_kv staged"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A prompt call through the owner ([`DsparkBody::append_as`], cut by [`DsparkBody::next_append`]) on loads whose
+    /// ring is longer than the window: a window of 24 rows, rings of 31 and 39. Calls of 5 and 50 rows, then one to the
+    /// ring's end and one of a whole ring, are taken row for row, the last as one append; one row more than the ring is
+    /// refused by name with nothing committed. Mutant: the window as a wide load's limit (`26 tapped rows are not
+    /// 1..=24`).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_wide_append_through_the_owner_passes_a_short_window() {
+        for blk in [NARROW, BLOCK_MAX] {
+            owner_appends_past_the_window(blk);
+        }
+    }
+
+    /// [`hw_a_wide_append_through_the_owner_passes_a_short_window`] for a load of `blk`-row blocks.
+    fn owner_appends_past_the_window(blk: usize) {
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let dir = std::env::temp_dir().join(format!(
+            "bloomery-dflash2-owner-{}-{blk}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.join("draft.gguf");
+        let _ = write_draft(&path);
+        let split = std::sync::Arc::new(Split::open(&path).unwrap_or_else(|e| panic!("{e}")));
+        let table = EmbedTable::new(std::sync::Arc::clone(&split), "token_embd.weight", H)
+            .unwrap_or_else(|e| panic!("{e}"));
+        // The selector's kernels are built for one rank and one top-k.
+        let hp = Hparams {
+            selector: dflash2::Selector {
+                rank: selector::RANK,
+                top_k: selector::TOP_K,
+            },
+            ..hparams(blk)
+        };
+        let layers = DenseLayers::load_dflash2(&gpu, &split, &hp, 4096, table).expect("the layers");
+        let q8 = |rows: usize, k: usize, seed: u32| {
+            let bits: Vec<u16> = seeded(rows * k, seed)
+                .iter()
+                .map(|v| (v.to_bits() >> 16) as u16)
+                .collect();
+            Q8Rows::from_bf16(&gpu, &bits, rows, k, &|r| r).expect("Q8_0 rows")
+        };
+        let gain = || DeviceTensor::upload(gpu.stream(), &[1.0f32; H], 1, H).expect("a gain");
+        let fc = FcWeights {
+            fc: q8(H, H, 31),
+            norm: gain(),
+            eps: 1e-6,
+        };
+        let head = HeadWeights {
+            norm: gain(),
+            eps: 1e-6,
+            source: HeadSource::Own(q8(VOCAB, H, 32)),
+            tail: HeadTail::Selector(SelectorTail {
+                hidden: q8(selector::RANK, H, 33),
+                pred: q8(VOCAB, selector::RANK, 34),
+                succ: q8(VOCAB, selector::RANK, 35),
+                top_k: selector::TOP_K,
+            }),
+        };
+        let shape = dflash2::shape(&hp);
+        let mut body = DsparkBody::new(&gpu, &shape, layers, fc, head, EmbedSource::Target)
+            .expect("the owner over the draft");
+        let ring = WINDOW - 1 + blk;
+        assert_eq!(body.append_path(), ("wide", ring));
+
+        let mut widest = 0;
+        let mut feed = |body: &mut DsparkBody<DenseLayers>, rows: usize, seed: u32| {
+            let taps = seeded(rows * H, seed);
+            let mut rest = taps.as_slice();
+            while !rest.is_empty() {
+                let (now, later) = rest.split_at(body.next_append(rest.len() / H) * H);
+                let first = body.committed();
+                let n = body
+                    .append_as(&gpu, first, now)
+                    .unwrap_or_else(|e| panic!("{} rows from {first}: {e}", now.len() / H));
+                assert_eq!(n * H, now.len());
+                widest = widest.max(n);
+                rest = later;
+            }
+        };
+        feed(&mut body, 5, 41);
+        feed(&mut body, 50, 42);
+        // To the ring's end, so the call after it starts at slot 0 and one append holds the whole ring.
+        let left = ring - 55 % ring;
+        feed(&mut body, left, 43);
+        feed(&mut body, ring, 44);
+        assert_eq!(widest, ring, "one append of the whole ring");
+        let fed = 55 + left + ring;
+        assert_eq!(body.layers().count, fed);
+        assert_eq!(usize::try_from(body.committed()).ok(), Some(fed));
+
+        let first = body.committed();
+        let past = seeded((ring + 1) * H, 45);
+        let e = body
+            .append_as(&gpu, first, &past)
+            .expect_err("one row more than the ring");
+        assert!(
+            e.to_string()
+                .contains(&format!("{} tapped rows are not 1..={ring}", ring + 1)),
+            "{e}"
+        );
+        assert_eq!(body.committed(), first, "a refused append commits nothing");
+        gpu.stream().synchronize().expect("the appends ran");
+        let fault = gpu.fault().expect("the fault word");
+        assert!(fault.is_none(), "{fault:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

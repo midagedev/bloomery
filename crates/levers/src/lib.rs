@@ -5010,12 +5010,12 @@ pub fn overlap() -> Result<bool, LeverError> {
 
 /// [`overlap`] of a reading that holds the row.
 fn overlap_of(levers: &Levers) -> bool {
-    on_unless_off(levers, OVERLAP)
+    levers.flag(OVERLAP)
 }
 
-/// `BLOOMERY_KV_BESIDE` from the process environment ([`KV_BESIDE`]), read as
-/// [`overlap`] is: whether a layer's Q8_0 k and v run in its low-bit q's
-/// launch, true when unset.
+/// `BLOOMERY_KV_BESIDE` from the process environment ([`KV_BESIDE`]), read
+/// where [`overlap`] is: whether a layer's Q8_0 k and v run in its low-bit q's
+/// launch, false when unset.
 pub fn kv_beside() -> Result<bool, LeverError> {
     let env = process_env();
     Ok(kv_beside_of(&read(&env, Scope::Overlap)?))
@@ -5023,16 +5023,7 @@ pub fn kv_beside() -> Result<bool, LeverError> {
 
 /// [`kv_beside`] of a reading that holds the row.
 fn kv_beside_of(levers: &Levers) -> bool {
-    on_unless_off(levers, KV_BESIDE)
-}
-
-/// The on or off of the row `name`, on when unset.
-fn on_unless_off(levers: &Levers, name: &str) -> bool {
-    match &levers.entry(name).value {
-        None => true,
-        Some(Value::Flag(on)) => *on,
-        v => panic!("{name} holds {v:?}, not on or off"),
-    }
+    levers.flag(KV_BESIDE)
 }
 
 /// `BLOOMERY_BEHIND` from the process environment ([`BEHIND`]), parsed as

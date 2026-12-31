@@ -7,7 +7,7 @@
 kind: ab
 question: do k and v run in q's shadow, or does q's launch grow by what theirs cost?
 term: decode tok/s @ the code prompt, Glimmer IQ3_XXS with dflash, RTX 5090, one slot, BLOOMERY_KV_BESIDE on
-  over off, one binary
+  over off, both arms set by word (unset is off), one binary
 unit: %
 predict: +4.0..+7.7
 rounds: 4
