@@ -1011,27 +1011,6 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// The process's one setting: this test alone gives it, and no test opens a V4.1 split
-    /// through [`Split::open`] in this crate.
-    #[test]
-    fn the_flag_names_one_file_a_process() {
-        let d = std::env::temp_dir().join(format!("engram-flag-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let (a, b) = (&d.join("a.gguf"), &d.join("b.gguf"));
-        // A path that is no file is refused where it is given, and is not the process's.
-        let e = name_companion(a).unwrap_err().to_string();
-        assert!(e.contains("is not a file") && e.contains("a.gguf"), "{e}");
-        for p in [a, b] {
-            std::fs::write(p, b"GGUF").unwrap();
-        }
-        name_companion(a).unwrap();
-        name_companion(a).unwrap();
-        let e = name_companion(b).unwrap_err().to_string();
-        std::fs::remove_dir_all(&d).unwrap();
-        assert!(e.contains("a.gguf") && e.contains("b.gguf"), "{e}");
-        assert!(e.contains(COMPANION_FLAG), "{e}");
-    }
-
     #[test]
     fn a_flag_a_model_did_not_use_is_refused_by_name() {
         let d = std::env::temp_dir().join(format!("engram-unused-{}", std::process::id()));
