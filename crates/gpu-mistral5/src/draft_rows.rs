@@ -19,7 +19,7 @@ use bloomery_gpu::mtp::{ArgmaxPArgs, MtpKernels};
 use bloomery_gpu::q8f32::{Bf16GemvIdsArgs, Mxfp8GemvIdsArgs};
 use bloomery_gpu::weights::{DevWeight, Weights};
 use bloomery_gpu::{Gpu, GpuError, PinnedStage};
-use cuda_core::DeviceBuffer;
+use cuda_core::{CudaStream, DeviceBuffer};
 
 /// What this file's errors name.
 const WHAT: &str = "mistral5::RowHead";
@@ -158,10 +158,22 @@ impl RowHead {
             .collect()
     }
 
+    /// Send the ids noted since the last call to the card's list: before the launches that score them
+    /// ([`RowHead::enqueue`]), and never inside a capture, whose replays would send this call's list
+    /// again. Asynchronous.
+    pub fn upload_noted(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        if self.seen.dirty {
+            self.stage
+                .write_and_upload_at(stream, &mut self.list, 0, &self.seen.slots)?;
+            self.seen.dirty = false;
+        }
+        Ok(())
+    }
+
     /// Enqueue the listed rows of `out` (the trunk's `output.weight`) by the row `x` and the argmax
-    /// over them. The list's new ids go up first. Two launches, and a block-quantized output's
-    /// quantization of `x`. Refused by name: a weight of a form [`RowHead::new`] opens no list for.
-    /// Asynchronous.
+    /// over them, the list as [`RowHead::upload_noted`] left it. Two launches, and a block-quantized
+    /// output's quantization of `x`. Refused by name: a weight of a form [`RowHead::new`] opens no list
+    /// for. Asynchronous, capturable.
     pub fn enqueue(
         &mut self,
         gpu: &Gpu,
@@ -170,11 +182,6 @@ impl RowHead {
         x: &DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let stream = gpu.stream();
-        if self.seen.dirty {
-            self.stage
-                .write_and_upload_at(stream, &mut self.list, 0, &self.seen.slots)?;
-            self.seen.dirty = false;
-        }
         let fault = gpu.unlabelled_sink();
         match (w.get(name), self.coded.as_mut()) {
             (Some(head @ DevWeight::KQuant { .. }), Some(coded)) => {

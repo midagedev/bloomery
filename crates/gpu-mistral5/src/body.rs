@@ -1333,6 +1333,10 @@ impl ChainBody for Body {
         Arch::Mistral5
     }
 
+    fn capture_seq(&mut self, gpu: &Gpu, w: &Weights) -> Result<usize, GpuError> {
+        self.capture_drafts(gpu, w)
+    }
+
     /// The step at `pos`; a position past the state is refused by name.
     fn decode_input(&mut self, token: u32, pos: u32) -> Result<StepIn, GpuError> {
         if pos as usize >= self.mixers.ctx() {
