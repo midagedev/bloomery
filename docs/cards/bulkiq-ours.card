@@ -1,3 +1,5 @@
+# Result (2026-12-31, tools of the day and not this card's leased A/B; two asks a depth): 16,384 ids 2,420 / 2,537 -> 2,415 / 2,517 tok/s,
+# 32,000 ids 2,765 / 2,821 -> 2,748 / 2,795: inside the band. The first ask of 8,302 ids reads 700 to 1,230 on either build.
 # Round bulkiq, the no-loss half: our DeepSeek-V4.1-Flash-1214-Q3_K_M (Q8_0 Engram), base tree against this one, same settings as bulkiq-iq.card.
 # Paper [derived]: 0 %. The pass's launches, their types, the rows, the slots lent and the bytes copied are the same: the Q3_K gate and up and the
 # Q4_K or Q5_K down reach the same grouped GEMM entries by the stack's own type where they came by the gate's. A stack's window is a few

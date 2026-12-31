@@ -1,3 +1,6 @@
+# Result (2026-12-31, tools of the day and not this card's leased A/B; two asks a depth, base 0.4.20): 8,302 ids 358 / 376 -> 637 / 725
+# tok/s, 16,384 ids 406 / 409 -> 789 / 804, 32,000 ids 420 / 421 -> 830 / 835: about 1.9 times, under the low case below at every
+# depth. The published files alone on the machine: 617 to 668 at 8,302 ids. Which term is short was not measured.
 # Round bulkiq: V4.1's one-pass prompt read over routed experts in I-quants, on DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M joined with our
 # Q8_0 Engram tables, bloomery-serve at the defaults but --ctx-size 65536 (a 32,000-id prompt), RTX 5090, base tree against this one.
 # The base reads the file in groups of 512 rows (its pass took Q3_K gates and ups alone): 379 tok/s at 8,302 ids [measured, 0.4.20].
