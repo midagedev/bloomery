@@ -198,9 +198,9 @@
 //! every position's streams: the first routed experts as plain calls of the same
 //! ids move them, at most an eighth of a batch's positions too far off and no
 //! whole chunk of them ([`FFN_MOVE`]; damage to fewer is not seen), and with no
-//! residency machine the first attention of each kind, batch-wide there alone,
-//! as a bulk call with none batch-wide moves them, no position too far off
-//! ([`ATTN_MOVE`]); where the slots are lent each live one holds its expert's
+//! residency machine the first attention of each kind and every engram past
+//! layer 0, batch-wide there alone, as a bulk call with none batch-wide moves
+//! them, no position too far off ([`ATTN_MOVE`]); where the slots are lent each live one holds its expert's
 //! bytes before a step runs on it. Under a lever of more than 4,096 rows that
 //! call's layers join in two chunks, by the share's count. The decode oracle over the prose
 //! ids, then [`BULK_CASES`] as one call each and [`BULK_SPLIT`] as two, held
@@ -505,7 +505,9 @@ mod gate {
     /// offset of δ of a row adds √(0.8 · s · δ), s = 2.9 / 127 a code's step, so
     /// 1e-7 is 4e-5, 9e-4, 4e-3 and 1e-2 after one to four projections, and
     /// never more than every code rounded afresh: 9.3e-3 a projection, 2.1e-2
-    /// for the five, 4e-2 with the softmax over two of them. The bound is twice
+    /// for the five, 4e-2 with the softmax over two of them. An engram is one
+    /// projection under the same bound: a gemv that reads its rows in f32 is
+    /// one rounding of the codes away, 6.6e-3. The bound is twice
     /// that most, as [`FFN_MOVE`]'s is; another token's row is √2 of the move.
     /// The clean tree reads medians of 1e-3 and at the farthest 1.5e-2. So no
     /// position may pass it: rounding is all that is left between the two calls
@@ -4021,7 +4023,8 @@ mod gate {
     /// nearest the plain calls'; and the attentions past layer 0, whose streams
     /// before no seam shows, of a layer that attends in one launch in a bulk
     /// pass or chunk by chunk (`LayerKind::one_launch`), over a compressed
-    /// stream or the window alone.
+    /// stream or the window alone. Behind the attentions, every engram past
+    /// layer 0.
     fn bulk_sub_layers(hp: &Hparams) -> Result<(SubLayer, Vec<SubLayer>), GateError> {
         use body::BatchSeamKind::{Attn, Engram, Ffn};
         let routed = hp.layers.iter().position(|k| k.routed);
@@ -4039,7 +4042,7 @@ mod gate {
                 .position(|k| kind(k) == kind(&hp.layers[l]));
             at == Some(l - 1)
         };
-        let attention: Vec<SubLayer> = (1..hp.layers.len())
+        let mut fronts: Vec<SubLayer> = (1..hp.layers.len())
             .filter(|&l| first(l))
             .map(|l| SubLayer {
                 before: match hp.layers[l].engram {
@@ -4052,13 +4055,20 @@ mod gate {
             })
             .collect();
         let by_chunk = |s: &SubLayer| !hp.layers[s.after.1].one_launch();
-        if !(attention.iter().any(by_chunk) && !attention.iter().all(by_chunk)) {
+        if !(fronts.iter().any(by_chunk) && !fronts.iter().all(by_chunk)) {
             return Err(format!(
                 "{NAME}: bulk seams: past layer 0 every layer attends by chunk, or none does"
             )
             .into());
         }
-        Ok((experts, attention))
+        let sites = (1..hp.layers.len()).filter(|&l| hp.layers[l].engram.is_some());
+        fronts.extend(sites.map(|l| SubLayer {
+            before: (Ffn, l - 1),
+            after: (Engram, l),
+            bound: ATTN_MOVE,
+            allowed: |_| 0,
+        }));
+        Ok((experts, fronts))
     }
 
     /// Calls of `parts` positions over `ids` from a reset: how each of `subs`
@@ -4162,11 +4172,12 @@ mod gate {
     /// The routed experts of a bulk call against plain calls of the same ids;
     /// the call is long enough that a lever of more than [`BULK_WIDE`] rows
     /// joins a layer in two chunks. With `live`, the live slots read back before
-    /// anything runs on them. Without it, the attention of each kind, in a bulk
-    /// call whose batch-wide projections run at that layer alone against one
-    /// that runs them at none: the layers before it are one path's, so the
-    /// streams it reads are the same bits ([`ATTN_MOVE`]). A residency machine
-    /// moves experts between two calls, so a load that runs one is not asked.
+    /// anything runs on them. Without it, the attention of each kind and the
+    /// engrams, in a bulk call whose batch-wide projections run at that layer
+    /// alone against one that runs them at none: the layers before it are one
+    /// path's, so the streams it reads are the same bits ([`ATTN_MOVE`]). A
+    /// residency machine moves experts between two calls, so a load that runs
+    /// one is not asked.
     ///
     /// What it does not catch: damage to the experts' rows that reaches under an
     /// eighth of every batch and no whole chunk — one copy of a cold expert with
@@ -4186,7 +4197,7 @@ mod gate {
             (P_MAX, false)
         };
         let (ids, width) = (corpus("prose", p)?, HC_STREAMS * hp.n_embd);
-        let (experts, attention) = bulk_sub_layers(hp)?;
+        let (experts, fronts) = bulk_sub_layers(hp)?;
         let experts = [experts];
         let parts: Vec<usize> = (0..p)
             .step_by(PLAIN_PART)
@@ -4237,19 +4248,23 @@ mod gate {
                 let set = m.body_parts(NAME)?.2.set_bulk_wide(layers);
                 Ok((set, stream_moves(m, (&ids, width), &[p], subs)?))
             };
-            let (mut set, by_chunk) = wide_at(0..0, &attention)?;
+            let (mut set, by_chunk) = wide_at(0..0, &fronts)?;
             let mut held = true;
-            for (sub, none) in attention.iter().zip(&by_chunk) {
+            for (sub, none) in fronts.iter().zip(&by_chunk) {
                 let layer = sub.after.1;
                 let (_, alone) = wide_at(layer..layer + 1, std::slice::from_ref(sub))?;
                 // Not one bit apart, the two calls ran one path.
-                set &= alone[0] != *none;
+                if alone[0] == *none {
+                    let kind = sub.after.0;
+                    println!("{NAME}: case bulk seams: {kind:?} layer {layer} ran one path");
+                    set = false;
+                }
                 let what = "batch-wide there alone, against nowhere";
                 held &= moves_within(what, sub, (&alone[0], none), width)?;
             }
             m.body_parts(NAME)?.2.set_bulk_wide(0..usize::MAX);
             println!(
-                "{NAME}: case bulk seams P={p}: the attention: {}; two paths {}",
+                "{NAME}: case bulk seams P={p}: the attention and engram: {}; two paths {}",
                 verdict(set & held),
                 verdict(set)
             );

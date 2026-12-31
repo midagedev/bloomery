@@ -12,7 +12,8 @@
 use super::*;
 use crate::span::{span, span_mut};
 use bloomery_gpu::gemm::{
-    Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmRoute,
+    Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels,
+    GemmRoute,
 };
 use bloomery_gpu::hc::HC_MAX_TOKENS;
 use bloomery_gpu::token_major::TokenMajor;
@@ -283,14 +284,17 @@ impl Glue {
 
 /// A whole batch's engram scratch, which a bulk pass lends the step
 /// ([`Glue::enqueue_wide_engram`]): room for the step's tokens in each, `x`
-/// the gathered rows, `act` their q8 form, `route` the one-expert table filled
-/// for the step's tokens, `kv` and `kn` the projection and the normalized
-/// keys, `gate` a gate a stream.
+/// the gathered rows, `q8` and `q8_1` their form for a Q8_0 and for a K-quant
+/// `engram_wkv`, `route` the one-expert table filled for the step's tokens,
+/// `kv` and `kn` the projection and the normalized keys, `gate` a gate a
+/// stream.
 pub struct WideEngram<'a> {
     pub g32: &'a Gemm32Kernels,
+    pub gemm: &'a GemmKernels,
     pub route: &'a GemmRoute,
     pub x: &'a mut DeviceBuffer<f32>,
-    pub act: &'a mut GemmAct32,
+    pub q8: &'a mut GemmAct32,
+    pub q8_1: &'a mut GemmAct,
     pub kv: &'a mut DeviceBuffer<f32>,
     pub kn: &'a mut DeviceBuffer<f32>,
     pub gate: &'a mut DeviceBuffer<f32>,
@@ -298,15 +302,16 @@ pub struct WideEngram<'a> {
 
 impl Glue {
     /// Whether [`Glue::enqueue_wide_engram`] runs the site at `layer`: a
-    /// Q8_0 `engram_wkv`, and no importance collector reading the chunks'
-    /// launches.
+    /// Q8_0 or K-quant `engram_wkv`, and no importance collector reading the
+    /// chunks' launches.
     pub fn wide_engram(&self, w: &Weights, layer: usize) -> Result<bool, GpuError> {
         let Some(site) = self.sites.iter().find(|s| s.layer == layer) else {
             return Ok(false);
         };
         let values = (self.shape.rows * self.shape.key_len) as usize;
         let wkv = Dense::of(w, &site.wkv, values, (HC_STREAMS + 1) * ROW)?;
-        Ok(matches!(wkv, Dense::Q8_0 { .. }) && bloomery_gpu::imatrix::collector().is_none())
+        let read = matches!(wkv, Dense::Q8_0 { .. }) || wkv.grouped().is_some();
+        Ok(read && bloomery_gpu::imatrix::collector().is_none())
     }
 
     /// Enqueue the engram step at `layer` for a batch's consecutive tokens
@@ -314,13 +319,15 @@ impl Glue {
     /// word and its tokens: [`Glue::enqueue_batch_engram`]'s launches over all
     /// of them at once, but the rows', a launch a chunk where the table is
     /// Q8_0 and a token elsewhere, and `engram_wkv`'s, the grouped GEMM over
-    /// the rows' q8 form. Every buffer of `a` is the tokens', token-major. The
+    /// the rows' q8 or q8_1 form. Every buffer of `a` is the tokens', token-major. The
     /// launches enqueued. Asynchronous, allocation-free.
     ///
     /// **Bits.** `engram_wkv` alone: a Q8_0 gemv there reads the rows in f32,
     /// the GEMM their q8 form, 32 values a scale. Of a Q8_0 table, whose
     /// blocks each hold a code of ±127, that form is the table's own codes and
-    /// scales, so only the order and rounding of the sums differ. A column
+    /// scales, so only the order and rounding of the sums differ. A Q5_K gemv
+    /// reads the rows in f32 too and the GEMM their q8_1 form, 256 values a
+    /// scale; the other K-quants' gemvs read that form themselves. A column
     /// reads its token's rows alone, whatever call or batch the token came in.
     #[allow(
         clippy::too_many_arguments,
@@ -356,12 +363,7 @@ impl Glue {
                 detail: format!("layer {layer} carries no engram site"),
             })?;
         let wide = (HC_STREAMS + 1) * ROW;
-        let Dense::Q8_0 { qs, d } = Dense::of(w, &site.wkv, values, wide)? else {
-            return Err(GpuError::Shape {
-                what: WHAT,
-                detail: format!("{} is no Q8_0 tensor", site.wkv),
-            });
-        };
+        let wkv = Dense::of(w, &site.wkv, values, wide)?;
         let fault = gpu.layer_sink(layer)?;
         let mut entries = 0;
         let mut n = 0;
@@ -408,19 +410,39 @@ impl Glue {
             }
             n += m;
         }
-        k.g32
-            .enqueue_quantize_gemm32(stream, k.x, n, k.act, fault)?;
-        k.g32.enqueue_gemm32(
-            stream,
-            Gemm32Args {
-                w: Gemm32Weight::Q8_0Plane { qs, d },
-                rows_per_expert: wide,
-                act: k.act,
-                route: k.route,
-                input: GemmInput::Shared { top_k: 1 },
-                y: k.kv,
-            },
-        )?;
+        let input = GemmInput::Shared { top_k: 1 };
+        if let Dense::Q8_0 { qs, d } = wkv {
+            k.g32.enqueue_quantize_gemm32(stream, k.x, n, k.q8, fault)?;
+            k.g32.enqueue_gemm32(
+                stream,
+                Gemm32Args {
+                    w: Gemm32Weight::Q8_0Plane { qs, d },
+                    rows_per_expert: wide,
+                    act: k.q8,
+                    route: k.route,
+                    input,
+                    y: k.kv,
+                },
+            )?;
+        } else {
+            let (ty, w) = wkv.grouped().ok_or_else(|| GpuError::Shape {
+                what: WHAT,
+                detail: format!("{} is no Q8_0 or K-quant tensor", site.wkv),
+            })?;
+            gpu.enqueue_quantize_gemm(k.x, n, k.q8_1, fault)?;
+            k.gemm.enqueue_gemm(
+                stream,
+                GemmArgs {
+                    ty,
+                    w,
+                    rows_per_expert: wide,
+                    act: k.q8_1,
+                    route: k.route,
+                    input,
+                    y: k.kv,
+                },
+            )?;
+        }
         self.engram.enqueue_key_norm(
             stream,
             KeyNormArgs {
