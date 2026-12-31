@@ -1,0 +1,24 @@
+# gsqq38-27b: the step priced launch by launch, a + bytes / B a type, fitted on Glimmer IQ3_XXS's step (nsys,
+# RTX 5090): matrices 7.49 ms (1.43 of them the 401 launches' own ramps), short launches 1.20, gaps 0.20, beta
+# and alpha 0.96: 9.85 ms, 101 tok/s [derived].
+# Hidden under a longer launch: beta and alpha as one stack beside q-k-v 0.96, the gate beside the conv and the
+# delta step 0.3, k and v beside q 0.13, up beside gate 0.2: 8.26 ms if all of it hides, 8.85 ms at the 63 % a
+# Bolt branch hid (boltfold-p2) [derived].
+kind: baseline
+question: does the 27B's GSQ-RCO IQ3_XXS-mtp file decode plain faster than llama.cpp 43f93ee's 116 tok/s on
+  the same file, card and context, now that the byte-bound launches of a layer run two at a time?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, prose at depth 512, bloomery-serve with
+  BLOOMERY_DRAFT=off, 32,768 positions, RTX 5090
+unit: tok/s
+predict: 113..121
+condition: one lease, the 5090 alone, the file's own plan with every weight on the card (the plan print names
+  no host byte); no row is [cpu-busy], [other-busy] or [cold]; the same servers then give the co-rows under
+  the draft, BLOOMERY_MTP_WIDTH unset and fixed, and the prompt rate at 8.4k ids
+reason: the first measured row of the low-bit 27B files, whose step no run has read; why now: the fork and
+  join edges of the captured graph are the one term no measured cell prices
+decide-in: over 116 the plain cell is won: take the draft rows and the prompt next; at 113 to 116 fuse the
+  SwiGLU with its quantizer (0.13 ms) and the residual adds (0.25 ms), then repeat
+decide-below: one nsys window of a step: read whether the second stream's launches overlap the first's; where
+  they do not, the edges cost more than they hide, and the pairs move into joint launches
+decide-above: the low-bit gemvs run nearer the memory's rate than the Glimmer step they were fitted on: re-fit
+  the table and skip the fusions

@@ -45,7 +45,7 @@ use super::head_argmax::HeadArgmaxState;
 use super::image::MediaCarrier;
 use super::placed::{ColsMix, ColsWalk, Placed, slot_chain};
 use super::plan::LayerPlan;
-use super::plan::{DeltaPlan, FfnPlan, GqaKind, GqaPlan, MixerPlan, Pairs};
+use super::plan::{DeltaPlan, FfnPlan, GqaKind, GqaPlan, MixerPlan, Pairs, input_fused};
 use super::program::{self, Tail, layer_ctx};
 use super::scratch::{Append256, AppendNorm, Arena, FlashPass, Io, KvPlanes, LayerStore, RecStore};
 use crate::flash_gqa::{partials_ms_len, partials_v_len, partials_v_len_256};
@@ -514,7 +514,7 @@ fn norm_core(
             )?;
         }
     }
-    if n.o_ty.kquant() {
+    if dispatch::reads_q8_1(n.o_ty) {
         let i = s.col(m)?;
         gpu.enqueue_quantize_q8_1_layer(&s.attn, &mut s.act_attn[i], c.layer)?;
     }
@@ -673,7 +673,7 @@ impl ChainOps for Slots35<'_, '_> {
             }
         }
         let i = s.col(m)?;
-        if n.o_ty.kquant() {
+        if dispatch::reads_q8_1(n.o_ty) {
             q35.gated.enqueue_q8act(
                 stream,
                 (&s.attn, &s.q),
@@ -730,7 +730,17 @@ impl ChainOps for Slots35<'_, '_> {
         let lin = &c.k.q35(WHAT)?.linear;
         let stream = gpu.stream();
         let nv = d.shape.n_v;
-        let Arena { pos, attn, gdn, .. } = &mut *s;
+        let i = s.col(m)?;
+        let Arena {
+            pos,
+            attn,
+            gdn,
+            normed,
+            act_x,
+            cols,
+            beside,
+            ..
+        } = &mut *s;
         let g = gdn
             .as_mut()
             .ok_or(GpuError::state(WHAT, "the arena's delta intermediates"))?;
@@ -746,28 +756,37 @@ impl ChainOps for Slots35<'_, '_> {
                 verify,
             });
         }
-        linear::seqs::enqueue_gdn_seqs(
-            lin,
-            stream,
-            GdnSeqsArgs {
-                x: &g.x,
-                b_raw: &g.b,
-                a_raw: &g.a,
-                ba_pitch: nv,
-                w: f32_gain(w, &d.conv)?,
-                dt_bias: f32_gain(w, &d.dt_bias)?,
-                ssm_a: f32_gain(w, &d.ssm_a)?,
-                pos,
-                shape: d.shape,
-                eps: c.eps,
-                fault: c.sink,
-                conv: &mut g.conv,
-                beta: &mut g.beta,
-                decay: &mut g.decay,
-                o: &mut g.o,
-            },
-            &mut recs,
-        )?;
+        let mut core = || {
+            let (b_raw, a_raw, ba_pitch) = delta::raw_rows(d, (&g.from_b, &g.b, &g.a), m)?;
+            linear::seqs::enqueue_gdn_seqs(
+                lin,
+                stream,
+                GdnSeqsArgs {
+                    x: &g.x,
+                    b_raw: &b_raw,
+                    a_raw: &a_raw,
+                    ba_pitch,
+                    w: f32_gain(w, &d.conv)?,
+                    dt_bias: f32_gain(w, &d.dt_bias)?,
+                    ssm_a: f32_gain(w, &d.ssm_a)?,
+                    pos,
+                    shape: d.shape,
+                    eps: c.eps,
+                    fault: c.sink,
+                    conv: &mut g.conv,
+                    beta: &mut g.beta,
+                    decay: &mut g.decay,
+                    o: &mut g.o,
+                },
+                &mut recs,
+            )
+        };
+        if input_fused(d) {
+            core()?;
+        } else {
+            let to = (cols.as_mut(), &mut *g.z);
+            delta::gate_beside(c, d, beside.as_mut(), (&act_x[i], normed), m, to, core)?;
+        }
         lin.norm_gate.enqueue_norm_gate(
             stream,
             NormGateArgs {

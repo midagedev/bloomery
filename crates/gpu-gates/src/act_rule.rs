@@ -194,7 +194,9 @@ impl SiteRel {
 ///   [`Q8_32_BLOCK`] under Q8_0, Q5_0, Q5_1 or IQ4_NL (`Q8Blocks32` and `GemmAct32`; a Q5_0 stack the
 ///   host tier reads takes ik's q8_2 blocks of the same 32 values). An IQ2_XS, IQ3_S or Q2_K expert
 ///   stack is read by the host tier alone, whose dot takes the q8_K blocks of [`QK_K`] values ik's
-///   takes, so ours is ik's there.
+///   takes, so ours is ik's there. A dense site of an i-quant or Q2_K reads q8_1 blocks of
+///   [`Q8_1_BLOCK`] on both arms (`site::kgemv`, the grouped GEMM), and one of IQ4_NL is loaded in
+///   Q8_0 planes of its own values (`placement::ModelTensors::card_format`), so it reads Q8_0's forms.
 ///   Bolt's body adds IQ2_XXS on the expert and the gemv (`iq2_xxs_gemv_sel`, `iq2_xxs_rows`) and
 ///   NVFP4 on the gemv (`nvfp4_gemv`, the ssm_in/ssm_out), every one reading q8_1 blocks of
 ///   [`Q8_1_BLOCK`]. For Q5_K this differs from [`Rule::of`], which names the
@@ -208,19 +210,29 @@ pub fn site_rel(ty: GgmlType, arm: Arm) -> Option<SiteRel> {
         )
         | (GgmlType::IQ3_XXS | GgmlType::IQ2_S, Arm::Expert) => Some(Q8_1_BLOCK),
         // Bolt's IQ2_XXS: the routed `iq2_xxs_gemv_sel` and the dense `iq2_xxs_rows` read q8_1.
-        (GgmlType::IQ2_XXS, Arm::Expert | Arm::Gemv) => Some(Q8_1_BLOCK),
+        (GgmlType::IQ2_XXS, _) => Some(Q8_1_BLOCK),
+        (
+            GgmlType::IQ1_S
+            | GgmlType::IQ1_M
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ3_S
+            | GgmlType::Q2_K,
+            Arm::Gemv | Arm::Gemm,
+        ) => Some(Q8_1_BLOCK),
         // Bolt's dense NVFP4 (`nvfp4_gemv`, the ssm_in/ssm_out) reads the engine's q8_1.
         (GgmlType::NVFP4, Arm::Gemv) => Some(Q8_1_BLOCK),
         (GgmlType::Q8_0, Arm::Gemm | Arm::Expert)
+        | (GgmlType::IQ4_NL, Arm::Gemm)
         | (GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::IQ4_NL, Arm::Expert)
         | (GgmlType::Q5_0, Arm::Gemv) => Some(Q8_32_BLOCK),
         // No card launch of these bodies reads IQ2_XS, IQ3_S or Q2_K experts; the host tier reads
         // their q8_K blocks as ik does (the same dot).
         (GgmlType::IQ2_XS | GgmlType::IQ3_S | GgmlType::Q2_K, Arm::Expert) => Some(QK_K),
         // BF16 words are read on the f32 rows, narrow (`bf16_gemv`) and wide (`bf16_tile_gemm`).
-        (GgmlType::Q8_0, Arm::Gemv) | (GgmlType::F32 | GgmlType::BF16, Arm::Gemv | Arm::Gemm) => {
-            None
-        }
+        (GgmlType::Q8_0 | GgmlType::IQ4_NL, Arm::Gemv)
+        | (GgmlType::F32 | GgmlType::BF16, Arm::Gemv | Arm::Gemm) => None,
         _ => return None,
     };
     let ik = match ty {
@@ -906,7 +918,6 @@ mod site_tests {
         // the engine's q8_1; ggml's dot takes q8_K, as the other i-quants do.
         assert_eq!(site_rel(GgmlType::IQ2_XXS, Arm::Expert), q(q256, q128));
         assert_eq!(site_rel(GgmlType::IQ2_XXS, Arm::Gemv), q(q256, q128));
-        assert_eq!(site_rel(GgmlType::IQ2_XXS, Arm::Gemm), None);
         // Bolt's dense NVFP4 (`nvfp4_gemv`) reads the engine's q8_1; mainline's alone, so no ik side.
         assert_eq!(site_rel(GgmlType::NVFP4, Arm::Gemv), q(None, q128));
         assert_eq!(site_rel(GgmlType::NVFP4, Arm::Gemm), None);
@@ -928,19 +939,30 @@ mod site_tests {
         }
         for arm in [Arm::Gemv, Arm::Gemm] {
             assert_eq!(site_rel(GgmlType::F32, arm), q(None, None));
+            assert_eq!(
+                site_rel(GgmlType::Q5_1, arm),
+                None,
+                "{arm:?}: no dense launch reads it"
+            );
+            // PIN(2026-12-31): the i-quants and Q2_K left the refused list when the dense sites took every
+            // raw-block type: `site::kgemv` and the grouped GEMM read the engine's q8_1, ggml's dot q8_K.
             for ty in [
-                GgmlType::IQ3_S,
+                GgmlType::IQ1_S,
+                GgmlType::IQ1_M,
+                GgmlType::IQ2_XXS,
+                GgmlType::IQ2_XS,
+                GgmlType::IQ2_S,
                 GgmlType::IQ3_XXS,
-                GgmlType::Q5_1,
-                GgmlType::IQ4_NL,
+                GgmlType::IQ3_S,
+                GgmlType::Q2_K,
             ] {
-                assert_eq!(
-                    site_rel(ty, arm),
-                    None,
-                    "{ty} {arm:?}: no dense launch reads it"
-                );
+                assert_eq!(site_rel(ty, arm), q(q256, q128), "{ty} {arm:?}");
             }
         }
+        // PIN(2026-12-31): IQ4_NL left it too: a shared expert's matrix loads in Q8_0 planes of its own values
+        // (`gguf::requant::q8_0_exact`), so ours reads Q8_0's forms and ggml's dot its own type's q8_2.
+        assert_eq!(site_rel(GgmlType::IQ4_NL, Arm::Gemv), q(q32, None));
+        assert_eq!(site_rel(GgmlType::IQ4_NL, Arm::Gemm), q(q32, q32));
         assert_eq!(site_rel(GgmlType::F32, Arm::Expert), None);
         let s = site_rel(GgmlType::Q8_0, Arm::Gemm).expect("a Q8_0 site");
         assert!((s.ik - crate::rounding::q8_32_rel()).abs() < 1e-15);
@@ -951,12 +973,6 @@ mod site_tests {
         // ([`BF16_REL`]); `a_bf16_site_counts_ik_s_bfloat16_activation` holds its row.
         for ty in [GgmlType::F16, GgmlType::MXFP4] {
             for arm in [Arm::Gemv, Arm::Gemm, Arm::Expert] {
-                assert_eq!(site_rel(ty, arm), None, "{ty} {arm:?}");
-            }
-        }
-        // Their experts are the host tier's alone; no dense site or card launch reads them.
-        for ty in [GgmlType::Q2_K, GgmlType::IQ2_XS] {
-            for arm in [Arm::Gemv, Arm::Gemm] {
                 assert_eq!(site_rel(ty, arm), None, "{ty} {arm:?}");
             }
         }

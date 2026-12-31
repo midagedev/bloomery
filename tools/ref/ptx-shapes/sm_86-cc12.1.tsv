@@ -507,6 +507,17 @@ generate_ds41   q2_0_gemv_sel32                          0           0
 # PIN(2026-12-31): q2_0_gemv_sel and q2_k_gemv_sel, the raw-block _sel of Q2_0 and Q2_K: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim.
 generate_ds41   q2_0_gemv_sel                            0           0
 generate_ds41   q2_k_gemv_sel                            0           0
+# PIN(2026-12-31): the ten *_gemv_cols (crates/gpu/src/raw_cols.rs), a dense raw-block matrix over several q8_1 columns: 0/0 [derived: the shape of the type's *_gemv_sel (one warp a row, the same sub-block decode), its one running sum eight f32 registers indexed by constants alone, far under the 255-register cap]; not measured on any arch until a scan runs.
+generate_ds41   iq1_m_gemv_cols                          0           0
+generate_ds41   iq1_s_gemv_cols                          0           0
+generate_ds41   iq2_s_gemv_cols                          0           0
+generate_ds41   iq2_xs_gemv_cols                         0           0
+generate_ds41   iq2_xxs_gemv_cols                        0           0
+generate_ds41   iq3_s_gemv_cols                          0           0
+generate_ds41   iq3_xxs_gemv_cols                        0           0
+generate_ds41   iq4_xs_gemv_cols                         0           0
+generate_ds41   q2_0_gemv_cols                           0           0
+generate_ds41   q2_k_gemv_cols                           0           0
 # PIN(2026-12-24): q3k_down_sel (crates/gpu/src/q3k_sel.rs), the Q3_K down a slot against its own column: spill 0 and no depot measured by the ptxas 13.3.73 scan at sm_86 (`ptx-scan --no-jit generate_ds41`); jit_local 0 [derived: no local array in the PTX].
 generate_ds41   q3k_down_sel                             0           0
 generate_ds41   q3k_gemv                                 0           0

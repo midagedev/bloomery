@@ -89,7 +89,7 @@ use crate::qtype::HostAct;
 /// A named type is one this build can size ([`GgmlType::blck_size`],
 /// [`GgmlType::type_size`]): it has a row in [`crate::QROWS`], the one owner
 /// of the facts a type has. Whether it can decode is a separate question
-/// ([`GgmlType::has_dequant`]), and Q4_0 and Q4_1 are named, sized and
+/// ([`GgmlType::has_dequant`]), and Q4_1 is named, sized and
 /// decoded by nothing here. `Unknown` carries every other tag: the
 /// slots ggml removed (4, 5, 31-33, 36-38) and the ids past the table. The
 /// loader accepts such tensors only far enough to name them, and every
@@ -445,6 +445,7 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quan
                 *o = half_to_f32(u16::from_le_bytes(*c));
             }
         }
+        GgmlType::Q4_0 => dequant_q4_0(&src[..need], dst),
         GgmlType::Q5_0 => dequant_q5_0(&src[..need], dst),
         GgmlType::Q5_1 => dequant_q5_1(&src[..need], dst),
         GgmlType::Q2_K => dequant_q2_k(&src[..need], dst),
@@ -474,8 +475,7 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quan
         GgmlType::MLX_A4H => dequant_mlx_a4(ty, AffinePair::F16, &src[..need], dst)?,
         GgmlType::MLX_A8H => dequant_mlx_a8(ty, AffinePair::F16, &src[..need], dst)?,
         GgmlType::F8E4M3 => e4m3_unit().decode(&src[..need], dst)?,
-        GgmlType::Q4_0
-        | GgmlType::Q4_1
+        GgmlType::Q4_1
         | GgmlType::I8
         | GgmlType::I16
         | GgmlType::I32
@@ -591,6 +591,25 @@ pub fn bf16_bits_to_f32(h: u16) -> f32 {
 }
 
 // ------------------------------------------------------------ legacy quants
+
+/// Port of `dequantize_row_q4_0` (ggml-quants.c). Block geometry (block_q4_0, 18 bytes / 32
+/// values): d f16 @0, qs[16] @2. Value j < 16 is `((qs[j] & 0xf) − 8)·d` and value j + 16 is
+/// `((qs[j] >> 4) − 8)·d`.
+fn dequant_q4_0(src: &[u8], dst: &mut [f32]) {
+    for (blk, out) in src
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0)
+    {
+        let d = half_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let (lo, hi) = out.split_at_mut(16);
+        for (j, &byte) in blk[2..18].iter().enumerate() {
+            lo[j] = (i32::from(byte & 0x0f) - 8) as f32 * d;
+            hi[j] = (i32::from(byte >> 4) - 8) as f32 * d;
+        }
+    }
+}
 
 /// Port of `dequantize_row_q5_0` (ggml-quants.c:1628). Block geometry
 /// (block_q5_0, ggml-common.h:196, 22 bytes / 32 values):
@@ -2671,12 +2690,13 @@ mod tests {
     }
 
     /// A row is what the dispatchers it feeds do: a type decodes when a CPU matmul takes it, and
-    /// besides those only BF16 decodes (named here, not read from the row), and
+    /// besides those only BF16 and Q4_0 decode (named here, not read from the row), and
     /// `dequant_row` decodes one zero block exactly when the row says so.
     #[test]
     fn a_row_is_what_its_dispatchers_do() {
         for row in QROWS {
-            let expected = row.host_act != HostAct::None || row.ty == GgmlType::BF16;
+            let expected =
+                row.host_act != HostAct::None || matches!(row.ty, GgmlType::BF16 | GgmlType::Q4_0);
             assert_eq!(row.dequant, expected, "{}: decode support", row.name);
             let zero_block = dequant_row(
                 row.ty,
@@ -2893,6 +2913,31 @@ mod tests {
             assert_eq!(s >> 7, (i.count_ones() & 1) as u8, "entry {i}");
         }
         assert_eq!(KMASK_IQ2XS, core::array::from_fn(|j| 1u8 << j));
+    }
+
+    /// Q4_0 over its block layout: byte `j` of a block holds value `j` in its low nibble and value
+    /// `j + 16` in its high one, each `(code − 8)·d`, every code in both. Mutant: the nibbles
+    /// swapped, or the offset 7.
+    #[test]
+    fn q4_0_decodes_every_code_in_both_nibbles() {
+        let mut src = Vec::new();
+        for d in [0.5f32, -0.25] {
+            src.extend_from_slice(&super::f32_to_f16_bits(d).to_le_bytes());
+            src.extend((0..16u8).map(|j| j | ((15 - j) << 4)));
+        }
+        let mut dst = [0.0f32; 64];
+        dequant_row(GgmlType::Q4_0, &src, &mut dst).unwrap();
+        for (b, d) in [0.5f32, -0.25].into_iter().enumerate() {
+            for j in 0..16 {
+                assert_eq!(dst[32 * b + j], (j as f32 - 8.0) * d, "block {b} value {j}");
+                assert_eq!(
+                    dst[32 * b + 16 + j],
+                    (7.0 - j as f32) * d,
+                    "block {b} value {}",
+                    16 + j
+                );
+            }
+        }
     }
 
     /// IQ4_NL over its block layout: every code in both nibbles of each byte
@@ -4329,7 +4374,7 @@ mod tests {
         ] {
             assert!(ty.dequants_alone(), "{ty}");
         }
-        for ty in [GgmlType::Q4_0, GgmlType::I8, GgmlType::F8E4M3_ROWS] {
+        for ty in [GgmlType::Q4_1, GgmlType::I8, GgmlType::F8E4M3_ROWS] {
             assert!(!ty.dequants_alone(), "{ty}: no decode");
         }
     }

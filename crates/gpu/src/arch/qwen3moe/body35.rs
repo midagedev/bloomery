@@ -93,9 +93,9 @@ use super::placed::{
     prompt_rows, tally_shape,
 };
 use super::plan::{
-    FfnPlan, FfnRoute, Flash, GqaKind, Kind35, LayerPlan, MixerPlan, ResidualPlan, SharedPlan,
-    SiteTy, beta_alpha, beta_alpha_fold, down_sel, gate_up_fused, input_fused, kind35, kinds35,
-    moe_fits, o_fused, out_fused, qkv_fused,
+    DeltaPlan, FfnPlan, FfnRoute, Flash, GqaKind, Kind35, LayerPlan, MixerPlan, ResidualPlan,
+    SharedPlan, SiteTy, beta_alpha, beta_alpha_fold, beta_alpha_stack, down_sel, gate_up_fused,
+    input_fused, kind35, kinds35, moe_fits, o_fused, out_fused, qkv_fused,
 };
 use super::prefill::{PrefillPath, PrefillPlan, PrefillStep, WIDE_FROM};
 use super::program::{Program, Tail};
@@ -106,7 +106,7 @@ use super::scratch::{
 use super::slot_pass::SlotIn;
 use super::swap35;
 use super::ubatch::UBATCH;
-use super::wide::{GEMV_COLS, arena_bytes};
+use super::wide::{self, GEMV_COLS, arena_bytes};
 use super::wide38::STREAM_FLOOR;
 use crate::checkpoint::{self, Checkpoints};
 use crate::folder::{Model, Origin};
@@ -554,17 +554,31 @@ fn recovery_of(
 }
 
 /// The types the embedding and the head read (`crate::site`): the embedding
-/// Q3_K, Q4_K, Q5_K or Q6_K rows, Q8_0 planes or BF16 words (a checkpoint folder's table as
-/// stored); the head Q6_K, Q4_K, Q8_0 or NVFP4 (`Head`).
+/// Q3_K, Q4_K, Q5_K, Q6_K, IQ1_M, IQ2_S, IQ3_S or IQ4_XS rows, Q8_0 planes or BF16 words (a
+/// checkpoint folder's table as stored); the head the types [`Head`] reads without a BF16 load
+/// (`accepts::head_of_widened`).
 const EMBED: &[SiteTy] = &[
     SiteTy::Q3K,
     SiteTy::Q4K,
     SiteTy::Q5K,
     SiteTy::Q6K,
+    SiteTy::Iq1M,
+    SiteTy::Iq2S,
+    SiteTy::Iq3S,
+    SiteTy::Iq4Xs,
     SiteTy::Q8_0,
     SiteTy::Bf16,
 ];
-const HEAD_TY: &[SiteTy] = &[SiteTy::Q6K, SiteTy::Q4K, SiteTy::Q8_0, SiteTy::Nvfp4];
+const HEAD_TY: &[SiteTy] = &[
+    SiteTy::Q3K,
+    SiteTy::Q4K,
+    SiteTy::Q5K,
+    SiteTy::Q6K,
+    SiteTy::Iq3S,
+    SiteTy::Iq4Xs,
+    SiteTy::Q8_0,
+    SiteTy::Nvfp4,
+];
 
 /// The forms the layers the common card leg runs ([`model::placement::accepts::LegSplit::Common`]) hold
 /// buffers of, from `file`'s header: [`CommonForms::NONE`] unless the read is a
@@ -631,13 +645,22 @@ fn join_gate_inp(stream: &CudaStream, w: &mut Weights, l: usize) -> Result<(), G
 /// Layer `l`'s β and α projections copied into their joined stack
 /// ([`beta_alpha`]; `Weights::join_rows_copy`: the parts stay resident for
 /// the arms that read them apart), when the gemv arm's one-row input half
-/// folds the stack into its one q·k·v launch ([`beta_alpha_fold`]).
-fn join_delta(stream: &CudaStream, w: &mut Weights, l: usize) -> Result<(), GpuError> {
-    let (b, a) = (
-        model::arch::qwen35moe::names::ssm_beta(l),
-        model::arch::qwen35moe::names::ssm_alpha(l),
-    );
-    w.join_rows_copy(stream, &[b.as_str(), a.as_str()], beta_alpha(l))
+/// folds the stack into its one q·k·v launch ([`beta_alpha_fold`]); moved into it, the parts leaving
+/// the map, where every arm launches the stack ([`beta_alpha_stack`]); left alone otherwise.
+fn join_delta(
+    stream: &CudaStream,
+    w: &mut Weights,
+    d: &DeltaPlan,
+    l: usize,
+) -> Result<(), GpuError> {
+    let parts = [d.beta.as_str(), d.alpha.as_str()];
+    if beta_alpha_stack(d) {
+        w.join_rows(stream, &parts, beta_alpha(l))
+    } else if beta_alpha_fold(d) {
+        w.join_rows_copy(stream, &parts, beta_alpha(l))
+    } else {
+        Ok(())
+    }
 }
 
 /// What a layer's plan reads of the arena's dims: the rows its sites are read at.
@@ -655,7 +678,12 @@ fn plan_dims(d: &Dims) -> PlanDims {
 /// file: each site in its type and shape (`site::site`), each norm and
 /// parameter table an F32 plane of its shape — the FFN's stacks only when
 /// `stacks` (a placed load's are its placed side's to check, `placed`).
-fn check_resident(w: &Weights, d: &Dims, p: &LayerPlan, stacks: bool) -> Result<(), GpuError> {
+fn check_resident(
+    w: &Weights,
+    d: &Dims,
+    (l, p): (usize, &LayerPlan),
+    stacks: bool,
+) -> Result<(), GpuError> {
     let (h, ff) = (d.hidden, d.ff);
     let on =
         |name: &str, rows: usize, k: usize, ty: SiteTy| site::site(w, WHAT, name, (rows, k), ty);
@@ -681,8 +709,12 @@ fn check_resident(w: &Weights, d: &Dims, p: &LayerPlan, stacks: bool) -> Result<
             f32_site(w, &dp.ssm_norm, 1, linear::HEAD)?;
             on(&dp.qkv, c, h, dp.qkv_ty)?;
             on(&dp.gate, nv * linear::HEAD, h, dp.gate_ty)?;
-            on(&dp.beta, nv, h, dp.beta_ty)?;
-            on(&dp.alpha, nv, h, dp.alpha_ty)?;
+            if beta_alpha_stack(dp) {
+                on(&beta_alpha(l), 2 * nv, h, dp.beta_ty)?;
+            } else {
+                on(&dp.beta, nv, h, dp.beta_ty)?;
+                on(&dp.alpha, nv, h, dp.alpha_ty)?;
+            }
             on(&dp.ssm_out, h, nv * linear::HEAD, dp.out_ty)?;
         }
         MixerPlan::ShortConv(_) => {
@@ -755,7 +787,8 @@ impl Forms {
                 MixerPlan::Gqa(g) => {
                     hid.extend([g.q_ty, g.k_ty, g.v_ty]);
                     attn.push(g.o_ty);
-                    out_gate |= g.kind == GqaKind::Gated256 && !g.o_ty.kquant();
+                    out_gate |= g.kind == GqaKind::Gated256
+                        && !(dispatch::reads_q8_1(g.o_ty) && wide::gates_in_quantizer(g.o_ty));
                     if !qkv_fused(g) {
                         alone(g.q_ty, d.q_rows);
                         alone(g.k_ty, d.kv_len());
@@ -1166,7 +1199,7 @@ fn draft_layer(
     let prefix = blk(l, "");
     let mut w = Weights::load_where(gpu.stream(), file, |name| name.starts_with(&prefix))?;
     join_ffn(gpu.stream(), &mut w, &plan.ffn, l)?;
-    check_resident(&w, d, &plan, true)?;
+    check_resident(&w, d, (l, &plan), true)?;
     Ok((w, plan))
 }
 
@@ -1429,13 +1462,15 @@ impl GpuModel<Body35> {
             max_rows,
             stacks: Arc::new(swap35::stacks(plan.model, |l| Ok(carded.on_card(l)? > 0))?),
         };
-        // The joined β·α stack's fold is decided by the plan's types, which
-        // the placed load's join closure does not hold: its flag per layer,
-        // read here.
-        let fold_ba: Vec<bool> = pre
+        // How a delta layer's β and α join is the plan's types' to say, and the
+        // plans move into the body: each delta layer's plan, for the join.
+        let deltas: Vec<Option<DeltaPlan>> = pre
             .plans
             .iter()
-            .map(|p| matches!(&p.mixer, MixerPlan::Delta(d) if beta_alpha_fold(d)))
+            .map(|p| match &p.mixer {
+                MixerPlan::Delta(d) => Some(d.clone()),
+                _ => None,
+            })
             .collect();
         GpuModel::load_placed_with(
             file,
@@ -1449,11 +1484,11 @@ impl GpuModel<Body35> {
                         GpuError::shape(WHAT_P, format!("layer {l} past the description"))
                     })?;
                     join_router(stream, w, spec, l)?;
-                    let fold = fold_ba.get(l).ok_or_else(|| {
+                    let delta = deltas.get(l).ok_or_else(|| {
                         GpuError::shape(WHAT_P, format!("layer {l} past the plans"))
                     })?;
-                    if *fold {
-                        join_delta(stream, w, l)?;
+                    if let Some(d) = delta {
+                        join_delta(stream, w, d, l)?;
                     }
                 }
                 Ok(())
@@ -1485,8 +1520,8 @@ impl GpuModel<Body35> {
 impl Body35 {
     /// The whole-card load: each routed layer's router joined with its
     /// shared gate, and its stacks with its shared expert where the plan
-    /// folds it in ([`join_ffn`]), each folded delta layer's β and α copied
-    /// into their joined stack ([`join_delta`]), then the body
+    /// folds it in ([`join_ffn`]), each delta layer's β and α joined where its
+    /// plan launches them as one ([`join_delta`]), then the body
     /// ([`Body35::build`]).
     fn load(
         gpu: &Gpu,
@@ -1497,8 +1532,8 @@ impl Body35 {
     ) -> Result<Body35, GpuError> {
         for (l, plan) in pre.plans.iter().enumerate() {
             join_ffn(gpu.stream(), w, &plan.ffn, l)?;
-            if matches!(&plan.mixer, MixerPlan::Delta(d) if beta_alpha_fold(d)) {
-                join_delta(gpu.stream(), w, l)?;
+            if let MixerPlan::Delta(d) = &plan.mixer {
+                join_delta(gpu.stream(), w, d, l)?;
             }
         }
         Body35::build(gpu, w, pre, (o, o.ubatch, verifies), None)
@@ -1541,8 +1576,8 @@ impl Body35 {
         let ctx = o.ctx;
         let stream = gpu.stream();
         let mut stores = Vec::with_capacity(plans.len());
-        for (kind, plan) in kinds.iter().zip(&plans) {
-            check_resident(w, &d, plan, placed.is_none())?;
+        for (l, (kind, plan)) in kinds.iter().zip(&plans).enumerate() {
+            check_resident(w, &d, (l, plan), placed.is_none())?;
             stores.push(match *kind {
                 Kind35::Gqa(..) => LayerStore::Kv(KvPlanes::new(stream, &d, o.kv)?),
                 Kind35::Delta(shape) => {
@@ -1570,7 +1605,7 @@ impl Body35 {
         let every = checkpoint_every(asked, &d)?;
         let ckpt = sequence_checkpoints(gpu.context(), checkpoint_lens(&kinds), ctx, every)?;
         let recovery = recovery_of(stream, &plans, &stores, verifies)?;
-        let s = Arena::with(stream, d, 1, forms)?;
+        let mut s = Arena::with(stream, d, 1, forms)?;
         let sp = StepParams::new(stream, true)?;
         let mut a = Arena::with(stream, d, MAX_PASS_ROWS, forms)?;
         let rp = PassRecord::new(stream)?;
@@ -1599,6 +1634,10 @@ impl Body35 {
             .then(|| MediaRows::new(stream, d.hidden))
             .transpose()?;
         a.verify_delta(verifies);
+        if placed.is_none() {
+            s.fork(gpu)?;
+            a.fork(gpu)?;
+        }
         Ok(Body35 {
             vocab,
             eps,

@@ -1655,7 +1655,7 @@ pub(crate) fn raw_gate_up_launch<'a>(
 /// The experts of a raw stack of `bb`-byte super-blocks — the words a row
 /// the card upload's, `stream_words` over the rows' bytes — or the shape
 /// error naming `what` and `name`.
-fn stack_experts(
+pub(crate) fn stack_experts(
     what: &'static str,
     name: &'static str,
     bb: usize,

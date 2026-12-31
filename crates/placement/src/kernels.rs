@@ -1538,9 +1538,20 @@ mod tests {
         // PIN(2026-12-24): and f32, an index pool's projection requantized the same way (a
         // llama.cpp-converted Hy4.1-flash file keeps the two in f32); derivation: the same planes
         // for the same rows, `gguf::card`'s `an_f32_matrix_in_q8_0_planes_counts_whole_blocks`.
+        // PIN(2026-12-31): and q4_0, q5_0, q2_0 and iq4_nl, a shared expert's matrix no by-name entry reads at
+        // its width (`ModelTensors::card_format`); derivation: a block of each is i8 codes times one f16 scale a
+        // whole number of 32-value groups, which the planes hold exactly (`gguf::requant::q8_0_exact`).
         assert_eq!(
             held(CardFormat::Q8_0Planes),
-            [GgmlType::F32, GgmlType::Q8_0, GgmlType::Q6_K]
+            [
+                GgmlType::F32,
+                GgmlType::Q5_0,
+                GgmlType::Q8_0,
+                GgmlType::Q6_K,
+                GgmlType::IQ4_NL,
+                GgmlType::Q2_0,
+                GgmlType::Q4_0,
+            ]
         );
         for (f, ty) in [
             (CardFormat::Q5_0, GgmlType::Q5_0),

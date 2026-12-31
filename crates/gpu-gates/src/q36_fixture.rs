@@ -7,11 +7,13 @@
 //! types, so it holds only the launch arithmetic and its refusals. The tier the gate runs in, the
 //! card budget a plan is made under and the move-proof print belong to `crate::tier`.
 //!
-//! A layer has one of two launch layouts, each a property of its header and nothing else:
+//! A layer has one of three launch layouts, each a property of its header and nothing else:
 //! - **joined**: Q4_K mixer sites (the `attn_qkv` of a delta layer and the `attn_v` of an
 //!   attention layer may be Q6_K) and a shared expert of its routed stacks' types;
 //! - **unjoined**: Q8_0 mixer sites but the β and α projections, F32, and a shared expert apart
-//!   from the routed stacks (every part of another type than its stack's).
+//!   from the routed stacks (every part of another type than its stack's);
+//! - **raw**: mixer sites the card reads in the file's raw blocks (the i-quants, Q2_K and Q2_0) but
+//!   the β and α projections, BF16, and a shared expert of its routed stacks' types.
 //!
 //! A layer that matches neither is a named error, and so is a joined mixer beside an apart
 //! shared expert (or the reverse): no count is derived for a layout nobody has counted.
@@ -55,6 +57,12 @@ const PASS_V_LAUNCHES: usize = 2;
 /// norm and the output projection into `normed` with the residual add; no site is row-major past
 /// one row, so a pass holds the same launches as a row.
 const UNJOINED_MIXER_LAUNCHES: usize = 10;
+/// Launches of a raw layer's mixer, either kind, at any row count of the gemv arm: the norm with its
+/// quantizer; three projections, each alone (a delta layer's q·k·v, its β and α as one stack, and its
+/// gate; an attention layer's q, k and v); three middle launches (the conv, the delta step and the
+/// gated norm; the rope, the flash segment pass and merge); the output rows' q8_1, the output
+/// projection and the residual add. No site is row-major.
+const RAW_MIXER_LAUNCHES: usize = 10;
 /// Launches of an apart shared expert's feed-forward block: the norm and the router on the f32
 /// rows its gate and up read, the card list, the routed gate·up, the routed slots' quantizer, the
 /// routed down `_sel`, the shared gate and up, the SwiGLU, the shared down and the host-sum
@@ -139,12 +147,38 @@ enum Rule {
     Joined { q6: bool },
     /// The unjoined layout.
     Unjoined,
+    /// The raw layout.
+    Raw,
+}
+
+/// Whether the card reads a dense site of `ty` in the file's raw blocks, token-major.
+fn raw(ty: GgmlType) -> bool {
+    use GgmlType::{IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, Q2_0, Q2_K};
+    matches!(
+        ty,
+        IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S | IQ4_XS | Q2_K | Q2_0
+    )
 }
 
 /// The rule `layer` matches, `None` when its sites match none.
 fn rule_of(layer: &Layer) -> Option<Rule> {
-    use GgmlType::{F32, Q4_K, Q6_K, Q8_0};
+    use GgmlType::{BF16, F32, Q4_K, Q6_K, Q8_0};
     match (layer.mixer, layer.shared) {
+        (
+            Mixer::Delta {
+                qkv,
+                gate,
+                alpha: BF16,
+                beta: BF16,
+                out,
+            },
+            Shared::Joined,
+        ) if raw(qkv) && raw(gate) && raw(out) => Some(Rule::Raw),
+        (Mixer::Attention { q, k, v, out }, Shared::Joined)
+            if raw(q) && raw(k) && raw(v) && raw(out) =>
+        {
+            Some(Rule::Raw)
+        }
         (
             Mixer::Delta {
                 qkv,
@@ -211,7 +245,8 @@ impl Shape {
                         "layer {l}: no launch rule for {:?} with its shared expert {:?} (the \
                          joined layout: Q4_K sites, `attn_qkv` or `attn_v` Q4_K or Q6_K, shared \
                          expert joined; the unjoined layout: Q8_0 sites, β and α F32, shared \
-                         expert apart)",
+                         expert apart; the raw layout: i-quant, Q2_K or Q2_0 sites, β and α \
+                         BF16, shared expert joined)",
                         layer.mixer, layer.shared
                     )
                 })?;
@@ -345,6 +380,7 @@ impl Shape {
                         }
                 }
                 (Rule::Unjoined, _) => UNJOINED_MIXER_LAUNCHES + APART_FFN_LAUNCHES,
+                (Rule::Raw, _) => RAW_MIXER_LAUNCHES + JOINED_FFN_LAUNCHES,
             })
             .sum();
         EMBED_LAUNCHES + layers + HEAD_LAUNCHES
@@ -369,6 +405,7 @@ impl Shape {
                         + if *q6 { PASS_V_LAUNCHES } else { 0 }
                 }
                 (Rule::Unjoined, _) => UNJOINED_MIXER_LAUNCHES + APART_FFN_LAUNCHES,
+                (Rule::Raw, _) => RAW_MIXER_LAUNCHES + JOINED_FFN_LAUNCHES,
             })
             .sum();
         EMBED_LAUNCHES + layers
@@ -450,6 +487,48 @@ mod tests {
             },
             shared: Shared::Apart,
         }
+    }
+
+    /// A delta layer and an attention layer of raw-block sites, β and α of type `rate`.
+    fn raw_pair(rate: GgmlType) -> Vec<Layer> {
+        use GgmlType::{IQ1_M, IQ2_S, IQ3_S, IQ4_XS, Q2_K};
+        let mixers = [
+            Mixer::Delta {
+                qkv: IQ3_S,
+                gate: IQ1_M,
+                alpha: rate,
+                beta: rate,
+                out: IQ2_S,
+            },
+            Mixer::Attention {
+                q: Q2_K,
+                k: IQ4_XS,
+                v: IQ4_XS,
+                out: IQ3_S,
+            },
+        ];
+        mixers
+            .map(|mixer| Layer {
+                mixer,
+                shared: Shared::Joined,
+            })
+            .to_vec()
+    }
+
+    /// A raw layer launches each projection alone, β and α as one, the same at one row and in a pass:
+    /// ten mixer launches and the joined block's five; β and α of F32 beside raw sites are a layout with
+    /// no rule. Mutant: the raw arm of either count dropped, or a rule that takes any β and α.
+    #[test]
+    fn a_raw_layer_launches_each_projection_alone() {
+        let shape = Shape::from_layers(raw_pair(GgmlType::BF16)).expect("raw");
+        assert_eq!(shape.nodes_decode(true), 1 + 2 * (10 + 5) + 3);
+        assert_eq!(shape.nodes_decode(false), shape.nodes_decode(true));
+        assert_eq!(shape.nodes_pass(), 1 + 2 * (10 + 5));
+        assert_eq!(shape.nodes_slot().expect("joined"), 1 + 2);
+        let e = Shape::from_layers(raw_pair(F32))
+            .expect_err("f32 rates beside raw sites")
+            .to_string();
+        assert!(e.contains("layer 0: no launch rule"), "{e}");
     }
 
     /// The real Q4_K_M file's header (40 layers at interval 4): the 14 delta layers with a Q6_K

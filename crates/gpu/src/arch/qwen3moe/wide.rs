@@ -44,7 +44,8 @@ use super::dispatch::{Ctx, PassCtx};
 use super::experts::CombineArgs;
 use super::hostleg::{HostCombineArgs, HostLegKernels};
 use super::plan::{
-    DeltaPlan, FfnPlan, FfnRoute, Flash, GqaKind, GqaPlan, Pairs, SharedPlan, SiteTy,
+    DeltaPlan, FfnPlan, FfnRoute, Flash, GqaKind, GqaPlan, Pairs, SharedPlan, SiteTy, beta_alpha,
+    beta_alpha_stack,
 };
 use super::program::{Program, Tail};
 use super::scratch::{
@@ -489,6 +490,13 @@ pub(super) fn flash_gates(n: &GqaPlan) -> bool {
     n.kind == GqaKind::Gated256 && n.flash == Flash::Quads
 }
 
+/// Whether the head-256 half's output gate runs in the quantizer of its output projection's rows on
+/// the wide arm ([`gated_256_core`]): a projection of type `ty` whose GEMM reads the q8_1 blocks of
+/// 128, a K-quant's or an i-quant's. Any other takes the gated rows as f32.
+pub(super) fn gates_in_quantizer(ty: SiteTy) -> bool {
+    site::reads_wide(ty) == site::Form::Q8x128
+}
+
 /// The head-256 half's middle ([`attn_core`]). Where the gated flash serves
 /// the heads ([`flash_gates`]): the k norm and the turn of its first 64
 /// values with the cache append, then one prompt flash over the `[q | gate]`
@@ -599,7 +607,7 @@ fn gated_256_core(
         n.flash,
     )?;
     let act_attn = &mut wd.act_attn;
-    if n.o_ty.kquant() {
+    if gates_in_quantizer(n.o_ty) {
         let a = act_attn.q128.as_mut().ok_or(GpuError::state(
             WHAT_GATED,
             "the wide part's q8_1 blocks of the attention rows",
@@ -655,7 +663,7 @@ fn gated_256_out(c: &Ctx<'_>, n: &GqaPlan, s: &mut Arena, m: usize) -> Result<()
         attn_o,
         ..
     } = wide_of(wide, WHAT_GATED)?;
-    let gated: &DeviceBuffer<f32> = if n.o_ty.kquant() || flash_gates(n) {
+    let gated: &DeviceBuffer<f32> = if gates_in_quantizer(n.o_ty) || flash_gates(n) {
         attn
     } else {
         gated_rows
@@ -930,7 +938,8 @@ fn neox_128_out(
 /// A delta layer's input half at `m` rows: `x` normed and quantized into the
 /// forms its projections read, then three of its projections — `attn_qkv`,
 /// β and α — into the arena's `x`, `b` and `a` blocks, each a GEMM of its
-/// type; `attn_gate` runs after the delta step with the gated norm
+/// type, β and α one GEMM over the two blocks where the load holds them as one
+/// stack ([`beta_alpha_stack`]); `attn_gate` runs after the delta step with the gated norm
 /// ([`delta_gate`]).
 pub(super) fn delta_in(
     c: &Ctx<'_>,
@@ -973,6 +982,10 @@ pub(super) fn delta_in(
     let (a, t) = (wd.act_hid.input(normed), (&wd.dense, GemmInput::PerSlot));
     let (ch, nv) = (d.shape.channels(), d.shape.n_v);
     gemm(c, (d.qkv_ty, &d.qkv), ch, &a, t, m, &mut g.x)?;
+    if beta_alpha_stack(d) {
+        let ba = beta_alpha(c.layer);
+        return gemm(c, (d.beta_ty, &ba), 2 * nv, &a, t, m, &mut g.from_b);
+    }
     gemm(c, (d.beta_ty, &d.beta), nv, &a, t, m, &mut g.b)?;
     gemm(c, (d.alpha_ty, &d.alpha), nv, &a, t, m, &mut g.a)
 }

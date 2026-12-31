@@ -104,7 +104,11 @@ impl ModelTensors {
     ///   `HeadEntry::Bf16`, `EmbedEntry::Bf16`, the router's bf16 entries).
     ///   Every other bf16 tensor (a norm, a tensor it does not name) stays
     ///   [`CardFormat::Bf16AsF32`]: the kernels that read those read f32
-    ///   values.
+    ///   values;
+    /// - a shared expert's matrix [`ModelTensors::bf16_words`] names (a site
+    ///   launched by name, which reads f32 rows as a bf16 one does) of a type no
+    ///   by-name entry reads at its row width (`widens_to_q8_0`):
+    ///   [`CardFormat::Q8_0Planes`] of the same values.
     #[must_use]
     pub fn card_format(&self, t: &ModelTensor) -> Option<CardFormat> {
         if t.role == Role::Head && t.name == HEAD_TENSOR {
@@ -122,6 +126,9 @@ impl ModelTensors {
                 | Role::Router,
                 Some(CardFormat::Bf16AsF32),
             ) if (self.bf16_words)(t) && t.ty == GgmlType::BF16 => Some(CardFormat::Bf16Raw),
+            (Role::SharedExpert, _) if (self.bf16_words)(t) && widens_to_q8_0(t) => {
+                Some(CardFormat::Q8_0Planes)
+            }
             (_, f) => f,
         }
     }
@@ -659,10 +666,25 @@ pub fn file_card_format(name: &str, ty: GgmlType, k: u64) -> Option<CardFormat> 
     }
 }
 
+/// Whether a site launched by name loads matrix `t` in the Q8_0 planes of its own values
+/// ([`gguf::requant::q8_0_exact`]): its type has no by-name entry (Q4_0, IQ4_NL), or one that reads
+/// whole super-blocks of 256 values only where its row is whole blocks of 32 alone (Q2_0, Q5_0:
+/// Qwen3.8-Flash-Next's shared expert down, 640 values a row).
+fn widens_to_q8_0(t: &ModelTensor) -> bool {
+    let k = t.dims.first().copied().unwrap_or(0);
+    let read = match t.ty {
+        GgmlType::Q5_0 | GgmlType::Q2_0 => k.is_multiple_of(256),
+        _ => false,
+    };
+    gguf::requant::q8_0_exact(t.ty) && !read && k > 0 && k.is_multiple_of(32)
+}
+
 /// Whether `card` is a quantized layout other than file type `file`'s own
-/// ([`CardFormat::of`]): the card then holds values the file does not.
+/// ([`CardFormat::of`]) that holds values the file does not: Q8_0 planes hold the values of a type
+/// [`gguf::requant::q8_0_exact`] names.
 fn requantizes(file: GgmlType, card: CardFormat) -> bool {
     CardFormat::of(file) != Some(card)
+        && !(card == CardFormat::Q8_0Planes && gguf::requant::q8_0_exact(file))
         && matches!(
             card,
             CardFormat::Q5_0

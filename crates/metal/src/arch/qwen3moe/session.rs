@@ -224,14 +224,15 @@ pub(crate) const PROJECTED: &[SiteTy] = &[
     SiteTy::F32,
 ];
 
-/// The site lists the plan reads: [`PROJECTED`] for the projections and for
-/// the stacks list, which also holds β and α (the routed stacks and the
+/// The site lists the plan reads: [`PROJECTED`] for the projections, for β
+/// and α and for the stacks list (the routed stacks and the
 /// shared parts it names are held to the dispatch lists below as well), every
 /// other list [`LAUNCHED`].
 pub const SITES: Sites35 = Sites35 {
     proj: PROJECTED,
     dense: PROJECTED,
     stacks: PROJECTED,
+    rates: PROJECTED,
     gate_up: LAUNCHED,
     down: LAUNCHED,
     shared: LAUNCHED,

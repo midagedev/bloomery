@@ -437,13 +437,15 @@ mod tests {
             GgmlType::IQ2_S,
             GgmlType::IQ1_S,
             GgmlType::IQ1_M,
+            GgmlType::Q4_0,
         ] {
             assert!(ty.has_dequant(), "{ty}");
         }
         // PIN(2026-10-16): IQ2_XXS (type 16) left the refused set when `dequant_row` began to decode it.
-        // PIN(2026-10-25): IQ1_S (type 19) and IQ2_S (type 22) left it for the same reason; Q4_0 and Q4_1 are
-        // types `dequant_row` still refuses.
-        for type_id in [2u32, 3] {
+        // PIN(2026-10-25): IQ1_S (type 19) and IQ2_S (type 22) left it for the same reason.
+        // PIN(2026-12-31): Q4_0 (type 2) left it for the same reason; Q4_1 (type 3) and I8 (type 24) are types
+        // `dequant_row` refuses.
+        for type_id in [3u32, 24] {
             let ty = GgmlType::from_u32(type_id);
             assert!(!ty.has_dequant(), "{ty}");
             let Err(e) = opened_as(type_id, NAME, &[256, 2], 256) else {
