@@ -37,7 +37,7 @@ use cuda_device::ptx_asm;
 /// others. A site where the payload could carry meaning keeps the software
 /// path.
 #[inline(always)]
-pub(crate) fn half_to_f32(bits: u16) -> f32 {
+pub fn half_to_f32(bits: u16) -> f32 {
     let sign = ((bits >> 15) as u32) << 31;
     let exp = ((bits >> 10) & 0x1f) as u32;
     let mant = (bits & 0x3ff) as u32;

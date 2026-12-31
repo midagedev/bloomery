@@ -25,6 +25,11 @@
 //!   at once, the launch a site of the type runs (`eng_m<m>`) and, for Q5_K, the entry that reads the matrix once for
 //!   them (`once_m<m>`). The `kcal dense` row is `kcal few`'s.
 //!
+//! - `headscan`: a head of 248,320 rows of 2,048 Q6_K values at one and three columns, read in two bits a value by a probe
+//!   no engine path launches (`shared/head_scan.rs`): `scan_m<m>`, and `walk4_m<m>` with four rows a warp. `headscan_q6k`
+//!   is the engine's exact launch at the same widths. The scan is held to the exact launch over the matrix whose low bits
+//!   are at their middle (`SCAN_BAND`), then to its own one-column launch bit for bit.
+//!
 //! Every candidate of a configuration gives the same bits (checked on their first launch, a mismatch is a named error, an
 //! all-zero result too; a `fewrow` group's arms of unequal widths are held to the one-column oracle, non-finite bits and
 //! columns that do not differ being named errors). `--check` stops there and needs no timing lease. `--time` (lead-only, through
@@ -40,6 +45,8 @@
 
 #[path = "shared/bench.rs"]
 mod bench_arm;
+#[path = "shared/head_scan.rs"]
+mod head_scan;
 
 fn main() -> std::process::ExitCode {
     bloomery_gpu_gates::exit_with("bench_picks", picks::run())
@@ -49,8 +56,10 @@ mod picks {
     use crate::bench_arm::{
         GREPS, N, ROUNDS, burst, fill_pattern, fill_pattern_f32, print_arm, replay,
     };
+    use crate::head_scan::{self, HeadScan};
     use bloomery_gpu::arch::qwen3moe::experts::{ExpertKernels, GateUpArgs};
     use bloomery_gpu::autotune::Mcol;
+    use bloomery_gpu::fused::readback_q8act;
     use bloomery_gpu::gemm::{
         GEMM_BN, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmKernels,
         GemmRoute, Q8_0pEntry,
@@ -1739,6 +1748,170 @@ mod picks {
         Ok(())
     }
 
+    const SCAN_ROWS: usize = 248_320;
+    const SCAN_MS: [usize; 2] = [1, 3];
+    const SCAN: [&str; 2] = ["scan_m1", "scan_m3"];
+    const SCAN_WALK4: [&str; 2] = ["walk4_m1", "walk4_m3"];
+    /// How far the scan may lie from the exact launch over its values, over the column's largest: the two add the same
+    /// products in another order, each sum of 32 lanes off by a few of its largest partial's ulps.
+    const SCAN_BAND: f32 = 1e-5;
+
+    /// The head read in two bits a value, and the engine's exact launch beside it (module doc).
+    fn headscan(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
+        const LABEL: &str = "headscan_248320x2048";
+        const EXACT: &str = "headscan_q6k_248320x2048";
+        let (scans, exacts) = (o.keeps(LABEL), o.keeps(EXACT));
+        if !scans && !exacts {
+            return Ok(());
+        }
+        let stream = gpu.stream();
+        let wide = SCAN_MS[SCAN_MS.len() - 1];
+        let (rows, k) = (SCAN_ROWS, head_scan::K);
+        let host = fill_pattern_f32(wide * k);
+        let act = |x: &[f32]| -> Result<Q8Act, GateError> {
+            let m = x.len() / k;
+            let mut a = Q8Act::with_k(stream, m, k)?;
+            gpu.enqueue_quantize_q8_1(&DeviceBuffer::from_host(stream, x)?, &mut a)?;
+            stream.synchronize()?;
+            Ok(a)
+        };
+        let by_m = SCAN_MS
+            .into_iter()
+            .map(|m| act(&host[..m * k]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let by_col = (0..wide)
+            .map(|c| act(&host[c * k..(c + 1) * k]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let words = q6k_words(rows, k);
+        // The one-column launches of the columns, the reference of every width.
+        let one_by_one =
+            |one: &dyn Fn(&CudaStream, usize, &mut DeviceBuffer<f32>) -> Result<(), GpuError>,
+             s: &CudaStream| {
+                let mut out = Vec::with_capacity(rows * wide);
+                for c in 0..wide {
+                    let mut y = DeviceBuffer::<f32>::zeroed(s, rows)?;
+                    one(s, c, &mut y)?;
+                    s.synchronize()?;
+                    out.extend(y.to_host_vec(s)?.iter().map(|v| v.to_bits()));
+                }
+                Ok(out)
+            };
+        let cfg = |label: &str, bytes: usize| Cfg {
+            label: label.to_owned(),
+            family: "headscan",
+            fields: format!("rows={rows} k={k} ms=1,3"),
+            rows,
+            m: wide,
+            copies: copies(bytes as u64),
+            bytes: bytes as u64,
+            rule: "-",
+        };
+
+        if exacts {
+            let cfg = cfg(EXACT, rows * 210 * (k / 256));
+            let ws = (0..cfg.copies)
+                .map(|_| DeviceTensor::upload(stream, &words, rows, 210 * (k / 256) / 4))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (ws, by_m, by_col) = (&ws, &by_m, &by_col);
+            let mut cands = Vec::new();
+            for (i, m) in SCAN_MS.into_iter().enumerate() {
+                let mut c = Cand::new(
+                    ["eng_m1", "eng_m3"][i],
+                    Layout::Chunked,
+                    Box::new(move |s, n, y| gpu.enqueue_gemv_q6k_on(s, &ws[n], &by_m[i], y)),
+                );
+                (c.cols, c.base) = (m, if i == 0 { "" } else { "eng_m1" });
+                cands.push(c);
+            }
+            let one = move |s: &CudaStream, c: usize, y: &mut DeviceBuffer<f32>| {
+                gpu.enqueue_gemv_q6k_on(s, &ws[0], &by_col[c], y)
+            };
+            let oracle: Oracle<'_> = Box::new(move |s| one_by_one(&one, s));
+            run_cfg_with(gpu, o, &cfg, &cands, Some(&oracle))?;
+        }
+        if !scans {
+            return Ok(());
+        }
+
+        let kernel = &HeadScan::load(gpu)?;
+        let form = |a: &Q8Act, m: usize| -> Result<_, GateError> {
+            Ok(head_scan::cols(&readback_q8act(stream, a)?, m).upload(stream)?)
+        };
+        let xs = SCAN_MS
+            .into_iter()
+            .zip(&by_m)
+            .map(|(m, a)| form(a, m))
+            .collect::<Result<Vec<_>, _>>()?;
+        let singles = by_col
+            .iter()
+            .map(|a| form(a, 1))
+            .collect::<Result<Vec<_>, _>>()?;
+        let planes = head_scan::planes(&words);
+        scan_is_the_product(gpu, kernel, (&words, &planes), (&by_m[1], &xs[1]))?;
+
+        let cfg = cfg(LABEL, rows * head_scan::ROW_BYTES);
+        let ws = (0..cfg.copies)
+            .map(|_| planes.upload(stream))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (ws, xs, singles) = (&ws, &xs, &singles);
+        let mut cands = Vec::new();
+        for (names, per_warp) in [(SCAN, 1), (SCAN_WALK4, 4)] {
+            for (i, m) in SCAN_MS.into_iter().enumerate() {
+                let mut c = Cand::new(
+                    names[i],
+                    Layout::Col,
+                    Box::new(move |s, n, y| kernel.enqueue(s, &ws[n], &xs[i], per_warp, y)),
+                );
+                (c.cols, c.base) = (m, if i == 0 { "" } else { names[0] });
+                cands.push(c);
+            }
+        }
+        let one = move |s: &CudaStream, c: usize, y: &mut DeviceBuffer<f32>| {
+            kernel.enqueue(s, &ws[0], &singles[c], 1, y)
+        };
+        let oracle: Oracle<'_> = Box::new(move |s| one_by_one(&one, s));
+        run_cfg_with(gpu, o, &cfg, &cands, Some(&oracle))
+    }
+
+    /// The scan of `words`' planes against the engine's exact launch over the matrix whose values the scan reads
+    /// ([`head_scan::low_bits_at_the_middle`]), every row and column within [`SCAN_BAND`].
+    fn scan_is_the_product(
+        gpu: &Gpu,
+        kernel: &HeadScan,
+        (words, planes): (&[u32], &head_scan::Planes<Vec<u32>>),
+        (act, x): (&Q8Act, &head_scan::CardCols),
+    ) -> Result<(), GateError> {
+        let (stream, rows, m) = (gpu.stream(), SCAN_ROWS, x.m);
+        let middle = head_scan::low_bits_at_the_middle(words);
+        let w = DeviceTensor::upload(stream, &middle, rows, middle.len() / rows)?;
+        let mut want = DeviceBuffer::<f32>::zeroed(stream, rows * m)?;
+        gpu.enqueue_gemv_q6k_on(stream, &w, act, &mut want)?;
+        let mut got = DeviceBuffer::<f32>::zeroed(stream, rows * m)?;
+        kernel.enqueue(stream, &planes.upload(stream)?, x, 1, &mut got)?;
+        stream.synchronize()?;
+        let (want, got) = (want.to_host_vec(stream)?, got.to_host_vec(stream)?);
+        for c in 0..m {
+            let most = (0..rows).fold(0f32, |a, r| a.max(want[r * m + c].abs()));
+            let off = |r: usize| (got[c * rows + r] - want[r * m + c]).abs();
+            // A NaN is off too, so the test is what lies within.
+            let within = |r: usize| off(r) <= SCAN_BAND * most;
+            if most == 0.0 || !(0..rows).all(within) {
+                let r = (0..rows).find(|&r| !within(r)).unwrap_or(0);
+                return Err(format!(
+                    "bench_picks: headscan: row {r} of column {c} scans to {}, the exact product of its values is {} (the \
+                     column's largest {most})",
+                    got[c * rows + r],
+                    want[r * m + c]
+                )
+                .into());
+            }
+        }
+        println!(
+            "kcal scan rows={rows} m={m} product=within {SCAN_BAND:e} of the column's largest"
+        );
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let o = opts()?;
         let gpu = Gpu::new()?;
@@ -1750,6 +1923,7 @@ mod picks {
         fewrow(&gpu, &o)?;
         moerun(&gpu, &o)?;
         densecols(&gpu, &o)?;
+        headscan(&gpu, &o)?;
         Ok(())
     }
 }
