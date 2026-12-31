@@ -1168,11 +1168,15 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               highest, and none while no width beats the plain step by its margin. A \
               single-sequence pass can cut a full proposal to a prefix. Batched MTP rounds \
               price all active slots together, choose proposal depths before drafting and \
-              pack complete windows within the body's row bounds. While no expert moves \
-              (`BLOOMERY_RESIDENCY=off`) widths never change a generated token; under adaptive \
-              residency a flip lands a fixed number of passes after it is planned, so a width \
-              that changes the pass sequence moves the token a flip lands at, and a reply can \
-              differ at a near-tie. `fixed` verifies every proposal whole, the same-binary arm. A drafting \
+              pack complete windows within the body's row bounds. Where a verify's rows are the \
+              step's bit for bit and no expert moves (`BLOOMERY_RESIDENCY=off`) widths never \
+              change a generated token. Under adaptive residency a flip lands a fixed number of \
+              passes after it is planned, so a width that changes the pass sequence moves the \
+              token a flip lands at; and where a served verify rounds its rows to BF16 (the \
+              Glimmer seat's) a row's bits follow whether a step or a verify ran it. `cost` reads \
+              the wall, so two runs can then part at a near-tie. `fixed` reads no clock and \
+              verifies every proposal whole: the same requests run the same passes, the arm to \
+              compare texts by. A drafting \
               server prints an `mtp width` record a request under `cost`. Refused by name on a \
               run that drafts nothing. Read once at `main`, the policy every window of the \
               process runs by; no setter changes it between calls.",

@@ -184,7 +184,8 @@ where
 /// A draft's window behind the width chooser, as the owner drives it. One
 /// impl, over every [`Spark`] draft and its pass width.
 trait Driven<B: ChainBody + 'static> {
-    /// The width chooser's record for the last request, then the prompt call.
+    /// The width chooser's record for the last request, then the prompt call, in the chooser's turn for one
+    /// ([`Choosing::prompt_by`]).
     fn prompt_call(&mut self, s: &mut Session<B>, ids: &[u32]) -> Result<u32, SessionError>;
     fn stepped(&mut self, s: &mut Session<B>, last: u32, next: u32) -> Result<(), SessionError>;
     fn pass(
@@ -224,7 +225,7 @@ where
 {
     fn prompt_call(&mut self, s: &mut Session<B>, ids: &[u32]) -> Result<u32, SessionError> {
         super::drafted::print_widths(self);
-        self.draft_mut().draft_mut().feed_call(s, ids)
+        self.draft_mut().prompt_by(|d| d.feed_call(s, ids))
     }
 
     fn stepped(&mut self, s: &mut Session<B>, last: u32, next: u32) -> Result<(), SessionError> {
@@ -347,7 +348,7 @@ impl<B: ChainBody + 'static> ServedSpark<B> {
         D: Spark<B>,
         Window<M>: Widths,
     {
-        let spec = s.with_draft::<Choosing<D>, M>(behind::<B, D>(draft, mode, rule)?, log)?;
+        let spec = s.with_draft::<Choosing<D>, M>(behind::<B, D, M>(draft, mode, rule)?, log)?;
         Ok(ServedSpark {
             window: Box::new(spec),
             file,
@@ -873,17 +874,17 @@ where
 
 /// `d` behind the width chooser of `mode` by `rule` ([`runtime::width`]): a seat's
 /// drafts are the chooser's, whatever their own width.
-pub fn behind<B, D>(d: D, mode: WidthMode, rule: Rule) -> Result<Choosing<D>, SessionError>
+pub fn behind<B, D, const M: usize>(
+    d: D,
+    mode: WidthMode,
+    rule: Rule,
+) -> Result<Choosing<D>, SessionError>
 where
     B: Prompt + Keep + Rows + Rollback,
     D: RtDraft<Session<B>>,
+    Window<M>: Widths,
 {
-    Ok(<D as Chosen<Session<B>>>::choosing_by(
-        d,
-        mode,
-        rule,
-        Wall::new(),
-    )?)
+    Ok(<D as Chosen<Session<B>>>::choosing_by(d, mode, rule, Wall::new())?.on_window::<M>()?)
 }
 
 /// The slot count the DSpark draft decides, when it does: its window is one
