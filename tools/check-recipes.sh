@@ -154,6 +154,10 @@ fi
 smoke_guard_self_test
 smoke_tier_guard "$JF" "$HERE/tools/fixture-dirs.tsv" "$HERE/tools/ref/ref-paths.sh" "$HERE/tools/ref/models"
 
+# The one source rule only the device compiler knows, minutes into a box build.
+python3 "$HERE/tools/check-device-index.py" --self-test > /dev/null
+python3 "$HERE/tools/check-device-index.py" >&2
+
 if command -v just > /dev/null 2>&1; then
   just --justfile "$JF" --summary > /dev/null
 fi
