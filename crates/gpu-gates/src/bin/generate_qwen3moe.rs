@@ -1492,6 +1492,7 @@ mod cli {
         let mut inputs = PlanInputs::describe(file)?;
         let kv = KvChoice::choose(None, levers.qwen3_kv_set())?.kv;
         inputs.kv = inputs.kv.with_kv(kv.pair());
+        bloomery_gpu_gates::qwen_seat::hold_bottlenecks(&mut inputs, levers.qwen38_hc_q8())?;
         Ok(inputs)
     }
 
@@ -1914,6 +1915,7 @@ mod cli {
             bloomery_levers::STEP_STATS,
             bloomery_levers::QWEN38_EXPERTS,
             bloomery_levers::QWEN38_NARROW,
+            bloomery_levers::QWEN38_HC,
             bloomery_levers::QWEN35_TILE,
             bloomery_levers::QWEN3_KV,
             bloomery_levers::KV_FLOOR,
@@ -1973,6 +1975,13 @@ mod cli {
                      products; --dump-taps runs a qwen3moe file"
                 )
                 .into());
+            }
+            if levers.qwen38_hc_q8() {
+                return Err(
+                    "BLOOMERY_QWEN38_HC=q8_0 holds a qwen4exp file's hyper-connection matrices in \
+                     Q8_0 planes; --dump-taps runs a qwen3moe file"
+                        .into(),
+                );
             }
             if levers.kv_floor_set() != bloomery_levers::KvFloor::Unset {
                 return Err(
@@ -2296,6 +2305,14 @@ mod cli {
             return Err(format!(
                 "BLOOMERY_QWEN38_NARROW={word} picks the arm of a qwen4exp file's Q8_0 products; \
                  a {} file's have one",
+                family.name()
+            )
+            .into());
+        }
+        if levers.qwen38_hc_q8() && family != Family::Qwen38 {
+            return Err(format!(
+                "BLOOMERY_QWEN38_HC=q8_0 holds a qwen4exp file's hyper-connection matrices in Q8_0 \
+                 planes; a {} file has none",
                 family.name()
             )
             .into());

@@ -1,0 +1,21 @@
+# gsqdraft-fnext-mtp: Qwen3.8-Flash-Next IQ3_XXS with its MTP draft, which the q5_K output kept closed.
+# Needs branch gsqopen (277268c2a) merged: the draft then reads the target's q5_K output whole, 437 MB a draft step.
+# The same model in UD-Q4_K_XL: 83 tok/s plain, 113 to 122 with MTP, 2.26 ids kept a pass, so a pass is 19.2 ms or 1.6
+# plain steps. Here 1.6 x 7.1 ms + 2.2 draft steps x 0.28 ms for the whole head = 12.0 ms: 188 tok/s, +34 % [derived].
+# The draft's 2.79 GB takes about 1,560 card experts of 13,328: 15 to 25 host slots more a row, 0.3 ms a pass.
+kind: ab
+question: what does the MTP draft bring on Qwen3.8-Flash-Next IQ3_XXS once its q5_K output has a form?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, the four prompts of the baselines, bloomery-serve on
+  Qwen3.8-Flash-Next IQ3_XXS, RTX 5090; changed arm BLOOMERY_DRAFT unset with the shared Q8_0 draft file beside the
+  target, base arm BLOOMERY_DRAFT=off, one binary
+unit: %
+predict: 15..55
+rounds: 3
+condition: one lease, the 5090 alone; the changed arm's load prints draft=mtp, the base arm's draft=off; the
+  texts may part where the residency rule moves an expert between card and host; accepted and proposed ids a round are read beside the rate; no row is [cpu-busy],
+  [other-busy] or [cold]
+decide-in: ship it as the default, then convert the DFlash 2 drafter for this target, whose blocks are what Strata's
+  234, 357, 166 and 250 tok/s come from
+decide-below: read ids kept a pass against 2.26 first, then the draft step: at over 1.2 ms each the whole q5_K head is
+  the cost, and a q5_K row-list product takes 0.19 ms a step of it off
+decide-above: the verify's rows share more than 1.6 steps says: try a fixed width of 4

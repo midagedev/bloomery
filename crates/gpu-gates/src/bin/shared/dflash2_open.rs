@@ -307,6 +307,35 @@ pub fn reserve(draft: &Split, hp: &Hparams, target_is_dir: bool) -> Result<u64, 
     Ok(layers + weights + working + HEAD_SCRATCH + TAP_SLACK)
 }
 
+/// Card bytes of the Q8_0 copy a draft of up to [`Head::NARROW_ROWS`] head rows makes of the GGUF
+/// `target`'s output matrix ([`owner_weights`]), which [`reserve`] does not count: 0 where the card
+/// holds the matrix in a form the draft's head reads in place.
+#[allow(
+    dead_code,
+    reason = "a shared module: the Qwen3.8 seat's targets come in types the head reads no row of"
+)]
+pub fn own_head_bytes(target: &Split, hp: &Hparams) -> Result<u64, GateError> {
+    let name = bloomery_gpu::weights::head_tensor(target);
+    let (_, t) = target
+        .find(name)
+        .ok_or_else(|| format!("{WHAT}: no tensor {name} in the target file"))?;
+    let in_place = matches!(
+        t.ty,
+        GgmlType::Q6_K
+            | GgmlType::Q4_K
+            | GgmlType::Q8_0
+            | GgmlType::BF16
+            | GgmlType::MXFP8
+            | GgmlType::NVFP4
+            | GgmlType::NVFP4_ROWS
+    );
+    Ok(if in_place {
+        0
+    } else {
+        (hp.n_vocab * (hp.n_embd + hp.n_embd / 16)) as u64
+    })
+}
+
 /// Card bytes a plan should reserve for a DFlash2 draft at `path` (either a GGUF file or an NVFP4
 /// assistant folder) beside a target model whose head is read in place, together with its header.
 pub fn reserve_path(path: &Path, target_is_dir: bool) -> Result<(Hparams, u64), GateError> {

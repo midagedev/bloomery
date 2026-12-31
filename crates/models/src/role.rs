@@ -12,6 +12,10 @@ pub enum Role {
     IndexPool,
     /// Hyper-connection mixing: on the layer's card.
     HyperConnection,
+    /// The down and the up of a hyper-connection mix that goes through a rank bottleneck, read as
+    /// Q8_0 planes: on the layer's card, a bf16 or q6_K one requantized to those planes at load. No
+    /// file is described with it; a load that asks for the planes gives it to those matrices.
+    HyperBottleneck,
     /// The router weight and its selection bias: on the layer's card.
     Router,
     /// The pre-FFN norm: on the layer's card.
@@ -61,6 +65,7 @@ impl fmt::Display for Role {
             Role::Attention => "attn",
             Role::IndexPool => "index_pool",
             Role::HyperConnection => "hc",
+            Role::HyperBottleneck => "hc_bottleneck",
             Role::Router => "router",
             Role::FfnNorm => "ffn_norm",
             Role::SharedExpert => "shexp",

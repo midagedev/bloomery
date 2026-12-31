@@ -331,6 +331,7 @@ pub(super) fn place_whole(
         Role::Attention
         | Role::IndexPool
         | Role::HyperConnection
+        | Role::HyperBottleneck
         | Role::Router
         | Role::FfnNorm
         | Role::SharedExpert

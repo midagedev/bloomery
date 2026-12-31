@@ -721,7 +721,9 @@ impl fmt::Display for Requantized {
 /// trunk's `hc_*_up` as q6_K. Every other hyper-connection K-quant keeps the file's blocks (a
 /// program that reads none refuses it by its type pin). An index pool's f32 projection is
 /// requantized to Q8_0 planes the same way: the pool kernels read those planes only, and
-/// llama.cpp's converter writes the two 128-wide projections of `hy_v4_flash` in f32.
+/// llama.cpp's converter writes the two 128-wide projections of `hy_v4_flash` in f32. A bf16 or
+/// q6_K matrix of a mix's bottleneck ([`Role::HyperBottleneck`]) is requantized to them because its
+/// load asked: a step reads each whole, and the planes are 34 bytes a 32 values where bf16 is 64.
 // PIN(2026-12-05): q6_K joined the hyper-connection role's requantized types, through
 // `CardFormat::holds`; derivation: the file's 80 q6_K `hc_*_up` (8192 rows of 256 values,
 // 1,720,320 B) hold 2,228,224 B as Q8_0 planes, the bytes of the file's own q8_0 `output_hc_up`.
@@ -733,6 +735,9 @@ pub fn card_format_of_role(ty: GgmlType, role: Role) -> Option<CardFormat> {
             Some(CardFormat::Bf16AsF32)
         }
         (Role::HyperConnection, Some(CardFormat::KQuant)) if ty == GgmlType::Q6_K => {
+            Some(CardFormat::Q8_0Planes)
+        }
+        (Role::HyperBottleneck, _) if matches!(ty, GgmlType::BF16 | GgmlType::Q6_K) => {
             Some(CardFormat::Q8_0Planes)
         }
         (Role::IndexPool, Some(CardFormat::F32)) => Some(CardFormat::Q8_0Planes),
