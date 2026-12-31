@@ -43,7 +43,7 @@ use bloomery_gpu::joined::Joins;
 use bloomery_gpu::relu2_clamp::Relu2ClampKernels;
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::RouterKernels;
 use bloomery_gpu::weights::{DevWeight, Weights};
-use bloomery_gpu::{Gpu, GpuError};
+use bloomery_gpu::{Branch, Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::placement::kernels::DownForms;
 
@@ -1170,6 +1170,34 @@ impl Program {
             self.enqueue_join(gpu, w, b, None, N_EXPERT)?;
         }
         Ok(())
+    }
+
+    /// [`Program::enqueue_block`] with the mixer and the back on `branch`, beside the router, the
+    /// latent down-projection and the card's experts, joined before the slots' sum
+    /// ([`Program::enqueue_mixer_on`] says why the two share no row). A block whose routed branch no
+    /// shortcut feeds waits for its own back, so it runs on the card's stream alone, as does one
+    /// without an `E` sublayer. At most [`crate::lin::GEMV_COLS`] rows, the most a second stream's sites take.
+    pub fn enqueue_block_beside(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        b: usize,
+        embed: Option<&DeviceBuffer<f32>>,
+        mixer: &mut dyn Mixer,
+        branch: &mut Branch,
+    ) -> Result<(), GpuError> {
+        if !self.is_moe(b) || moe_plan(&self.blocks, b)?.shortcut.is_none() {
+            return self.enqueue_block(gpu, w, b, embed, mixer);
+        }
+        self.enqueue_boundary(gpu, b, embed)?;
+        let fork = branch.fork()?;
+        self.enqueue_route(gpu, w, b)?;
+        self.enqueue_card_experts(gpu, w, b, N_EXPERT)?;
+        let side = (gpu, fork.stream());
+        self.enqueue_mixer_on(side, b, mixer)?;
+        self.enqueue_back_on(side, w, b)?;
+        fork.join()?;
+        self.enqueue_join(gpu, w, b, None, N_EXPERT)
     }
 
     /// Enqueue the readout after the last block: its pending write fused with the readout read

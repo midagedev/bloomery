@@ -5,7 +5,9 @@
 //! spawning (`std::thread::scope` with 32 spawns) costs more than the work.
 //! This crate keeps the workers resident instead: they spin briefly for
 //! back-to-back dispatches (`BLOOMERY_SPIN`) and park on a condvar when idle,
-//! so a quiet machine does not burn 32 cores spinning.
+//! so a quiet machine does not burn 32 cores spinning. A caller about to
+//! dispatch now and then over a longer stretch keeps them spinning through it
+//! ([`Pool::keep_hot`]).
 //!
 //! The topology reader, the pin call and the barrier discipline are ported
 //! from `crates/q3k-cpu/src/main.rs` (its `ccd_topology`, `pin` and the
@@ -160,6 +162,11 @@ struct WorkerParkLine {
     /// decode step this is the number that separates a futex-wake dispatch
     /// from a spin-only one.
     worker_parks: AtomicUsize,
+    /// The [`Hot`] guards up. A worker reads it only when its spin budget runs
+    /// out, and spins on while it is nonzero. The handshake with a worker on
+    /// its way to park is `seq`'s: the guard raises `hot` THEN reads `parked`,
+    /// the worker raises `parked` THEN reads `hot`, all SeqCst.
+    hot: AtomicUsize,
 }
 
 /// The dispatcher's park state, read by every worker when it completes a job
@@ -396,6 +403,35 @@ impl Pool {
         }
     }
 
+    /// Keep the workers spinning for the next dispatch until the guard drops:
+    /// none parks, and those parked now are woken. For a caller that dispatches
+    /// now and then over a stretch longer than the spin budget and waits for
+    /// something else between: it waits alone, and no worker's arrival is part
+    /// of its wait. Guards count, on any threads; after the last one each worker
+    /// spins its budget out and parks.
+    pub fn keep_hot(&self) -> Hot<'_> {
+        self.worker_park.hot.fetch_add(1, Ordering::SeqCst);
+        self.wake_parked();
+        Hot { pool: self }
+    }
+
+    /// Whether a [`Pool::keep_hot`] guard is up.
+    #[must_use]
+    pub fn hot(&self) -> bool {
+        self.worker_park.hot.load(Ordering::Relaxed) > 0
+    }
+
+    /// Wake the parked workers, after the store they are to see.
+    fn wake_parked(&self) {
+        if self.worker_park.parked.load(Ordering::SeqCst) != 0 {
+            // A worker that raised `parked` holds `lock` until it is inside
+            // `wait`, so taking the lock here means the notify cannot land
+            // between its recheck and its wait.
+            let _g = self.cold.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.cold.cv_work.notify_all();
+        }
+    }
+
     /// Split `n` into `threads()` contiguous chunks and run `f` on each, in
     /// parallel, returning when every chunk is done.
     ///
@@ -454,13 +490,7 @@ impl Pool {
         }
         self.caller.dispatches.fetch_add(1, Ordering::Relaxed);
         let cur = self.work.seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-        if self.worker_park.parked.load(Ordering::SeqCst) != 0 {
-            // A worker that raised `parked` holds `lock` until it is inside
-            // `wait`, so taking the lock here means the notify cannot land
-            // between its recheck and its wait.
-            let _g = self.cold.lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.cold.cv_work.notify_all();
-        }
+        self.wake_parked();
 
         // The calling thread runs the last chunk itself, in parallel with the
         // resident workers.
@@ -586,6 +616,7 @@ impl Pool {
             worker_park: WorkerParkLine {
                 parked: AtomicUsize::new(0),
                 worker_parks: AtomicUsize::new(0),
+                hot: AtomicUsize::new(0),
             },
             dispatcher_park: DispatcherParkLine {
                 dispatcher_parked: AtomicBool::new(false),
@@ -683,9 +714,16 @@ impl Pool {
                     std::hint::spin_loop();
                     continue;
                 }
+                if self.worker_park.hot.load(Ordering::Relaxed) > 0 {
+                    spins = self.spin;
+                    std::hint::spin_loop();
+                    continue;
+                }
                 let guard = self.cold.lock.lock().unwrap_or_else(|e| e.into_inner());
                 self.worker_park.parked.fetch_add(1, Ordering::SeqCst);
-                if self.work.seq.load(Ordering::SeqCst) == seen {
+                if self.work.seq.load(Ordering::SeqCst) == seen
+                    && self.worker_park.hot.load(Ordering::SeqCst) == 0
+                {
                     self.worker_park
                         .worker_parks
                         .fetch_add(1, Ordering::Relaxed);
@@ -736,6 +774,18 @@ impl Pool {
                 self.cold.cv_done.notify_all();
             }
         }
+    }
+}
+
+/// The pool's workers kept from parking ([`Pool::keep_hot`]).
+#[must_use = "the workers may park again as soon as the guard drops"]
+pub struct Hot<'a> {
+    pool: &'a Pool,
+}
+
+impl Drop for Hot<'_> {
+    fn drop(&mut self) {
+        self.pool.worker_park.hot.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

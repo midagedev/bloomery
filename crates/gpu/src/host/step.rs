@@ -1526,7 +1526,10 @@ fn reuse_slices<'a, 'b, T>(mut v: Vec<&'a [T]>) -> Vec<&'b [T]> {
 /// Wait until the generation word has reached `want` or `deadline` has
 /// passed. A port with no local CPU tier uses a pool job, so no worker
 /// is parked when the go lands and the dispatch that follows starts inside
-/// the spin window this job leaves them in. Returns the word as last read,
+/// the spin window this job leaves them in; where the workers are kept from
+/// parking anyway ([`threads::Pool::keep_hot`], a captured pass's service),
+/// the calling thread waits alone, and the go is not held until every worker
+/// has seen it. Returns the word as last read,
 /// and the nanoseconds from the calling thread seeing it to the job's end
 /// (the calling thread runs the last chunk and alone writes that stamp).
 fn wait_go(
@@ -1553,7 +1556,7 @@ fn wait_go(
             seen_at.store(ns, Ordering::Relaxed);
         }
     };
-    if parallel {
+    if parallel && !pool.hot() {
         pool.for_each_chunk(pool.threads(), wait);
     } else {
         wait(caller..caller + 1);
@@ -1588,6 +1591,25 @@ mod tests {
             let (seen, _) = super::wait_go(&go, 1, std::time::Instant::now(), deadline, false);
             assert_eq!(seen, 1);
         });
+    }
+
+    /// Under a [`threads::Pool::keep_hot`] guard the wait for a go is the calling thread's alone:
+    /// no pool job, so a worker the machine has descheduled does not hold the go. FAIL-first: a
+    /// wait that dispatches under the guard counts one.
+    #[test]
+    fn a_go_under_hot_workers_is_waited_for_alone() {
+        let pool = threads::pool();
+        let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let go = AtomicU32::new(1);
+        let _hot = pool.keep_hot();
+        // Another test's dispatch may fall between the two reads: one quiet try is the proof.
+        let alone = (0..200).any(|_| {
+            let before = pool.stats().dispatches;
+            let (seen, _) = super::wait_go(&go, 1, std::time::Instant::now(), deadline(), true);
+            assert_eq!(seen, 1);
+            pool.stats().dispatches == before
+        });
+        assert!(alone, "every wait under the guard was a pool job");
     }
 
     /// The staging window is closed while a service's guard lives and open
