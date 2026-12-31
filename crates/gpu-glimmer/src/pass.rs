@@ -67,7 +67,8 @@ pub struct PassShape {
     /// The dense block's arm at the load.
     pub dense: DenseArm,
     /// What the products of a unit of [`TWIN_ROWS`] rows or more read of a low-bit matrix. Under
-    /// [`PassWeights::Fp4`] the dense block runs a fused arm.
+    /// [`PassWeights::Fp4`] the dense block runs a fused arm, under the two words that round one side alone the split
+    /// launches.
     pub weights: PassWeights,
 }
 
@@ -92,8 +93,9 @@ impl PassShape {
     }
 
     /// [`PassShape::served`] over the weights a load named (`BLOOMERY_PASS_WEIGHTS`), unset the file's. Under
-    /// [`PassWeights::Fp4`] an unset `dense` is the fused launch on every card. Refused by name: a named
-    /// [`PassWeights::Fp4`] the load cannot run ([`twin_why_not`]), and beside the split launches.
+    /// [`PassWeights::Fp4`] an unset `dense` is the fused launch on every card, under [`PassWeights::Fp4Weights`] and
+    /// [`PassWeights::Fp4Rows`] the split ones. Refused by name: a word other than the file's the load cannot run
+    /// ([`twin_why_not`], one condition for the three, so that they compare on one load), and one beside the other arm.
     pub fn served_over(
         inputs: &PlanInputs,
         weights: Option<PassWeights>,
@@ -112,15 +114,23 @@ impl PassShape {
         }
         if let Some(why) = twin_why_not(inputs)? {
             return Err(shape(format!(
-                "the prompt pass's low-bit weights as NVFP4 (BLOOMERY_PASS_WEIGHTS=fp4): {why}; file runs here"
+                "the prompt pass's low-bit weights as NVFP4 (BLOOMERY_PASS_WEIGHTS={}): {why}; file runs here",
+                weights.as_str()
             )));
         }
-        let dense = dense.unwrap_or(DenseArm::Fused(BlockOrder::Rows));
-        if dense == DenseArm::Split {
-            return Err(shape(
-                "BLOOMERY_PASS_WEIGHTS=fp4 beside BLOOMERY_PASS_MLP=split: a dense block over NVFP4 made on the card \
-                 runs the fused launch",
-            ));
+        let own = if weights == PassWeights::Fp4 {
+            DenseArm::Fused(BlockOrder::Rows)
+        } else {
+            DenseArm::Split
+        };
+        let dense = dense.unwrap_or(own);
+        if (dense == DenseArm::Split) != (own == DenseArm::Split) {
+            return Err(shape(format!(
+                "BLOOMERY_PASS_WEIGHTS={} beside BLOOMERY_PASS_MLP={}: a dense block over NVFP4 weights and rows runs the \
+                 fused launch, over either alone the split ones",
+                weights.as_str(),
+                dense.word()
+            )));
         }
         Ok(PassShape {
             weights,
@@ -161,7 +171,7 @@ impl PassShape {
             rows,
             ff_rows: self.ff_rows().min(rows),
             part_rows: self.part_rows().min(rows),
-            twin: self.weights == PassWeights::Fp4,
+            weights: self.weights,
         }
     }
 
@@ -195,8 +205,18 @@ struct Held {
     rows: usize,
     ff_rows: usize,
     part_rows: usize,
-    /// Whether it holds the NVFP4 twin of its low-bit sites ([`PassShape::weights`]).
-    twin: bool,
+    /// What its long units read of a low-bit site ([`PassShape::weights`]): the twins held, and their rows.
+    weights: PassWeights,
+}
+
+/// The rows and the SwiGLU rows the dense block's arm over the file's values holds of a pass of `(rows, ff_rows)`: beside
+/// an NVFP4 twin those of the units under the twin's alone.
+fn wide_held(weights: PassWeights, (rows, ff_rows): (usize, usize)) -> (usize, usize) {
+    if weights.encodes() {
+        (rows.min(TWIN_ROWS), ff_rows.min(TWIN_ROWS))
+    } else {
+        (rows, ff_rows)
+    }
 }
 
 /// Whether an unset prompt-pass lever takes its fused arm on a card of this kind: one with its own memory does. An
@@ -319,23 +339,33 @@ impl Geometry {
     }
 
     /// The device bytes the NVFP4 twins of a pass of `rows` rows a unit add, at most: the dense block's arm over its twin (a
-    /// one-expert table, the gate and up's columns, the fused launch's), two dense matrices' slots, a slot for each of the q,
-    /// output gate, k and v projections, and a frame and a peak for every site.
-    fn twin_bytes(&self, rows: usize) -> Result<u64, GpuError> {
+    /// one-expert table, the gate and up's columns, the fused launch's or `ff_rows` 8-bit SwiGLU rows), two dense matrices'
+    /// slots, three on the split launches, a slot for each of the q, output gate, k and v projections, and a frame and a peak
+    /// for every site. 0 for a pass with no twin.
+    fn twin_bytes(&self, held: Held) -> Result<u64, GpuError> {
         const SITES: usize = 8;
-        let (h, f, r) = (self.hidden, self.ff, rows as u64);
+        if !held.weights.encodes() {
+            return Ok(0);
+        }
+        let split = held.weights != PassWeights::Fp4;
+        let (h, f, r) = (self.hidden, self.ff, held.rows as u64);
         let form = Forms {
             q128: false,
             q32: true,
-            fp4: true,
+            fp4: !split,
         };
-        let slots = 2 * twin_slot_bytes(h * f)
+        let out = if split {
+            form.bytes(held.ff_rows as u64, f as u64)
+        } else {
+            r.checked_mul(gate_up_fp4_col_bytes(f as u64))
+        };
+        let slots = (2 + usize::from(split)) * twin_slot_bytes(h * f)
             + 2 * twin_slot_bytes(h * self.heads * HEAD)
             + 2 * twin_slot_bytes(h * self.kv * HEAD)
             + SITES * self.layers * 2 * size_of::<f32>();
         dense_route_bytes(r)
             .and_then(|n| n.checked_add(form.bytes(r, h as u64)?))
-            .and_then(|n| n.checked_add(r * gate_up_fp4_col_bytes(f as u64)))
+            .and_then(|n| n.checked_add(out?))
             .and_then(|n| n.checked_add(slots as u64))
             .ok_or_else(|| shape("the NVFP4 twins' bytes overflow"))
     }
@@ -351,7 +381,7 @@ impl Geometry {
             rows,
             ff_rows,
             part_rows,
-            twin,
+            weights,
         } = held;
         let every = Forms {
             q128: true,
@@ -377,7 +407,8 @@ impl Geometry {
         let cols: usize = (1..=BY_NAME_COLS).sum();
         let by = (cols * (h + f) + 2 * f.max(h) * BY_NAME_COLS) * size_of::<f32>();
         // Beside an NVFP4 twin the wide arm on the file's values takes the units under the twin's.
-        let r = if twin { rows.min(TWIN_ROWS) } else { rows } as u64;
+        let (wide_rows, wide_ff) = wide_held(weights, (rows, ff_rows));
+        let r = wide_rows as u64;
         // The wide arm's W4A16 BF16 stage (`FfnWide::stage_words`).
         let stage = FfnWide::stage_words(rows, (h, f)) * size_of::<f32>();
         // The fused gate and up launch's columns beside the split arm's forms, held where [`FfnWide::new`] makes them.
@@ -389,11 +420,11 @@ impl Geometry {
         };
         let wide = dense_route_bytes(r)
             .and_then(|n| n.checked_add(every.bytes(r, h as u64)?))
-            .and_then(|n| n.checked_add(every.bytes(ff_rows as u64, f as u64)?))
+            .and_then(|n| n.checked_add(every.bytes(wide_ff as u64, f as u64)?))
             .and_then(|n| n.checked_add(stage as u64))
             .and_then(|n| n.checked_add(fused))
             .ok_or_else(|| shape("the wide dense block's bytes overflow"))?;
-        let twin = if twin { self.twin_bytes(rows)? } else { 0 };
+        let twin = self.twin_bytes(held)?;
         Ok(attention + wide + twin + (words * size_of::<f32>() + by) as u64)
     }
 }
@@ -543,11 +574,13 @@ pub fn attach_shaped(
             shape_of.rows
         )));
     }
-    let twins = shape_of.weights == PassWeights::Fp4;
-    if twins && body.host.is_some() {
-        return Err(shape(
-            "BLOOMERY_PASS_WEIGHTS=fp4 beside host layers: a streamed layer's matrices have no NVFP4 twin",
-        ));
+    let weights = shape_of.weights;
+    let twins = weights.encodes();
+    if weights != PassWeights::File && body.host.is_some() {
+        return Err(shape(format!(
+            "BLOOMERY_PASS_WEIGHTS={} beside host layers: a streamed layer's matrices have no NVFP4 twin",
+            weights.as_str()
+        )));
     }
     let chunk = body
         .bindings
@@ -584,7 +617,7 @@ pub fn attach_shaped(
         .flat_map(|l| l.sites.iter())
         .map(String::as_str);
     let ff_rows = held.ff_rows;
-    let pass = Pass {
+    let mut pass = Pass {
         rows,
         ff_rows,
         b: Bufs::shaped(
@@ -599,17 +632,29 @@ pub fn attach_shaped(
             gpu,
             w,
             &body.layers,
-            (if twins { rows.min(TWIN_ROWS) } else { rows }, ff_rows),
+            wide_held(weights, (rows, ff_rows)),
             (body.hidden, body.ff),
         )?,
         twin: twins
-            .then(|| FfnWide::over_twin(gpu, w, &body.layers, rows, (body.hidden, body.ff)))
+            .then(|| {
+                let ff_rows = if weights == PassWeights::Fp4 {
+                    0
+                } else {
+                    ff_rows
+                };
+                let dims = (body.hidden, body.ff);
+                FfnWide::over_twin(gpu, w, &body.layers, (rows, ff_rows), dims)
+            })
             .transpose()?,
         ids_h: vec![0; rows],
         slots: SlotWords::reserved(gpu, inputs, body.slots_planned)?,
         shape: shape_of,
         planned,
     };
+    if weights == PassWeights::Fp4Rows {
+        pass.wide.read_as_fp4(gpu)?;
+        pass.b.attention.read_as_fp4(gpu)?;
+    }
     refuse_reserve_past(
         WHAT_A,
         "prompt pass buffers",
@@ -874,8 +919,21 @@ mod tests {
         }
     }
 
-    const SHAPES: [PassShape; 8] = [
+    const SHAPES: [PassShape; 11] = [
         PassShape::SPLIT,
+        PassShape {
+            weights: PassWeights::Fp4Weights,
+            ..PassShape::SPLIT
+        },
+        PassShape {
+            rows: PASS_ROWS_MAX,
+            weights: PassWeights::Fp4Weights,
+            ..PassShape::SPLIT
+        },
+        PassShape {
+            weights: PassWeights::Fp4Rows,
+            ..PassShape::SPLIT
+        },
         PassShape {
             rows: 512,
             dense: DenseArm::Fused(BlockOrder::Rows),
@@ -991,18 +1049,33 @@ mod tests {
                 weights: PassWeights::Fp4,
             };
             let held = twin.held(rows);
-            assert_eq!((held.ff_rows, held.twin), (TWIN_ROWS, true));
+            assert_eq!((held.ff_rows, held.weights), (TWIN_ROWS, PassWeights::Fp4));
             assert_eq!(twin.held(TWIN_ROWS / 2).ff_rows, TWIN_ROWS / 2);
             let short = Held {
-                twin: false,
+                weights: PassWeights::File,
                 ..held
             };
             let bytes = |h| g.bytes(h).expect("a pass's bytes");
-            assert!(bytes(held) < bytes(short) + g.twin_bytes(rows).expect("the twins"));
+            assert!(bytes(held) < bytes(short) + g.twin_bytes(held).expect("the twins"));
             assert!(bytes(held) > bytes(short));
         }
         let slots = 2 * twin_slot_bytes(6656 * 19968);
         assert_eq!(slots, 149_520_384);
+        // The split launches of the arm that rounds the weights alone hold a third slot and a unit's 8-bit SwiGLU rows.
+        let held = |weights| {
+            let shape = PassShape {
+                weights,
+                ..PassShape::SPLIT
+            };
+            let held = shape.held(PASS_ROWS);
+            assert_eq!(held.ff_rows, PASS_ROWS);
+            held
+        };
+        let twin = |weights| g.twin_bytes(held(weights)).expect("the twins");
+        assert_eq!(twin(PassWeights::Fp4Rows), 0);
+        assert!(twin(PassWeights::Fp4Weights) > (slots * 3 / 2) as u64);
+        let bytes = |weights| g.bytes(held(weights)).expect("a pass's bytes");
+        assert_eq!(bytes(PassWeights::Fp4Rows), bytes(PassWeights::File));
     }
 
     #[test]

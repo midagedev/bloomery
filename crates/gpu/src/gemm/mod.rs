@@ -70,6 +70,7 @@ mod act32;
 mod bulk;
 mod bulk_experts;
 mod f32tile;
+mod fp4_rows;
 mod gate_up;
 pub(crate) use gate_up::round_block;
 #[cfg(bloomery_nvfp4_mma)]

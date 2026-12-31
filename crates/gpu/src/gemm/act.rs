@@ -22,6 +22,8 @@ pub struct GemmAct {
     pub(super) d8: DeviceBuffer<f32>,
     pub(super) cols: usize,
     pub(super) k: usize,
+    /// What rounds the rows after each write ([`GemmAct::read_as_fp4`]); `None` keeps them as written.
+    pub(super) fp4: Option<super::fp4_rows::Fp4Rows>,
 }
 
 /// A [`GemmAct`]'s five planes borrowed for writing, for a quantizer outside
@@ -52,6 +54,7 @@ impl GemmAct {
             d8: DeviceBuffer::zeroed(stream, d8)?,
             cols,
             k,
+            fp4: None,
         })
     }
 
@@ -68,6 +71,7 @@ impl GemmAct {
             d8: room.take(d8)?,
             cols,
             k,
+            fp4: None,
         })
     }
 

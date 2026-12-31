@@ -1476,13 +1476,16 @@ pub fn serve_open35(split: &Split, ctx: usize, kv: KvQ8, media: bool) -> Result<
     })
 }
 
-/// `BLOOMERY_PASS_WEIGHTS=fp4` on a body other than the Qwen3.5's, whose prompt pass alone of this seat's
+/// A `BLOOMERY_PASS_WEIGHTS` other than the file's on a body other than the Qwen3.5's, whose prompt pass alone of this seat's
 /// holds the NVFP4 twins: refused by name for `arch`.
 pub fn refuse_pass_weights(levers: &Levers, arch: &str) -> Result<(), GateError> {
-    if levers.pass_weights() == Some(bloomery_levers::PassWeights::Fp4) {
+    if let Some(word) = levers.pass_weights()
+        && word != bloomery_levers::PassWeights::File
+    {
         return Err(format!(
-            "{}=fp4 on a {arch} file: its prompt reads the file's values alone",
-            bloomery_levers::PASS_WEIGHTS
+            "{}={} on a {arch} file: its prompt reads the file's values alone",
+            bloomery_levers::PASS_WEIGHTS,
+            word.as_str()
         )
         .into());
     }

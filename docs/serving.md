@@ -1726,7 +1726,8 @@ than 128 rows and Q8_0 matrices read the file's values under both words. The cop
 0.2 GB for the whole load, whatever the layer count. On Glimmer the word brings the FP4 projections, the 2,048-row units and
 the joined norms with it. A named `fp4` the load cannot run (a file that routes experts, a load with layers on the host), and
 one beside `BLOOMERY_PASS_MLP=split` or `BLOOMERY_PREFILL=steps`, stop the start by name. Its speed and quality are not
-measured yet.
+measured yet. Two more words measure its two roundings apart and are slower than it: `fp4-weights` reads the NVFP4 copies with
+8-bit rows, `fp4-rows` the file's values with rows rounded to 4 bits.
 
 The load line names them (`proj_act=fp4 pass_attn=tiles pass_mlp=fused pass_join=fused`, and `pass_rows=2048`), with the
 reason after a word the load fell back to (`proj_act=q8 proj_act_why=projections-not-nvfp4`,

@@ -826,8 +826,12 @@ pub enum PassMlp {
 pub enum PassWeights {
     /// The file's values.
     File,
-    /// Its NVFP4 rounding, made on the card a unit at a time.
+    /// Its NVFP4 rounding, made on the card a unit at a time, under FP4 rows.
     Fp4,
+    /// That rounding under 8-bit rows: what the weights' rounding alone moves.
+    Fp4Weights,
+    /// The file's values under rows rounded to FP4: what the rows' rounding alone moves.
+    Fp4Rows,
 }
 
 impl PassWeights {
@@ -837,7 +841,15 @@ impl PassWeights {
         match self {
             PassWeights::File => "file",
             PassWeights::Fp4 => "fp4",
+            PassWeights::Fp4Weights => "fp4-weights",
+            PassWeights::Fp4Rows => "fp4-rows",
         }
+    }
+
+    /// Whether a long unit reads NVFP4 made of the low-bit matrices.
+    #[must_use]
+    pub fn encodes(self) -> bool {
+        matches!(self, PassWeights::Fp4 | PassWeights::Fp4Weights)
     }
 }
 
@@ -2326,6 +2338,8 @@ impl Levers {
         self.word(PASS_WEIGHTS).map(|w| match w {
             "file" => PassWeights::File,
             "fp4" => PassWeights::Fp4,
+            "fp4-weights" => PassWeights::Fp4Weights,
+            "fp4-rows" => PassWeights::Fp4Rows,
             other => panic!("{PASS_WEIGHTS} holds {other:?}, a word its row does not take"),
         })
     }
