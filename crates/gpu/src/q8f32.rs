@@ -1732,12 +1732,12 @@ pub(crate) fn bf16_vec_walk(k: usize, w_addr: u64, x_addr: u64) -> bool {
 }
 
 #[inline(always)]
-fn bf16_lo(word: u32) -> f32 {
+pub(crate) fn bf16_lo(word: u32) -> f32 {
     f32::from_bits(word << 16)
 }
 
 #[inline(always)]
-fn bf16_hi(word: u32) -> f32 {
+pub(crate) fn bf16_hi(word: u32) -> f32 {
     f32::from_bits(word & 0xffff_0000)
 }
 
@@ -3288,6 +3288,7 @@ mod q8f32_kernels {
         static mut PART: SharedArray<f32, W8_PART> = SharedArray::UNINIT;
 
         crate::cores::next_may_start();
+        crate::cores::still_written(xb);
         // SAFETY: PART is this block's own shared array of W8_PART floats.
         let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
         // SAFETY: u32 and f32 have identical size and alignment and every bit pattern is a u32.
@@ -3561,6 +3562,7 @@ mod q8f32_kernels {
         mut y: DisjointSlice<f32>,
     ) {
         crate::cores::next_may_start();
+        crate::cores::still_written(x);
         let tid = thread::threadIdx_x() as usize;
         let row = thread::blockIdx_x() as usize * 4 + (tid >> 5);
         if row >= n_rows as usize {

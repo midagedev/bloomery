@@ -3890,12 +3890,13 @@ pub(crate) mod tests {
     }
 
     /// The joined down of a captured walk's block, set up while both launches it joins run, the
-    /// gate·up into q8_1 on the main stream and a slow writer of the shared rows on a branch,
-    /// leaves the bits it leaves when each launch ends before the next is made: both edges into
-    /// it are programmatic, and its one wait is for the two. The shared rows and the gate·up's
-    /// columns hold other values before each replay. Mutants: the wait of `join_block` moved
-    /// behind the slot's columns; the edge from the branch left out of the wait by making it
-    /// ordinary (a count short of the three).
+    /// gate·up into q8_1 on the main stream and a slow writer on a branch, leaves the bits it
+    /// leaves when each launch ends before the next is made: both edges into it are
+    /// programmatic, and its one wait is for the two. The slow launch writes the shared rows,
+    /// or, in the place of the gate·up, the scales of the columns the join reads; what the two
+    /// write holds other values before each replay. Mutants: the wait of `join_block` moved
+    /// behind the slot's columns; a joined entry without its `still_written(d8)`; the edge from
+    /// the branch left out of the wait by making it ordinary (a count short of the three).
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_the_joined_down_waits_for_both_paths_it_joins() {
@@ -3927,11 +3928,14 @@ pub(crate) mod tests {
         let share = DeviceBuffer::from_host(stream, &share).expect("the weights");
         let slow = Slow::new(stream);
         let bufs = RefCell::new(LegBufs::new(stream, shape).expect("the buffers"));
+        // Columns no launch of the graph writes but the slow one, their scales.
+        let apart = RefCell::new(LegBufs::new(stream, shape).expect("the buffers"));
         let sh = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, HANDED).expect("shared rows"));
         let y = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, m * N).expect("y"));
-        let quantize =
-            |s: &CudaStream| leg.enqueue_quantize(&gpu, s, &mut bufs.borrow_mut(), &x, m, 0);
-        let gate_up = || {
+        let quantize = |s: &CudaStream, bufs: &RefCell<LegBufs>| {
+            leg.enqueue_quantize(&gpu, s, &mut bufs.borrow_mut(), &x, m, 0)
+        };
+        let gate_up = |bufs: &RefCell<LegBufs>| {
             let run = HeldRun {
                 layer: 0,
                 stacks: &stacks,
@@ -3942,7 +3946,7 @@ pub(crate) mod tests {
             };
             leg.enqueue_gate_up_q8(&gpu, &mut bufs.borrow_mut(), &run, pitch)
         };
-        let join = || {
+        let join = |bufs: &RefCell<LegBufs>| {
             let j = DownJoin {
                 weights: &share,
                 sel: &ids,
@@ -3959,42 +3963,78 @@ pub(crate) mod tests {
             leg.enqueue_down_join(&gpu, bufs, &stacks, &j, y)
         };
         let ended = || stream.synchronize().expect("a launch's end");
-        quantize(stream).expect("the normed columns");
+        quantize(stream, &bufs).expect("the normed columns");
+        quantize(stream, &apart).expect("the normed columns apart");
         ended();
         slow.launch(&gpu, stream, &mut sh.borrow_mut())
             .expect("the shared rows");
         ended();
-        gate_up().expect("the gate·up");
+        gate_up(&bufs).expect("the gate·up");
+        gate_up(&apart).expect("the gate·up of the columns apart");
         ended();
-        join().expect("the join");
-        let want = bits(stream, &y.borrow());
-        assert!(want.iter().filter(|v| **v << 1 == 0).count() < want.len() / 8);
+        let scales = |bufs: &mut LegBufs, f: &mut dyn FnMut(&mut DeviceBuffer<f32>)| {
+            let Some(ActH::Q8Act(act)) = bufs.act_h.of(DownAct::Q8Act) else {
+                panic!("the joined down's columns are in q8_1");
+            };
+            f(&mut act.d8);
+        };
+        scales(&mut apart.borrow_mut(), &mut |d8| {
+            *d8 = DeviceBuffer::zeroed(stream, HANDED).expect("room for the slow launch");
+        });
         let branch = RefCell::new(Branch::new(gpu.stream_handle()).expect("a branch"));
-        let graph = Graph::capture(stream, |s| {
-            quantize(s)?;
-            let mut branch = branch.borrow_mut();
-            let fork = branch.fork()?;
-            slow.launch(&gpu, fork.stream(), &mut sh.borrow_mut())?;
-            fork.leave();
-            gate_up()?;
-            branch.rejoin()?;
-            join()
-        })
-        .expect("the capture");
-        assert_eq!(graph.node_count(), 4);
-        // The two into the join, and the slow launch's own, an early entry behind the quantizer.
-        let early = 3 * usize::from(cfg!(bloomery_grid_wait));
-        assert_eq!(graph.overlapped(), early, "the edges made programmatic");
-        for r in 0..REPLAYS {
-            sh.borrow_mut().zero_raw(stream).expect("zeros");
-            if let Some(ActH::Q8Act(act)) = bufs.borrow_mut().act_h.of(DownAct::Q8Act) {
-                act.q4.zero_raw(stream).expect("zeros");
-                act.d8.zero_raw(stream).expect("zeros");
+        for of_scales in [false, true] {
+            let (late, joined) = if of_scales {
+                ("the scales", &apart)
+            } else {
+                ("the shared rows", &bufs)
+            };
+            let slowly = |s: &CudaStream| {
+                if !of_scales {
+                    return slow.launch(&gpu, s, &mut sh.borrow_mut());
+                }
+                let mut done = Ok(());
+                scales(&mut apart.borrow_mut(), &mut |d8| {
+                    done = slow.launch(&gpu, s, d8);
+                });
+                done
+            };
+            slowly(stream).expect("the slow launch");
+            ended();
+            join(joined).expect("the join");
+            let want = bits(stream, &y.borrow());
+            assert!(want.iter().filter(|v| **v << 1 == 0).count() < want.len() / 8);
+            let graph = Graph::capture(stream, |s| {
+                quantize(s, &bufs)?;
+                let mut branch = branch.borrow_mut();
+                let fork = branch.fork()?;
+                slowly(fork.stream())?;
+                fork.leave();
+                gate_up(&bufs)?;
+                branch.rejoin()?;
+                join(joined)
+            })
+            .expect("the capture");
+            assert_eq!(graph.node_count(), 4);
+            // The two into the join, and the slow launch's own, an early entry behind the quantizer.
+            let early = 3 * usize::from(cfg!(bloomery_grid_wait));
+            assert_eq!(graph.overlapped(), early, "the edges made programmatic");
+            for r in 0..REPLAYS {
+                if of_scales {
+                    scales(&mut apart.borrow_mut(), &mut |d8| {
+                        d8.zero_raw(stream).expect("zeros");
+                    });
+                } else {
+                    sh.borrow_mut().zero_raw(stream).expect("zeros");
+                    if let Some(ActH::Q8Act(act)) = bufs.borrow_mut().act_h.of(DownAct::Q8Act) {
+                        act.q4.zero_raw(stream).expect("zeros");
+                        act.d8.zero_raw(stream).expect("zeros");
+                    }
+                }
+                graph.launch(stream).expect("a replay");
+                let got = bits(stream, &y.borrow());
+                let off = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+                assert_eq!(off, 0, "{late}, replay {r}: {off} of {} part", want.len());
             }
-            graph.launch(stream).expect("a replay");
-            let got = bits(stream, &y.borrow());
-            let off = got.iter().zip(&want).filter(|(g, w)| g != w).count();
-            assert_eq!(off, 0, "replay {r}: {off} of {} values part", want.len());
         }
         assert!(gpu.take_fault().expect("the fault word").is_none());
     }

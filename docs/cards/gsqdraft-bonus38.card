@@ -1,0 +1,32 @@
+# gsqdraft-bonus38: Qwen3.8-Flash-Next's drafted round with its picks steered toward the experts on the card.
+# Measured (one code prompt of 600 ids from a cold start, overlap off): a round of 2.9 ids is 17.77 ms, its host leg 8.27 ms
+# over 436 host slots (its first third 10.04 over 523, its last 7.05 over 377): 20.5 us a slot and nothing beside, 172 us a
+# layer. A plain step is 8.92 ms, its host leg 3.12 over 91 slots, 65 us a layer. Of a round's 1,920 slots 23 % are the
+# host's, of a step's 480 19 %.
+# A bonus L on the logit takes a host expert at exp(-L) of its probability. With logits thinning as exp(-x / s) past the
+# tenth, a host share h becomes h / (h + (1 - h) exp(L / s)); s = 0.4 to 0.7 for 512 logits of deviation 1 to 1.7
+# [derived; the logits are not measured]. At h = 0.23:
+#   L 0.3   0.12 to 0.16 of the slots, host leg 4.4 to 5.8 ms
+#   L 0.5   0.08 to 0.13, 2.8 to 4.6 ms
+#   L 1.0   0.02 to 0.07, 0.9 to 2.4 ms
+# The card's own leg runs beside the host's, 60 to 110 us a layer for a round [derived], so a layer is never shorter than
+# it: a round saves at most 3.0 to 5.4 ms. The launch that picks again costs 3 to 5 us a layer, 0.15 to 0.25 ms.
+#   L 0.3   -1.8 to -3.7 ms of 17.77, +11 to +26 %
+#   L 0.5   -2.8 to -4.9 ms, +19 to +38 %
+#   L 1.0   -2.8 to -5.2 ms, +19 to +41 %
+# Acceptance: the draft proposes for the unsteered model, so accepted ids a round may fall by 0 to 5 %.
+kind: ab
+question: does a bonus of 0.5 on the logit of the experts on the card take the host leg off a drafted round?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, the code text, bloomery-serve-qwen38 on Qwen3.8-Flash-Next,
+  32,768 positions, RTX 5090 and the host; changed arm BLOOMERY_ROUTE_RESIDENT_BONUS=0.5, base arm unset, one binary
+unit: %
+predict: 13..36
+rounds: 6
+condition: one lease, the 5090 alone, a quiet host; the changed arm's load prints `load route_bonus=0.5
+  route_bonus_layers=48`, the base arm's prints no such line; the texts part, so accepted ids a round and host slots a
+  round (BLOOMERY_STEP_STATS=1, a run apart) are read beside tok/s; no row is [cpu-busy], [other-busy] or [cold]
+decide-in: the KLD of the three bonuses picks the default, the largest under the bar the lead sets; then the launch folds
+  into the router's own entries for its 0.15 to 0.25 ms
+decide-below: host slots a round first. Fallen as derived: the card's leg is the longer one, so its launches come next. Not
+  fallen: the logits near the tenth lie further apart than 0.7, so read the slots at 1.0 before a bonus is dropped
+decide-above: read accepted ids a round; a longer acceptance is the text's, so compare ms a round alone

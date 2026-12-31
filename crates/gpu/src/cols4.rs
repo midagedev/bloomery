@@ -21,7 +21,9 @@
 //! The interleaved columns, the quantizer that writes them and the weights staged ahead of the wait
 //! are Strata's design (MIT, `native_mmvq_il_kernel` and its Q5_K rows).
 
-use crate::cores::{next_may_start, q4_slot, q4k_acc, q4k_sub_value, q8_quad, wait_for_last};
+use crate::cores::{
+    next_may_start, q4_slot, q4k_acc, q4k_sub_value, q8_quad, still_written, wait_for_last,
+};
 use crate::fault::{FaultSink, FaultSite};
 use crate::iq::{IQ2XXS_TAB_WORDS, Iq2XxsTab, dp4_all};
 use crate::iq_sel::{
@@ -330,8 +332,8 @@ impl Ahead for Q5k {
 
 /// Lane `lane`'s partial sums of the row at byte `at.0` of `w` against the four columns `act`, and of
 /// the row at `at.1` when `TWO`, the caller reducing each over the warp. The first pass waits for the
-/// grids this one depends on between its weights and its columns, so nothing a launch writes is read
-/// before.
+/// grids this one depends on between its weights and its columns, which the caller handed to
+/// [`still_written`], so nothing a launch writes is read before.
 ///
 /// # Safety
 ///
@@ -430,6 +432,10 @@ unsafe fn thread_rows<T: Ahead, const TWO: bool>(
     let bytes = T::BYTES * n_sb;
     // The columns past `m`, and what a place holds there, are not stored.
     let m = m.min(COLS);
+    // The quantizer writes the planes while this grid asks for its weights.
+    still_written(act.0);
+    still_written(act.1);
+    still_written(act.2);
     // SAFETY: row, next < rows, so their blocks lie inside w; the rest is this fn's contract.
     let (f, g) = unsafe {
         walk::<T, TWO>(
@@ -952,7 +958,7 @@ cols4_module! {
 mod tests {
     use super::{COLS, Cols4Kernels, HELD_WARPS, Q8Cols, TYPES, lens_in_place_of, pairs};
     use crate::graph::Graph;
-    use crate::overlap::tests::bits;
+    use crate::overlap::tests::{HANDED, Slow, bits};
     use crate::quant_sel::QuantSelKernels;
     use crate::raw_cols::tests::matrix;
     use crate::span_test::Lcg;
@@ -1207,6 +1213,65 @@ mod tests {
                     let got = bits(stream, &y.borrow());
                     let off = got.iter().zip(&want).filter(|(g, w)| g != w).count();
                     assert_eq!(off, 0, "{ty} two={two} replay {r}: {off} values part");
+                }
+            }
+        }
+    }
+
+    /// The product set up while a slow launch writes the scales it reads: captured behind it and replayed
+    /// over scales cleared before each replay, it leaves the bits it leaves when that launch has ended,
+    /// a row and two rows a warp. The quantizer ends too soon to hold the product at its wait each time;
+    /// this writer runs far longer than a launch takes to set up. Mutants: `walk` without its
+    /// `still_written(act.2)`, so that the scales are loaded ahead of the wait whatever the order in the
+    /// source; its wait moved behind its first pass.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
+    fn hw_the_product_waits_for_a_slow_writer_of_its_columns() {
+        const K: usize = 6144;
+        const ROWS: usize = 512;
+        let gpu = Gpu::new().expect("card");
+        let stream = gpu.stream();
+        let kernels = Cols4Kernels::load(gpu.context()).expect("module");
+        let slow = Slow::new(stream);
+        let mut rng = Lcg(0x5eed_0055);
+        let x: Vec<f32> = (0..COLS * K)
+            .map(|_| rng.half_to_one_and_a_half() - 1.0)
+            .collect();
+        let x = DeviceBuffer::from_host(stream, &x).expect("x");
+        let mut act = Q8Cols::new(stream, K).expect("the form");
+        kernels
+            .enqueue_quantize(stream, &x, COLS, &mut act, gpu.unlabelled_sink())
+            .expect("quantize");
+        act.d8 = DeviceBuffer::zeroed(stream, HANDED).expect("room for all the slow launch writes");
+        let act = RefCell::new(act);
+        for &(ty, name, bb) in TYPES {
+            let words = words(&matrix(ty, bb, ROWS, K / 256, &mut rng), ROWS);
+            let w = DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS).expect("matrix");
+            for two in [false, true] {
+                let y = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, COLS * ROWS).expect("y"));
+                let product = |s: &CudaStream| {
+                    kernels.enqueue_rows(s, ty, (&w, &act.borrow()), two, &mut y.borrow_mut())
+                };
+                let scales = |s: &CudaStream| slow.launch(&gpu, s, &mut act.borrow_mut().d8);
+                scales(stream).expect("the scales");
+                stream.synchronize().expect("their end");
+                product(stream).expect("the product");
+                let want = bits(stream, &y.borrow());
+                assert!(want.iter().filter(|v| **v << 1 == 0).count() < want.len() / 8);
+                let graph = Graph::capture(stream, |s| {
+                    scales(s)?;
+                    product(s)
+                })
+                .expect("the capture");
+                assert_eq!(graph.node_count(), 2);
+                let early = usize::from(cfg!(bloomery_grid_wait));
+                assert_eq!(graph.overlapped(), early, "{name} two={two}: set up early");
+                for r in 0..20 {
+                    act.borrow_mut().d8.zero_raw(stream).expect("zeros");
+                    graph.launch(stream).expect("a replay");
+                    let got = bits(stream, &y.borrow());
+                    let off = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+                    assert_eq!(off, 0, "{name} two={two} replay {r}: {off} values part");
                 }
             }
         }

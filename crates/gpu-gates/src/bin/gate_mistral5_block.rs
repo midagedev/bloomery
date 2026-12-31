@@ -51,7 +51,9 @@
 //!   block's one stream: the blocks above are 512 wide, so these are the lane forms' clauses;
 //! - `hosted_join_m<rows>`: the placed join at Nano's latent width (768) over a mix of card and host
 //!   slots, the sum and the normed row bit for bit, in its lane form (four rows) and its 256-thread
-//!   form (twelve);
+//!   form (twelve); `card_join_m<rows>` the same of a join with every slot on the card;
+//! - `draft_pack_m<rows>`: the draft's input pack in lanes (`wide::WideKernels::enqueue_pack`): both
+//!   rows' norms bit for bit, over rows of unlike sizes so that neither half's scale serves the other;
 //! - `step_router_<space>_<draw>`: the step's router (`route::RouteKernels`) against the common entry's
 //!   one-token launch, logits, scores, ids and weights bit for bit, on routers with equal rows (the
 //!   tie rule decides ids at the tenth place), and its refusal of a key that is not finite;
@@ -1297,10 +1299,10 @@ mod gate {
     /// sides of the card count (its last card place and its first host place among them), against the
     /// host's sum in slot order and its norm, bit for bit.
     fn hosted_join(gpu: &Gpu, ck: &mut Checks) -> Result<(), GateError> {
-        use bloomery_gpu_mistral5::moe::{JoinHosted, JoinKernels};
+        use bloomery_gpu_mistral5::moe::{Join, JoinHosted, JoinKernels};
         const LAT: usize = 768;
         const N_CARD: u32 = 283;
-        let k = JoinKernels::load(gpu.context())?;
+        let k = JoinKernels::load(gpu.context(), gpu.stream())?;
         let st = gpu.stream();
         let mut rng = GateRng(0x6a6f_696e);
         for m in [4usize, 12] {
@@ -1356,12 +1358,92 @@ mod gate {
             let tag = format!("hosted_join_m{m}");
             ck.exact(&format!("{tag}_sum"), &d_sum.to_host_vec(st)?, &want);
             ck.exact(&format!("{tag}_normed"), &d_out.to_host_vec(st)?, &normed);
+            // Every slot on the card: the chain starts from 0.
+            let sel: Vec<u32> = (0..m * N_USED).map(|i| (i % N_USED) as u32).collect();
+            let j = Join {
+                card: &d_card,
+                host: None,
+                sel: &DeviceBuffer::from_host(st, &sel)?,
+                weights: &d_w,
+                gain: &d_gain,
+                n_card: N_USED,
+                latent: LAT,
+                m,
+                eps: EPS,
+            };
+            k.enqueue(st, &j, &mut d_sum, &mut d_out, gpu.layer_sink(0)?)?;
+            let mut want = vec![0.0f32; m * LAT];
+            for (at, c) in card.as_chunks::<LAT>().0.iter().enumerate() {
+                let t = at / N_USED;
+                for (a, c) in want[t * LAT..].iter_mut().zip(c) {
+                    *a += w[at] * c;
+                }
+            }
+            let normed: Vec<f32> = want
+                .as_chunks::<LAT>()
+                .0
+                .iter()
+                .flat_map(|r| rms_norm(r, &gain))
+                .collect();
+            let tag = format!("card_join_m{m}");
+            ck.exact(&format!("{tag}_sum"), &d_sum.to_host_vec(st)?, &want);
+            ck.exact(&format!("{tag}_normed"), &d_out.to_host_vec(st)?, &normed);
         }
         if let Some(f) = gpu.take_fault()? {
             ck.line(
                 "hosted_join_fault",
                 false,
                 &format!("the hosted join clauses raised {f:?}"),
+            );
+        }
+        Ok(())
+    }
+
+    /// The draft's input pack in lanes: random rows and gains against the host's two norms, bit for bit.
+    /// The hidden rows are eight times the embedding's, and each token's rows have a size of their own.
+    fn draft_pack(gpu: &Gpu, k: &WideKernels, ck: &mut Checks) -> Result<(), GateError> {
+        use bloomery_gpu_mistral5::wide::{LANE_ROWS, Pack};
+        const W: usize = 3072;
+        let st = gpu.stream();
+        let mut rng = GateRng(0x7061_636b);
+        for m in [1usize, 2, LANE_ROWS] {
+            let mut rows = |size: f32| -> Vec<f32> {
+                (0..m)
+                    .flat_map(|t| uni(&mut rng, W, -size, size * (1 + t) as f32))
+                    .collect()
+            };
+            let (e, h) = (rows(0.5), rows(4.0));
+            let (en, hn) = (uni(&mut rng, W, 0.5, 1.5), uni(&mut rng, W, 0.5, 1.5));
+            let (d_e, d_h, d_en, d_hn) = (
+                DeviceBuffer::from_host(st, &e)?,
+                DeviceBuffer::from_host(st, &h)?,
+                DeviceBuffer::from_host(st, &en)?,
+                DeviceBuffer::from_host(st, &hn)?,
+            );
+            let mut out = DeviceBuffer::<f32>::zeroed(st, m * 2 * W)?;
+            let p = Pack {
+                e: &d_e,
+                h: &d_h,
+                enorm: &d_en,
+                hnorm: &d_hn,
+                m,
+                eps: EPS,
+            };
+            k.enqueue_pack(st, &p, &mut out, gpu.layer_sink(0)?)?;
+            let want: Vec<f32> = e
+                .as_chunks::<W>()
+                .0
+                .iter()
+                .zip(h.as_chunks::<W>().0)
+                .flat_map(|(e, h)| [rms_norm(e, &en), rms_norm(h, &hn)].concat())
+                .collect();
+            ck.exact(&format!("draft_pack_m{m}"), &out.to_host_vec(st)?, &want);
+        }
+        if let Some(f) = gpu.take_fault()? {
+            ck.line(
+                "draft_pack_fault",
+                false,
+                &format!("the input pack's clauses raised {f:?}"),
             );
         }
         Ok(())
@@ -1700,7 +1782,9 @@ mod gate {
         let w = load(&gpu, &file)?;
         drop(file);
         let mut ck = Checks::default();
-        wide_dims(&gpu, &WideKernels::load(gpu.context())?, &mut ck)?;
+        let wide = WideKernels::load(gpu.context())?;
+        wide_dims(&gpu, &wide, &mut ck)?;
+        draft_pack(&gpu, &wide, &mut ck)?;
         hosted_join(&gpu, &mut ck)?;
         step_router(&gpu, &mut ck)?;
         clamp_flush(&gpu, &mut ck)?;

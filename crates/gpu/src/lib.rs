@@ -164,6 +164,7 @@ pub mod route_core;
 pub mod route_dial;
 pub mod route_norm;
 pub mod route_softmax;
+pub mod route_steer;
 pub mod routed_block;
 pub mod router;
 pub mod rows;

@@ -689,6 +689,7 @@ unsafe fn gated_pairs_body<const PER_LANE: usize, const LOOK: usize, W: PairRows
     const { assert!(MAX_TOKENS == 8 && FUSED_WARPS == 8 && NARROW_ROWS == 16) };
     const { assert!(FUSED_WARPS * 128 <= MAX_TOKENS * 32 * PER_LANE) };
     crate::cores::next_may_start();
+    crate::cores::still_written(xv);
     let rows = 32 * PER_LANE + 1;
     let row0 = thread::blockIdx_x() as usize * NARROW_ROWS;
     let tid = thread::threadIdx_x() as usize;

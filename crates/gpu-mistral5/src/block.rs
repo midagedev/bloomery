@@ -488,7 +488,7 @@ impl Program {
             readout,
             k: Kernels {
                 wide: WideKernels::load(ctx)?,
-                join: JoinKernels::load(ctx)?,
+                join: JoinKernels::load(ctx, stream)?,
                 router: RouterKernels::load(ctx)?,
                 route: RouteKernels::load(ctx, stream)?,
                 leg: Relu2Leg::load(gpu)?,
@@ -542,10 +542,17 @@ impl Program {
         rows.iter().map(|r| r.num_bytes()).sum::<usize>()
             + b.ids.num_bytes()
             + self.k.route.bytes()
+            + self.k.join.bytes()
             + b.leg.bytes()
             + b.gemm.as_ref().map_or(0, Relu2Gemm::bytes)
             + self.coef.num_bytes()
             + self.lin.bytes()
+    }
+
+    /// The boundaries' kernels, which hold the draft's input pack too.
+    #[must_use]
+    pub fn wide(&self) -> &WideKernels {
+        &self.k.wide
     }
 
     /// The pass's dense projections (a mixer's own sites run through them).
@@ -1031,7 +1038,7 @@ impl Program {
         let card = self.bufs.leg.down();
         let j = Join {
             card,
-            host: host.unwrap_or(card),
+            host,
             sel,
             weights,
             gain: &p.norm,
