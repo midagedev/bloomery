@@ -102,7 +102,7 @@ pub fn by_name(ty: GgmlType, m: usize, row_ahead: bool) -> Option<Act> {
     if dense(ty)?.reads() != SiteAct::Q8x128 {
         return None;
     }
-    let side_by_side = m >= 2 && m <= INTERLEAVED_COLS && among(ty, &INTERLEAVED) && !row_ahead;
+    let side_by_side = (2..=INTERLEAVED_COLS).contains(&m) && among(ty, &INTERLEAVED) && !row_ahead;
     Some(if side_by_side {
         Act::Interleaved
     } else {
