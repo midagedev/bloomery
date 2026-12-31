@@ -1441,17 +1441,22 @@ pub fn nvfp4_sel32_gemv_on(
 pub const BY_NAME_COLS: usize = KGEMV_COLS;
 
 /// The launches a [`ByName::gemv`] of a whole weight of type `ty` over `m`
-/// columns makes beyond the one an f32-row site makes: a K-quant, raw-block or
-/// NVFP4 site quantizes its columns into q8_1 rows first, and a type whose gemv is
+/// columns makes beyond the one an f32-row site makes, on a device that asks its
+/// memory for each row ahead or not (`row_ahead`, [`Gpu::row_prefetch`]): a K-quant,
+/// raw-block or NVFP4 site quantizes its columns into q8_1 rows first, and where
+/// those stand one after another ([`narrow::by_name`]) a type whose gemv is
 /// row-major ([`kgemv_order`]) copies its result token-major past one column.
 /// A body counts its captured walk's launches by this and the weights'
 /// resident types.
 #[must_use]
-pub fn by_name_extra(ty: SiteTy, m: usize) -> usize {
-    if ty.reads() != Form::Q8x128 {
-        return 0;
+pub fn by_name_extra(ty: SiteTy, m: usize, row_ahead: bool) -> usize {
+    match narrow::by_name(ty.ggml(), m, row_ahead) {
+        None => 0,
+        Some(Narrow::Interleaved) => 1,
+        Some(Narrow::Columns(m)) => {
+            1 + usize::from(m > 1 && kgemv_order(ty) == Some(Order::RowMajor))
+        }
     }
-    1 + usize::from(m > 1 && kgemv_order(ty) == Some(Order::RowMajor))
 }
 
 /// The launches a [`ByName`] projection makes beyond the f32-row gemv: the
@@ -1574,9 +1579,9 @@ impl<'y> Out<'y> {
 /// buffer or a part of a joined layout. The f32-row families are
 /// [`resident_gemv_cols`]'s launches; a K-quant or NVFP4 site quantizes the
 /// columns into the q8_1 form of its width, runs [`kgemv`] and copies a
-/// row-major result token-major ([`kgemv_order`]); two to four columns of a Q5_K
-/// or raw-block site are quantized interleaved instead and take [`crate::cols4`]'s
-/// launch. Each column is the site's one-column launch on that row bit for bit.
+/// row-major result token-major ([`kgemv_order`]); two to four columns of a Q4_K,
+/// Q5_K, Q6_K or raw-block site are quantized interleaved instead and take [`crate::cols4`]'s
+/// launch, token-major itself. Each column is the site's one-column launch on that row bit for bit.
 ///
 /// Which form a launch reads is [`narrow::by_name`]'s rule, and the forms a unit
 /// holds are what its launches' rules read over its sites ([`narrow::Forms`]).
@@ -3845,28 +3850,36 @@ mod tests {
     /// A by-name projection's extra launches follow the type: none for a site
     /// that reads the f32 rows or the q8 blocks of 32, the quantization for a
     /// K-quant, raw-block or NVFP4 site, and the token-major copy past one
-    /// column for the row-major types alone (Q3_K, Q4_K, Q6_K).
+    /// column for the row-major types alone (Q3_K, Q4_K, Q6_K), of which Q4_K and
+    /// Q6_K go without it at two to four columns, where their launch reads the
+    /// columns side by side; not on a device that asks for each row ahead.
+    ///
+    /// Mutant: the copy by [`kgemv_order`] alone (Q4_K at four columns: 2, not 1).
     #[test]
     fn a_by_name_projection_counts_its_quantization_and_its_row_major_copy() {
-        for (ty, one, rows) in [
-            (SiteTy::Q8_0, 0, 0),
-            (SiteTy::F32, 0, 0),
-            (SiteTy::Bf16, 0, 0),
-            (SiteTy::Mxfp8, 0, 0),
-            (SiteTy::Mxfp6, 0, 0),
-            (SiteTy::Fp8B128, 0, 0),
-            (SiteTy::Q3K, 1, 2),
-            (SiteTy::Q4K, 1, 2),
-            (SiteTy::Q6K, 1, 2),
-            (SiteTy::Q5K, 1, 1),
-            (SiteTy::Iq4Xs, 1, 1),
-            (SiteTy::Iq1S, 1, 1),
-            (SiteTy::Q2K, 1, 1),
-            (SiteTy::Q2_0, 1, 1),
-            (SiteTy::Nvfp4, 1, 1),
+        for (ty, one, few, rows) in [
+            (SiteTy::Q8_0, 0, 0, 0),
+            (SiteTy::F32, 0, 0, 0),
+            (SiteTy::Bf16, 0, 0, 0),
+            (SiteTy::Mxfp8, 0, 0, 0),
+            (SiteTy::Mxfp6, 0, 0, 0),
+            (SiteTy::Fp8B128, 0, 0, 0),
+            (SiteTy::Q3K, 1, 2, 2),
+            (SiteTy::Q4K, 1, 1, 2),
+            (SiteTy::Q6K, 1, 1, 2),
+            (SiteTy::Q5K, 1, 1, 1),
+            (SiteTy::Iq4Xs, 1, 1, 1),
+            (SiteTy::Iq1S, 1, 1, 1),
+            (SiteTy::Q2K, 1, 1, 1),
+            (SiteTy::Q2_0, 1, 1, 1),
+            (SiteTy::Nvfp4, 1, 1, 1),
         ] {
-            assert_eq!(by_name_extra(ty, 1), one, "{ty} at one column");
-            assert_eq!(by_name_extra(ty, 4), rows, "{ty} at four columns");
+            for (m, want) in [(1, one), (2, few), (4, few), (5, rows), (8, rows)] {
+                assert_eq!(by_name_extra(ty, m, false), want, "{ty}, {m} columns");
+            }
+            for (m, want) in [(1, one), (2, rows), (4, rows), (8, rows)] {
+                assert_eq!(by_name_extra(ty, m, true), want, "{ty}, {m}, rows ahead");
+            }
         }
     }
 
@@ -4426,7 +4439,7 @@ mod tests {
         use cuda_core::DeviceBuffer;
         use model::placement::kernels::narrow;
         const ROWS: usize = 32;
-        // An even count of super-blocks: at an odd one Q6_K runs one column alone, refused by name.
+        // An even count of super-blocks: at an odd one Q6_K runs four columns at most, refused by name.
         const N_V: usize = 8;
         const K: usize = 128 * N_V;
         let gpu = crate::Gpu::new().expect("a card");

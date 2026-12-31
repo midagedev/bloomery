@@ -319,7 +319,8 @@ pub(crate) mod tests {
             // IQ1_M packs its scale over the high nibbles of its four sub-block words.
             GgmlType::IQ1_M => &[],
             GgmlType::Q2_K => &[80, 82],
-            GgmlType::Q5_K => &[0, 2],
+            GgmlType::Q4_K | GgmlType::Q5_K => &[0, 2],
+            GgmlType::Q6_K => &[208],
             // Four 64-value blocks of 18 bytes.
             GgmlType::Q2_0 => &[0, 18, 36, 54],
             _ => &[0],

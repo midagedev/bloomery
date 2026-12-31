@@ -654,7 +654,7 @@ mod tests {
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_a_load_of_any_types_runs_every_narrow_count() {
-        // An even count of super-blocks: at an odd one Q6_K runs one column alone, refused by name.
+        // An even count of super-blocks: at an odd one Q6_K runs four columns at most, refused by name.
         const K: usize = 1024;
         const SITE: &str = "derived.site";
         let gpu = Gpu::new().expect("a card");

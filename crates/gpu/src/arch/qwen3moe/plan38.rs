@@ -300,12 +300,9 @@ pub(super) struct PlePlan {
 
 /// The launches a layer's by-name projections ([`dense::ByName`]) add to the
 /// one launch an f32-row site makes, from the resident types of its sites
-/// ([`dense::by_name_extra`]): at one column and at more than one.
+/// ([`dense::by_name_extra`]): at each column count, one first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct ByLaunches {
-    pub(super) one: usize,
-    pub(super) rows: usize,
-}
+pub(super) struct ByLaunches([usize; dense::BY_NAME_COLS]);
 
 /// One layer's plan.
 pub(super) struct Layer38 {
@@ -385,7 +382,7 @@ impl Layer38 {
     /// The launches the layer's by-name projections add to a walk over `m`
     /// columns ([`ByLaunches`]).
     pub(super) fn by_extra(&self, m: usize) -> usize {
-        if m > 1 { self.by.rows } else { self.by.one }
+        self.by.0[m - 1]
     }
 
     /// The layer's mixes that enter in one launch ([`HcSite::enters`]).
@@ -735,12 +732,15 @@ fn gqa_fits(g: &Gqa) -> bool {
 /// β·α stack is of an f32 rows' family (`site::BY_NAME`). An HC matrix is one
 /// `HcMatrix::of` reads. The gains, the conv and the injects are F32 (the
 /// load widens a BF16 one, `ModelTensors::bf16_words`); the router is F32 or
-/// a BF16 one's words, which its kernels read either way.
+/// a BF16 one's words, which its kernels read either way. `row_ahead` is
+/// [`crate::Gpu::row_prefetch`]'s, by which a by-name projection picks its launch
+/// ([`ByLaunches`]).
 pub(super) fn plans(
     w: &Weights,
     kinds: &[Kind38],
     ple: usize,
     g: Geo38,
+    row_ahead: bool,
 ) -> Result<Vec<Layer38>, GpuError> {
     use geo::{HEAD, IDX_DIM, IDX_HEADS, KV, STREAMS};
     let (hidden, rank, wide) = (g.hidden, g.rank, g.wide());
@@ -869,7 +869,7 @@ pub(super) fn plans(
                 ple,
                 by: ByLaunches::default(),
             };
-            layer.by = by_launches(w, &layer)?;
+            layer.by = by_launches(w, &layer, row_ahead)?;
             Ok(layer)
         })
         .collect::<Result<Vec<Layer38>, GpuError>>()?;
@@ -926,20 +926,20 @@ pub(super) fn q8_1_sites<'p>(w: &Weights, plans: &'p [Layer38]) -> Result<Vec<&'
 }
 
 /// The extra launches of `layer`'s by-name projections from its sites'
-/// resident types.
-fn by_launches(w: &Weights, layer: &Layer38) -> Result<ByLaunches, GpuError> {
+/// resident types, on a device of `row_ahead` ([`dense::by_name_extra`]).
+fn by_launches(w: &Weights, layer: &Layer38, row_ahead: bool) -> Result<ByLaunches, GpuError> {
     let mut by = ByLaunches::default();
     for name in layer.projected() {
         let ty = dense::resident_type(w, WHAT, name)?;
-        by.one += dense::by_name_extra(ty, 1);
-        by.rows += dense::by_name_extra(ty, 2);
+        for (m, n) in (1..).zip(&mut by.0) {
+            *n += dense::by_name_extra(ty, m, row_ahead);
+        }
     }
     // The gated norm of a delta layer quantizes its output projection's rows.
     if let Mixer38::Gdn(p) = &layer.mixer
         && dense::resident_type(w, WHAT, &p.ssm_out)?.reads() == dense::Form::Q8x128
     {
-        by.one -= 1;
-        by.rows -= 1;
+        by.0.iter_mut().for_each(|n| *n -= 1);
     }
     Ok(by)
 }

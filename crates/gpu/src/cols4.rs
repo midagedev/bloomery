@@ -1,19 +1,21 @@
-//! A dense matrix of Q5_K or raw i-quant, Q2_K or Q2_0 blocks against two to four q8_1 columns whose
-//! values stand side by side, its weights asked for ahead of the dots.
+//! A dense matrix of Q4_K, Q5_K, Q6_K or raw i-quant, Q2_K or Q2_0 blocks against two to four q8_1
+//! columns whose values stand side by side, its weights asked for ahead of the dots.
 //!
-//! `quant_sel.rs`'s `kq_gemv_q5k_mcol` and `raw_cols.rs`'s entries read each weight once too, over a
-//! [`Q8Act`], whose columns lie one after another: a stride of a row (32 sub-blocks, a
-//! lane each) waits for its weights and then for one column's words at a time, each behind a test of
-//! the column count. Here
+//! `q4k_gemv_mcol`, `q6k_gemv`, `quant_sel.rs`'s `kq_gemv_q5k_mcol` and `raw_cols.rs`'s entries read
+//! each weight once too, over a [`Q8Act`], whose columns lie one after another: a stride of a row (32
+//! sub-blocks, a lane each) waits for its weights and then for one column's words at a time, each
+//! behind a test of the column count. Here
 //!
 //! - the columns are interleaved ([`Q8Cols`]): the four words of one place are one 16-byte load, so a
 //!   stride's columns arrive in one trip, whatever their number, with no test;
 //! - the quantizer writes that form itself (`quantize_q8_1_cols4`), one launch as before;
 //! - a pass holds several strides' weights and reads them all before its first dot: four strides of a
-//!   raw type, two of Q5_K, whose stride is twenty registers;
+//!   raw type and of Q6_K, whose stride is two super-blocks; two of Q4_K and of Q5_K, whose dots take
+//!   eight registers of codes and forty of columns beside a stride's own twelve and twenty;
 //! - a large matrix's warp walks two rows ([`pairs`]), whose dots share each stride's columns;
 //! - the first pass's weights, which no launch writes, are asked for before the launch waits for the
-//!   quantizer ([`crate::overlap`]).
+//!   quantizer ([`crate::overlap`]);
+//! - the columns' rows leave token-major, with no copy behind the launch.
 //!
 //! Column `c` of a row is the one-column launch's value bit for bit: the same lane split, factors
 //! and additions in the same order ([`Ahead`]).
@@ -22,16 +24,19 @@
 //! are Strata's design (MIT, `native_mmvq_il_kernel` and its Q5_K rows).
 
 use crate::cores::{
-    next_may_start, q4_slot, q4k_acc, q4k_sub_value, q8_quad, still_written, wait_for_last,
+    next_may_start, q4_slot, q4k_acc, q4k_coeff, q4k_nibble, q4k_scale_min, q4k_sub_value, q6k_acc,
+    q6k_chain, q6k_dequant, q8_quad, still_written, wait_for_last,
 };
 use crate::fault::{FaultSink, FaultSite};
+use crate::flash::half_bits_to_f32;
 use crate::iq::{IQ2XXS_TAB_WORDS, Iq2XxsTab, dp4_all};
 use crate::iq_sel::{
     Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q2_0, Q2k, RawSb, stack_experts,
 };
 use crate::kquant::Q5k;
 use crate::kquant::q5k::{QH_WORD, QS_WORD, q5k_code, q5k_scales};
-use crate::kquant::walk::store_token_major;
+use crate::kquant::q8_0::q8_0_code;
+use crate::kquant::walk::{Q4k, store_token_major};
 use crate::quant_sel::{ROWS_PER_BLOCK, THREADS};
 use crate::tensor::check_alignment;
 use crate::{DeviceTensor, Gpu, GpuError, Q8Act, launch_u32};
@@ -195,7 +200,7 @@ const fn pairs(rows: usize, units: usize) -> bool {
     rows >= 2 * HELD_WARPS * units
 }
 
-/// A stride's activation for one lane: its sub-block's eight words, sum and scale, each of
+/// A stride's activation for one lane: its 32-value sub-block's eight words, sum and scale, each of
 /// all four columns.
 struct Places {
     q: [[u32; 4]; 8],
@@ -203,7 +208,7 @@ struct Places {
     d: [f32; 4],
 }
 
-/// Sub-block `b`'s places.
+/// Sub-block `b`'s places, of 32 values.
 ///
 /// # Safety
 ///
@@ -235,6 +240,34 @@ unsafe fn places((q, s8, d8): (&[u32], &[i32], &[f32]), b: usize) -> Places {
     }
 }
 
+/// [`Places`] of a 16-value sub-block, whose terms take no sum.
+struct Places16 {
+    q: [[u32; 4]; 4],
+    d: [f32; 4],
+}
+
+/// Sub-block `b`'s places, of 16 values: the words `4b ..` of each column.
+///
+/// # Safety
+///
+/// `q` and `d8` are a [`Q8Cols`]' planes, 16-byte aligned, of more than `b / 16` super-blocks.
+#[inline(always)]
+unsafe fn places16((q, d8): (&[u32], &[f32]), b: usize) -> Places16 {
+    let slot = q4_slot((4 * b) as u32) as usize;
+    macro_rules! word {
+        ($i:literal) => {
+            // SAFETY: words 4b .. 4b + 4 stand in one octet, a run of slots 32 apart, all below the
+            // plane's 256 · ceil(n_sb / 4) places of four, aligned by this fn's contract.
+            unsafe { (*q.as_ptr().add(4 * (slot + 32 * $i)).cast::<U32x4>()).0 }
+        };
+    }
+    Places16 {
+        q: [word!(0), word!(1), word!(2), word!(3)],
+        // SAFETY: b / 8 < 2 · n_sb places of four scales, aligned by this fn's contract.
+        d: unsafe { (*d8.as_ptr().add(4 * (b >> 3)).cast::<F32x4>()).0 },
+    }
+}
+
 /// Column `$c`'s eight words of `$a`.
 macro_rules! col {
     ($a:expr, $c:literal) => {
@@ -256,19 +289,32 @@ macro_rules! col {
 trait Ahead {
     /// Bytes of a 256-value super-block.
     const BYTES: usize;
+    /// Sub-blocks of a super-block, a lane each: 8 of 32 values or 16 of 16, so that a stride is four
+    /// super-blocks or two.
+    const SUBS: usize;
     /// Whether a pass holds four strides of one row, or two of a pair; else two, or one.
     const DEEP: bool;
     /// A sub-block's words, as read.
     type Raw: Copy;
     /// What the decode reads besides them.
     type Tab: Copy;
+    /// A sub-block's activation, of all four columns.
+    type Act;
 
     /// The words of sub-block `ib` of the super-block at byte `x` of `w`.
     ///
     /// # Safety
     ///
-    /// `w` starts on 16 bytes and holds the super-block, `x` a multiple of [`Ahead::BYTES`], `ib < 8`.
+    /// `w` starts on 16 bytes and holds the super-block, `x` a multiple of [`Ahead::BYTES`],
+    /// `ib <` [`Ahead::SUBS`].
     unsafe fn ask(w: &[u32], x: usize, ib: usize) -> Self::Raw;
+
+    /// The places of sub-block `b` of the columns.
+    ///
+    /// # Safety
+    ///
+    /// `act` is a [`Q8Cols`]' planes of more than `b /` [`Ahead::SUBS`] super-blocks.
+    unsafe fn take(act: (&[u32], &[i32], &[f32]), b: usize) -> Self::Act;
 
     /// The lane's sums `f` with the sub-block's term against each column of `a`: the terms and the
     /// rounding of the type's one-column walk. `split` is `kquant::walk`'s: the stride is the first
@@ -278,20 +324,28 @@ trait Ahead {
         raw: Self::Raw,
         at: (usize, usize),
         tab: Self::Tab,
-        a: &Places,
+        a: &Self::Act,
         split: bool,
     ) -> [f32; 4];
 }
 
 impl<D: RawSb> Ahead for D {
     const BYTES: usize = D::BB;
+    const SUBS: usize = 8;
     const DEEP: bool = true;
     type Raw = <D as RawSb>::Raw;
     type Tab = <D as RawSb>::Tab;
+    type Act = Places;
 
     #[inline(always)]
     unsafe fn ask(w: &[u32], x: usize, ib: usize) -> Self::Raw {
         D::load_wide(w, x, ib)
+    }
+
+    #[inline(always)]
+    unsafe fn take(act: (&[u32], &[i32], &[f32]), b: usize) -> Places {
+        // SAFETY: this fn's contract, at eight sub-blocks a super-block.
+        unsafe { places(act, b) }
     }
 
     #[inline(always)]
@@ -313,12 +367,169 @@ impl<D: RawSb> Ahead for D {
     }
 }
 
+/// The sums `f` with a 32-value sub-block's term against each column of `a`, its codes `v` and its
+/// scale and offset `k` as Walk A folds them (`kquant::walk`).
+#[inline(always)]
+fn walk_a(f: [f32; 4], v: &[u32; 8], k: (f32, f32), a: &Places, split: bool) -> [f32; 4] {
+    macro_rules! one {
+        ($c:literal) => {{
+            let x = q4k_sub_value(dp4_all(v, &col!(a, $c)), a.s[$c] as i32, k.0, k.1);
+            q4k_acc(f[$c], x, a.d[$c], split)
+        }};
+    }
+    [one!(0), one!(1), one!(2), one!(3)]
+}
+
+impl Ahead for Q4k {
+    const BYTES: usize = 144;
+    const SUBS: usize = 8;
+    const DEEP: bool = false;
+    /// The header and the two halves of the nibbles.
+    type Raw = [[u32; 4]; 3];
+    type Tab = ();
+    type Act = Places;
+
+    #[inline(always)]
+    unsafe fn ask(w: &[u32], x: usize, ib: usize) -> [[u32; 4]; 3] {
+        let sb = x >> 2;
+        let qs = sb + 4 + 8 * (ib >> 1);
+        macro_rules! quad {
+            ($i:expr) => {
+                // SAFETY: a super-block is 9 quads of words from a multiple of 144 bytes, so each of
+                // these starts on 16 bytes and lies inside it, and so inside w, by this fn's contract.
+                unsafe { (*w.as_ptr().add($i).cast::<U32x4>()).0 }
+            };
+        }
+        [quad!(sb), quad!(qs), quad!(qs + 4)]
+    }
+
+    #[inline(always)]
+    unsafe fn take(act: (&[u32], &[i32], &[f32]), b: usize) -> Places {
+        // SAFETY: this fn's contract, at eight sub-blocks a super-block.
+        unsafe { places(act, b) }
+    }
+
+    #[inline(always)]
+    fn fold(
+        f: [f32; 4],
+        [h, n0, n1]: [[u32; 4]; 3],
+        (_, ib): (usize, usize),
+        (): (),
+        a: &Places,
+        split: bool,
+    ) -> [f32; 4] {
+        let (d, dmin) = (
+            half_bits_to_f32(h[0] as u16),
+            half_bits_to_f32((h[0] >> 16) as u16),
+        );
+        let (sc, mi) = q4k_scale_min(ib, h[1], h[2], h[3]);
+        let nib = (ib as u32 & 1) * 4;
+        let v = [
+            q4k_nibble(n0[0], nib),
+            q4k_nibble(n0[1], nib),
+            q4k_nibble(n0[2], nib),
+            q4k_nibble(n0[3], nib),
+            q4k_nibble(n1[0], nib),
+            q4k_nibble(n1[1], nib),
+            q4k_nibble(n1[2], nib),
+            q4k_nibble(n1[3], nib),
+        ];
+        walk_a(f, &v, q4k_coeff(d, dmin, sc, mi), a, split)
+    }
+}
+
+/// Q6_K (210 bytes: 128 of low nibbles, 64 of high bit pairs, 16 signed scales, `d`): a scale covers 16
+/// values, a lane's in `q6k_gemv`'s walk too.
+struct Q6k;
+
+impl Ahead for Q6k {
+    const BYTES: usize = 210;
+    const SUBS: usize = 16;
+    const DEEP: bool = true;
+    /// The five words that hold the sub-block's sixteen bytes of nibbles, the five of its bit pairs,
+    /// its scale's and `d`'s: a super-block starts on 2 bytes.
+    type Raw = [u32; 12];
+    type Tab = ();
+    type Act = Places16;
+
+    #[inline(always)]
+    unsafe fn ask(w: &[u32], x: usize, ib: usize) -> [u32; 12] {
+        let l = (x + 64 * (ib >> 3) + 16 * (ib & 3)) >> 2;
+        let h = (x + 128 + 32 * (ib >> 3) + 16 * (ib & 1)) >> 2;
+        macro_rules! word {
+            ($i:expr) => {
+                // SAFETY: x is even and ib < 16, so the nibbles' window ends at the latest in the word
+                // of byte x + 128, the bit pairs' in that of x + 192, the scale's byte is x + 192 + ib
+                // and d's two x + 208 ..: every word holds a byte of the super-block, which is inside w
+                // by this fn's contract.
+                unsafe { *w.get_unchecked($i) }
+            };
+        }
+        [
+            word!(l),
+            word!(l + 1),
+            word!(l + 2),
+            word!(l + 3),
+            word!(l + 4),
+            word!(h),
+            word!(h + 1),
+            word!(h + 2),
+            word!(h + 3),
+            word!(h + 4),
+            word!((x + 192 + ib) >> 2),
+            word!((x + 208) >> 2),
+        ]
+    }
+
+    #[inline(always)]
+    unsafe fn take((q, _, d8): (&[u32], &[i32], &[f32]), b: usize) -> Places16 {
+        // SAFETY: this fn's contract, at sixteen sub-blocks a super-block.
+        unsafe { places16((q, d8), b) }
+    }
+
+    #[inline(always)]
+    fn fold(
+        f: [f32; 4],
+        [l0, l1, l2, l3, l4, h0, h1, h2, h3, h4, sw, dw]: [u32; 12],
+        (x, ib): (usize, usize),
+        (): (),
+        a: &Places16,
+        _: bool,
+    ) -> [f32; 4] {
+        // The super-block starts a word or half a word in, and with it each of its windows.
+        let sh = 8 * (x & 2) as u32;
+        let (nib, pair) = (((ib >> 2) & 1) as u32 * 4, 2 * ((ib >> 1) & 3) as u32);
+        macro_rules! code {
+            ($l:ident $m:ident, $h:ident $i:ident) => {
+                q6k_dequant(q8_0_code($l, $m, sh), q8_0_code($h, $i, sh), nib, pair)
+            };
+        }
+        let v = [
+            code!(l0 l1, h0 h1),
+            code!(l1 l2, h1 h2),
+            code!(l2 l3, h2 h3),
+            code!(l3 l4, h3 h4),
+        ];
+        let sc = (sw >> (8 * ((x + ib) & 3) as u32)) as u8 as i8 as i32;
+        let d = half_bits_to_f32((dw >> sh) as u16);
+        macro_rules! one {
+            ($c:literal) => {{
+                let i = q6k_chain(&v, &[a.q[0][$c], a.q[1][$c], a.q[2][$c], a.q[3][$c]]);
+                q6k_acc(f[$c], i, a.d[$c], (d, sc))
+            }};
+        }
+        [one!(0), one!(1), one!(2), one!(3)]
+    }
+}
+
 impl Ahead for Q5k {
     const BYTES: usize = 176;
+    const SUBS: usize = 8;
     const DEEP: bool = false;
     /// The header, the two halves of the fifth bits and of the nibbles.
     type Raw = [[u32; 4]; 5];
     type Tab = ();
+    type Act = Places;
 
     #[inline(always)]
     unsafe fn ask(w: &[u32], x: usize, ib: usize) -> [[u32; 4]; 5] {
@@ -342,6 +553,12 @@ impl Ahead for Q5k {
     }
 
     #[inline(always)]
+    unsafe fn take(act: (&[u32], &[i32], &[f32]), b: usize) -> Places {
+        // SAFETY: this fn's contract, at eight sub-blocks a super-block.
+        unsafe { places(act, b) }
+    }
+
+    #[inline(always)]
     fn fold(
         f: [f32; 4],
         [h, b0, b1, n0, n1]: [[u32; 4]; 5],
@@ -350,7 +567,7 @@ impl Ahead for Q5k {
         a: &Places,
         split: bool,
     ) -> [f32; 4] {
-        let (cda, cdb) = q5k_scales(h, ib);
+        let k = q5k_scales(h, ib);
         let (nib, bit) = ((ib as u32 & 1) * 4, ib as u32);
         let v = [
             q5k_code(n0[0], b0[0], nib, bit),
@@ -362,13 +579,7 @@ impl Ahead for Q5k {
             q5k_code(n1[2], b1[2], nib, bit),
             q5k_code(n1[3], b1[3], nib, bit),
         ];
-        macro_rules! one {
-            ($c:literal) => {{
-                let x = q4k_sub_value(dp4_all(&v, &col!(a, $c)), a.s[$c] as i32, cda, cdb);
-                q4k_acc(f[$c], x, a.d[$c], split)
-            }};
-        }
-        [one!(0), one!(1), one!(2), one!(3)]
+        walk_a(f, &v, k, a, split)
     }
 }
 
@@ -391,8 +602,15 @@ unsafe fn walk<T: Ahead, const TWO: bool>(
     lane: usize,
     tab: T::Tab,
 ) -> ([f32; 4], [f32; 4]) {
-    let full = n_sb / 4;
-    let (sb, ib) = (lane >> 3, lane & 7);
+    // A stride's super-blocks, the whole strides of the row and all of them.
+    let stride = 32 / T::SUBS;
+    let full = n_sb / stride;
+    let strides = if T::SUBS == 8 {
+        n_grp
+    } else {
+        n_sb.div_ceil(stride)
+    };
+    let (sb, ib) = (lane / T::SUBS, lane % T::SUBS);
     let (mut f, mut g) = ([0.0f32; 4], [0.0f32; 4]);
     let mut it = 0usize;
     // Strides `it + p` for the listed p, each lane live in every one: their weights, the wait of the
@@ -400,9 +618,9 @@ unsafe fn walk<T: Ahead, const TWO: bool>(
     macro_rules! pass {
         ($($p:literal $split:expr, $f:ident $g:ident;)*) => {{
             $(
-                let x = T::BYTES * (4 * (it + $p) + sb);
-                // SAFETY: super-block 4 · (it + $p) + sb < n_sb of the row, inside w by this fn's
-                // contract.
+                let x = T::BYTES * (stride * (it + $p) + sb);
+                // SAFETY: super-block stride · (it + $p) + sb < n_sb of the row, inside w by this
+                // fn's contract.
                 let $f = unsafe { T::ask(w, at.0 + x, ib) };
                 // SAFETY: as above, of the second row.
                 let $g = if TWO { unsafe { T::ask(w, at.1 + x, ib) } } else { $f };
@@ -411,10 +629,10 @@ unsafe fn walk<T: Ahead, const TWO: bool>(
                 wait_for_last();
             }
             $(
-                let x = T::BYTES * (4 * (it + $p) + sb);
+                let x = T::BYTES * (stride * (it + $p) + sb);
                 // SAFETY: the lane's sub-block of that super-block, inside the planes by this fn's
                 // contract.
-                let a = unsafe { places(act, 32 * (it + $p) + lane) };
+                let a = unsafe { T::take(act, 32 * (it + $p) + lane) };
                 f = T::fold(f, $f, (at.0 + x, ib), tab, &a, $split);
                 if TWO {
                     g = T::fold(g, $g, (at.1 + x, ib), tab, &a, $split);
@@ -434,10 +652,10 @@ unsafe fn walk<T: Ahead, const TWO: bool>(
             it += 2;
         }
     }
-    while it < n_grp {
-        // A last stride of fewer than four super-blocks leaves the lanes past them idle: they read
-        // and write nothing, so they have nothing to wait for.
-        if 4 * it + sb < n_sb {
+    while it < strides {
+        // A last stride of fewer super-blocks than a whole one leaves the lanes past them idle: they
+        // read and write nothing, so they have nothing to wait for.
+        if stride * it + sb < n_sb {
             let split = it & 1 == 0 && it + 2 <= full;
             pass!(0 split, f0 g0;);
         }
@@ -1005,7 +1223,9 @@ cols4_module! {
         Iq4Xs IQ4_XS bb 136 iq4_xs_cols4 prepare_iq4_xs_cols4 iq4_xs_cols4_two prepare_iq4_xs_cols4_two;
         Q2k Q2_K bb 84 q2_k_cols4 prepare_q2_k_cols4 q2_k_cols4_two prepare_q2_k_cols4_two;
         Q2_0 Q2_0 bb 72 q2_0_cols4 prepare_q2_0_cols4 q2_0_cols4_two prepare_q2_0_cols4_two;
+        Q4k Q4_K bb 144 q4_k_cols4 prepare_q4_k_cols4 q4_k_cols4_two prepare_q4_k_cols4_two;
         Q5k Q5_K bb 176 q5_k_cols4 prepare_q5_k_cols4 q5_k_cols4_two prepare_q5_k_cols4_two;
+        Q6k Q6_K bb 210 q6_k_cols4 prepare_q6_k_cols4 q6_k_cols4_two prepare_q6_k_cols4_two;
     }
     tab {
         Iq2Xxs IQ2_XXS bb 66 iq2_xxs_cols4 prepare_iq2_xxs_cols4 iq2_xxs_cols4_two prepare_iq2_xxs_cols4_two;
@@ -1019,6 +1239,7 @@ mod tests {
     use crate::graph::Graph;
     use crate::linear::norm_gate::{GdnGate, NormGateArgs, NormGateKernels, NormOut};
     use crate::overlap::tests::{HANDED, Slow, bits, compiled};
+    use crate::q6k_sel::Q6kSelKernels;
     use crate::quant_sel::QuantSelKernels;
     use crate::raw_cols::tests::matrix;
     use crate::span_test::Lcg;
@@ -1089,9 +1310,10 @@ mod tests {
     /// places whose other columns hold values.
     ///
     /// Mutants: `places` with `4 * (slot + 32 * $i)` one place on (another lane's codes); its scales
-    /// at `4 * (b >> 3)`; `quantize_block`'s sums at `4 * (4 * b) + col` (Q5_K alone parts); `split`
-    /// false in the two-stride pass (Q5_K alone parts); `thread_rows` storing `f` for the pair's
-    /// second row.
+    /// at `4 * (b >> 3)`; `quantize_block`'s sums at `4 * (4 * b) + col` (Q4_K and Q5_K part); `split`
+    /// false in the two-stride pass (Q4_K and Q5_K alone part); `thread_rows` storing `f` for the
+    /// pair's second row; `Q6k`'s `sh` 0 (Q6_K alone parts, at two super-blocks and past them);
+    /// `places16`'s scales at `4 * (b >> 2)` (Q6_K alone).
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
     fn hw_a_gemv_of_interleaved_columns_is_each_column_alone() {
@@ -1100,6 +1322,7 @@ mod tests {
         let gpu = Gpu::new().expect("card");
         let stream = gpu.stream();
         let alone_k = QuantSelKernels::load(gpu.context(), gpu.fault_word()).expect("module");
+        let alone_6 = Q6kSelKernels::load(gpu.context(), gpu.fault_word()).expect("module");
         let kernels = Cols4Kernels::load(gpu.context()).expect("module");
         let one = DeviceBuffer::from_host(stream, &[0u32; 1]).expect("ids");
         let sink = || gpu.unlabelled_sink();
@@ -1120,9 +1343,23 @@ mod tests {
                         let mut act = Q8Act::with_slots(stream, 1, k).expect("act");
                         gpu.enqueue_quantize_q8_1(&x, &mut act).expect("quantize");
                         let mut y = DeviceBuffer::<f32>::zeroed(stream, ROWS).expect("y");
-                        alone_k
-                            .enqueue_gemv_one_expert(stream, ty, (&w, &act, &one), sink(), &mut y)
-                            .expect("launch");
+                        // The launch a site of the type makes at one column (`site::kgemv_on`).
+                        match ty {
+                            GgmlType::Q4_K => gpu.enqueue_gemv_q4k_on(stream, &w, &act, &mut y),
+                            GgmlType::Q6_K if n_sb.is_multiple_of(2) => {
+                                gpu.enqueue_gemv_q6k_on(stream, &w, &act, &mut y)
+                            }
+                            GgmlType::Q6_K => alone_6
+                                .enqueue_gemv_q6k_sel(stream, &w, &act, &one, 1, ROWS, &mut y),
+                            _ => alone_k.enqueue_gemv_one_expert(
+                                stream,
+                                ty,
+                                (&w, &act, &one),
+                                sink(),
+                                &mut y,
+                            ),
+                        }
+                        .expect("launch");
                         y.to_host_vec(stream).expect("rows")
                     })
                     .collect();
@@ -1242,7 +1479,12 @@ mod tests {
             .map(|_| rng.half_to_one_and_a_half() - 1.0)
             .collect();
         let x = DeviceBuffer::from_host(stream, &x).expect("x");
-        for (ty, bb) in [(GgmlType::Q5_K, 176), (GgmlType::IQ4_XS, 136)] {
+        let types = [
+            (GgmlType::Q5_K, 176),
+            (GgmlType::Q6_K, 210),
+            (GgmlType::IQ4_XS, 136),
+        ];
+        for (ty, bb) in types {
             let words = words(&matrix(ty, bb, ROWS, K / 256, &mut rng), ROWS);
             let w = DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS).expect("matrix");
             for two in [false, true] {

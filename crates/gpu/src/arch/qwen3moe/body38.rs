@@ -2334,7 +2334,7 @@ impl Body38 {
             ple: ple_layer,
         } = shape;
         let (g, router_dims, base) = (*g, *router_dims, *base);
-        let plans = plan38::plans(w, kinds, *ple_layer, g)?;
+        let plans = plan38::plans(w, kinds, *ple_layer, g, gpu.row_prefetch())?;
         gpu.context().bind_to_thread()?;
         let stream = gpu.stream();
         let d = dims(router_dims, ctx, g);

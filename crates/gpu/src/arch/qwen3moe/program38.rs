@@ -171,7 +171,7 @@ pub(super) const HEAD_MIX_LAUNCHES: usize = 3;
 // A layer's launches past those the constants count are its by-name
 // projections' ([`Layer38::by_extra`]): the quantization of each K-quant
 // site's input rows (a delta layer's gated norm writes its output
-// projection's), and past one row the token-major copy of a row-major type's
+// projection's), and past one row the token-major copy of a row-major launch's
 // result ([`site::by_name_extra`], from the resident types); and on the narrow
 // arm the packing of the rows its sites read ([`Layer38::narrow_packs`]); a
 // mix is as many launches on either.

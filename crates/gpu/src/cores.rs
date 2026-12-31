@@ -2023,3 +2023,12 @@ pub(crate) fn q6k_chain(vi: &[u32; 4], q: &[u32; 4]) -> i32 {
     let a = dp4a_s32(vi[2], q[2], a);
     dp4a_s32(vi[3], q[3], a)
 }
+
+/// One step of a Q6_K row walk's accumulator: `fma(e·d·sc, a, f)`, the scale product rounded from the
+/// left, for the chain `a` against the q8_1 block scale `e`, the super-block scale `d` and the
+/// sub-block's `sc`. Each operation is spelled; `q6k_gemv`'s walk writes the same as one expression,
+/// which the compiler contracts to these.
+#[inline(always)]
+pub(crate) fn q6k_acc(f: f32, a: i32, e: f32, (d, sc): (f32, i32)) -> f32 {
+    fma_rn_f32(mul_rn_f32(mul_rn_f32(e, d), sc as f32), a as f32, f)
+}

@@ -378,12 +378,16 @@ mod gate {
         ok &= launches(&mut m, &file)?;
         // Every layer is without a host leg here.
         let every: Vec<usize> = (0..shape.n_layer).collect();
-        let fused = shape.fused_gate_ups(&every, m.gpu().row_prefetch());
-        let want_verify =
-            n.nodes(own_launches(&shape, shape.nodes_verify_card(shape.n_layer)) - 2 * fused);
-        ok &= verify::<2>(&mut m, (n, want_verify))?;
-        ok &= verify::<4>(&mut m, (n, want_verify))?;
-        ok &= verify::<ROWS>(&mut m, (n, want_verify))?;
+        let integrated = m.gpu().row_prefetch();
+        let fused = shape.fused_gate_ups(&every, integrated);
+        let want_verify = |rows| {
+            let card =
+                shape.nodes_verify_card(shape.n_layer) + shape.by_name_copies(rows, integrated);
+            n.nodes(own_launches(&shape, card) - 2 * fused)
+        };
+        ok &= verify::<2>(&mut m, (n, want_verify(2)))?;
+        ok &= verify::<4>(&mut m, (n, want_verify(4)))?;
+        ok &= verify::<ROWS>(&mut m, (n, want_verify(ROWS)))?;
         ok &= two_slots(&mut m)?;
         let ran = narrow
             .iter()

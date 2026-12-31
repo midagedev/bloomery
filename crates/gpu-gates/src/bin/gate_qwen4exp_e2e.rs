@@ -736,8 +736,9 @@ mod gate {
         layers.len() + shape().folded_downs(&layers)
     }
 
-    fn nodes_verify() -> usize {
-        shape().nodes_verify()
+    /// [`Shape::nodes_verify`] on `m`'s device, at two to four rows.
+    fn nodes_verify(m: &Qwen38Model) -> usize {
+        shape().nodes_verify() + shape().by_name_copies(2, m.gpu().row_prefetch())
     }
 
     /// The PLE site's layer: the band of the PLE ring is the error model's
@@ -3261,9 +3262,10 @@ mod gate {
     fn verify_clause(m: &mut Qwen38Model, toks: &[u32]) -> Result<bool, GateError> {
         let (rows, next) = verify_rows(toks)?;
         let mut ok = true;
-        ok &= verify_structure::<2>(m, (nodes_verify(), memops()), 0)?;
-        ok &= verify_structure::<3>(m, (nodes_verify(), memops()), 0)?;
-        ok &= verify_structure::<4>(m, (nodes_verify(), memops()), 0)?;
+        let want = (nodes_verify(m), memops());
+        ok &= verify_structure::<2>(m, want, 0)?;
+        ok &= verify_structure::<3>(m, want, 0)?;
+        ok &= verify_structure::<4>(m, want, 0)?;
         let refs = (1..=ROWS)
             .map(|k| ref_run(m, Prefix::Steps(&toks[..PREFIX]), &[&rows[..k]], next))
             .collect::<Result<Vec<_>, _>>()?;
@@ -3413,7 +3415,7 @@ mod gate {
         let mut ok = structure(m, n.nodes(shape().nodes_decode_narrow()))?;
         ok &= n.ran("step", &m.step_graph_nodes()?);
         ok &= narrow_launches(m, toks)?;
-        let verify = (n.nodes(nodes_verify()), memops());
+        let verify = (n.nodes(nodes_verify(m)), memops());
         ok &= verify_structure::<2>(m, verify, 0)?;
         ok &= verify_structure::<3>(m, verify, 0)?;
         ok &= verify_structure::<4>(m, verify, 0)?;
@@ -5465,8 +5467,10 @@ mod gate {
     /// its gate·ups are fused.
     fn verify_want(m: &Qwen38Model, plan: &PlanFacts) -> ((usize, usize), usize) {
         let want_memops = shape().memops_card(hostless(plan));
-        let fused = shape().fused_gate_ups(&hostless_layers(plan), m.gpu().row_prefetch());
+        let integrated = m.gpu().row_prefetch();
+        let fused = shape().fused_gate_ups(&hostless_layers(plan), integrated);
         let nodes = shape().nodes_verify_card(plan.card_layers)
+            + shape().by_name_copies(2, integrated)
             - (memops() - want_memops)
             - hostless_saves(plan)
             - 2 * fused;
