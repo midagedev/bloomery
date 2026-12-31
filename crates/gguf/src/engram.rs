@@ -34,6 +34,9 @@ pub const COMPANION_FLAG: &str = "--ple";
 const GENERAL_BASENAME: &str = "general.basename";
 /// The key a file states its own name under.
 const GENERAL_NAME: &str = "general.name";
+/// The key that states a model's version, a checkpoint's date where its
+/// publisher names it by one.
+const GENERAL_VERSION: &str = "general.version";
 
 /// One architecture's Engram facts under every publisher's spelling.
 #[derive(Clone, Copy, Debug)]
@@ -105,10 +108,17 @@ static NAMED: OnceLock<PathBuf> = OnceLock::new();
 
 /// The command line's [`COMPANION_FLAG`] names `path`: every split this process
 /// opens from now on takes its Engram tables from it, as the architecture's
-/// variable ([`Companion::env`]) would have it. A second call that names
-/// another file is refused; the variable naming another file is refused where
-/// the model opens.
+/// variable ([`Companion::env`]) would have it. A path that is no file, a
+/// second call that names another file and the variable naming another one are
+/// refused here, before the caller downloads or opens a model.
 pub fn name_companion(path: &Path) -> Result<(), LoadError> {
+    if !path.is_file() {
+        return Err(not_a_file(COMPANION_FLAG, path));
+    }
+    for facts in crate::arch::companions() {
+        let var = (facts.explicit)();
+        given(Some(path), facts.env, var.as_deref())?;
+    }
     let held = NAMED.get_or_init(|| path.to_path_buf());
     if one_file(held, path) {
         return Ok(());
@@ -164,6 +174,11 @@ pub(crate) struct Given<'a> {
     /// The flag or the variable, as the errors name it.
     pub(crate) by: &'static str,
     pub(crate) path: &'a Path,
+}
+
+/// The refusal of a setting `by` whose `path` is no file.
+fn not_a_file(by: &str, path: &Path) -> LoadError {
+    companion_err(path, format!("the {by} path is not a file"))
 }
 
 /// Whether two spellings name one file.
@@ -460,6 +475,19 @@ fn words_of(name: &str) -> impl Iterator<Item = &str> {
         .filter(|w| !w.is_empty())
 }
 
+/// The checkpoint dates, the words of four digits (`1214`), that the names in
+/// `meta` state: `general.name`, `general.basename` and `general.version`. A
+/// converter that parses a repository's name moves the date out of the
+/// basename into the version, so no one key is where it stands.
+fn dates_of(meta: &[(String, Value)]) -> Vec<&str> {
+    [GENERAL_NAME, GENERAL_BASENAME, GENERAL_VERSION]
+        .iter()
+        .filter_map(|key| text_of(meta, key))
+        .flat_map(words_of)
+        .filter(|w| w.len() == 4 && w.bytes().all(|b| b.is_ascii_digit()))
+        .collect()
+}
+
 /// The tensor count the GGUF file at `path` states in its first 16 bytes;
 /// `None` for a file that is no GGUF.
 fn stated_tensors(path: &Path) -> std::io::Result<Option<u64>> {
@@ -477,6 +505,9 @@ struct Sites {
     layers: Vec<u64>,
     key_length: u64,
     rows: Option<Vec<u64>>,
+    /// The rows each site's hash reaches, the sum of its bucket sizes; `None`
+    /// for a header that does not state them.
+    reach: Option<Vec<u64>>,
     source: Option<String>,
 }
 
@@ -490,7 +521,14 @@ impl Sites {
         else {
             return Ok(None);
         };
+        let primes = counts_opt(meta, arch, &facts.primes.kv).map_err(LoadError::from)?;
+        let reach = primes.and_then(|p| {
+            let cols = p.len().checked_div(layers.len()).filter(|&c| c > 0)?;
+            (cols * layers.len() == p.len())
+                .then(|| p.chunks(cols).map(|site| site.iter().sum()).collect())
+        });
         Ok(Some(Sites {
+            reach,
             key_length: count(meta, arch, &facts.key_length).map_err(LoadError::from)?,
             rows: counts_opt(meta, arch, &facts.rows).map_err(LoadError::from)?,
             source: text_opt(meta, arch, &facts.source).map_err(LoadError::from)?,
@@ -528,7 +566,7 @@ impl Wanted<'_> {
             if path.is_file() {
                 return self.open(path.to_path_buf());
             }
-            return Err(companion_err(path, format!("the {by} path is not a file")));
+            return Err(not_a_file(by, path));
         }
         let name = text_opt(self.meta, self.arch, &self.facts.file).map_err(LoadError::from)?;
         match name {
@@ -562,7 +600,10 @@ impl Wanted<'_> {
 
     /// The settings that name a companion, for a refusal.
     fn settings(&self) -> String {
-        format!("{COMPANION_FLAG} FILE or {}=FILE", self.facts.companion.env)
+        format!(
+            "{}=FILE, or bloomery-serve's {COMPANION_FLAG} FILE",
+            self.facts.companion.env
+        )
     }
 
     /// The one GGUF file in the first shard's directory that holds the tables
@@ -667,6 +708,18 @@ impl Wanted<'_> {
                 format!(
                     "{} is {theirs:?}, the model's is {ours:?}: the tables are another export's",
                     full_key(self.arch, self.facts.source.name)
+                ),
+            ));
+        }
+        let (ours, theirs) = (dates_of(self.meta), dates_of(g.keys()));
+        if !ours.is_empty() && !theirs.is_empty() && !theirs.iter().any(|d| ours.contains(d)) {
+            return Err(companion_err(
+                path,
+                format!(
+                    "its names say checkpoint {}, the model's say {}: the tables are another \
+                     checkpoint's",
+                    theirs.join(", "),
+                    ours.join(", ")
                 ),
             ));
         }
@@ -782,6 +835,20 @@ impl Wanted<'_> {
                     "{} has {rows} rows, {} says {want:?}",
                     t.name,
                     full_key(self.arch, facts.rows.name)
+                )));
+            }
+        }
+        for (t, reach) in g.iter_tensors().filter_map(|t| {
+            let reach = sites.reach.as_ref()?;
+            let site = (sites.layers.iter()).position(|&l| (facts.table)(l) == t.name)?;
+            Some((t, *reach.get(site)?))
+        }) {
+            let rows = t.dims.get(1).copied().unwrap_or(0);
+            if rows < reach {
+                return Err(bad(format!(
+                    "{} has {rows} rows, and {} hashes into {reach}",
+                    t.name,
+                    full_key(self.arch, facts.primes.kv.name)
                 )));
             }
         }
@@ -912,10 +979,19 @@ mod tests {
     /// through [`Split::open`] in this crate.
     #[test]
     fn the_flag_names_one_file_a_process() {
-        let (a, b) = (Path::new("no-such/a.gguf"), Path::new("no-such/b.gguf"));
+        let d = std::env::temp_dir().join(format!("engram-flag-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b) = (&d.join("a.gguf"), &d.join("b.gguf"));
+        // A path that is no file is refused where it is given, and is not the process's.
+        let e = name_companion(a).unwrap_err().to_string();
+        assert!(e.contains("is not a file") && e.contains("a.gguf"), "{e}");
+        for p in [a, b] {
+            std::fs::write(p, b"GGUF").unwrap();
+        }
         name_companion(a).unwrap();
         name_companion(a).unwrap();
         let e = name_companion(b).unwrap_err().to_string();
+        std::fs::remove_dir_all(&d).unwrap();
         assert!(e.contains("a.gguf") && e.contains("b.gguf"), "{e}");
         assert!(e.contains(COMPANION_FLAG), "{e}");
     }

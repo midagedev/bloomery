@@ -34,11 +34,11 @@ bloomery-serve -m <first shard> --ple /data/DeepSeek-V4.1-Flash-1214-Engram-IQ4_
 ```
 
 `--ple FILE`, llama.cpp's flag, names the file; `BLOOMERY_V41_ENGRAM` is the same setting as a variable, and naming two
-different files with them is refused. With neither, the start takes the file the model's header names, or the one GGUF
+different files with them is refused, as is a path that is no file, before anything is downloaded. With neither, the start takes the file the model's header names, or the one GGUF
 beside the first shard that holds the model's tables. Two that fit, and none, are refused by name; the second says what to
 download. A file of another checkpoint, row count or row width is refused, and so is `--ple` for a model that holds its
-own tables. The checkpoint is told by the names the two files state, since the tables of two checkpoints have one shape: a
-file that states no name is taken. An `engram tables:` line names the file the start took. `--hf` downloads the shards and
+own tables. The checkpoint is told by the names the two files state, a date such as 1214 among them, since the tables of
+two checkpoints have one shape: where either file states no name, the file is taken. An `engram tables:` line names the file the start took. `--hf` downloads the shards and
 not this file. The tables stay on the drive and their rows are read as they are needed, so put the file on an NVMe drive.
 
 **What the start prints.** Before it listens, the start prints one line for each choice it made, on stderr: `plan`

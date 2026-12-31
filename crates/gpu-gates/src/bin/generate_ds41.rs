@@ -887,15 +887,15 @@ mod drive {
             record::at_main("generate_ds41", record::GENERATE_DS41);
             return preflight(&args[1..]);
         }
-        if args.windows(2).any(|w| w[0] == "--place" && w[1] == "tp") {
-            let levers = bloomery_levers::at_main(ACTS_ON)?;
-            record::at_main("generate_ds41", record::GENERATE_DS41);
-            return tp_run(&args[1..], &levers);
-        }
         // The model's Engram file is named before anything opens the model: `-ngl N` reads its
         // header.
         for w in args.windows(2).filter(|w| w[0] == COMPANION_FLAG) {
             gguf::engram::name_companion(Path::new(&w[1]))?;
+        }
+        if args.windows(2).any(|w| w[0] == "--place" && w[1] == "tp") {
+            let levers = bloomery_levers::at_main(ACTS_ON)?;
+            record::at_main("generate_ds41", record::GENERATE_DS41);
+            return tp_run(&args[1..], &levers);
         }
         // llama-server's placement flags and variables come out of the arguments, and the levers
         // they are replace the environment's, before any lever is read.

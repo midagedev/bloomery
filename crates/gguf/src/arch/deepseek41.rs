@@ -1066,6 +1066,77 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// The names of a model and an Engram file say two checkpoints: refused in either layout,
+    /// wherever the converter put the date. FAIL-first: each was taken while the date was read
+    /// off `general.basename` alone.
+    #[test]
+    fn an_engram_file_of_another_checkpoint_is_refused_wherever_the_date_stands() {
+        let d = dir("slab-date");
+        let date = OTHER.rsplit('-').next().unwrap();
+        let name = |k: &str, v: &str| kv(k, text(v));
+        let models = [
+            vec![
+                name("general.basename", "Toy-V4.1-Flash"),
+                name("general.version", date),
+            ],
+            vec![name("general.name", &OTHER.replace('-', " "))],
+        ];
+        for keys in models {
+            let shard = Split::open_model(&slab_model(&d, &[], &[])).unwrap();
+            let mut meta = shard.keys().to_vec();
+            meta.retain(|(k, _)| k != "general.basename");
+            meta.extend(keys);
+            let one = [i32_tensor("token_embd.weight", &[1], &[7])];
+            let model = write(&d, "m-00001-of-00002.gguf", &meta, &one);
+            let mut sites = vec![
+                kv(GENERAL_ARCHITECTURE, text(ENGRAM_ARCH)),
+                name("general.name", MODEL),
+            ];
+            let two = || {
+                [
+                    nl_table(&table_name(1), 32, 8, 9),
+                    nl_table(&table_name(3), 32, 18, 9),
+                ]
+            };
+            let per_site = write(&d, "sites.engram", &sites, &two());
+            for p in [slab(&d, "one.engram"), per_site] {
+                let e = attached(&model, by_flag(&p)).err().map(|e| e.to_string());
+                let e = e.unwrap_or_else(|| panic!("{}: taken", p.display()));
+                assert!(
+                    e.contains("another checkpoint's") && e.contains(date),
+                    "{e}"
+                );
+            }
+            sites[1] = name("general.name", OTHER);
+            let p = write(&d, "sites.engram", &sites, &two());
+            attached(&model, by_flag(&p)).unwrap();
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A site's own table shorter than the rows its hash reaches is refused as the file is
+    /// opened. FAIL-first: a table of 17 rows for a hash into 18 was taken.
+    #[test]
+    fn a_site_table_shorter_than_its_hash_is_refused() {
+        let d = dir("site-short");
+        let model = slab_model(&d, &[], &[]);
+        for (rows, taken) in [(18, true), (17, false)] {
+            let p = write(
+                &d,
+                "sites.engram",
+                &[kv(GENERAL_ARCHITECTURE, text(ENGRAM_ARCH))],
+                &[
+                    nl_table(&table_name(1), 32, 8, 9),
+                    nl_table(&table_name(3), 32, rows, 9),
+                ],
+            );
+            let e = attached(&model, by_flag(&p)).err().map(|e| e.to_string());
+            assert_eq!(e.is_none(), taken, "{rows}: {e:?}");
+            assert!(e.is_none_or(|e| e.contains("17 rows") && e.contains("into 18")));
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn a_one_table_engram_file_that_is_not_the_models_is_refused_by_name() {
         let d = dir("slab-bad");
@@ -1075,7 +1146,7 @@ mod tests {
         let wide = nl_table(CONCAT_TABLE, 64, 26, 9);
         let raw = int_tensor_of(CONCAT_TABLE, GgmlType::Q8_K, &[256, 26], vec![0; 292 * 26]);
         let extra = vec![table(), i32_tensor("token_embd.weight", &[1], &[1])];
-        let other = format!("{OTHER} Engram tables");
+        let other = "Other-V4.1-Flash-1214";
         let cases = [
             (
                 "rows",
@@ -1085,7 +1156,7 @@ mod tests {
             ),
             ("width", slab_keys(MODEL), vec![wide], "rows of 64 values"),
             ("type", slab_keys(MODEL), vec![raw], CONCAT_TABLE),
-            ("model", slab_keys(&other), vec![table()], OTHER),
+            ("model", slab_keys(other), vec![table()], "another model's"),
             ("arch", arch("gemma4"), vec![table()], "\"gemma4\""),
             ("extra", slab_keys(MODEL), extra, "holds 1 tensors beside"),
         ];
