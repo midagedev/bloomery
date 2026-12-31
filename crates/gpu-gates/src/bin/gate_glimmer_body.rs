@@ -64,14 +64,14 @@
 //!   description's tensor types) at every position, `pass_seat` and `rows` one per such layer at every tail step, the
 //!   wide-arm walks none.
 //! - `rows_quad_<set>`: the attention launches of the `rows` and `rows_served` walks' prompt passes of [`VERIFY_ROWS`] rows
-//!   (the pass's own scratch, `pass_take_arm_sites`): `rows` one quad a unit and quad layer and none on the wide arm or the
-//!   W4A16 arm; `rows_served` the W4A16 arm's five projections a unit of two rows or more and layer whose five are NVFP4
+//!   (the pass's own scratch, `pass_take_arm_sites`): `rows` one quad an eight rows and quad layer and none on the wide arm
+//!   or the W4A16 arm; `rows_served` the W4A16 arm's five projections a unit of two rows or more and layer whose five are NVFP4
 //!   (`Scratch::set_served`), the quad at a one-row unit, none on the wide arm; and the dense block's W4A16 arm
 //!   (`pass_take_ffn_w4a16`) a layer of every `rows_served` unit of two rows or more where every layer's three dense sites
 //!   are NVFP4 at whole 128-value widths, never in `rows`. The quad at a verify's columns is the gemv's bit for bit and
 //!   the W4A16 arms move the rows within the served bands, so a route that stops firing moves no clause but this count.
-//! - `rows_are_steps_<set>`: the prompt as passes of [`VERIFY_ROWS`] rows, a verify's width (each attention projection a
-//!   column of the gemv, as the step's), against the steps walk: every tap row bit for bit, the logits within [`WALK_BAND`].
+//! - `rows_are_steps_<set>`: the prompt as passes of [`VERIFY_ROWS`] rows, a verify's width (each attention projection
+//!   columns of the gemv, as the step's), against the steps walk: every tap row bit for bit, the logits within [`WALK_BAND`].
 //!   Every walk clause runs on the twin (`set_rows_exact` on, the dense block's sites the step's gemv).
 //! - `taps_<set>_rows_served`, `logits_<set>_rows_served`, `served_rows_are_steps_<set>` (and `gguf_served_rows_are_steps_<set>`):
 //!   the same passes as served (`set_rows_exact` off), the dense block on its wide arm where `rows_wide` takes it (the
@@ -2811,7 +2811,7 @@ mod gate {
                 m.body(NAME)?.full_kv()
             );
             let dims = (vocab, inputs.model.layers);
-            // The five projections of a pass of 2 to 8 served rows run the W4A16 arm on both loads: the folder's NVFP4 sites and
+            // The five projections of a pass of several served rows run the W4A16 arm on both loads: the folder's NVFP4 sites and
             // the file's Q4_K ones.
             let w4a16 = 5 * inputs.model.layers as u64;
             set_slots_exact(&mut m, true)?;
@@ -3159,15 +3159,16 @@ mod gate {
                     && off.quad == 0
                     && twin.quad == 0,
             );
-            // The quad launch at a verify's columns is the gemv's bit for bit, so no distance sees it skipped: the `rows`
-            // walk's prompt passes of a verify's rows (on the pass's scratch) are counted instead, one quad launch a unit and
-            // quad layer, none on the wide arm. The `rows_served` walk's units of two rows or more take the served W4A16 arm
-            // at each layer whose five projections are NVFP4 (`Scratch::set_served`: five projections a layer, the quad
+            // The quad launch at the gemv's columns is the gemv's bit for bit, so no distance sees it skipped: the `rows`
+            // walk's prompt passes of a verify's rows (on the pass's scratch) are counted instead, one quad launch for each
+            // eight of a unit's rows and quad layer, none on the wide arm. The `rows_served` walk's units of two rows or more
+            // take the served W4A16 arm at each layer whose five projections are NVFP4 (`Scratch::set_served`: five projections a layer, the quad
             // none), a one-row unit the quad; the arm moves the rows within the served bands, so only this count sees it
             // skipped. The same walk's units of two rows or more run the dense block's W4A16 arm at every layer where every
             // layer's three dense sites are NVFP4 at whole 128-value widths (`pass_take_ffn_w4a16`), the `rows` walk never.
             let units = seq.prompt.div_ceil(VERIFY_ROWS);
-            let units_quad = (units * quad_layers) as u64;
+            let units_quad =
+                (seq.prompt.div_ceil(bloomery_gpu::site::BY_NAME_COLS) * quad_layers) as u64;
             let one_row = usize::from(seq.prompt % VERIFY_ROWS == 1);
             let served_quad = (one_row * quad_layers) as u64;
             let served_w4a16 = (5 * (units - one_row) * w4a16_layers) as u64;

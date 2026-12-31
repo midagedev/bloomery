@@ -558,6 +558,10 @@ impl<T: Verify, D: Draft<T>> Draft<T> for Rounds<D> {
     const TAPS: TapNeed = D::TAPS;
     const CHAIN: bool = D::CHAIN;
 
+    fn widest(&self) -> usize {
+        self.draft.widest()
+    }
+
     fn prompt(&mut self, t: &mut T, ids: &[u32]) -> Result<u32, T::Error> {
         self.draft.prompt(t, ids)
     }

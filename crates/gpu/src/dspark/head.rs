@@ -120,6 +120,7 @@ use crate::q8f32::{
     Bf16GemvIdsArgs, Bf16GemvMcolArgs, E4m3Scales, E4m3Weight, F32GemvMcolArgs, GemvOut,
     Mxfp8GemvIdsArgs, Q8_0GemvIdsArgs, Q8_0GemvMcolArgs,
 };
+use crate::raw_a16::{A16Order, RawA16Kernels};
 use crate::token_major::TokenMajor;
 use crate::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, GpuError, Q8Act, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -332,10 +333,12 @@ struct Own4Projection {
     stage: DeviceBuffer<f32>,
 }
 
-/// A Q4_K matrix's W4A16 projection (`q4k_w4a16_rm`) for multi-row draft blocks:
-/// the loaded W4A16 module and its BF16 pair stage (`rows · hidden / 2` words).
-struct Q4kProjection {
+/// The projection of a target's matrix over the block's rows in BF16, read once for all of them:
+/// a Q4_K one (`q4k_w4a16_rm`) past one row, and a low-bit one ([`crate::raw_a16`], whose module is
+/// `raw`) at any. `xb` is the rows' pairs, `rows · hidden / 2` words.
+struct A16Projection {
     gemv: Nvfp4Kernels,
+    raw: Option<RawA16Kernels>,
     xb: DeviceBuffer<f32>,
 }
 
@@ -1141,7 +1144,7 @@ pub struct Head {
     /// The own NVFP4 rows' projection.
     own4: Option<Own4Projection>,
     /// A Q4_K matrix's W4A16 projection kernels and BF16 staging buffer (`rows * hidden / 2` words).
-    q4k: Option<Q4kProjection>,
+    a16: Option<A16Projection>,
     /// The Q6_K projection of listed rows, for a selector over such a matrix.
     q6k_ids: Option<Q6kIdsKernels>,
     /// The head's context row, `hidden` values: a recurrent head whose joint
@@ -1169,13 +1172,13 @@ impl HeadRows<'_> {
 }
 
 impl Head {
-    /// The most rows a block holds: a DFlash2 block of 16 over Q8_0 rows
-    /// ([`Head::NARROW_ROWS`] over any other projection).
+    /// The most rows a block holds: a DFlash2 block of 16 over Q8_0 rows, or over the target's Q4_K,
+    /// NVFP4 or low-bit matrix in place ([`Head::NARROW_ROWS`] over any other projection).
     pub const MAX_ROWS: usize = 16;
 
-    /// The most rows a block over a projection other than Q8_0 rows holds: its
-    /// row kernels take eight columns. Q8_0 rows (the draft's own, or the
-    /// target's in place) take [`Head::MAX_ROWS`] as launches of eight.
+    /// The most columns the q8_1 and f32 row kernels take. Q8_0 rows (the draft's own, or the
+    /// target's in place) take [`Head::MAX_ROWS`] as launches of eight, and the target's Q4_K, NVFP4
+    /// and low-bit matrices as one launch over BF16 rows; a block over any other holds this many.
     pub const NARROW_ROWS: usize = 8;
 
     /// Launches of a block of any row count before the Markov loop, on the
@@ -1183,17 +1186,27 @@ impl Head {
     /// Q8_0 rows take one fewer, no quantizer.
     pub const LOGIT_LAUNCHES: usize = 3;
 
+    /// The most rows of a block a head over `source` takes.
+    #[must_use]
+    pub fn most_rows(source: &HeadSource) -> usize {
+        match source {
+            HeadSource::Own(_)
+            | HeadSource::Target(
+                TargetHead::Q8_0InPlace { .. }
+                | TargetHead::Q4KInPlace(_)
+                | TargetHead::Nvfp4InPlace { .. }
+                | TargetHead::LowBitInPlace { .. },
+            ) => Head::MAX_ROWS,
+            HeadSource::Target(_) | HeadSource::Own4(_) => Head::NARROW_ROWS,
+        }
+    }
+
     /// Buffers for blocks of `1..=rows` rows over `hidden`-wide folded rows,
     /// refusing by name a weight set the chain has no launch for. Load-time
     /// only.
     pub fn new(gpu: &Gpu, w: HeadWeights, hidden: usize, rows: usize) -> Result<Head, GpuError> {
         let refuse = |detail: String| GpuError::shape(WHAT, detail);
-        let most = match &w.source {
-            HeadSource::Own(_) | HeadSource::Target(TargetHead::Q8_0InPlace { .. }) => {
-                Head::MAX_ROWS
-            }
-            HeadSource::Target(_) | HeadSource::Own4(_) => Head::NARROW_ROWS,
-        };
+        let most = Head::most_rows(&w.source);
         if !(1..=most).contains(&rows) {
             return Err(refuse(format!(
                 "blocks of up to {rows} rows; the head's projection kernels take 1..={most} \
@@ -1250,6 +1263,15 @@ impl Head {
                             )));
                         }
                         p.w.rows()
+                    }
+                    TargetHead::LowBitInPlace { ty, w } => {
+                        if w.w.rows() == 0 || !TargetHead::reads_low_bit(*ty, hidden) {
+                            return Err(refuse(format!(
+                                "a {ty} target matrix of {} rows; no head reads {hidden}-wide rows of it",
+                                w.w.rows()
+                            )));
+                        }
+                        w.w.rows()
                     }
                     TargetHead::Q8_0InPlace { qs, d } => {
                         let (qs, d) = (&qs.w, &d.w);
@@ -1391,7 +1413,8 @@ impl Head {
             }
         };
         let acts = match &w.source {
-            HeadSource::Target(target) if target.reads_q8_1() => (1..=rows)
+            // Past the q8_1 kernels' columns every block runs the BF16 rows' launch.
+            HeadSource::Target(target) if target.reads_q8_1() => (1..=rows.min(Head::NARROW_ROWS))
                 .map(|m| Q8Act::with_k(s, m, hidden))
                 .collect::<Result<Vec<_>, _>>()?,
             HeadSource::Target(_) | HeadSource::Own(_) | HeadSource::Own4(_) => Vec::new(),
@@ -1438,11 +1461,18 @@ impl Head {
             }),
             _ => None,
         };
-        let q4k = match &w.source {
-            HeadSource::Target(TargetHead::Q4KInPlace(_)) if rows > 1 => Some(Q4kProjection {
+        let a16 = |raw| -> Result<Option<A16Projection>, GpuError> {
+            Ok(Some(A16Projection {
                 gemv: Nvfp4Kernels::load(gpu.context())?,
+                raw,
                 xb: DeviceBuffer::zeroed(s, rows * (hidden / 2))?,
-            }),
+            }))
+        };
+        let a16 = match &w.source {
+            HeadSource::Target(TargetHead::Q4KInPlace(_)) if rows > 1 => a16(None)?,
+            HeadSource::Target(TargetHead::LowBitInPlace { .. }) => {
+                a16(Some(RawA16Kernels::load(gpu.context())?))?
+            }
             _ => None,
         };
         let q6k_ids = match &w.source {
@@ -1478,7 +1508,7 @@ impl Head {
             cor,
             nv,
             own4,
-            q4k,
+            a16,
             q6k_ids,
             ctx,
             w,
@@ -1588,7 +1618,8 @@ impl Head {
                 | TargetHead::Nvfp4InPlace { .. }
                 | TargetHead::Q8_0InPlace { .. }
                 | TargetHead::Bf16InPlace(_)
-                | TargetHead::Mxfp8InPlace { .. },
+                | TargetHead::Mxfp8InPlace { .. }
+                | TargetHead::LowBitInPlace { .. },
             ) => {}
             HeadSource::Own4(q) => out.extend(q.buffers()),
             HeadSource::Target(TargetHead::Q8_0(q)) | HeadSource::Own(q) => {
@@ -1639,7 +1670,7 @@ impl Head {
             + self.own4.as_ref().map_or(0, |p| {
                 p.w4.bytes() + (p.x.buf.num_bytes() + p.stage.num_bytes()) as u64
             })
-            + self.q4k.as_ref().map_or(0, |q| q.xb.num_bytes() as u64)
+            + self.a16.as_ref().map_or(0, |q| q.xb.num_bytes() as u64)
             + self.ctx.as_ref().map_or(0, |c| c.num_bytes() as u64)
     }
 
@@ -1659,6 +1690,7 @@ impl Head {
                     | TargetHead::Mxfp8InPlace { .. } => true,
                     TargetHead::Q4KInPlace(_)
                     | TargetHead::Nvfp4InPlace { .. }
+                    | TargetHead::LowBitInPlace { .. }
                     | TargetHead::Q8_0(_) => false,
                 },
             }
@@ -1874,7 +1906,7 @@ impl Head {
             HeadSource::Target(TargetHead::Q4KInPlace(p)) => {
                 if m >= 2
                     && self.hidden.is_multiple_of(256)
-                    && let Some(q4) = self.q4k.as_mut()
+                    && let Some(q4) = self.a16.as_mut()
                 {
                     q4.gemv.enqueue_bf16_pairs(
                         s,
@@ -1894,6 +1926,26 @@ impl Head {
                 let act = &mut self.acts[m - 1];
                 gpu.enqueue_quantize_q8_1(&self.normed, act)?;
                 gpu.enqueue_gemv_q4k(&p.w, act, &mut self.logits)
+            }
+            HeadSource::Target(TargetHead::LowBitInPlace { ty, w }) => {
+                let state = |missing| GpuError::State {
+                    what: WHAT,
+                    missing,
+                };
+                let p = (self.a16.as_mut()).ok_or(state("the low-bit projection's rows"))?;
+                let raw = (p.raw.as_ref()).ok_or(state("the low-bit projection's kernels"))?;
+                let values = m * self.hidden;
+                let fault = gpu.unlabelled_sink();
+                p.gemv
+                    .enqueue_bf16_pairs(s, &self.normed, values, fault, &mut p.xb)?;
+                raw.enqueue(
+                    s,
+                    (*ty, &w.w),
+                    &p.xb,
+                    (m, self.hidden),
+                    A16Order::RowMajor,
+                    &mut self.logits,
+                )
             }
             HeadSource::Target(TargetHead::Nvfp4InPlace { qs, e, scale }) => {
                 let nv = self.nv.as_mut().ok_or(GpuError::State {

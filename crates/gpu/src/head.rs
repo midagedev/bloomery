@@ -13,8 +13,10 @@
 //! refuses non-finite logits in the argmax, whose last block to finish copies
 //! the word, so the readback carries every row's raise.
 //!
-//! A head carries `m` rows (1..=8), fixed at construction: the decode step
-//! samples one position (`m = 1`), a k-token step every row. Each row's
+//! A head carries `m` rows (1..=16), fixed at construction: the decode step
+//! samples one position (`m = 1`), a k-token step every row. Past the eight
+//! rows its gemv takes, a head that no arm reads the matrix once for runs the
+//! gemv over eight rows at a time ([`Head::enqueue_in_turns`]). Each row's
 //! normed vector, logits and token are bit for bit that row's `m = 1` head —
 //! the norm and quantizer work per row, the Q6_K gemv keeps each column's
 //! own accumulation order, and the argmax walks each row alone. The input
@@ -55,11 +57,11 @@ use crate::argmax_spread::ArgmaxSpread;
 use crate::fault::{Fault, FaultSink, LAYER_HEAD};
 use crate::mxfp4::{Nvfp4Kernels, W4A16_COLS};
 use crate::q5::Q8Blocks32;
-use crate::q8f32::{E4m3GemvArgs, E4m3Weight, GemvOut};
+use crate::q8f32::{Bf16GemvMcolArgs, E4m3GemvArgs, E4m3Weight, GemvOut, Q8_0GemvMcolArgs};
 use crate::quant_sel::QuantSelKernels;
-use crate::raw_a16::{A16Order, RawA16Kernels};
+use crate::raw_a16::{A16_COLS, A16Order, RawA16Kernels};
 use crate::site::{self, Form, KGemvKernels, SiteTy};
-use crate::tensor::{DeviceTensor, Q8Act};
+use crate::tensor::{DeviceTensor, Q8Act, Window, WindowMut};
 use crate::token_major::TokenMajor;
 use crate::weights::{DevWeight, HEAD_TENSOR, Weights};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer};
@@ -67,10 +69,13 @@ use gguf::{GgmlType, Split, TensorInfo};
 use model::Tensor2;
 use model::arch::names::output_norm;
 use model::ops::{f32_tensor, matmul_q, matmul_q_into, rms_norm, rms_norm_into};
-use model::placement::heads::{self, HeadForm, HeadLayout};
+use model::placement::heads::{self, HEAD_GEMV_ROWS, HeadForm, HeadLayout, MAX_HEAD_ROWS};
 use model::placement::kernels::{self, HeadEntry};
 use model::placement::parts::Parts;
 use std::sync::{Arc, Mutex, PoisonError};
+
+// A served head's one launch takes every row a head carries.
+const _: () = assert!(MAX_HEAD_ROWS <= W4A16_COLS && MAX_HEAD_ROWS <= A16_COLS);
 
 /// The lm_head weight (`output.weight`) in a format a gemv here reads: a
 /// K-quant's or an i-quant's words over q8_1 rows, NVFP4's planes over q8_1 or 32-value rows,
@@ -148,6 +153,12 @@ impl OutW<'_> {
     /// into the argmax's layout past one row: the one-expert `_sel` gemvs and NVFP4's.
     fn copies_rows(&self) -> bool {
         matches!(self, OutW::OneExpert { .. } | OutW::Nvfp4 { .. })
+    }
+
+    /// Whether its gemv writes row-major columns alone, which a head past [`HEAD_GEMV_ROWS`] rows
+    /// copies token-major launch by launch: the K-quants' plain gemvs.
+    fn row_major_alone(&self) -> bool {
+        matches!(self, OutW::Q6K(_) | OutW::Q4K(_) | OutW::Q3K(_))
     }
 }
 
@@ -295,6 +306,7 @@ fn norm_rows<'a>(
 pub struct HeadLaunches {
     quantizes: bool,
     copies_rows: bool,
+    row_major_alone: bool,
 }
 
 impl HeadLaunches {
@@ -307,13 +319,19 @@ impl HeadLaunches {
         Ok(HeadLaunches {
             quantizes: !w.reads_f32(),
             copies_rows: w.copies_rows(),
+            row_major_alone: w.row_major_alone(),
         })
     }
 
-    /// The launches of a head of `m` rows past its final norm.
+    /// The launches of a head of `m` rows past its final norm, its served arm off.
     #[must_use]
     pub fn at(self, m: usize) -> usize {
-        usize::from(self.quantizes) + 1 + usize::from(self.copies_rows && m > 1) + 1
+        let gemv = usize::from(self.quantizes) + 1;
+        if m > HEAD_GEMV_ROWS {
+            let turn = gemv + usize::from(self.row_major_alone);
+            return m.div_ceil(HEAD_GEMV_ROWS) * turn + 1 + 1;
+        }
+        gemv + usize::from(self.copies_rows && m > 1) + 1
     }
 }
 
@@ -676,7 +694,7 @@ pub struct Head {
     /// The chain's input — the last block's output vector. The assembly round
     /// writes here through `input_mut`; the gate through `set_input`.
     x: DeviceBuffer<f32>,
-    /// The q8_1 form a K-quant projection reads; f32-activation heads hold none.
+    /// The q8_1 form a K-quant projection reads, of one gemv's rows; f32-activation heads hold none.
     act: Option<Q8Act>,
     logits: DeviceBuffer<f32>,
     /// The `m` argmax tokens, then the fault's first-layer word and that
@@ -692,6 +710,8 @@ pub struct Head {
     copied_logits: Mutex<Option<PinnedLogits>>,
     /// The rows' argmax; `None` for a head on the host.
     argmax: Option<ArgmaxSpread>,
+    /// The token-major logits of a gemv that writes them past one row, or of any past its launch's rows.
+    rows: Option<TokenRows>,
     /// A one-expert head's gemv: the `_sel` kernels and the one expert's id.
     one_sel: Option<OneExpertHead>,
     /// An NVFP4 head's kernels and forms.
@@ -709,13 +729,10 @@ pub struct Head {
 
 /// The kernels a Q5_K, IQ3_S or IQ4_XS head's projection launches: the type's `_sel` gemv, which
 /// reads the matrix as a stack of one expert (`one`: the expert's id, a slot
-/// each of the `m` rows). Past one row it writes token-major (`cols[c ·
-/// n_vocab + v]`), which `token_major` copies into the interleaved layout the
-/// argmax reads (`logits[v · m + c]`).
+/// each of a launch's rows).
 struct OneExpertHead {
     kernels: QuantSelKernels,
     one: DeviceBuffer<u32>,
-    rows: Option<TokenRows>,
 }
 
 /// The BF16 arm of a head in the file's own low-bit blocks: the normed rows' pairs and the entry
@@ -764,19 +781,15 @@ impl RawHead {
 }
 
 /// The kernels an NVFP4 head's projection launches (the site's: [`site::kgemv`],
-/// [`site::nvfp4_sel32_gemv`]), the 32-value form of its normed rows at a width of no whole
-/// super-blocks (the head's q8_1 form holds the others'), and past one row the logits' copy.
+/// [`site::nvfp4_sel32_gemv`]), and the 32-value form of its normed rows at a width of no whole
+/// super-blocks (the head's q8_1 form holds the others'), of one gemv's rows.
 struct Nvfp4Head {
     kernels: KGemvKernels,
     act32: Option<Q8Blocks32>,
-    rows: Option<TokenRows>,
-    /// [`Head::set_served`]: a head of 2..=[`W4A16_COLS`] rows reads them as BF16 on the tensor
-    /// cores.
-    served: bool,
 }
 
-/// A head of more than one row whose gemv writes token-major logits: the gemv's columns and the
-/// copy into the interleaved layout the argmax reads.
+/// A head's logits token-major (`cols[c · n_vocab + v]`) and the copy into the interleaved layout the
+/// argmax reads (`logits[v · m + c]`).
 struct TokenRows {
     cols: DeviceBuffer<f32>,
     token_major: TokenMajor,
@@ -789,7 +802,7 @@ impl Head {
     }
 
     /// Cross-check the two weights against each other and allocate the
-    /// scratch for `m` rows (1..=8). Load-time only.
+    /// scratch for `m` rows (1..=[`MAX_HEAD_ROWS`]). Load-time only.
     pub fn with_m(gpu: &Gpu, w: &Weights, eps: f32, m: usize) -> Result<Head, GpuError> {
         Head::with_norm(gpu, w, eps, m, HeadNorm::Rms)
     }
@@ -827,10 +840,10 @@ impl Head {
         norm: HeadNorm,
     ) -> Result<Head, GpuError> {
         const WHAT: &str = "Head::with_gain";
-        if !(1..=8).contains(&m) {
+        if !(1..=MAX_HEAD_ROWS).contains(&m) {
             return Err(GpuError::shape(
                 WHAT,
-                format!("need 1 <= m <= 8, got m={m}"),
+                format!("need 1 <= m <= {MAX_HEAD_ROWS}, got m={m}"),
             ));
         }
         let stream = gpu.stream();
@@ -852,20 +865,12 @@ impl Head {
         if n_vocab == 0 {
             return Err(GpuError::shape(WHAT, format!("{HEAD_TENSOR} has no rows")));
         }
-        let token_rows = || -> Result<Option<TokenRows>, GpuError> {
-            if m == 1 {
-                return Ok(None);
-            }
-            Ok(Some(TokenRows {
-                cols: DeviceBuffer::zeroed(stream, m * n_vocab)?,
-                token_major: TokenMajor::load(gpu.context())?,
-            }))
-        };
+        // The rows one gemv launch takes: the quantized form and the ids are one launch's.
+        let cols = m.min(HEAD_GEMV_ROWS);
         let one_sel = match out_w {
             OutW::OneExpert { .. } => Some(OneExpertHead {
                 kernels: QuantSelKernels::load(gpu.context(), gpu.fault_word())?,
-                one: DeviceBuffer::zeroed(stream, m)?,
-                rows: token_rows()?,
+                one: DeviceBuffer::zeroed(stream, cols)?,
             }),
             _ => None,
         };
@@ -873,12 +878,23 @@ impl Head {
             OutW::Nvfp4 { form, .. } => Some(Nvfp4Head {
                 kernels: KGemvKernels::load(gpu)?,
                 act32: (form == Form::Q8Blocks32)
-                    .then(|| Q8Blocks32::new(stream, hidden, m))
+                    .then(|| Q8Blocks32::new(stream, hidden, cols))
                     .transpose()?,
-                rows: token_rows()?,
-                served: false,
             }),
             _ => None,
+        };
+        let one_layout = if out_w.copies_rows() {
+            1
+        } else {
+            HEAD_GEMV_ROWS
+        };
+        let rows = if m > one_layout {
+            Some(TokenRows {
+                cols: DeviceBuffer::zeroed(stream, m * n_vocab)?,
+                token_major: TokenMajor::load(gpu.context())?,
+            })
+        } else {
+            None
         };
         let q4k_w4 = match out_w {
             OutW::Q4K(_) if m > 1 => Some(Nvfp4Kernels::load(gpu.context())?),
@@ -901,7 +917,7 @@ impl Head {
             m,
             x,
             act: if out_w.reads_q8_1() {
-                Some(Q8Act::with_k(stream, m, hidden)?)
+                Some(Q8Act::with_k(stream, cols, hidden)?)
             } else {
                 None
             },
@@ -913,6 +929,7 @@ impl Head {
             }),
             copied_logits: Mutex::new(None),
             argmax: Some(ArgmaxSpread::new(gpu.context(), stream, m)?),
+            rows,
             one_sel,
             nvfp4,
             q4k_w4,
@@ -951,6 +968,7 @@ impl Head {
             }),
             copied_logits: Mutex::new(None),
             argmax: None,
+            rows: None,
             one_sel: None,
             nvfp4: None,
             q4k_w4: None,
@@ -1022,9 +1040,27 @@ impl Head {
     /// with [`HeadNorm::Rms`], `self.x` is reused as the BF16 stage after `rms_norm` writes `normed`.
     pub fn set_served(&mut self, on: bool) {
         self.served = on;
-        if let Some(n) = self.nvfp4.as_mut() {
-            n.served = on;
-        }
+    }
+
+    /// Whether the projection of `out` runs a served arm, one launch over all the head's rows
+    /// ([`Head::set_served`]).
+    fn reads_once(&self, out: &OutW<'_>) -> bool {
+        let normed = matches!(self.fin, Final::Rms { .. });
+        let rows = (2..=W4A16_COLS).contains(&self.m);
+        self.served
+            && match out {
+                OutW::Q3K(_) | OutW::OneExpert { .. } => normed && self.raw_a16.is_some(),
+                OutW::Q4K(_) => {
+                    normed && rows && self.hidden.is_multiple_of(256) && self.q4k_w4.is_some()
+                }
+                // The rows' BF16 pairs take the token-major logits' buffer.
+                OutW::Nvfp4 { .. } => {
+                    rows && site::w4a16_fits(&[SiteTy::Nvfp4], self.hidden)
+                        && (self.rows.as_ref())
+                            .is_some_and(|r| r.cols.len() >= self.m * self.hidden / 2)
+                }
+                OutW::Q6K(_) | OutW::Q8_0 { .. } | OutW::Bf16(_) | OutW::E4m3(_) => false,
+            }
     }
 
     /// Device bytes of the scratch (the weights are counted by their owner).
@@ -1039,15 +1075,13 @@ impl Head {
             + self.logits.num_bytes()
             + self.token_out.num_bytes()
             + self.argmax.as_ref().map_or(0, ArgmaxSpread::bytes)
-            + self.one_sel.as_ref().map_or(0, |q| {
-                q.one.num_bytes() + q.rows.as_ref().map_or(0, |r| r.cols.num_bytes())
-            })
+            + self.rows.as_ref().map_or(0, |r| r.cols.num_bytes())
+            + self.one_sel.as_ref().map_or(0, |q| q.one.num_bytes())
             + self.nvfp4.as_ref().map_or(0, |n| {
                 n.kernels.device_bytes()
                     + n.act32
                         .as_ref()
                         .map_or(0, |a| a.q.num_bytes() + a.s8.num_bytes() + a.d8.num_bytes())
-                    + n.rows.as_ref().map_or(0, |r| r.cols.num_bytes())
             })
             + self.act.as_ref().map_or(0, Q8Act::device_bytes)
     }
@@ -1166,7 +1200,13 @@ impl Head {
         let fault = gpu.fault_sink(LAYER_HEAD);
         // Whether the projection read f32 rows, whose argmax refuses a
         // non-finite logit.
-        let finite_argmax = match head_out_w(out)?.0 {
+        let out_w = head_out_w(out)?.0;
+        let once = self.reads_once(&out_w);
+        let finite_argmax = match out_w {
+            out_w if self.m > HEAD_GEMV_ROWS && !once => {
+                self.enqueue_in_turns(gpu, out, &out_w, fault)?;
+                out_w.reads_f32()
+            }
             OutW::Q6K(out_w) => {
                 let rows = match &self.fin {
                     Final::Rms { normed } => normed,
@@ -1178,9 +1218,7 @@ impl Head {
                 false
             }
             OutW::Q3K(out_w) => {
-                if self.served
-                    && let (Some(k), Final::Rms { normed }) = (&self.raw_a16, &self.fin)
-                {
+                if once && let (Some(k), Final::Rms { normed }) = (&self.raw_a16, &self.fin) {
                     let rows = (normed, &mut self.x);
                     let dims = (self.m, self.hidden);
                     k.enqueue(
@@ -1203,8 +1241,7 @@ impl Head {
                 false
             }
             OutW::OneExpert { ty, w: out_w }
-                if self.served
-                    && let (Some(k), Final::Rms { normed }) = (&self.raw_a16, &self.fin) =>
+                if once && let (Some(k), Final::Rms { normed }) = (&self.raw_a16, &self.fin) =>
             {
                 let rows = (normed, &mut self.x);
                 let dims = (self.m, self.hidden);
@@ -1225,7 +1262,7 @@ impl Head {
                     )
                 })?;
                 let dense = (out_w, &*act, &q.one);
-                match q.rows.as_mut() {
+                match self.rows.as_mut() {
                     None => q.kernels.enqueue_gemv_one_expert(
                         stream,
                         ty,
@@ -1251,11 +1288,7 @@ impl Head {
                 false
             }
             OutW::Q4K(out_w) => {
-                if self.served
-                    && (2..=W4A16_COLS).contains(&self.m)
-                    && self.hidden.is_multiple_of(256)
-                    && let (Some(k), Final::Rms { normed }) = (&self.q4k_w4, &self.fin)
-                {
+                if once && let (Some(k), Final::Rms { normed }) = (&self.q4k_w4, &self.fin) {
                     k.enqueue_bf16_pairs(stream, normed, self.m * self.hidden, fault, &mut self.x)?;
                     k.enqueue_q4k_w4a16_rm(
                         stream,
@@ -1287,15 +1320,9 @@ impl Head {
                     )
                 })?;
                 let key = (SiteTy::Nvfp4, out, HEAD_TENSOR);
-                let w4a16 = q.served
-                    && (2..=W4A16_COLS).contains(&self.m)
-                    && site::w4a16_fits(&[SiteTy::Nvfp4], self.hidden);
                 // Served multi-row NVFP4 packs BF16 pairs into `r.cols` and writes row-major
                 // logits directly into `self.logits`, skipping the `token_major` transpose.
-                if w4a16
-                    && let Some(r) = q.rows.as_mut()
-                    && r.cols.len() >= self.m * self.hidden / 2
-                {
+                if once && let Some(r) = self.rows.as_mut() {
                     site::bf16_pairs_on(
                         stream,
                         &q.kernels,
@@ -1313,7 +1340,7 @@ impl Head {
                         &mut self.logits,
                     )?;
                 } else {
-                    let y = match q.rows.as_mut() {
+                    let y = match self.rows.as_mut() {
                         Some(r) => &mut r.cols,
                         None => &mut self.logits,
                     };
@@ -1331,7 +1358,7 @@ impl Head {
                         gpu.enqueue_quantize_q8_1_head(rows, act)?;
                         site::kgemv(gpu, &q.kernels, key, &*act, fault, y)?;
                     }
-                    if let Some(r) = q.rows.as_mut() {
+                    if let Some(r) = self.rows.as_mut() {
                         r.token_major.enqueue(
                             stream,
                             &r.cols,
@@ -1397,6 +1424,107 @@ impl Head {
         )
     }
 
+    /// The projection of a head of more rows than its gemv takes ([`HEAD_GEMV_ROWS`]): a launch of that
+    /// many rows at a time, the last over the head's last ones, some of which the launch before it may
+    /// have projected to the same bits. Each row's logits are its one-row head's bit for bit. The
+    /// columns gather token-major and are copied into the argmax's layout once; a gemv that writes
+    /// row-major alone writes the head's logits first, which that copy then overwrites.
+    fn enqueue_in_turns(
+        &mut self,
+        gpu: &Gpu,
+        out: &Weights,
+        out_w: &OutW<'_>,
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "Head::enqueue_in_turns";
+        const N: usize = HEAD_GEMV_ROWS;
+        let stream = gpu.stream();
+        let (k, vocab) = (self.hidden, self.n_vocab);
+        let made = |missing| GpuError::state(WHAT, missing);
+        let rows = match &self.fin {
+            Final::Rms { normed } => normed,
+            Final::Mixed => &self.x,
+        };
+        let TokenRows { cols, token_major } = (self.rows.as_mut())
+            .ok_or_else(|| made("the token-major logits of a head past one gemv's rows"))?;
+        for at in (0..self.m).step_by(N).map(|at| at.min(self.m - N)) {
+            let x = Window::<f32>::of(rows, at * k * size_of::<f32>(), N * k)?;
+            let mut y = WindowMut::<f32>::of_mut(cols, at * vocab * size_of::<f32>(), N * vocab)?;
+            if out_w.reads_q8_1() {
+                gpu.enqueue_quantize_q8_1_head(&x, held(&mut self.act)?)?;
+            }
+            match *out_w {
+                OutW::Q6K(w) => {
+                    gpu.enqueue_gemv_q6k(w, held(&mut self.act)?, &mut self.logits)?;
+                }
+                OutW::Q4K(w) => {
+                    gpu.enqueue_gemv_q4k(w, held(&mut self.act)?, &mut self.logits)?;
+                }
+                OutW::Q3K(w) => {
+                    gpu.enqueue_gemv_q3k(w, held(&mut self.act)?, &mut self.logits)?;
+                }
+                OutW::OneExpert { ty, w } => {
+                    let q = (self.one_sel.as_ref())
+                        .ok_or_else(|| made("a one-expert head's kernels (made with the head)"))?;
+                    let dense = (w, &*held(&mut self.act)?, &q.one);
+                    q.kernels
+                        .enqueue_gemv_one_expert(stream, ty, dense, fault, &mut y)?;
+                }
+                OutW::Nvfp4 { form, .. } => {
+                    let q = (self.nvfp4.as_mut())
+                        .ok_or_else(|| made("an NVFP4 head's kernels (made with the head)"))?;
+                    let key = (SiteTy::Nvfp4, out, HEAD_TENSOR);
+                    if form == Form::Q8Blocks32 {
+                        let act = (q.act32.as_mut())
+                            .ok_or_else(|| made("the 32-value rows of an NVFP4 head's width"))?;
+                        gpu.q5().enqueue_quantize_q8(stream, &x, act, fault)?;
+                        site::nvfp4_sel32_gemv(gpu, &q.kernels, key, act, fault, &mut y)?;
+                    } else {
+                        let act = held(&mut self.act)?;
+                        site::kgemv(gpu, &q.kernels, key, act, fault, &mut y)?;
+                    }
+                }
+                OutW::Q8_0 { qs, d } => {
+                    let a = Q8_0GemvMcolArgs {
+                        qs,
+                        d,
+                        x: &x,
+                        m: N,
+                        out: GemvOut::TokenMajor,
+                        y: &mut y,
+                    };
+                    gpu.q8f32().enqueue_q8_0_gemv_mcol(stream, a)?;
+                }
+                OutW::E4m3(w) => {
+                    let a = E4m3GemvArgs {
+                        w,
+                        x: &x,
+                        m: N,
+                        out: GemvOut::TokenMajor,
+                        y: &mut y,
+                    };
+                    gpu.q8f32().enqueue_e4m3_gemv(stream, a)?;
+                }
+                OutW::Bf16(w) => {
+                    let a = Bf16GemvMcolArgs {
+                        w,
+                        x: &x,
+                        m: N,
+                        out: GemvOut::TokenMajor,
+                        y: &mut y,
+                    };
+                    gpu.q8f32().enqueue_bf16_gemv_mcol(stream, a)?;
+                }
+            }
+            if out_w.row_major_alone() {
+                token_major.enqueue(stream, &self.logits, vocab, N, &mut y)?;
+            }
+        }
+        // The copy of an `m`-row, `vocab`-column matrix, the two counts as `token_major`'s `rows`
+        // and `m`.
+        token_major.enqueue(stream, cols, self.m, vocab, &mut self.logits)
+    }
+
     /// Enqueue the head with its projection and argmax handed to `tail`, for
     /// an architecture whose chain folds the two into one launch: the same
     /// rms_norm and q8_1 quantization [`Head::enqueue`] runs, then `tail(act,
@@ -1421,6 +1549,15 @@ impl Head {
             &mut DeviceBuffer<u32>,
         ) -> Result<(), GpuError>,
     {
+        if self.m > HEAD_GEMV_ROWS {
+            return Err(GpuError::shape(
+                "Head::enqueue_with_tail",
+                format!(
+                    "a head of {} rows; its q8_1 form, which the tail reads, holds {HEAD_GEMV_ROWS}",
+                    self.m
+                ),
+            ));
+        }
         let shape = (self.eps, self.hidden, self.m);
         let rows = norm_rows(gpu, (w, self.gain.as_str()), &mut self.fin, shape, &self.x)?;
         let act = held(&mut self.act)?;
@@ -1847,12 +1984,13 @@ mod tests {
     }
 
     /// `rows` rows of `k` values of `ty` as the file's block bytes: random
-    /// codes, and each super-block's f16 fields, at the bytes `halves`, small and
+    /// codes, and each block's f16 fields, at the bytes `halves`, small and
     /// finite, so no dot is NaN or infinite.
     fn block_rows((ty, halves): (GgmlType, &[usize]), rows: usize, k: usize) -> Vec<u8> {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let bb = ty.type_size().expect("a sized type") as usize;
-        let mut out = vec![0u8; rows * (k / 256) * bb];
+        let values = ty.blck_size().expect("a block type") as usize;
+        let mut out = vec![0u8; rows * (k / values) * bb];
         for block in out.chunks_exact_mut(bb) {
             for chunk in block.chunks_mut(8) {
                 let v = next(&mut state).to_le_bytes();
@@ -1868,8 +2006,10 @@ mod tests {
     }
 
     /// An `output.weight` of each type whose rows the head reads as the file's
-    /// blocks beside Q4_K and Q6_K: the token-major Q5_K, IQ3_S and IQ4_XS and
-    /// the row-major Q3_K.
+    /// blocks: the token-major Q5_K, IQ3_S and IQ4_XS, the row-major Q3_K, Q4_K
+    /// and Q6_K, and Q8_0 and BF16 over the f32 rows. Mutants: the last turn of a
+    /// head past eight rows left out (red at ten rows, rows 8 and 9); each turn's
+    /// columns written from the first one's place (red at ten rows, row 0).
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_a_head_of_each_block_type_projects_the_rows_it_reads() {
@@ -1879,6 +2019,10 @@ mod tests {
             (GgmlType::Q3_K, &[108]),
             (GgmlType::IQ3_S, &[0]),
             (GgmlType::IQ4_XS, &[0]),
+            (GgmlType::Q4_K, &[0, 2]),
+            (GgmlType::Q6_K, &[208]),
+            (GgmlType::Q8_0, &[0]),
+            (GgmlType::BF16, &[0]),
         ] {
             head_projects_the_rows_it_reads(&gpu, ty);
         }
@@ -1886,8 +2030,8 @@ mod tests {
 
     /// Each logit is the host's dot of the dequantized row with the normed
     /// input, within the q8_1 rounding of that input, and the argmax is the
-    /// card's own logits' maximum; a head of three rows is the one-row head's
-    /// rows.
+    /// card's own logits' maximum; a head of three, ten and sixteen rows is the
+    /// one-row head's rows, its projection one launch or two in turn.
     fn head_projects_the_rows_it_reads(gpu: &Gpu, (ty, halves): (GgmlType, &[usize])) {
         const K: usize = 512;
         const N_VOCAB: usize = 600;
@@ -1936,41 +2080,50 @@ mod tests {
             .expect("a vocabulary");
         assert_eq!(head.token(gpu).expect("the token") as usize, best);
 
-        // A head of three rows: row `c`'s logits and token are the one-row
-        // head's on that row, bit for bit (the `_sel` gemv is token-major and
-        // the copy puts it in the argmax's layout).
-        const M: usize = 3;
-        let inputs: Vec<Vec<f32>> = (0..M)
+        for m in [3, 10, MAX_HEAD_ROWS] {
+            rows_are_the_one_row_heads(gpu, &w, (ty, m), &mut head);
+        }
+    }
+
+    /// A head of `m` rows over `w`: row `c`'s logits and token are the one-row head `head`'s on that
+    /// row, bit for bit (a token-major gemv's columns, and any gemv's past its launch's rows, reach the
+    /// argmax's layout by a copy).
+    fn rows_are_the_one_row_heads(
+        gpu: &Gpu,
+        w: &Weights,
+        (ty, m): (GgmlType, usize),
+        head: &mut Head,
+    ) {
+        let (k, n_vocab) = (head.hidden(), head.n_vocab());
+        let inputs: Vec<Vec<f32>> = (0..m)
             .map(|c| {
-                (0..K)
+                (0..k)
                     .map(|i| (((i + 7 * c) * 37 % 101) as f32 - 50.0 + c as f32) / 25.0)
                     .collect()
             })
             .collect();
-        let mut multi = Head::with_m(gpu, &w, 1e-6, M)
-            .unwrap_or_else(|e| panic!("a {ty} head of three rows: {e}"));
-        multi
-            .set_input(gpu, &inputs.concat())
-            .expect("the three rows");
-        multi.enqueue(gpu, &w).expect("the head of three rows");
+        let mut multi = Head::with_m(gpu, w, 1e-6, m)
+            .unwrap_or_else(|e| panic!("a {ty} head of {m} rows: {e}"));
+        multi.set_input(gpu, &inputs.concat()).expect("the rows");
+        multi.enqueue(gpu, w).expect("the head of the rows");
         let got = multi.logits_to_host(gpu).expect("the logits");
         let tokens = multi.tokens(gpu).expect("the tokens");
-        assert_eq!((got.len(), tokens.len()), (M * N_VOCAB, M));
+        assert_eq!((got.len(), tokens.len()), (m * n_vocab, m));
         for (c, input) in inputs.iter().enumerate() {
             head.set_input(gpu, input).expect("the input");
-            head.enqueue(gpu, &w).expect("the head");
+            head.enqueue(gpu, w).expect("the head");
             let want = head.logits_to_host(gpu).expect("the logits");
             for (v, &w1) in want.iter().enumerate() {
                 assert_eq!(
-                    got[v * M + c].to_bits(),
+                    got[v * m + c].to_bits(),
                     w1.to_bits(),
-                    "{ty} row {c}, logit {v}: the head of three rows, the one-row head's"
+                    "{ty} row {c}, logit {v}: the head of {m} rows, the one-row head's"
                 );
             }
             assert_eq!(
                 tokens[c],
                 head.token(gpu).expect("the token"),
-                "{ty} row {c}"
+                "{ty} row {c} of {m}"
             );
         }
     }
@@ -2014,6 +2167,12 @@ mod tests {
         let split = Split::open(&path).expect("the file opens");
         let w = Weights::load_where(gpu.stream(), &split, |_| true).expect("resident");
         let _ = std::fs::remove_dir_all(&dir);
+
+        // The rows in turn past one gemv's, by the site's launch over the q8_1 rows.
+        let mut one = Head::with_m(&gpu, &w, 1e-6, 1).expect("an NVFP4 head");
+        for m in [3, 10, MAX_HEAD_ROWS] {
+            rows_are_the_one_row_heads(&gpu, &w, (GgmlType::NVFP4, m), &mut one);
+        }
 
         for m in [1usize, 3] {
             let x: Vec<f32> = (0..m * K)

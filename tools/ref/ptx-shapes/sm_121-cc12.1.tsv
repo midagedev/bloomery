@@ -1018,3 +1018,5 @@ generate_ds41 sigmoid_grouped_512_8_router 0 0
 generate_ds41 sigmoid_grouped_512_8_router_pick 0 0
 generate_ds41 sigmoid_grouped_64_8_router 0 0
 generate_ds41 sigmoid_grouped_64_8_router_pick 0 0
+# PIN(2026-12-31): best_part_rows (crates/gpu/src/best.rs), best_part's body over a group of a wider head's rows: unmeasured on this arch/capability; strict 0/0 pins until a scan reads it, not a measured no-spill claim.
+generate_ds41 best_part_rows 0 0

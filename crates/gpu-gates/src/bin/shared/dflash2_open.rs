@@ -417,10 +417,14 @@ where
         };
 
         // The target verifies its MAX_ROWS rows, so a proposal holds one id fewer: the head
-        // reads the block's rows up to that proposal's last.
-        let widest = shape.width(<B as Rows>::MAX_ROWS);
-        let head_rows = shape.first_row() + widest;
-        let (fc, head) = owner_weights(&gpu, &draft, &hp, m, (target_file.as_deref(), head_rows))?;
+        // reads the block's rows up to that proposal's last, or as many as it takes of the
+        // target's matrix, and the proposals stop there.
+        let first = shape.first_row();
+        let verified = <B as Rows>::MAX_ROWS;
+        let of = (target_file.as_deref(), first + shape.width(verified));
+        let (fc, head) = owner_weights(&gpu, &draft, &hp, m, of)?;
+        let most = (verified - 1).min(Head::most_rows(&head.source) - first);
+        let widest = shape.width(most + 1);
         let body = match fc {
             Fc::Q8(fc) => {
                 DsparkBody::new_proposing(&gpu, &shape, layers, fc, head, embed_src, widest)?
@@ -431,12 +435,14 @@ where
         };
         let (left, _) = gpu.mem_info()?;
         let rows = target_file.as_deref().and_then(|t| other_rows(t, &hp));
-        Ok::<_, GateError>((hp, shape, body, free.saturating_sub(left), rows))
+        let taken = free.saturating_sub(left);
+        Ok::<_, GateError>((hp, shape, (body, most), taken, rows))
     })();
     target_ctx.bind_to_thread().map_err(GpuError::from)?;
-    let (hp, shape, body, taken, rows) = loaded?;
+    let (hp, shape, (body, most), taken, rows) = loaded?;
     let held = body.layers().held(&body.own_held());
-    let mut spark = CardDspark::new::<B>(body, gpu, target_ctx, card, shape, held, taken)?;
+    let at = (card, most);
+    let mut spark = CardDspark::new_proposing::<B>(body, gpu, target_ctx, at, shape, held, taken)?;
     if let Some(ids) = rows {
         spark = spark.with_row_list(&ids)?;
     }
@@ -626,11 +632,6 @@ fn nvfp4_rows_bf16(q_words: &[u32], e_words: &[u32], k: usize, scale: f32) -> Ve
     out
 }
 
-/// The draft's fc and head. The head's projection is the target's output read in place where the
-/// target holds it as a type the draft head reads (Q6_K, Q8_0, BF16, MXFP8, and Q4_K or NVFP4 for a
-/// head of up to [`Head::NARROW_ROWS`] rows `head_rows`: Muse Glimmer's 0.76 GB); a target file
-/// whose output is another type the GGUF reader decodes, or a Q4_K output under a wider head,
-/// gives the draft its own Q8_0 copy of that output, quantized at load (`Q8Rows::from_gguf`).
 /// The draft's fc: a GGUF file's as Q8_0 rows, a folder's NVFP4 as stored.
 enum Fc {
     Q8(FcWeights),
@@ -699,6 +700,12 @@ fn owned_weights(gpu: &Gpu, draft: &DraftFile, hp: &Hparams) -> Result<Owned, Ga
     }
 }
 
+/// The draft's fc and head. The head's projection is the target's output read in place where the
+/// target holds it as a type the draft head reads: Q6_K, Q4_K, NVFP4, Q8_0, BF16 or MXFP8, and a
+/// low-bit type for a head of more than [`Head::NARROW_ROWS`] rows `head_rows` (Muse Glimmer's
+/// IQ4_XS output: 0.76 GB read once a block). Another type the GGUF reader decodes, and a low-bit
+/// one under a narrower head, whose row lists read a part of the matrix, gives the draft its own
+/// Q8_0 copy of that output, quantized at load (`Q8Rows::from_gguf`).
 fn owner_weights<B: ChainBody>(
     gpu: &Gpu,
     draft: &DraftFile,
@@ -733,9 +740,20 @@ fn owner_weights<B: ChainBody>(
             ty: GgmlType::Q4_K,
             w,
             k,
-        }) if *k == n_embd && head_rows <= Head::NARROW_ROWS => {
+        }) if *k == n_embd => {
             // SAFETY: `w` lives in `m` on this card for the session's lifetime.
             TargetHead::Q4KInPlace(unsafe { InPlace::new(w, gpu.context()) })
+        }
+        Some(DevWeight::KQuant { ty, w, k })
+            if *k == n_embd
+                && head_rows > Head::NARROW_ROWS
+                && TargetHead::reads_low_bit(*ty, *k) =>
+        {
+            TargetHead::LowBitInPlace {
+                ty: *ty,
+                // SAFETY: `w` lives in `m` on this card for the session's lifetime.
+                w: unsafe { InPlace::new(w, gpu.context()) },
+            }
         }
         Some(DevWeight::KQuant { ty, k, .. }) if *k == n_embd && target_file.is_some() => {
             let file = target_file.ok_or_else(|| format!("{WHAT}: the target file"))?;
@@ -745,7 +763,7 @@ fn owner_weights<B: ChainBody>(
         }
         Some(DevWeight::Nvfp4 {
             qs, e, k, scale, ..
-        }) if *k == n_embd && head_rows <= Head::NARROW_ROWS => TargetHead::Nvfp4InPlace {
+        }) if *k == n_embd => TargetHead::Nvfp4InPlace {
             // SAFETY: `qs` lives in `m` on this card for the session's lifetime.
             qs: unsafe { InPlace::new(qs, gpu.context()) },
             // SAFETY: `e` lives in `m` on this card for the session's lifetime.
@@ -770,9 +788,9 @@ fn owner_weights<B: ChainBody>(
         },
         other => {
             return Err(format!(
-                "{WHAT}: the target's {out} is not a supported in-place head (Q6_K, Q8_0, BF16, \
-                 MXFP8, or Q4_K or NVFP4 under a head of up to {} rows, with k={n_embd}; this \
-                 head reads {head_rows}); got {}",
+                "{WHAT}: the target's {out} is not a supported in-place head (Q6_K, Q4_K, NVFP4, \
+                 Q8_0, BF16, MXFP8, or a low-bit type under a head of more than {} rows, with \
+                 k={n_embd}; this head reads {head_rows}); got {}",
                 Head::NARROW_ROWS,
                 other.map_or("absent", |_| "unsupported type or width")
             )

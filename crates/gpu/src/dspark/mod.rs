@@ -414,6 +414,9 @@ pub enum TargetHead {
     Bf16InPlace(InPlace),
     /// The target's resident MXFP8 matrix, read in place: E4M3 quants and E8M0 scales.
     Mxfp8InPlace { qs: InPlace, e: InPlace },
+    /// The target's resident matrix in one of the types [`crate::raw_a16`] reads (Q3_K, Q2_K and the
+    /// I-quants), read in place: the file's own blocks' words.
+    LowBitInPlace { ty: GgmlType, w: InPlace },
 }
 
 impl TargetHead {
@@ -428,7 +431,8 @@ impl TargetHead {
             | TargetHead::Q8_0(_)
             | TargetHead::Q8_0InPlace { .. }
             | TargetHead::Bf16InPlace(_)
-            | TargetHead::Mxfp8InPlace { .. } => None,
+            | TargetHead::Mxfp8InPlace { .. }
+            | TargetHead::LowBitInPlace { .. } => None,
         }
     }
 
@@ -450,10 +454,9 @@ impl TargetHead {
             || matches!(self, TargetHead::Nvfp4InPlace { .. })
     }
 
-    /// The target's output matrix `name` of `w`, rows of `k` values, read in place by a head of
-    /// `head_rows` rows in `ctx`, the draft's context on the target's card. A matrix of another width, a
-    /// type with no in-place row kernel, and one whose kernel takes fewer rows than the head reads are
-    /// refused by name. Load-time only.
+    /// The target's output matrix `name` of `w`, rows of `k` values, read in place by a head in `ctx`,
+    /// the draft's context on the target's card. A matrix of another width and a type with no in-place
+    /// row kernel are refused by name. Load-time only.
     ///
     /// # Safety
     ///
@@ -461,13 +464,11 @@ impl TargetHead {
     pub unsafe fn in_place(
         w: &Weights,
         (name, k): (&str, usize),
-        head_rows: usize,
         ctx: &Arc<CudaContext>,
     ) -> Result<TargetHead, GpuError> {
         let held = w
             .get(name)
             .ok_or_else(|| GpuError::tensor(WHAT, name, "resident on the target's card"))?;
-        let narrow = head_rows <= Head::NARROW_ROWS;
         // SAFETY: the caller holds the matrix's buffers allocated and in place on `ctx`'s card.
         let words = |t: &DeviceTensor<u32>| unsafe { InPlace::new(t, ctx) };
         match held {
@@ -480,10 +481,10 @@ impl TargetHead {
                 ty: GgmlType::Q4_K,
                 w,
                 k: n,
-            } if *n == k && narrow => Ok(TargetHead::Q4KInPlace(words(w))),
+            } if *n == k => Ok(TargetHead::Q4KInPlace(words(w))),
             DevWeight::Nvfp4 {
                 qs, e, k: n, scale, ..
-            } if *n == k && narrow => Ok(TargetHead::Nvfp4InPlace {
+            } if *n == k => Ok(TargetHead::Nvfp4InPlace {
                 qs: words(qs),
                 e: words(e),
                 scale: *scale,
@@ -498,15 +499,27 @@ impl TargetHead {
                 qs: words(qs),
                 e: words(e),
             }),
+            DevWeight::KQuant { ty, w, k: n } if *n == k && TargetHead::reads_low_bit(*ty, k) => {
+                Ok(TargetHead::LowBitInPlace {
+                    ty: *ty,
+                    w: words(w),
+                })
+            }
             _ => Err(GpuError::shape(
                 WHAT,
                 format!(
-                    "the target's {name} is no matrix of rows of {k} values a head of {head_rows} rows \
-                     reads in place (Q6_K, Q8_0, BF16, MXFP8, or Q4_K or NVFP4 at up to {} rows)",
-                    Head::NARROW_ROWS
+                    "the target's {name} is no matrix of rows of {k} values a head reads in place (Q6_K, \
+                     Q8_0, BF16, MXFP8, Q4_K, NVFP4, or a low-bit type over rows of a multiple of 256)"
                 ),
             )),
         }
+    }
+
+    /// Whether a head reads a matrix of type `ty`, rows of `k` values, in the file's own low-bit blocks
+    /// ([`TargetHead::LowBitInPlace`]).
+    #[must_use]
+    pub fn reads_low_bit(ty: GgmlType, k: usize) -> bool {
+        crate::raw_a16::RawA16Kernels::takes(ty, k)
     }
 
     /// The matrix's type and place, in the plan's terms.
@@ -521,6 +534,7 @@ impl TargetHead {
             TargetHead::Q8_0InPlace { .. } => (HeadMatrix::Q8_0, HeadPlace::InPlace),
             TargetHead::Bf16InPlace(_) => (HeadMatrix::Bf16, HeadPlace::InPlace),
             TargetHead::Mxfp8InPlace { .. } => (HeadMatrix::Mxfp8, HeadPlace::InPlace),
+            TargetHead::LowBitInPlace { .. } => (HeadMatrix::LowBit, HeadPlace::InPlace),
         };
         BaseHead { matrix, place }
     }

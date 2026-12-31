@@ -24,7 +24,7 @@ pub struct Doc {
 impl Doc {
     /// The prompt a warm walk runs: the ids up to and with the first scored position, at least one id short of the
     /// document.
-    fn prompt_len(&self) -> Result<usize, GateError> {
+    pub fn prompt_len(&self) -> Result<usize, GateError> {
         self.scored
             .split(['-', ','])
             .next()

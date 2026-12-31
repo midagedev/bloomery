@@ -3,12 +3,13 @@
 //! step's [`ByName`](bloomery_gpu::site::ByName) gemv, each column the step's one-column launch bit for bit) reads it once a
 //! [`BY_NAME_COLS`](bloomery_gpu::site::BY_NAME_COLS) columns and the column cost grows with the rows; the wide arm's rows
 //! are not the step's bit for bit (an NVFP4 site's GEMM reads its activation in the native FP4 form on a native build, a
-//! K-quant site's the q8_1 blocks of 128 through the grouped GEMM's own sum order). At a verify's 2..=`BY_NAME_COLS` rows
+//! K-quant site's the q8_1 blocks of 128 through the grouped GEMM's own sum order). At a verify's 2..=[`A16_COLS`] rows
 //! on a load whose every dense site has a BF16 entry ([`site::a16_fits`]) the three products read the rows as BF16 instead,
 //! each weight once for all of them ([`site::gated_w4a16`]).
 
 use bloomery_gpu::gemm::{BlockOrder, Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute};
 use bloomery_gpu::kquant::Act;
+use bloomery_gpu::raw_a16::A16_COLS;
 use bloomery_gpu::site::{
     self, BY_NAME_COLS, ByNameKernels, Gated, GatedIo, SiteTy, SiteWeight, SwigluRows, WideActs,
     WideKernels, of_resident,
@@ -19,7 +20,7 @@ use cuda_core::DeviceBuffer;
 
 use crate::body::{Layer, WHAT};
 
-/// How the wide arm runs a block's gate, up and SwiGLU past [`BY_NAME_COLS`] rows.
+/// How the wide arm runs a block's gate, up and SwiGLU at the rows its BF16 stage does not take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DenseArm {
     /// The gate GEMM, the up GEMM and the SwiGLU with the down's quantizer, one launch each.
@@ -53,7 +54,7 @@ pub(crate) struct FfnWide {
     /// The down's FP4 columns as the fused gate and up launch writes them, where every site is NVFP4 on a build that
     /// has the launch.
     fused: Option<GemmAct32>,
-    /// The arm of walks past [`BY_NAME_COLS`] rows ([`FfnWide::set_arm`]).
+    /// The arm of the walks the BF16 stage does not take ([`FfnWide::set_arm`]).
     arm: DenseArm,
     /// The fused launches since the last [`FfnWide::take_runs_fused`].
     runs_fused: u64,
@@ -69,7 +70,7 @@ pub(crate) struct FfnWide {
     /// Whether every site's GEMM is the native FP4 product ([`FfnWide::takes`]).
     native: bool,
     /// The BF16 arm's stage ([`FfnWide::stage_words`]), where [`FfnWide::reads_bf16`] holds every layer: walks of
-    /// 2..=[`BY_NAME_COLS`] rows take it.
+    /// 2..=[`A16_COLS`] rows take it.
     w4a16: Option<DeviceBuffer<f32>>,
     /// The W4A16 arm's layer runs since the last [`FfnWide::take_runs_w4a16`].
     runs_w4a16: u64,
@@ -143,7 +144,7 @@ impl FfnWide {
     /// The words of the W4A16 arm's BF16 stage for walks of up to `rows` rows: the pairs of the
     /// wider input at the arm's most rows.
     pub(crate) fn stage_words(rows: usize, (hidden, ff): (usize, usize)) -> usize {
-        rows.min(BY_NAME_COLS) * hidden.max(ff) / 2
+        rows.min(A16_COLS) * hidden.max(ff) / 2
     }
 
     /// Whether a unit of `m` rows takes this arm: past [`BY_NAME_COLS`] rows always (the gemv reads each weight once
@@ -156,7 +157,7 @@ impl FfnWide {
     /// Whether layer `l`'s block over a walk of `m` rows runs on the BF16 stage.
     pub(crate) fn has_w4a16(&self, l: usize, m: usize) -> bool {
         self.w4a16.is_some()
-            && (2..=BY_NAME_COLS).contains(&m)
+            && (2..=A16_COLS).contains(&m)
             && (self.tys.get(l)).is_some_and(|&t| FfnWide::reads_bf16(t, (self.hidden, self.ff)))
     }
 
@@ -242,10 +243,11 @@ impl FfnWide {
 
     /// The columns layer `l`'s gate and up read of its normed rows, for the launch that ends its attention to write
     /// (`Gemm32Kernels::enqueue_gated_join_rms32`) over a walk of `m` rows; the block's norm and quantizer then run nothing.
-    /// `None`: a walk of up to [`BY_NAME_COLS`] rows and sites `WideActs::joined` does not take.
+    /// `None`: a walk of up to [`BY_NAME_COLS`] rows, one the block's BF16 stage takes, and sites `WideActs::joined` does
+    /// not take.
     pub(crate) fn joined_input(&mut self, l: usize, m: usize) -> Option<&mut GemmAct32> {
         let &[gate, up, _] = self.tys.get(l)?;
-        if m <= BY_NAME_COLS {
+        if m <= BY_NAME_COLS || self.has_w4a16(l, m) {
             return None;
         }
         let act = self.x.joined(&[gate, up])?;
@@ -302,7 +304,7 @@ impl FfnWide {
 
     /// Layer `l`'s block over the `m` rows of `x`: the gate and up GEMMs into `g` and `u`, the SwiGLU into the down's
     /// form, the down GEMM into `y`, token-major as the narrow arm writes them; under [`DenseArm::Fused`] the first three as
-    /// one launch, `g` and `u` left unwritten. At 2..=[`BY_NAME_COLS`] rows of an arm
+    /// one launch, `g` and `u` left unwritten. At 2..=[`A16_COLS`] rows of an arm
     /// with a BF16 stage the three products are W4A16 ([`site::gated_w4a16`]: [measured, RTX 5090, 8 rows] the block
     /// 150.3 us against the W4A4 tile's 188.7, and 177.4 with its down split over K; `docs/cards/g5fverify-mlpw4.card`).
     #[allow(

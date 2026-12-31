@@ -4,10 +4,13 @@
 //! `BLOOMERY_PASS_ROWS`, `BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_JOIN`, each unset as a load serves it) leave in the K/V; `decode`
 //! steps every token. `--rows-exact` holds the pass to the step's arms (`set_rows_exact`, each lever's slower word unless one is
 //! named), the reference arm.
+//! `--verify-rows` on the warm path runs the ids past the prompt as a draft's verifies of [`VERIFY_ROWS`](bloomery_gpu_glimmer::VERIFY_ROWS)
+//! rows, every row kept, and scores each row: what an answer the draft wrote reads its ids off, against the steps of an arm
+//! without the flag.
 //!
 //! PATH is the NVFP4 folder or a GGUF file.
 //!
-//!     score_glimmer --model PATH --ctx N --score-docs FILE --score-out FILE --score-path warm|decode [--score-top K] [--rows-exact]
+//!     score_glimmer --model PATH --ctx N --score-docs FILE --score-out FILE --score-path warm|decode [--score-top K] [--rows-exact] [--verify-rows]
 
 #[cfg(feature = "glimmer")]
 fn main() -> std::process::ExitCode {
@@ -30,12 +33,13 @@ mod score_walk;
 #[cfg(feature = "glimmer")]
 mod score {
     use super::{gate_card, score_walk};
+    use bloomery_gpu::GpuModel;
     use bloomery_gpu::folder::{Folder, Model};
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::GateError;
     use bloomery_gpu_glimmer::{
-        GlimmerBody, PassShape, attach_pass_shaped, pass_shape, prefill_inputs_shaped, prompt,
-        set_prompt_arms, set_rows_exact,
+        GlimmerBody, PassShape, VERIFY_ROWS, attach_pass_shaped, pass_shape, prefill_inputs_shaped,
+        prompt, set_prompt_arms, set_rows_exact,
     };
     use gguf::Split;
     use model::arch::glimmer::place::plan_inputs;
@@ -44,8 +48,9 @@ mod score {
     use std::path::Path;
 
     pub fn run() -> Result<(), GateError> {
-        let (mut folder, mut ctx, mut docs, mut out, mut path, mut top, mut exact) =
-            (None, None, None, None, None, 1024usize, false);
+        let (mut folder, mut ctx, mut docs, mut out, mut path, mut top) =
+            (None, None, None, None, None, 1024usize);
+        let (mut exact, mut verify) = (false, false);
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{a} needs a value"));
@@ -57,6 +62,7 @@ mod score {
                 "--score-path" => path = Some(value()?),
                 "--score-top" => top = value()?.parse()?,
                 "--rows-exact" => exact = true,
+                "--verify-rows" => verify = true,
                 other => return Err(format!("{other}: no flag of score_glimmer").into()),
             }
         }
@@ -67,6 +73,9 @@ mod score {
                 "--model, --ctx, --score-docs, --score-out and --score-path are needed".into(),
             );
         };
+        if verify && path != "warm" {
+            return Err(format!("--verify-rows runs on --score-path warm, got {path:?}").into());
+        }
         let docs = score_walk::read_docs(Path::new(&docs))?;
         let levers = bloomery_levers::at_main(&[
             bloomery_levers::PROJ_ACT,
@@ -125,22 +134,65 @@ mod score {
         m.capture_step()?;
         let (act, attn) = (arms.proj_act(), arms.pass_attn());
         let head = format!(
-            "arch=glimmer model={folder} vocab={} path={path} proj_act={act} pass_attn={attn} pass_rows={} pass_mlp={} pass_join={} rows_exact={exact}",
+            "arch=glimmer model={folder} vocab={} path={path} proj_act={act} pass_attn={attn} pass_rows={} pass_mlp={} pass_join={} rows_exact={exact} verify_rows={}",
             inputs.spec.vocab,
             shape.rows,
             shape.dense.word(),
-            arms.pass_join()
+            arms.pass_join(),
+            if verify { VERIFY_ROWS } else { 1 }
         );
         println!("score: {head}");
         let mut dump = score_walk::Dump::open(Path::new(&out), &head, top, &docs)?;
         match path.as_str() {
             "decode" => score_walk::walk_decode(&mut m, &docs, &mut dump)?,
+            "warm" if verify => {
+                m.capture_rows::<VERIFY_ROWS>()?;
+                walk_verified(&mut m, &docs, &mut dump)?;
+            }
             "warm" => {
                 score_walk::walk_warm(&mut m, &docs, &mut dump, |m, ids| Ok(prompt(m, ids)?))?
             }
             other => return Err(format!("--score-path is warm or decode, got {other:?}").into()),
         }
         println!("score: {} documents in {out}", docs.len());
+        Ok(())
+    }
+
+    /// [`score_walk::walk_warm`] with the ids past the prompt as verifies of [`VERIFY_ROWS`] rows, every row kept and
+    /// written, and the ids of a last run of fewer as steps.
+    fn walk_verified(
+        m: &mut GpuModel<GlimmerBody>,
+        docs: &[score_walk::Doc],
+        dump: &mut score_walk::Dump,
+    ) -> Result<(), GateError> {
+        let from = dump.done;
+        let mut row = vec![0f32; m.n_vocab()?];
+        let mut progress = score_walk::Progress::new(docs, from);
+        for (k, d) in docs.iter().enumerate().skip(from) {
+            let n = d.prompt_len()?;
+            m.reset()?;
+            dump.seq(k, &d.ids)?;
+            prompt(m, &d.ids[..n])?;
+            m.logits_into(&mut row)?;
+            dump.row(k, n - 1, &row, d.ids.get(n).copied())?;
+            let (windows, rest) = d.ids[n..].as_chunks::<VERIFY_ROWS>();
+            let mut pos = n;
+            for ids in windows {
+                m.step_rows::<VERIFY_ROWS>(*ids)?;
+                for row in m.rows_logits::<VERIFY_ROWS>()? {
+                    dump.row(k, pos, &row, d.ids.get(pos + 1).copied())?;
+                    pos += 1;
+                }
+            }
+            for id in rest {
+                m.step(std::slice::from_ref(id))?;
+                m.logits_into(&mut row)?;
+                dump.row(k, pos, &row, d.ids.get(pos + 1).copied())?;
+                pos += 1;
+            }
+            dump.close_seq()?;
+            progress.doc("verified", k, docs);
+        }
         Ok(())
     }
 }

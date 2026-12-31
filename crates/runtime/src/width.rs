@@ -1174,12 +1174,18 @@ where
                 "a chain draft's window is cut by its walks, not to the plain step",
             ));
         }
-        let widths = D::WIDTH + 1;
+        let widest = self.widest();
+        if !(1..=D::WIDTH).contains(&widest) {
+            return Err(WidthError::Rule(
+                "a draft's widest proposal is 1 to its WIDTH ids",
+            ));
+        }
+        let widths = widest + 1;
         let windows = rule.recent();
         let too_many = || {
             WidthError::Rule("the calibration's step keeps more recent windows than can be held")
         };
-        let cells = D::WIDTH.checked_mul(windows).ok_or_else(too_many)?;
+        let cells = widest.checked_mul(windows).ok_or_else(too_many)?;
         let (mut recent, mut reached) = (Vec::new(), Vec::new());
         recent.try_reserve_exact(cells).map_err(|_| too_many())?;
         reached.try_reserve_exact(windows).map_err(|_| too_many())?;
@@ -1190,26 +1196,26 @@ where
             clock,
             rule,
             mode,
-            width: D::WIDTH,
+            width: widest,
             chain: D::CHAIN,
             since_probe: 0,
             closed_period: rule.first_closed_probe(),
             since_shadow: 0,
             opening: 0,
             passes: 0,
-            gains: vec![1.0; D::WIDTH],
-            batch_gains: vec![1.0; D::WIDTH],
-            batch_tested: vec![0; D::WIDTH],
-            tested: vec![0; D::WIDTH],
-            before: vec![0.0; D::WIDTH],
-            upto: vec![0.0; D::WIDTH],
-            mean: vec![0.0; D::WIDTH],
-            seen: vec![0; D::WIDTH],
+            gains: vec![1.0; widest],
+            batch_gains: vec![1.0; widest],
+            batch_tested: vec![0; widest],
+            tested: vec![0; widest],
+            before: vec![0.0; widest],
+            upto: vec![0.0; widest],
+            mean: vec![0.0; widest],
+            seen: vec![0; widest],
             recent,
             reached,
             recent_len: 0,
             recent_at: 0,
-            gated: vec![0.0; D::WIDTH],
+            gated: vec![0.0; widest],
             walk: Timings::new("walk", rule.timings),
             walk_ms: 0.0,
             block: Timings::new("block", rule.timings),
@@ -1235,14 +1241,14 @@ where
             } else {
                 Start::Warming
             },
-            ids: vec![0; D::WIDTH],
-            p: vec![0.0; D::WIDTH],
-            a: vec![0.0; D::WIDTH],
+            ids: vec![0; widest],
+            p: vec![0.0; widest],
+            a: vec![0.0; widest],
             turn: None,
             flight: None,
             shadow: Shadow {
-                ids: vec![0; D::WIDTH],
-                p: vec![0.0; D::WIDTH],
+                ids: vec![0; widest],
+                p: vec![0.0; widest],
                 n: 0,
                 matched: 0,
                 window: false,
@@ -2063,6 +2069,10 @@ where
     const TAPS: TapNeed = D::TAPS;
     const CHAIN: bool = D::CHAIN;
 
+    fn widest(&self) -> usize {
+        self.gains.len()
+    }
+
     fn prompt(&mut self, t: &mut T, ids: &[u32]) -> Result<u32, T::Error> {
         self.prompt_by(|d| d.prompt(t, ids))
     }
@@ -2090,7 +2100,7 @@ where
         self.land(at, pos)?;
         self.passes += 1;
         self.since_probe = self.since_probe.saturating_add(1);
-        let room = out.len().min(D::WIDTH);
+        let room = out.len().min(self.gains.len());
         if self.shadow.n > 0 {
             self.draft.before_plain(t, last)?;
             return Ok(self.plain(Kind::Step, pos, at, false));
@@ -2243,7 +2253,8 @@ mod tests {
     use super::{Batch, Choosing, Chosen, Mode, Rule, Seed, Tally, Wall, WidthError, expected};
     use crate::mock::{Call, Clockwork, Mock, MockError, Quiet};
     use crate::{
-        Advance, Committed, Draft, Plain, Speculative, Stop, TapNeed, Target, Want, generate,
+        Advance, Committed, Draft, Plain, Speculative, Stop, TapNeed, Target, Want, Widths, Window,
+        generate,
     };
 
     /// The draft's own walk on the mock's clock, µs, every proposal; a chain
@@ -2859,15 +2870,17 @@ mod tests {
     /// A block draft of seven ids, each kept while a draw stays under its probability, which it
     /// reports: `keep` of every id, or, `split`, 0.9 of the share of ids that keeps the mean at
     /// `keep` and 0.1 of the others.
-    struct Block {
+    struct Block<const W: usize> {
         clock: Rc<Clockwork>,
         us: u64,
         keep: f64,
         split: bool,
         draw: u64,
+        /// The ids it proposes at most ([`Draft::widest`]).
+        most: usize,
     }
 
-    impl Block {
+    impl<const W: usize> Block<W> {
         /// A draw in `[0, 1)`: an LCG's top bits.
         fn draw(&mut self) -> f64 {
             self.draw = self
@@ -2878,9 +2891,13 @@ mod tests {
         }
     }
 
-    impl Draft<Mock> for Block {
-        const WIDTH: usize = 7;
+    impl<const W: usize> Draft<Mock> for Block<W> {
+        const WIDTH: usize = W;
         const TAPS: TapNeed = TapNeed::None;
+
+        fn widest(&self) -> usize {
+            self.most
+        }
 
         fn begin(&mut self, _t: &Mock, _prompt: &[u32], _first: u32) -> Result<(), MockError> {
             Ok(())
@@ -2962,9 +2979,9 @@ mod tests {
     }
 
     impl Walls {
-        /// The verifies of 2 to 8 rows.
-        fn verifies(self) -> Vec<u64> {
-            (1..=7).map(|k| self.step + k * self.row).collect()
+        /// The verifies of 2 to `rows` rows.
+        fn verifies(self, rows: u64) -> Vec<u64> {
+            (1..rows).map(|k| self.step + k * self.row).collect()
         }
     }
 
@@ -3003,37 +3020,67 @@ mod tests {
     /// The µs an id costs over the last of `texts`, one after another on one server, each the rate
     /// its ids are kept at and how many it has: the mean of 40 draws. `split` is [`Block`]'s.
     fn texts_on(walls: Walls, rule: Rule, split: bool, texts: &[(f64, usize)], slow: Slow) -> f64 {
+        window_us::<7, 8>(walls, rule, split, texts, slow)
+    }
+
+    /// [`texts_on`] of a draft of `W` ids on the window of `M` rows.
+    fn window_us<const W: usize, const M: usize>(
+        walls: Walls,
+        rule: Rule,
+        split: bool,
+        texts: &[(f64, usize)],
+        slow: Slow,
+    ) -> f64
+    where
+        Window<M>: Widths,
+    {
+        window_to::<W, M>(walls, rule, (split, W), texts, slow)
+    }
+
+    /// [`window_us`] of a draft that proposes at most `most` ids.
+    fn window_to<const W: usize, const M: usize>(
+        walls: Walls,
+        rule: Rule,
+        (split, most): (bool, usize),
+        texts: &[(f64, usize)],
+        slow: Slow,
+    ) -> f64
+    where
+        Window<M>: Widths,
+    {
         let draws = 40;
         let mut sum = 0.0;
         for draw in 0..draws {
             let clock = Clockwork::new(walls.step, 0);
-            let draft = Block {
+            let draft = Block::<W> {
                 clock: Rc::clone(&clock),
                 us: walls.block,
                 keep: texts[0].0,
                 split,
                 draw: draw * 7_919 + 1,
+                most,
             };
             let choosing = draft
                 .choosing_by(Mode::Cost, rule, Rc::clone(&clock))
                 .unwrap()
-                .on_window::<8>()
+                .on_window::<M>()
                 .unwrap();
-            let mut spec = Speculative::<_, 8>::new(choosing);
+            let mut spec = Speculative::<_, M>::new(choosing);
             let mut t = Mock::new()
                 .with_ctx(1_000_000)
                 .with_clock(Rc::clone(&clock));
             let prompt = [1, 2, 3, 1, 2];
             let mut last = spec.prompt(&mut t, &prompt).unwrap();
             spec.begin(&t, &prompt, last).unwrap();
-            let (mut pass, mut out, mut us) = (0, Vec::with_capacity(8), 0.0);
+            let (mut pass, mut out, mut us) = (0, Vec::with_capacity(M), 0.0);
             for &(keep, ids) in texts {
                 spec.draft_mut().draft_mut().keep = keep;
                 let (mut n, from) = (0, clock.now.get());
                 while n < ids {
                     let by = |us: u64| (us as f64 * slow(pass)) as u64;
                     clock.step.set(by(walls.step));
-                    clock.verify_rows(&walls.verifies().into_iter().map(by).collect::<Vec<_>>());
+                    let rows = walls.verifies(M as u64);
+                    clock.verify_rows(&rows.into_iter().map(by).collect::<Vec<_>>());
                     out.clear();
                     spec.pass(&mut t, last, &mut out).unwrap();
                     n += out.len();
@@ -3052,12 +3099,13 @@ mod tests {
     /// tell its width.
     fn choices(rule: Rule, keeps: &[f64], slow: Slow) -> (usize, u64, u64) {
         let clock = Clockwork::new(HOSTED_US, 0);
-        let draft = Block {
+        let draft = Block::<7> {
             clock: Rc::clone(&clock),
             us: BLOCK_US,
             keep: keeps[0],
             split: false,
             draw: 1,
+            most: 7,
         };
         let choosing = draft
             .choosing_by(Mode::Cost, rule, Rc::clone(&clock))
@@ -3077,7 +3125,7 @@ mod tests {
             spec.draft_mut().draft_mut().keep = keeps[n / 700];
             let by = |us: u64| (us as f64 * slow(pass as u64)) as u64;
             clock.step.set(by(HOSTED_US));
-            clock.verify_rows(&HOSTED.verifies().into_iter().map(by).collect::<Vec<_>>());
+            clock.verify_rows(&HOSTED.verifies(8).into_iter().map(by).collect::<Vec<_>>());
             let at = clock.now.get();
             out.clear();
             spec.pass(&mut t, last, &mut out).unwrap();
@@ -3132,12 +3180,23 @@ mod tests {
 
     /// [`best_us`] on `walls`.
     fn best_on(walls: Walls, keep: f64, ids: usize, slow: Slow) -> f64 {
-        (0..=7i32)
+        best_of(walls, 0..=7, keep, ids, slow)
+    }
+
+    /// [`best_on`] among the widths `ks`.
+    fn best_of(
+        walls: Walls,
+        ks: impl IntoIterator<Item = i32>,
+        keep: f64,
+        ids: usize,
+        slow: Slow,
+    ) -> f64 {
+        ks.into_iter()
             .map(|k| {
                 let kept: f64 = (0..=k).map(|j| keep.powi(j)).sum();
                 let us = match k {
                     0 => walls.step,
-                    _ => walls.block + walls.verifies()[k as usize - 1],
+                    _ => walls.block + walls.verifies(k as u64 + 1)[k as usize - 1],
                 };
                 let (mut n, mut at, mut pass) = (0.0, 0.0, 0);
                 while n < ids as f64 {
@@ -3172,6 +3231,65 @@ mod tests {
             let us = texts_on(CARD, Rule::READ_ONCE, false, &[(keep, 128)], |_| 1.0);
             let rate = best_on(CARD, keep, 128, |_| 1.0) / us;
             assert!(rate > 0.93, "keep {keep}: {rate:.3} of the best width");
+        }
+    }
+
+    /// The same on the window of 16 rows, where a proposal is 15 ids: at every keep the chooser stays near the
+    /// best of the window's widths, and a text that keeps 0.95 of its ids passes the eight-row window's best
+    /// width by a quarter. Mutant: the window of 16 rows keyed as the one of 8.
+    #[test]
+    fn a_window_of_sixteen_rows_pays_where_the_text_keeps_them() {
+        let widths = [0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 15];
+        for keep in [0.73, 0.83, 0.95] {
+            let texts = [(keep, 512)];
+            let us = window_us::<15, 16>(CARD, Rule::READ_ONCE, false, &texts, |_| 1.0);
+            let best = best_of(CARD, widths, keep, 512, |_| 1.0);
+            let narrow = best_on(CARD, keep, 512, |_| 1.0);
+            println!(
+                "keep {keep}: {:.3} of the best width, {:.3} of eight rows'",
+                best / us,
+                narrow / us
+            );
+            assert!(
+                best / us > 0.93,
+                "keep {keep}: {:.3} of the best width",
+                best / us
+            );
+            assert!(
+                keep < 0.95 || narrow / us > 1.25,
+                "keep {keep}: {:.3} of eight rows' best",
+                narrow / us
+            );
+        }
+    }
+
+    /// A draft that proposes seven ids at most on the window of 16 rows is served as on the window of 8, pass
+    /// for pass: its proposals fill the chooser's profile, and no wider verify is priced or probed. One
+    /// that proposes none, or more than its window holds, is refused by name. Mutant: the chooser made for
+    /// the draft's `WIDTH`.
+    #[test]
+    fn a_draft_that_reads_eight_rows_keeps_the_window_of_eight() {
+        for keep in [0.3, 0.73, 0.95] {
+            let texts = [(keep, 512)];
+            let narrow = window_us::<7, 8>(CARD, Rule::READ_ONCE, false, &texts, |_| 1.0);
+            let wide = window_to::<15, 16>(CARD, Rule::READ_ONCE, (false, 7), &texts, |_| 1.0);
+            assert_eq!(wide.to_bits(), narrow.to_bits(), "keep {keep}: µs an id");
+        }
+        for most in [0, 16] {
+            let clock = Clockwork::new(CARD.step, 0);
+            let draft = Block::<15> {
+                clock: Rc::clone(&clock),
+                us: CARD.block,
+                keep: 0.5,
+                split: false,
+                draw: 1,
+                most,
+            };
+            let refused = draft.choosing_by(Mode::Cost, Rule::READ_ONCE, clock).err();
+            assert!(
+                matches!(refused, Some(WidthError::Rule(why)) if why.contains("widest proposal")),
+                "{most} ids: {refused:?}"
+            );
         }
     }
 
