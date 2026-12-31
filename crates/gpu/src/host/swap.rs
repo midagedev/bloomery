@@ -3967,6 +3967,9 @@ impl SwapMachine {
     /// experts back on the card and of the cancelled flips' victims are
     /// released; the rule returns to its seed, and a boundary made ahead
     /// waiting for its launch goes with the pass it opened, which never ran.
+    /// The seed is the set, not the slots: a seed expert live in another slot
+    /// than the load gave it stays there, and one copied back takes the lowest
+    /// spare slot.
     /// The caller's tally is its own to clear ([`Tally::clear`]). Refused by name, the machine unchanged:
     /// a copy stream that does not drain within the deadline. Refused by
     /// name, the machine broken: a staging failure, an expert sent to the

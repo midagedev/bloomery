@@ -764,6 +764,11 @@ impl<B: ChainBody> Session<B> {
     /// buffers stay: that is the load. Refused on a model a fault poisoned:
     /// a fault ends the load, it is not cleared into the next prompt.
     ///
+    /// A machine's seed is a set of card experts, not their slots: a body
+    /// that sums a token's experts in slot order, as V4.1's one-pass prompt
+    /// does, gives a fresh process's logits to within rounding and not bit
+    /// for bit once use has moved experts.
+    ///
     /// Over several slots ([`Session::add_slots`]) the clear rewinds the
     /// selected slot's sequence alone and leaves the model-wide state the
     /// parked slots stand on where it is — a residency machine's map stays
