@@ -823,8 +823,9 @@ impl Head {
                 one: DeviceBuffer::zeroed(stream, m)?,
                 rows: token_rows()?,
                 cols: cols4::runs(gpu, ty, m)
-                    .then(|| Q8Cols::new(stream, hidden))
-                    .transpose()?,
+                    .then(|| Q8Cols::in_place_of(stream, m, hidden))
+                    .transpose()?
+                    .flatten(),
             }),
             _ => None,
         };
@@ -1906,6 +1907,40 @@ mod tests {
                 head.token(gpu).expect("the token"),
                 "{ty} row {c}"
             );
+        }
+    }
+
+    /// A one-expert head's buffers are its planned part's at every row count of the interleaved form,
+    /// whichever form the card reads, at a width that form fits and at the one it does not at two rows.
+    /// Mutant: the head's form through `Q8Cols::new` (refused by name at three rows of 512 values).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_one_expert_heads_buffers_are_its_planned_part() {
+        const N_VOCAB: usize = 600;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        for (ty, k) in [
+            (GgmlType::Q5_K, 512),
+            (GgmlType::Q5_K, 1_024),
+            (GgmlType::IQ3_S, 1_024),
+            (GgmlType::IQ4_XS, 2_560),
+        ] {
+            let rows = block_rows((ty, &[0]), N_VOCAB, k);
+            let gain: Vec<u8> = (0..k).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+            let path = write_file(
+                &format!("{ty}-{k}-planned-head"),
+                &[
+                    (HEAD_TENSOR, vec![k as u64, N_VOCAB as u64], ty, &rows),
+                    (&output_norm(), vec![k as u64], GgmlType::F32, &gain),
+                ],
+            );
+            let split = Split::open(&path).expect("the file opens");
+            let w = Weights::load_where(gpu.stream(), &split, |_| true).expect("resident");
+            let _ = std::fs::remove_dir_all(path.parent().expect("the file's directory"));
+            for m in 1..=cols4::COLS + 1 {
+                let head = Head::with_m(&gpu, &w, 1e-6, m).expect("a head");
+                head.check_planned(&w, HeadNorm::Rms, HeadLayout::One, m)
+                    .unwrap_or_else(|e| panic!("{ty}, {m} rows of {k} values: {e}"));
+            }
         }
     }
 

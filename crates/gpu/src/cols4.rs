@@ -2,7 +2,7 @@
 //! values stand side by side, its weights asked for ahead of the dots.
 //!
 //! `quant_sel.rs`'s `kq_gemv_q5k_mcol` and `raw_cols.rs`'s entries read each weight once too, over a
-//! [`Q8Act`](crate::Q8Act), whose columns lie one after another: a stride of a row (32 sub-blocks, a
+//! [`Q8Act`], whose columns lie one after another: a stride of a row (32 sub-blocks, a
 //! lane each) waits for its weights and then for one column's words at a time, each behind a test of
 //! the column count. Here
 //!
@@ -32,7 +32,7 @@ use crate::kquant::q5k::{QH_WORD, QS_WORD, q5k_code, q5k_scales};
 use crate::kquant::walk::store_token_major;
 use crate::quant_sel::{ROWS_PER_BLOCK, THREADS};
 use crate::tensor::check_alignment;
-use crate::{DeviceTensor, Gpu, GpuError, launch_u32};
+use crate::{DeviceTensor, Gpu, GpuError, Q8Act, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D, sys};
 use cuda_device::vector::{F32x4, U32x4};
 use cuda_device::{
@@ -49,7 +49,7 @@ pub const COLS: usize = 4;
 const _: () = assert!(COLS == 4);
 
 /// Up to [`COLS`] q8_1 columns of `k` values, interleaved: place `p` of column `c` is element `4p + c`
-/// of each plane. The places are a [`Q8Act`](crate::Q8Act) column's: `q` its q4 plane's slots, `s8` the 32-value sums,
+/// of each plane. The places are a [`Q8Act`] column's: `q` its q4 plane's slots, `s8` the 32-value sums,
 /// `d8` the 128-value scales. A place's columns past the quantized ones hold what they held.
 pub struct Q8Cols {
     q: DeviceBuffer<u32>,
@@ -63,20 +63,36 @@ pub struct Q8Cols {
 impl Q8Cols {
     /// The planes for columns of `k` values, a multiple of 256. Load-time only.
     pub fn new(stream: &CudaStream, k: usize) -> Result<Q8Cols, GpuError> {
-        const WHAT: &str = "Q8Cols::new";
+        Q8Cols::alloc(stream, k, lens(k / 256))
+    }
+
+    /// The planes in the device bytes of a [`Q8Act`] of `m` columns of `k` values, `None` where they
+    /// do not fit in them: for an owner whose plan counts its quantized rows before it knows which of
+    /// the two forms its card reads ([`runs`]). Load-time only.
+    pub fn in_place_of(
+        stream: &CudaStream,
+        m: usize,
+        k: usize,
+    ) -> Result<Option<Q8Cols>, GpuError> {
+        lens_in_place_of(m, k)
+            .map(|lens| Q8Cols::alloc(stream, k, lens))
+            .transpose()
+    }
+
+    fn alloc(stream: &CudaStream, k: usize, [q, s8, d8]: [usize; 3]) -> Result<Q8Cols, GpuError> {
+        const WHAT: &str = "Q8Cols::alloc";
         if k == 0 || !k.is_multiple_of(256) {
             return Err(GpuError::shape(
                 WHAT,
                 format!("k must be a positive multiple of 256, got {k}"),
             ));
         }
-        let n_sb = k / 256;
         let cols = Q8Cols {
-            q: DeviceBuffer::zeroed(stream, COLS * 256 * n_sb.div_ceil(4))?,
-            s8: DeviceBuffer::zeroed(stream, COLS * 8 * n_sb)?,
-            d8: DeviceBuffer::zeroed(stream, COLS * 2 * n_sb)?,
+            q: DeviceBuffer::zeroed(stream, q)?,
+            s8: DeviceBuffer::zeroed(stream, s8)?,
+            d8: DeviceBuffer::zeroed(stream, d8)?,
             m: 0,
-            n_sb,
+            n_sb: k / 256,
         };
         // The entries read each plane four elements a load.
         check_alignment::<U32x4, _>(WHAT, "q", &cols.q)?;
@@ -95,6 +111,25 @@ impl Q8Cols {
     #[must_use]
     pub fn device_bytes(&self) -> usize {
         self.q.num_bytes() + self.s8.num_bytes() + self.d8.num_bytes()
+    }
+}
+
+/// The elements, four bytes each, of the planes `q`, `s8` and `d8` for columns of `n_sb` super-blocks.
+const fn lens(n_sb: usize) -> [usize; 3] {
+    [
+        COLS * 256 * n_sb.div_ceil(4),
+        COLS * 8 * n_sb,
+        COLS * 2 * n_sb,
+    ]
+}
+
+/// [`lens`] for columns of `k` values with `q` as long as the three planes need to hold the bytes of
+/// a [`Q8Act`] of `m` columns; `None` where that is shorter than the form's own.
+const fn lens_in_place_of(m: usize, k: usize) -> Option<[usize; 3]> {
+    let [q, s8, d8] = lens(k / 256);
+    match (Q8Act::bytes_at(m, k) / 4).checked_sub(s8 + d8) {
+        Some(room) if room >= q => Some([room, s8, d8]),
+        _ => None,
     }
 }
 
@@ -915,7 +950,7 @@ cols4_module! {
 
 #[cfg(test)]
 mod tests {
-    use super::{COLS, Cols4Kernels, HELD_WARPS, Q8Cols, TYPES, pairs};
+    use super::{COLS, Cols4Kernels, HELD_WARPS, Q8Cols, TYPES, lens_in_place_of, pairs};
     use crate::graph::Graph;
     use crate::overlap::tests::bits;
     use crate::quant_sel::QuantSelKernels;
@@ -924,6 +959,7 @@ mod tests {
     use crate::{DeviceBufferRaw, DeviceTensor, Gpu, Q8Act};
     use cuda_core::{CudaStream, DeviceBuffer};
     use gguf::quant::{GgmlType, dequant_row};
+    use model::placement::heads::{HeadForm, HeadReads, head_part};
     use std::cell::RefCell;
 
     /// The words of `rows` rows of `bytes`, padded to whole words a row.
@@ -948,6 +984,34 @@ mod tests {
             (4096, 82, true),
         ] {
             assert_eq!(pairs(rows, units), want, "{rows} rows on {units}");
+        }
+    }
+
+    /// A one-expert head's quantized rows take the bytes its plan counts in either form: the plan is
+    /// drawn before the card, which picks the form, is known. The interleaved form fits in them past two
+    /// columns of 512 values, where the head keeps the other. Mutant: `lens_in_place_of` with the form's
+    /// own `lens` (4,576 B, not the planned 6,384, at two rows of 768 values).
+    #[test]
+    fn a_heads_rows_take_their_planned_bytes_in_either_form() {
+        const VOCAB: usize = 1_000;
+        for (m, n_sb) in (2..=COLS).flat_map(|m| (1..=64).map(move |n_sb| (m, n_sb))) {
+            let k = 256 * n_sb;
+            let part = |reads| {
+                let form = HeadForm {
+                    vocab: VOCAB,
+                    k,
+                    normed: true,
+                    reads,
+                };
+                head_part("h", form, m).bytes()
+            };
+            // Past the f32 rows' buffers: an id a row, the token-major logits and the quantized rows.
+            let ids_and_logits = (4 * (m + m * VOCAB)) as u64;
+            let planned = part(HeadReads::OneExpertSel) - part(HeadReads::F32) - ids_and_logits;
+            let what = format!("{m} rows of {k} values");
+            assert_eq!(Q8Act::bytes_at(m, k) as u64, planned, "{what}");
+            let held = lens_in_place_of(m, k).map(|lens| 4 * lens.iter().sum::<usize>() as u64);
+            assert_eq!(held, (m > 2 || n_sb > 2).then_some(planned), "{what}");
         }
     }
 
