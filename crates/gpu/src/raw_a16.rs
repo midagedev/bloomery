@@ -16,6 +16,10 @@
 //!   factor) in one fused step: a served arm, not the gemv's rule. The gemv rounds the column to
 //!   int8 a 128-value block; here the column, the scale and the weight each round to BF16's eight bits, which
 //!   leaves the row nearer the f32 product than the gemv's.
+//! - **K and V beside it.** A grouped-query layer's K and V are matrices of few rows: in a launch of their own they fill
+//!   16 blocks and leave the rest of the card idle. A `*_a16_kv` entry runs two such Q8_0 matrices over the same columns as
+//!   the last blocks of the low-bit one's launch, each value the bits of `q8_0_w8a16`'s: the same walk
+//!   ([`crate::q8f32::w8a16_walk`]), its look one step, so its registers stay under the decoders'.
 //! - **Non-finite scales.** A NaN or infinite `d` makes its values NaN or infinite, so its row is
 //!   never a finite number, as the gemv's.
 
@@ -23,6 +27,7 @@ use crate::cores::{half_to_f32, q3k_aux_scales, q3k_sub_scale};
 use crate::iq::{IQ2XXS_TAB_WORDS, Iq2XxsTab, dp4_halves};
 use crate::iq_sel::{Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q2_0, Q2k, RawSb};
 use crate::kquant::q8_0::q8_0_code;
+use crate::q8f32::w8a16_walk;
 use crate::tensor::DeviceTensor;
 use crate::{GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -330,6 +335,58 @@ unsafe fn reduce<D: A16Sb>(
     } else {
         walk!(false);
     }
+    let (r, c) = cell(tid);
+    // SAFETY: `part` is the block's own by this fn's contract, and every thread of the block is here.
+    unsafe { met((acc0, acc1), two, c < m && row0 + r < n_rows, part) }
+}
+
+/// [`reduce`] of a Q8_0 matrix, `qs` its codes and `d` its scales, of `n_rows` rows of `n_blk` blocks: the value
+/// `q8_0_w8a16` leaves in this thread's cell, bit for bit.
+///
+/// # Safety
+///
+/// As [`reduce`], `qs` holding `2 · n_blk` vectors and `d` `n_blk` scales a row, `xb` `m` columns of `4 · n_blk`
+/// vectors, `n_blk` a multiple of 4.
+#[inline(always)]
+unsafe fn reduce_q8(
+    (qs, d, n_rows, row0): (&[U32x4], &[u16], usize, usize),
+    xb: &[U32x4],
+    (m, n_blk): (usize, usize),
+    part: *mut f32,
+) -> f32 {
+    let tid = thread::threadIdx_x() as usize;
+    let (warp, lane) = (tid / 32, tid % 32);
+    let (g, t) = (lane >> 2, lane & 3);
+    let two = m > 8;
+    // Rows past n_rows read row0's bytes, columns past m column 0's: neither is stored.
+    let (ra, rb) = (row0 + g, row0 + g + 8);
+    let ra = if ra < n_rows { ra } else { row0 };
+    let rb = if rb < n_rows { rb } else { row0 };
+    let (c0, c1) = (if g < m { g } else { 0 }, if g + 8 < m { g + 8 } else { 0 });
+    let (planes, at, steps) = ((qs, d, xb), (n_blk, t), (warp, n_blk / 4, 8));
+    let (r, c) = cell(tid);
+    // SAFETY: ra, rb < n_rows and c0, c1 < m index the planes and columns this fn's contract sizes, every lane of the
+    // warp walks, and every thread of the block meets the others at `part`.
+    unsafe {
+        let acc = if two {
+            w8a16_walk::<true, 1, false>(planes, (ra, rb), (c0, c1), at, steps)
+        } else {
+            w8a16_walk::<false, 1, false>(planes, (ra, rb), (c0, c1), at, steps)
+        };
+        met(acc, two, c < m && row0 + r < n_rows, part)
+    }
+}
+
+/// The warps of a block meet: this warp's products of its one or `two` column tiles into `part`, and past the barrier
+/// the eight warps' sums at this thread's [`cell`], added in warp order. 0 where the cell is not `wanted`.
+///
+/// # Safety
+///
+/// `part` is this block's shared array of [`PART`] values, and all 256 threads of the block call this with one `two`.
+#[inline(always)]
+unsafe fn met((acc0, acc1): ([f32; 4], [f32; 4]), two: bool, wanted: bool, part: *mut f32) -> f32 {
+    let tid = thread::threadIdx_x() as usize;
+    let (warp, lane) = (tid / 32, tid % 32);
     // SAFETY: the warp, the tile, the lane and the value name a slot below PART, one writer each.
     unsafe {
         let at = part.add((warp * 2 * 32 + lane) * 4);
@@ -346,8 +403,8 @@ unsafe fn reduce<D: A16Sb>(
         }
     }
     thread::sync_threads();
-    let (tile, (r, c)) = (tid >> 7, cell(tid));
-    if (tile == 0 || two) && c < m && row0 + r < n_rows {
+    let tile = tid >> 7;
+    if (tile == 0 || two) && wanted {
         let mut sum = 0.0f32;
         let mut v = 0;
         while v < 8 {
@@ -401,7 +458,7 @@ fn pair_words(xb: &[f32]) -> &[u32] {
 /// derives for it, and for a decoder that reads a shared table the table and its words.
 macro_rules! raw_a16_module {
     ($(
-        $Ty:ident $ggml:ident bb $bb:tt : $entry:ident, $prep:ident
+        $Ty:ident $ggml:ident bb $bb:tt : $entry:ident, $prep:ident, $kv:ident, $prep_kv:ident
         $( , table $Tab:ident $words:ident )? ;
     )*) => {
         $( const _: () = assert!(<$Ty as RawSb>::BB == $bb); )*
@@ -470,6 +527,101 @@ macro_rules! raw_a16_module {
                         store(v, (n_rows, row0, m), row_major != 0, &mut y);
                     }
                 }
+
+                /// The entry of the line's type, token-major, and behind its blocks those of two Q8_0 matrices over the
+                /// same columns: `y0` of `n0` rows (`qs0`, `d0`), then `y1` of `n1` (`qs1`, `d1`), 16 rows a block.
+                #[allow(
+                    clippy::too_many_arguments,
+                    reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+                )]
+                #[kernel]
+                #[launch_bounds(256, 2)]
+                #[launch_contract(
+                    domain = 1,
+                    block = (256, 1, 1),
+                    requires = (
+                        4 * w.len() >= n_rows * $bb * n_sb,
+                        xb.len() >= m * 128 * n_sb,
+                        qs0.len() >= n0 * 64 * n_sb,
+                        d0.len() >= n0 * 8 * n_sb,
+                        qs1.len() >= n1 * 64 * n_sb,
+                        d1.len() >= n1 * 8 * n_sb,
+                        y.len() >= m * n_rows,
+                        y0.len() >= m * n0,
+                        y1.len() >= m * n1,
+                        m >= 1,
+                        m <= 16
+                    )
+                )]
+                pub fn $kv(
+                    w: &[u32],
+                    xb: &[f32],
+                    n_rows: u32,
+                    m: u32,
+                    n_sb: u32,
+                    qs0: &[u32],
+                    d0: &[u16],
+                    n0: u32,
+                    qs1: &[u32],
+                    d1: &[u16],
+                    n1: u32,
+                    mut y: DisjointSlice<f32>,
+                    mut y0: DisjointSlice<f32>,
+                    mut y1: DisjointSlice<f32>,
+                ) {
+                    static mut PARTS: SharedArray<f32, PART> = SharedArray::UNINIT;
+                    // SAFETY: PARTS is this block's own shared array.
+                    let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PARTS) };
+                    let tab = ();
+                    $(
+                        static mut TAB: SharedArray<u32, $words> = SharedArray::UNINIT;
+                        // SAFETY: TAB is this block's alone, and all 256 threads fill it before any return.
+                        let tab: $Tab = unsafe {
+                            let () = tab;
+                            $Tab::fill(SharedArray::as_raw_mut_ptr(&raw mut TAB))
+                        };
+                    )?
+                    let Some(xv) = as_vectors::<U32x4>(pair_words(xb)) else {
+                        return;
+                    };
+                    let (n_rows, m, n_sb) = (n_rows as usize, m as usize, n_sb as usize);
+                    let (n0, n1) = (n0 as usize, n1 as usize);
+                    let block = thread::blockIdx_x() as usize;
+                    let (own, first) = (n_rows.div_ceil(ROWS), n0.div_ceil(ROWS));
+                    if block < own {
+                        let row0 = block * ROWS;
+                        // SAFETY: the launch contract bounds w, xb and y, block < own row0 below n_rows, and every
+                        // thread of the block shares both.
+                        unsafe {
+                            let v = reduce::<$Ty>((w, n_rows, row0), xv, (m, n_sb), tab, part);
+                            store(v, (n_rows, row0, m), false, &mut y);
+                        }
+                        return;
+                    }
+                    let at = block - own;
+                    let is0 = at < first;
+                    let (qs, d, rows, row0) = if is0 {
+                        (qs0, d0, n0, at * ROWS)
+                    } else {
+                        (qs1, d1, n1, (at - first) * ROWS)
+                    };
+                    let Some(qv) = as_vectors::<U32x4>(qs) else {
+                        return;
+                    };
+                    if row0 >= rows {
+                        return;
+                    }
+                    // SAFETY: the launch contract bounds the picked planes, xb and the picked output, the return above
+                    // row0, and every thread of the block shares both.
+                    unsafe {
+                        let v = reduce_q8((qv, d, rows, row0), xv, (m, 8 * n_sb), part);
+                        if is0 {
+                            store(v, (rows, row0, m), false, &mut y0);
+                        } else {
+                            store(v, (rows, row0, m), false, &mut y1);
+                        }
+                    }
+                }
             )*
         }
 
@@ -509,23 +661,66 @@ macro_rules! raw_a16_module {
                 }
                 Ok(Some(()))
             }
+
+            /// The `*_kv` entry of `ty` over `grid` blocks; `None` where no line names the type.
+            fn launch_kv(
+                &self,
+                stream: &CudaStream,
+                (ty, grid): (GgmlType, u32),
+                (w, xb): (&DeviceTensor<u32>, &DeviceBuffer<f32>),
+                (n_rows, m, n_sb): (u32, u32, u32),
+                [(a, n0), (b, n1)]: [(Q8Planes<'_>, u32); 2],
+                [y, y0, y1]: [&mut DeviceBuffer<f32>; 3],
+            ) -> Result<Option<()>, GpuError> {
+                let cfg = LaunchConfig1D::new(grid, THREADS, 0);
+                match ty {
+                    $(
+                        GgmlType::$ggml => {
+                            let prep = self.module.$prep_kv(cfg)?;
+                            self.module.$kv(
+                                stream,
+                                &prep,
+                                w.buf(),
+                                xb,
+                                n_rows,
+                                m,
+                                n_sb,
+                                a.0.buf(),
+                                a.1.buf(),
+                                n0,
+                                b.0.buf(),
+                                b.1.buf(),
+                                n1,
+                                y,
+                                y0,
+                                y1,
+                            )?;
+                        }
+                    )*
+                    _ => return Ok(None),
+                }
+                Ok(Some(()))
+            }
         }
     };
 }
 
 raw_a16_module! {
-    Iq1S IQ1_S bb 50: iq1_s_a16, prepare_iq1_s_a16;
-    Iq1M IQ1_M bb 56: iq1_m_a16, prepare_iq1_m_a16;
-    Iq2Xxs IQ2_XXS bb 66: iq2_xxs_a16, prepare_iq2_xxs_a16, table Iq2XxsTab IQ2XXS_TAB_WORDS;
-    Iq2Xs IQ2_XS bb 74: iq2_xs_a16, prepare_iq2_xs_a16;
-    Iq2S IQ2_S bb 82: iq2_s_a16, prepare_iq2_s_a16;
-    Iq3Xxs IQ3_XXS bb 98: iq3_xxs_a16, prepare_iq3_xxs_a16;
-    Iq3S IQ3_S bb 110: iq3_s_a16, prepare_iq3_s_a16;
-    Iq4Xs IQ4_XS bb 136: iq4_xs_a16, prepare_iq4_xs_a16;
-    Q2k Q2_K bb 84: q2_k_a16, prepare_q2_k_a16;
-    Q2_0 Q2_0 bb 72: q2_0_a16, prepare_q2_0_a16;
-    Q3k Q3_K bb 110: q3_k_a16, prepare_q3_k_a16;
+    Iq1S IQ1_S bb 50: iq1_s_a16, prepare_iq1_s_a16, iq1_s_a16_kv, prepare_iq1_s_a16_kv;
+    Iq1M IQ1_M bb 56: iq1_m_a16, prepare_iq1_m_a16, iq1_m_a16_kv, prepare_iq1_m_a16_kv;
+    Iq2Xxs IQ2_XXS bb 66: iq2_xxs_a16, prepare_iq2_xxs_a16, iq2_xxs_a16_kv, prepare_iq2_xxs_a16_kv, table Iq2XxsTab IQ2XXS_TAB_WORDS;
+    Iq2Xs IQ2_XS bb 74: iq2_xs_a16, prepare_iq2_xs_a16, iq2_xs_a16_kv, prepare_iq2_xs_a16_kv;
+    Iq2S IQ2_S bb 82: iq2_s_a16, prepare_iq2_s_a16, iq2_s_a16_kv, prepare_iq2_s_a16_kv;
+    Iq3Xxs IQ3_XXS bb 98: iq3_xxs_a16, prepare_iq3_xxs_a16, iq3_xxs_a16_kv, prepare_iq3_xxs_a16_kv;
+    Iq3S IQ3_S bb 110: iq3_s_a16, prepare_iq3_s_a16, iq3_s_a16_kv, prepare_iq3_s_a16_kv;
+    Iq4Xs IQ4_XS bb 136: iq4_xs_a16, prepare_iq4_xs_a16, iq4_xs_a16_kv, prepare_iq4_xs_a16_kv;
+    Q2k Q2_K bb 84: q2_k_a16, prepare_q2_k_a16, q2_k_a16_kv, prepare_q2_k_a16_kv;
+    Q2_0 Q2_0 bb 72: q2_0_a16, prepare_q2_0_a16, q2_0_a16_kv, prepare_q2_0_a16_kv;
+    Q3k Q3_K bb 110: q3_k_a16, prepare_q3_k_a16, q3_k_a16_kv, prepare_q3_k_a16_kv;
 }
+
+/// A Q8_0 matrix's codes and scales.
+pub type Q8Planes<'a> = (&'a DeviceTensor<u32>, &'a DeviceTensor<u16>);
 
 /// The module's launcher.
 pub struct RawA16Kernels {
@@ -570,45 +765,7 @@ impl RawA16Kernels {
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         const WHAT: &str = "RawA16Kernels::enqueue";
-        let refused = || {
-            GpuError::shape(
-                WHAT,
-                format!("{ty} rows of {k} values: no BF16 entry reads them"),
-            )
-        };
-        if !Self::takes(ty, k) {
-            return Err(refused());
-        }
-        crate::tensor::check_alignment::<U32x4, _>(WHAT, "xb", xb)?;
-        let (rows, n_sb) = (w.rows(), k / 256);
-        let bb = TYPES.iter().find(|t| t.0 == ty).map_or(0, |t| t.1);
-        let bytes = rows * bb * n_sb;
-        if rows == 0 || w.buf().len() * 4 < bytes {
-            return Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "{ty}: {rows} rows of {n_sb} super-blocks take {bytes} bytes; the matrix holds {}",
-                    w.buf().len() * 4
-                ),
-            ));
-        }
-        if !(1..=A16_COLS).contains(&m) || xb.len() < m * k / 2 || y.len() < m * rows {
-            return Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "{m} columns (1..={A16_COLS}) of {} words and {rows} rows; got {} words and {} outputs",
-                    k / 2,
-                    xb.len(),
-                    y.len()
-                ),
-            ));
-        }
-        let dims = (
-            launch_u32(WHAT, "n_rows", rows)?,
-            launch_u32(WHAT, "m", m)?,
-            launch_u32(WHAT, "n_sb", n_sb)?,
-        );
-        let grid = launch_u32(WHAT, "grid", rows.div_ceil(ROWS))?;
+        let (grid, dims) = Self::checked(WHAT, (ty, w), xb, (m, k), y.len())?;
         self.launch(
             stream,
             (ty, grid),
@@ -617,18 +774,113 @@ impl RawA16Kernels {
             order == A16Order::RowMajor,
             y,
         )?
-        .ok_or_else(refused)
+        .ok_or_else(|| no_entry(WHAT, ty, k))
+    }
+
+    /// [`RawA16Kernels::enqueue`] of `w`, token-major, and in the same launch the products of the two Q8_0 matrices `kv`
+    /// over the same columns, bit for bit `enqueue_q8_0_w8a16`'s: `ys` is `w`'s output, then theirs. Refused by name as
+    /// that and [`RawA16Kernels::enqueue`] refuse. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_with_kv(
+        &self,
+        stream: &CudaStream,
+        (ty, w): (GgmlType, &DeviceTensor<u32>),
+        kv: [Q8Planes<'_>; 2],
+        xb: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        ys: [&mut DeviceBuffer<f32>; 3],
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "RawA16Kernels::enqueue_with_kv";
+        let (mut grid, dims) = Self::checked(WHAT, (ty, w), xb, (m, k), ys[0].len())?;
+        let mut beside = [(kv[0], 0u32), (kv[1], 0u32)];
+        for (((qs, d), n), y) in beside.iter_mut().zip(&ys[1..]) {
+            crate::tensor::check_alignment::<U32x4, _>(WHAT, "qs", qs.buf())?;
+            let rows = d.rows();
+            let fits = rows > 0
+                && d.cols() == k / 32
+                && qs.rows() == rows
+                && qs.cols() == k / 4
+                && y.len() >= m * rows;
+            if !fits {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "Q8_0 planes of {}x{} codes and {rows}x{} scales, {} outputs: {m} columns of {k} values",
+                        qs.rows(),
+                        qs.cols(),
+                        d.cols(),
+                        y.len()
+                    ),
+                ));
+            }
+            *n = launch_u32(WHAT, "n_rows", rows)?;
+            grid += n.div_ceil(ROWS as u32);
+        }
+        self.launch_kv(stream, (ty, grid), (w, xb), dims, beside, ys)?
+            .ok_or_else(|| no_entry(WHAT, ty, k))
+    }
+
+    /// The blocks of a launch of `w` over `m` columns of `k` values and its row, column and super-block counts, once a
+    /// launch's own arguments are held to its contract.
+    fn checked(
+        what: &'static str,
+        (ty, w): (GgmlType, &DeviceTensor<u32>),
+        xb: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        outputs: usize,
+    ) -> Result<(u32, (u32, u32, u32)), GpuError> {
+        if !Self::takes(ty, k) {
+            return Err(no_entry(what, ty, k));
+        }
+        crate::tensor::check_alignment::<U32x4, _>(what, "xb", xb)?;
+        let (rows, n_sb) = (w.rows(), k / 256);
+        let bb = TYPES.iter().find(|t| t.0 == ty).map_or(0, |t| t.1);
+        let bytes = rows * bb * n_sb;
+        if rows == 0 || w.buf().len() * 4 < bytes {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "{ty}: {rows} rows of {n_sb} super-blocks take {bytes} bytes; the matrix holds {}",
+                    w.buf().len() * 4
+                ),
+            ));
+        }
+        if !(1..=A16_COLS).contains(&m) || xb.len() < m * k / 2 || outputs < m * rows {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "{m} columns (1..={A16_COLS}) of {} words and {rows} rows; got {} words and {outputs} outputs",
+                    k / 2,
+                    xb.len(),
+                ),
+            ));
+        }
+        Ok((
+            launch_u32(what, "grid", rows.div_ceil(ROWS))?,
+            (
+                launch_u32(what, "n_rows", rows)?,
+                launch_u32(what, "m", m)?,
+                launch_u32(what, "n_sb", n_sb)?,
+            ),
+        ))
     }
 }
 
+/// Refused: no entry reads rows of `k` values of `ty`.
+fn no_entry(what: &'static str, ty: GgmlType, k: usize) -> GpuError {
+    GpuError::shape(
+        what,
+        format!("{ty} rows of {k} values: no BF16 entry reads them"),
+    )
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::flash::f32_to_f16_bits;
     use crate::test_gguf::Rng;
 
-    /// `rows` random rows of `n_sb` super-blocks of `ty` with finite scales, and their values.
-    fn random(
+    /// `rows` random rows of `n_sb` super-blocks of `ty`, of `bb` bytes each, with finite scales, and their values.
+    pub(crate) fn random(
         ty: GgmlType,
         bb: usize,
         (rows, n_sb): (usize, usize),
@@ -666,6 +918,98 @@ mod tests {
         (raw, values)
     }
 
+    /// `rows` rows of the bytes `raw` as the loader lays them out: end to end, a zero tail to a whole count of words a
+    /// row.
+    fn matrix(stream: &CudaStream, raw: &[u8], rows: usize) -> DeviceTensor<u32> {
+        let len = runtime::words::stream_words(raw.len() as u64, rows as u64)
+            .expect("a stack's words") as usize;
+        let mut words = vec![0u32; len];
+        for (w, b) in words.iter_mut().zip(raw.chunks(4)) {
+            let mut le = [0u8; 4];
+            le[..b.len()].copy_from_slice(b);
+            *w = u32::from_le_bytes(le);
+        }
+        DeviceTensor::upload(stream, &words, rows, len / rows).expect("matrix")
+    }
+
+    /// A launch of a low-bit matrix with two Q8_0 ones beside it leaves in each output the bits of the matrix's own
+    /// launch, [`RawA16Kernels::enqueue`]'s and `enqueue_q8_0_w8a16`'s, and nothing past its rows: whole and partial last
+    /// blocks of each of the three, the two of different row counts, at one and two column tiles.
+    ///
+    /// FAIL-first: the second matrix's rows counted from the first one's start (`(at - first) * ROWS` as `at * ROWS`)
+    /// leaves the fill in its first rows; `beside` in the order v, k swaps the two.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_two_q8_0_matrices_beside_a_low_bit_one_keep_their_bits() {
+        const FILL: f32 = 7.5;
+        const TAIL: usize = 5;
+        let gpu = crate::Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let kernels = RawA16Kernels::load(gpu.context()).expect("the BF16 entries");
+        let pairs = crate::mxfp4::Nvfp4Kernels::load(gpu.context()).expect("the BF16 pairs");
+        let mut rng = Rng(0x7a16_08b5);
+        for &(ty, bb) in TYPES {
+            for (rows, [n0, n1], n_sb) in [(250, [32, 32], 26), (37, [17, 5], 3), (5, [1, 40], 1)] {
+                let k = 256 * n_sb;
+                let w = matrix(stream, &random(ty, bb, (rows, n_sb), &mut rng).0, rows);
+                let q8 = [n0, n1].map(|n| {
+                    let codes: Vec<u32> = (0..n * k / 4)
+                        .map(|_| rng.below(1 << 16) as u32 | (rng.below(1 << 16) as u32) << 16)
+                        .collect();
+                    let scales: Vec<u16> = (0..n * k / 32)
+                        .map(|_| f32_to_f16_bits(rng.uni(0.001, 0.02)))
+                        .collect();
+                    (
+                        DeviceTensor::upload(stream, &codes, n, k / 4).expect("codes"),
+                        DeviceTensor::upload(stream, &scales, n, k / 32).expect("scales"),
+                    )
+                });
+                for m in [1, 8, 9, 16] {
+                    let x: Vec<f32> = (0..m * k).map(|_| rng.uni(-3.0, 3.0)).collect();
+                    let xd = DeviceBuffer::from_host(stream, &x).expect("columns");
+                    let mut xb = DeviceBuffer::<f32>::zeroed(stream, m * k / 2).expect("pairs");
+                    pairs
+                        .enqueue_bf16_pairs(stream, &xd, m * k, gpu.unlabelled_sink(), &mut xb)
+                        .expect("the BF16 pairs");
+                    let filled = || {
+                        [rows, n0, n1].map(|n| {
+                            DeviceBuffer::from_host(stream, &vec![FILL; m * n + TAIL])
+                                .expect("an output")
+                        })
+                    };
+                    let (mut alone, mut beside) = (filled(), filled());
+                    {
+                        let [y, y0, y1] = &mut alone;
+                        kernels
+                            .enqueue(stream, (ty, &w), &xb, (m, k), A16Order::TokenMajor, y)
+                            .expect("the entry");
+                        for ((qs, d), y) in q8.iter().zip([y0, y1]) {
+                            gpu.q8f32()
+                                .enqueue_q8_0_w8a16(stream, (qs, d), &xb, m, y)
+                                .expect("the Q8_0 entry");
+                        }
+                    }
+                    let kv = [(&q8[0].0, &q8[0].1), (&q8[1].0, &q8[1].1)];
+                    kernels
+                        .enqueue_with_kv(stream, (ty, &w), kv, &xb, (m, k), beside.each_mut())
+                        .expect("the entry with k and v");
+                    for (at, (a, b)) in alone.iter().zip(&beside).enumerate() {
+                        let bits = |y: &DeviceBuffer<f32>| -> Vec<u32> {
+                            let y = y.to_host_vec(stream).expect("read an output");
+                            y.iter().map(|v| v.to_bits()).collect()
+                        };
+                        let (want, got) = (bits(a), bits(b));
+                        let off = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+                        assert_eq!(
+                            off, 0,
+                            "{ty} k={k} m={m} matrix {at}: values off the launch of its own"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Every entry against the f64 product of the file's values and the columns: within the BF16
     /// rounding of the weight, its scale and the column, at one and two column tiles, a last block of
     /// few rows, odd super-block counts and both layouts, which hold the same bits.
@@ -683,16 +1027,7 @@ mod tests {
             for (rows, n_sb) in [(250, 26), (37, 3), (5, 1)] {
                 let k = 256 * n_sb;
                 let (raw, values) = random(ty, bb, (rows, n_sb), &mut rng);
-                // The loader's layout: the rows' bytes end to end, a zero tail to a whole count a row.
-                let len = runtime::words::stream_words(raw.len() as u64, rows as u64)
-                    .expect("a stack's words") as usize;
-                let mut words = vec![0u32; len];
-                for (w, b) in words.iter_mut().zip(raw.chunks(4)) {
-                    let mut le = [0u8; 4];
-                    le[..b.len()].copy_from_slice(b);
-                    *w = u32::from_le_bytes(le);
-                }
-                let w = DeviceTensor::upload(stream, &words, rows, len / rows).expect("matrix");
+                let w = matrix(stream, &raw, rows);
                 for m in [1, 2, 8, 9, 16] {
                     let x: Vec<f32> = (0..m * k).map(|_| rng.uni(-3.0, 3.0)).collect();
                     let xd = DeviceBuffer::from_host(stream, &x).expect("columns");

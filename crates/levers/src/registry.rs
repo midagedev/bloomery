@@ -75,6 +75,7 @@ pub const TP_NODES: &str = "BLOOMERY_TP_NODES";
 pub const LINK_PUMP: &str = "BLOOMERY_LINK_PUMP";
 pub const WORD_OPS: &str = "BLOOMERY_WORD_OPS";
 pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
+pub const KV_BESIDE: &str = "BLOOMERY_KV_BESIDE";
 pub const PROMPT_ATTENTION: &str = "BLOOMERY_PROMPT_ATTENTION";
 /// The word an unset [`PROMPT_ATTENTION`] stands for.
 pub const PROMPT_ATTENTION_UNSET: &str = "rows";
@@ -832,6 +833,17 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               programmatic where it is its only edge and comes from a kernel, on a build for sm_90 or later; `off` \
               keeps the edges as captured, the same-binary arm. Both write the same bits. Read once, where the first \
               graph is captured.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: KV_BESIDE,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Is("on"),
+        doc: "Whether a verify of 2 to 16 rows runs an attention layer's Q8_0 k and v in the launch of its low-bit q (the               Glimmer seat's published low-bit files; `crates/gpu/src/raw_a16.rs`): `on` is one launch for the three,               `off` one each, the same-binary arm. Both write the same bits. A layer whose q is NVFP4, Q4_K or Q8_0, or               whose k or v is not Q8_0, runs the same launches either way. Read where an attention scratch is built.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

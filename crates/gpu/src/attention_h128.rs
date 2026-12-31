@@ -705,7 +705,8 @@ impl Binding {
             && let (Some(sg), Some(n)) = (s.gate.as_mut(), s.narrow.as_ref())
         {
             s.arms.w4a16 += 4;
-            self.enqueue_bf16_qkv(gpu, w, k, &n.stage, m, [&mut s.q, sg, &mut s.k, &mut s.v])?;
+            let ys = [&mut s.q, sg, &mut s.k, &mut s.v];
+            s.arms.beside += self.enqueue_bf16_qkv(gpu, w, k, &n.stage, (m, s.beside), ys)?;
         } else {
             self.enqueue_norm(gpu, w, s, x, m)?;
             self.enqueue_qkv(gpu, w, k, s, m)?;
@@ -832,33 +833,56 @@ impl Binding {
 
     /// The served q, output gate, k and v of `m` rows, `ys` in that order, over the normed rows' BF16 pairs `xb`
     /// ([`Scratch::set_served`]): one launch where the four are of one type the quad entry reads ([`site::w4a16_fits`]), else
-    /// a launch each ([`site::a16_on`]).
+    /// k and v in q's launch where `beside` asks for it and an entry runs the three ([`site::a16_with_kv_fits`]) and the
+    /// gate in its own, else a launch each ([`site::a16_on`]). Returns the launches that ran k and v beside q.
     fn enqueue_bf16_qkv(
         &self,
         gpu: &Gpu,
         w: &Weights,
         k: &Kernels,
         xb: &DeviceBuffer<f32>,
-        m: usize,
+        (m, beside): (usize, bool),
         ys: [&mut DeviceBuffer<f32>; 4],
-    ) -> Result<(), GpuError> {
+    ) -> Result<u64, GpuError> {
         let gate = (self.gate.as_ref()).ok_or_else(|| self.misfit(m))?;
         let parts = [&self.q, gate, &self.k, &self.v];
         let hidden = self.q.k;
         if site::w4a16_fits(&parts.map(|p| p.ty), hidden) {
-            return site::w4a16_quad_on(
+            site::w4a16_quad_on(
                 gpu.stream(),
                 &k.by.kgemv,
                 parts.map(|p| (p.ty, w, p.name.as_str())),
                 xb,
                 (m, hidden),
                 ys,
-            );
+            )?;
+            return Ok(0);
+        }
+        if beside && site::a16_with_kv_fits(self.q.ty, [self.k.ty, self.v.ty], hidden) {
+            let [q, g, key, value] = ys;
+            site::a16_with_kv_on(
+                gpu.stream(),
+                &k.by.kgemv,
+                (self.q.ty, w, &self.q.name),
+                [&self.k.name, &self.v.name],
+                xb,
+                (m, hidden),
+                [q, key, value],
+            )?;
+            site::a16_on(
+                gpu,
+                &k.by.kgemv,
+                (gate.ty, w, &gate.name),
+                xb,
+                (m, gate.k),
+                g,
+            )?;
+            return Ok(1);
         }
         for (p, y) in parts.into_iter().zip(ys) {
             site::a16_on(gpu, &k.by.kgemv, (p.ty, w, &p.name), xb, (m, p.k), y)?;
         }
-        Ok(())
+        Ok(0)
     }
 
     /// The columns this layer's projections read of its normed rows, for the launch that ends the sub-layer before it to write
@@ -911,7 +935,8 @@ impl Binding {
             )?;
             s.arms.w4a16 += 4;
             let ys = [&mut s.q, sg, &mut s.k, &mut s.v];
-            return self.enqueue_bf16_qkv(gpu, w, k, &n.stage, m, ys);
+            s.arms.beside += self.enqueue_bf16_qkv(gpu, w, k, &n.stage, (m, s.beside), ys)?;
+            return Ok(());
         }
         if s.gemv_in_turn(self, m) {
             return self.enqueue_qkv_in_turn(gpu, w, k, s, m);
@@ -1972,6 +1997,8 @@ pub struct Scratch {
     narrow_off: bool,
     /// [`Scratch::set_served`]'s switch.
     served: bool,
+    /// [`Scratch::set_beside`]'s switch.
+    beside: bool,
     /// [`Scratch::set_tiles`]'s switch.
     tiles: bool,
     /// The projection launches enqueued since [`Scratch::take_arm_sites`], by arm.
@@ -1995,6 +2022,9 @@ pub struct ArmSites {
     /// Projections that ran the served W4A16 arm ([`Scratch::set_served`]): a layer's q, output gate, k and v as one
     /// launch and its O projection as another.
     pub w4a16: u64,
+    /// Launches of the served arm that ran a layer's Q8_0 k and v beside its q (`site::a16_with_kv_on`; the three are
+    /// counted in `w4a16` too).
+    pub beside: u64,
     /// Attention launches of the tensor-core walk ([`Kernels::enqueue_tiles`]), one a unit and layer.
     pub tiles: u64,
     /// Projections of `wide` that ran the native FP4 product ([`Scratch::set_wide_fp4`]).
@@ -2226,6 +2256,8 @@ impl Scratch {
             },
             narrow_off: false,
             served: false,
+            beside: bloomery_levers::kv_beside()
+                .map_err(|e| GpuError::plan(WHAT, e.to_string()))?,
             tiles: false,
             arms: ArmSites::default(),
         };
@@ -2304,6 +2336,12 @@ impl Scratch {
     /// input. One-row walks and walks of more rows take their own arms either way.
     pub fn set_served(&mut self, on: bool) {
         self.served = on;
+    }
+
+    /// Whether a served walk runs a layer's Q8_0 k and v in its low-bit q's launch ([`site::a16_with_kv_on`]) or in
+    /// launches of their own, the same bits either way: `BLOOMERY_KV_BESIDE`'s word unless set here.
+    pub fn set_beside(&mut self, on: bool) {
+        self.beside = on;
     }
 
     /// Whether a walk of at least [`PREFILL_ROWS`] rows attends on the tensor cores where the layer admits it
@@ -3231,6 +3269,100 @@ mod tests {
             },
             "the arms of a walk past two launches of the gemv's eight columns"
         );
+    }
+
+    /// A served walk of a layer whose q is of a low-bit type and whose k and v are Q8_0, as the published low-bit files mix
+    /// them, runs k and v in q's launch, or told off in their own ([`Scratch::set_beside`]), and leaves in q, k, v and the
+    /// gate the bits of a launch each ([`site::a16_on`]). Mutants: `a16_with_kv_fits` false (`beside` 0), k and v swapped
+    /// in the call (their values), the switch not read (`beside` 1 told off).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_served_walk_runs_q8_0_k_and_v_beside_a_low_bit_q() {
+        use crate::raw_a16::tests::random;
+        use crate::test_gguf::{Rng, f32_tensor, write_file};
+        use gguf::Split;
+        use gguf::quant::GgmlType;
+        const HIDDEN: usize = 512;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let mut rng = Rng(0x0be5_1de9);
+        let mut tensors = vec![
+            f32_tensor(&names::attn_norm(0), &vec![1.0; HIDDEN]),
+            f32_tensor(&names::attn_q_norm(0), &vec![1.0; HEAD]),
+            f32_tensor(&names::attn_k_norm(0), &vec![1.0; HEAD]),
+        ];
+        let small = [names::attn_k(0), names::attn_v(0)];
+        for (name, _, (rows, k)) in glimmer_projections(HIDDEN) {
+            let (ty, bytes) = if small.contains(&name) {
+                // A block: a half-precision scale in 2^-9 to 2^-8 and 32 codes.
+                let blocks = (0..rows * k / 32).flat_map(|_| {
+                    let d = (0x1800 + rng.below(0x400) as u16).to_le_bytes();
+                    let codes: [u8; 32] = std::array::from_fn(|_| rng.below(256) as u8);
+                    d.into_iter().chain(codes)
+                });
+                (GgmlType::Q8_0, blocks.collect())
+            } else {
+                let (raw, _) = random(GgmlType::Q3_K, 110, (rows, k / 256), &mut rng);
+                (GgmlType::Q3_K, raw)
+            };
+            tensors.push((name, vec![k as u64, rows as u64], ty, bytes));
+        }
+        let path = write_file("h128-kv-beside-q", &tensors);
+        let split = Split::open(&path).expect("the file opens");
+        let w = Weights::load_where(stream, &split, |_| true).expect("resident");
+        let binding = Binding::load(&split, &w, 0, &glimmer_spec(), HIDDEN, 1e-5, 4096)
+            .expect("the layer binds");
+        let kernels = Kernels::load(&gpu).expect("the kernels");
+        let _ = std::fs::remove_dir_all(path.parent().expect("the file's directory"));
+        let one = std::slice::from_ref(&binding);
+        let read = |b: &DeviceBuffer<f32>, n: usize| {
+            let mut rows = b.to_host_vec(stream).expect("rows");
+            rows.truncate(n);
+            rows
+        };
+        for (m, on) in [(3usize, true), (16, true), (16, false)] {
+            let x: Vec<f32> = (0..m * HIDDEN).map(|_| rng.uni(-2.0, 2.0)).collect();
+            let mut s = Scratch::new_columns(&gpu, one, m).expect("a scratch");
+            s.set_served(true);
+            s.set_beside(on);
+            s.normed_mut()
+                .copy_from_host(stream, &x)
+                .expect("the normed rows");
+            binding
+                .enqueue_qkv(&gpu, &w, &kernels, &mut s, m)
+                .expect("stage 2");
+            assert_eq!(
+                s.take_arm_sites(),
+                ArmSites {
+                    w4a16: 4,
+                    beside: u64::from(on),
+                    ..ArmSites::default()
+                },
+                "the arms of a served walk of {m} rows, k and v beside q: {on}"
+            );
+            let xd = DeviceBuffer::from_host(stream, &x).expect("the rows");
+            let mut xb = DeviceBuffer::<f32>::zeroed(stream, m * HIDDEN / 2).expect("the pairs");
+            let kk = &kernels.by.kgemv;
+            site::bf16_pairs_on(stream, kk, &xd, m * HIDDEN, gpu.unlabelled_sink(), &mut xb)
+                .expect("the BF16 pairs");
+            let gate = binding.gate.as_ref().expect("a gate projection");
+            for (p, got, rows) in [
+                (&binding.q, s.q(), 32 * HEAD),
+                (&binding.k, s.k(), 2 * HEAD),
+                (&binding.v, s.v(), 2 * HEAD),
+                (gate, s.gate().expect("the gate's rows"), 32 * HEAD),
+            ] {
+                let mut y = DeviceBuffer::<f32>::zeroed(stream, m * rows).expect("the output");
+                site::a16_on(&gpu, kk, (p.ty, &w, &p.name), &xb, (m, HIDDEN), &mut y)
+                    .expect("a launch of its own");
+                let (want, got) = (read(&y, m * rows), read(got, m * rows));
+                let moved = want
+                    .iter()
+                    .zip(&got)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits());
+                assert_eq!(moved.count(), 0, "{} at {m} rows", p.name);
+            }
+        }
     }
 
     /// Ergo's two layer kinds at its own shapes (64 query heads over 8 key heads of 128, base 1e6):

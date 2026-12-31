@@ -44,8 +44,8 @@ pub use registry::{
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
     DRAFT_STORE_CAP, ENGRAM_HELPER, EXPERT_RANK, FORCE_IDS, GEN_SLOTS, GEN_SLOTS_MAX, HOST_LANES,
-    HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_FLOOR, KV_HOST,
-    LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH,
+    HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_BESIDE, KV_FLOOR,
+    KV_HOST, LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH,
     MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ,
     OVERLAP, PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_DEFAULT,
     PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT,
@@ -1370,8 +1370,10 @@ pub(crate) enum Scope<'a> {
     /// How a card adds to its page words ([`word_ops`]), read where the
     /// owner of a card's words opens, below every binary's `main`.
     WordOps,
-    /// Whether captured kernels are set up early ([`overlap`]), read where the
-    /// first graph is captured, below every binary's `main`.
+    /// How the card's launches of one step meet: whether captured kernels are
+    /// set up early ([`overlap`]), read where the first graph is captured, and
+    /// whether k and v share q's launch ([`kv_beside`]), read where an attention
+    /// scratch is built, both below every binary's `main`.
     Overlap,
     /// How a Hy4 prompt pass runs ([`prompt_attention`], [`prompt_last`]), read
     /// where the pass's shape is picked, below every binary's `main`.
@@ -1431,7 +1433,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
     let nodes = |name: &str| name == TIER_NODES;
     let pump = |name: &str| name == LINK_PUMP;
     let words = |name: &str| name == WORD_OPS;
-    let early = |name: &str| name == OVERLAP;
+    let early = |name: &str| name == OVERLAP || name == KV_BESIDE;
     let prompt = |name: &str| name == PROMPT_ATTENTION || name == PROMPT_LAST;
     let lend = |name: &str| name == NODE_LEND;
     let hook = |name: &str| name == NEED_HOOK;
@@ -4873,10 +4875,28 @@ pub fn overlap() -> Result<bool, LeverError> {
 
 /// [`overlap`] of a reading that holds the row.
 fn overlap_of(levers: &Levers) -> bool {
-    match &levers.entry(OVERLAP).value {
+    on_unless_off(levers, OVERLAP)
+}
+
+/// `BLOOMERY_KV_BESIDE` from the process environment ([`KV_BESIDE`]), read as
+/// [`overlap`] is: whether a layer's Q8_0 k and v run in its low-bit q's
+/// launch, true when unset.
+pub fn kv_beside() -> Result<bool, LeverError> {
+    let env = process_env();
+    Ok(kv_beside_of(&read(&env, Scope::Overlap)?))
+}
+
+/// [`kv_beside`] of a reading that holds the row.
+fn kv_beside_of(levers: &Levers) -> bool {
+    on_unless_off(levers, KV_BESIDE)
+}
+
+/// The on or off of the row `name`, on when unset.
+fn on_unless_off(levers: &Levers, name: &str) -> bool {
+    match &levers.entry(name).value {
         None => true,
         Some(Value::Flag(on)) => *on,
-        v => panic!("{OVERLAP} holds {v:?}, not on or off"),
+        v => panic!("{name} holds {v:?}, not on or off"),
     }
 }
 

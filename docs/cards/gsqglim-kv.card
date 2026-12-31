@@ -1,0 +1,20 @@
+# Glimmer's Q8_0 k and v in the launch of their layer's low-bit q (BLOOMERY_KV_BESIDE), against a launch each.
+# Derived, a round of 16 rows: k and v are 256 rows each, 16 blocks and 1.8 MB (1.0 us of memory) a launch, so
+# 154 of the card's 170 SMs idle twice a layer. q takes 256 of about 340 places; with the two it takes 288.
+# 50 of the 52 layers join (two have a Q4_K q): 100 launches of 6 to 12 us and their gaps go, -0.67 to
+# -1.25 ms a round, centre -0.87. The rounds of code are 17.47 ms: +4.0 to +7.7 % tok/s, centre +5.2.
+# The bits are the same, so the ids, the drafted and the accepted counts are too.
+kind: ab
+question: do k and v run in q's shadow, or does q's launch grow by what theirs cost?
+term: decode tok/s @ the code prompt, Glimmer IQ3_XXS with dflash, RTX 5090, one slot, BLOOMERY_KV_BESIDE on
+  over off, one binary
+unit: %
+predict: +4.0..+7.7
+rounds: 4
+condition: ptxas has read every *_a16_kv entry at 0 spills and 128 registers or fewer; the answers and the
+  drafted and accepted counts of the two arms are equal
+decide-in: land it with on as the default and take the lever out
+decide-below: compare q's *_a16_kv time with its *_a16 at the same grid: a longer q means the blocks share SMs
+  with q's, so land off or drop it
+decide-above: check that both arms drafted the same ids before believing it, then read the gaps between the
+  launches in nsys

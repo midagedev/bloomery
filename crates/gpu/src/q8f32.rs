@@ -2302,9 +2302,9 @@ fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
 /// tensor core's: `[ra·c(2t), ra·c(2t + 1), rb·c(2t), rb·c(2t + 1)]` of its columns' eight.
 /// `LOOK` steps' loads are issued before the first of their products, so the warp waits for
 /// memory once `LOOK` steps; the products' order, and so the sums' bits, do not depend on it.
-/// The lane waits for the grids its own depends on between the first steps' weights and their
+/// With `WAIT` the lane waits for the grids its own depends on between the first steps' weights and their
 /// activations ([`crate::cores::wait_for_last`]): a launch that starts while the one before it still
-/// runs has its weights on the way when the activations are there.
+/// runs has its weights on the way when the activations are there. An entry that never starts so takes it without.
 ///
 /// # Safety
 /// Every lane of the warp calls it with its own `(ra, rb)`, `(c0, c1)` and `t`: `ra`, `rb` rows
@@ -2316,7 +2316,7 @@ fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize>(
+pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize, const WAIT: bool>(
     (qv, d, xv): (&[U32x4], &[u16], &[U32x4]),
     (ra, rb): (usize, usize),
     (c0, c1): (usize, usize),
@@ -2351,7 +2351,7 @@ pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize>(
                 }
             }
         }
-        if s == s0 {
+        if WAIT && s == s0 {
             // The loads above are of weights, which no launch writes.
             crate::cores::wait_for_last();
         }
@@ -3312,9 +3312,9 @@ mod q8f32_kernels {
         let (acc0, acc1) = unsafe {
             let (planes, at) = ((qv, d, xv), (n_blk, t));
             if tiles > 1 {
-                w8a16_walk::<true, 2>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
+                w8a16_walk::<true, 2, true>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
             } else {
-                w8a16_walk::<false, 2>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
+                w8a16_walk::<false, 2, true>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
             }
         };
         // SAFETY: PART holds W8_PART = 2048 floats; warp w, tile nt, lane and value index a
