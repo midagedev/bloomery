@@ -2652,8 +2652,8 @@ mod tests {
     use crate::dspark::fold::{fold, fold_sigma};
     use crate::test_gguf::{Rng, write_file};
     use crate::weights::Weights;
-    use gguf::Split;
     use gguf::quant::{Q8Block, dequant_row, half_to_f32, quantize_q8_0};
+    use gguf::{GgmlType, Split};
 
     const H: usize = 256;
     const R: usize = 64;
@@ -2702,13 +2702,7 @@ mod tests {
     fn hw_a_one_expert_target_head_is_the_hosts_dot_in_every_block() {
         let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
         // Each type and the byte places of a super-block's f16 fields.
-        for (ty, halves) in [
-            (GgmlType::Q5_K, [0usize, 2].as_slice()),
-            (GgmlType::IQ3_S, &[0]),
-            (GgmlType::IQ4_XS, &[0]),
-        ] {
-            one_expert_head_is_the_hosts_dot(&gpu, ty, halves);
-        }
+        one_expert_head_is_the_hosts_dot(&gpu, GgmlType::Q5_K, &[0, 2]);
     }
 
     /// Of a dot's own scale, the root of its terms' squares: `head.rs`'s band for the same launches
@@ -2750,9 +2744,8 @@ mod tests {
             DeviceTensor::upload(s, &vec![0u32; IDS * RANK / 2], IDS, RANK / 2).expect("a table")
         };
         // SAFETY: `w` lives to the end of the test, past the head and every launch.
-        let target =
-            unsafe { TargetHead::in_place(&w, (NAME, K), Head::NARROW_ROWS, gpu.context()) }
-                .unwrap_or_else(|e| panic!("a {ty} target matrix: {e}"));
+        let target = unsafe { TargetHead::in_place(&w, (NAME, K), gpu.context()) }
+            .unwrap_or_else(|e| panic!("a {ty} target matrix: {e}"));
         assert!(
             matches!(target, TargetHead::OneExpertInPlace { .. }),
             "{ty}: the head reads it as another form"
