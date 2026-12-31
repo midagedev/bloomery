@@ -4426,7 +4426,8 @@ mod tests {
         use cuda_core::DeviceBuffer;
         use model::placement::kernels::narrow;
         const ROWS: usize = 32;
-        const N_V: usize = 6;
+        // An even count of super-blocks: at an odd one Q6_K runs one column alone, refused by name.
+        const N_V: usize = 8;
         const K: usize = 128 * N_V;
         let gpu = crate::Gpu::new().expect("a card");
         let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());

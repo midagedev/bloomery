@@ -295,7 +295,7 @@ mod tests {
     use super::super::conv::{ConvArgs, ConvKernels, ConvRows};
     use super::super::{KHeadMap, LinearShape};
     use super::*;
-    use crate::overlap::tests::{HANDED, behind_a_slow_launch, bits, compiled};
+    use crate::overlap::tests::{HANDED, ahead_of_wait, behind_a_slow_launch, bits, compiled};
     use crate::{Gpu, Window};
     use std::cell::RefCell;
 
@@ -394,10 +394,14 @@ mod tests {
             .iter()
             .find(|e| e.0 == "gdn_conv_rows")
             .expect("the entry");
-        let (ahead, _) = text.split_once("griddepcontrol.wait").expect("a wait");
+        let lines: Vec<&str> = text.lines().map(str::trim_start).collect();
+        let ahead = ahead_of_wait(text);
+        assert!(ahead.len() < lines.len(), "a wait");
         let loads = |kind: &str| {
-            let lines = ahead.lines().map(str::trim_start);
-            lines.filter(|l| l.starts_with(kind)).count()
+            ahead
+                .iter()
+                .filter(|&&i| lines[i].starts_with(kind))
+                .count()
         };
         let (quads, words) = (loads("ld.global.v4."), loads("ld.global."));
         let nc = loads("ld.global.nc");

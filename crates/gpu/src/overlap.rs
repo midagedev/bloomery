@@ -591,6 +591,93 @@ pub(crate) mod tests {
         entries
     }
 
+    /// The place, among `body`'s lines, of every line a thread can reach before it has passed the entry's
+    /// `griddepcontrol.wait`: by the branches, since the compiler lays blocks out in an order of its own and one that
+    /// runs ahead of the wait may stand below it. A predicated wait is passed by neither side.
+    pub(crate) fn ahead_of_wait(body: &str) -> Vec<usize> {
+        let lines: Vec<&str> = body.lines().map(str::trim_start).collect();
+        let label = |l: &str| {
+            l.starts_with('$')
+                .then(|| l.split(':').next().unwrap_or(l).to_owned())
+        };
+        let at: HashMap<String, usize> = (lines.iter().enumerate())
+            .filter_map(|(i, l)| Some((label(l)?, i)))
+            .collect();
+        let named = |l: &str| -> Vec<String> {
+            l.split(|c: char| !(c.is_ascii_alphanumeric() || "_$".contains(c)))
+                .filter(|t| t.starts_with('$'))
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut ahead = vec![false; lines.len()];
+        let mut from = vec![0];
+        while let Some(start) = from.pop() {
+            for i in start..lines.len() {
+                if ahead[i] {
+                    break;
+                }
+                ahead[i] = true;
+                let l = lines[i];
+                let (always, op) = match l.strip_prefix('@') {
+                    Some(l) => (
+                        false,
+                        l.split_once([' ', '\t']).map_or("", |l| l.1.trim_start()),
+                    ),
+                    None => (true, l),
+                };
+                if op.starts_with("bra") {
+                    let to = named(op);
+                    let to = to
+                        .first()
+                        .and_then(|t| at.get(t))
+                        .expect("a branch's label");
+                    from.push(*to);
+                } else if op.starts_with("brx") {
+                    // The table's own line lists the blocks.
+                    let table = named(op);
+                    let table = table
+                        .first()
+                        .and_then(|t| at.get(t))
+                        .expect("a branch table");
+                    let list = lines[*table..].iter().take_while(|l| !l.is_empty());
+                    let end = list
+                        .clone()
+                        .position(|l| l.ends_with(';'))
+                        .expect("its end");
+                    let blocks = list.take(end + 1).flat_map(|l| named(l)).skip(1);
+                    from.extend(blocks.map(|t| *at.get(&t).expect("a table's label")));
+                }
+                let ends = ["bra", "brx", "ret", "exit", "griddepcontrol.wait"];
+                if always && ends.iter().any(|e| op.starts_with(e)) {
+                    break;
+                }
+            }
+        }
+        (0..lines.len()).filter(|&i| ahead[i]).collect()
+    }
+
+    /// A block below the wait that a branch above it leads to is ahead of it, one that only the code behind the wait
+    /// reaches is not, and a loop back is followed once. Mutants: the lines above the wait by the text's order (the
+    /// block at `$L_far` is missed); a branch followed without the line behind it.
+    #[test]
+    fn what_runs_ahead_of_the_wait_is_found_by_its_branches() {
+        let body = "\tld.a;\n\t@%p1 bra \t$L_far;\n\tbra.uni \t$L_wait;\n$L_back:\n\tld.b;\n\
+                    $L_wait:                  // %bb1\n\tld.c;\n\tgriddepcontrol.wait;\n\tld.d;\n\t@%p2 bra $L_tail;\n\tret;\n\
+                    $L_far:\n\tld.e;\n\t@%p3 bra $L_far;\n\tbra.uni $L_back;\n$L_tail:\n\tld.f;\n\tret;";
+        let lines: Vec<&str> = body.lines().collect();
+        let loads = |body: &str| -> String {
+            let at = ahead_of_wait(body).into_iter();
+            at.filter_map(|i| lines[i].trim_start().strip_prefix("ld."))
+                .map(|l| l.trim_end_matches(';'))
+                .collect()
+        };
+        assert_eq!(loads(body), "abce");
+        assert_eq!(
+            loads(&body.replace("@%p1 bra \t$L_far", "@%p1 bra \t$L_tail")),
+            "acf"
+        );
+    }
+
     /// The tables and the compiled code agree both ways: every entry of the crate's PTX that waits is in [`EARLY`], and
     /// every one it names waits and lets its own dependents start; the entries that let theirs start without a wait
     /// are [`LETS`]'; below sm_90 nothing does either. Mutants: a name out of a table, and one put in whose kernel
@@ -654,8 +741,11 @@ pub(crate) mod tests {
         };
         // Per line: the register it writes with what that is made of, or the address it loads from.
         let (mut writes, mut reads) = (Vec::new(), Vec::new());
-        let mut waited = false;
-        for line in body.lines() {
+        let mut waited = vec![true; body.lines().count()];
+        for i in ahead_of_wait(body) {
+            waited[i] = false;
+        }
+        for (line, waited) in body.lines().zip(waited) {
             let mut l = line.trim_start();
             if l.starts_with('@') {
                 l = l
@@ -664,9 +754,7 @@ pub(crate) mod tests {
             }
             let (op, args) = l.split_once([' ', '\t']).unwrap_or((l, ""));
             let kind = |k: &str| op.starts_with(k);
-            if op.starts_with("griddepcontrol.wait") {
-                waited = true;
-            } else if kind("ld.global") {
+            if kind("ld.global") {
                 let at = args.find('[').expect("an address");
                 let nc = op.split('.').any(|p| p == "nc");
                 reads.push((names(&args[at..]), nc, waited));
