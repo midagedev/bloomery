@@ -149,15 +149,15 @@ impl Graph {
         F: FnOnce(&CudaStream) -> Result<(), GpuError>,
     {
         // An integrated device's step runs work behind its chain ([`Branch::behind`]), so its replay
-        // keeps each node's own priority; on every other device the replay takes the launch
-        // stream's, the plain instantiation.
-        let flags = if crate::row_prefetch(stream.context())? {
-            sys::CUgraphInstantiate_flags_enum_CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
-        } else {
-            0
-        };
+        // keeps each node's own priority, as every replay does whose graph holds a kernel set behind
+        // the path beside it ([`crate::behind`]); any other takes the launch stream's, the plain
+        // instantiation.
+        let ctx = stream.context();
+        let own = crate::row_prefetch(ctx)?;
         let graph = capture_template(stream, body)?;
-        let overlapped = match crate::overlap::overlap(graph) {
+        let set = crate::overlap::overlap(graph)
+            .and_then(|early| Ok((early, crate::behind::behind(ctx, graph)?)));
+        let (overlapped, behind) = match set {
             Ok(n) => n,
             Err(e) => {
                 // SAFETY: graph is a valid handle returned by end_capture.
@@ -175,6 +175,11 @@ impl Graph {
             return Err(e);
         }
 
+        let flags = if own || behind > 0 {
+            sys::CUgraphInstantiate_flags_enum_CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+        } else {
+            0
+        };
         let mut exec: sys::CUgraphExec = ptr::null_mut();
         // SAFETY: graph is valid; the flags are 0 or one of cuda.h's own. cuda.h
         // 12+ maps `cuGraphInstantiate` to this 3-argument entry point, which
@@ -282,15 +287,22 @@ impl Graph {
 
     /// The template's node handles, in the order `cuGraphGetNodes` returns them.
     fn handles(&self) -> Result<Vec<sys::CUgraphNode>, GpuError> {
-        let mut handles: Vec<sys::CUgraphNode> = vec![ptr::null_mut(); self.nodes];
-        let mut n = self.nodes;
-        // SAFETY: the array holds `n` slots, the count the driver reported
-        // for this template at capture; it writes at most `n` handles.
-        let rc = unsafe { sys::cuGraphGetNodes(self.graph, handles.as_mut_ptr(), &mut n) };
-        cu(rc, "cuGraphGetNodes")?;
-        handles.truncate(n);
-        Ok(handles)
+        template_nodes(self.graph)
     }
+}
+
+/// The node handles of the live template `graph`, in the order `cuGraphGetNodes` returns them.
+pub(crate) fn template_nodes(graph: sys::CUgraph) -> Result<Vec<sys::CUgraphNode>, GpuError> {
+    let mut n = 0usize;
+    // SAFETY: a null node array asks only for the count.
+    let rc = unsafe { sys::cuGraphGetNodes(graph, ptr::null_mut(), &mut n) };
+    cu(rc, "cuGraphGetNodes")?;
+    let mut handles: Vec<sys::CUgraphNode> = vec![ptr::null_mut(); n];
+    // SAFETY: the array holds the `n` slots the driver just reported; it writes at most `n` handles.
+    let rc = unsafe { sys::cuGraphGetNodes(graph, handles.as_mut_ptr(), &mut n) };
+    cu(rc, "cuGraphGetNodes")?;
+    handles.truncate(n);
+    Ok(handles)
 }
 
 /// What the driver reports of `node`: its type, a host node's sync mode, and

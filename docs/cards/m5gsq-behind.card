@@ -1,0 +1,20 @@
+# [derived] 24 GDP blocks of a two-row verify wait 18.2 us each behind an experts' grid in 49 of 60 cases,
+# 0.30 ms a window; one-row passes about 0.12 ms; a crossing of priorities costs about 1.7 us in the shorter
+# path's shadow.
+# A round is 5.95 ms [client's round_ms, mean of four texts], so 0.15 to 0.30 ms is 2.5 to 5 %.
+kind: ab
+question: Does Mistral 5 Nano (GSQ-RCO IQ3_XXS) draft faster when the experts' products that fill the card
+  take the least priority beside the mixer's path (BLOOMERY_BEHIND=on against off, one binary)?
+term: drafted decode tok/s @ n=256, MTP width 3, the mean of prose, code, Korean and the 8.4k prompt, RTX 5090
+unit: %
+predict: 2.5..5.0
+rounds: 3
+condition: one binary, the arms alternate inside one lease, the load prints its behind: line with a nonzero
+  count set from a priority other than the least, and both arms give the same ids for a text with
+  BLOOMERY_RESIDENCY=off
+decide-in: the lever's unset value becomes on for the graphs that fork, after the same A/B on Qwen4-35B-A3B
+  and V4.1 shows no loss
+decide-below: read one nsys window of the on arm: gdp_delta's wait behind the gate/up grid (18 us a block with
+  off) says whether the priority acts; the pass goes if the wait is gone and the rate is not up
+decide-above: the lever's unset value becomes on as for the band, and the draft's stop (SURE) is priced again
+  with the cheaper row
