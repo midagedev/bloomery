@@ -3892,10 +3892,12 @@ gate-gpu-ds41-bulk:
 # card experts, 1,536 under the budget its header records (half a layer's). A room lent at 2,048 rows, the tap's rows in it, is
 # 1.77 GB, the 2 MiB pages of the upper halves of 1,261 experts' stacks: the second arm holds 1,360. At 4,096 rows it is 2.53 GB, which the
 # first arm takes beside 320 experts (0.90 GB) out of the 4.32 GB the budget has for them. A lent room of 4,096 would want 1,802.
-# Fixture-only and of this variant alone: another fixture is refused by name. Any card, gate lock.
+# The variant istaq1 is the same gate over Q1_0 and Q2_K stacks. Its experts are smaller (2.65 MB against 2.77), so the room of the
+# second arm takes the halves of 1,362 experts' stacks [derived from the row's types] and the arm holds 1,480, 3.93 GB of the budget.
+# Fixture-only and of these two variants alone: another fixture is refused by name. Any card, gate lock.
 [group('v41-load')]
 gate-gpu-ds41-bulk-mixed:
-    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ds41-bulk-mixed && if [ "${BLOOMERY_FIXTURE_VARIANT:-}" != istamix ]; then echo "gate-gpu-ds41-bulk-mixed: it runs on the fixture variant istamix, got \"${BLOOMERY_FIXTURE_VARIANT:-}\": set BLOOMERY_FIXTURE_VARIANT=istamix (exit 66)" >&2; exit 66; fi && export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin gate_deepseek41_prefill && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && for a in off:4096:320 mid-p0-s1:2048:1360; do IFS=: read -r res rows n <<< "$a"; BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} env BLOOMERY_CARD_EXPERTS_CAP=$n BLOOMERY_RESIDENCY=$res BLOOMERY_PREFILL_BULK=$rows bash tools/gpu-gate.sh gate_deepseek41_prefill --bulk || exit $?; done'
+    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ds41-bulk-mixed && case "${BLOOMERY_FIXTURE_VARIANT:-}" in istamix) lent=1360 ;; istaq1) lent=1480 ;; *) echo "gate-gpu-ds41-bulk-mixed: it runs on the fixture variants istamix and istaq1, got \"${BLOOMERY_FIXTURE_VARIANT:-}\": set BLOOMERY_FIXTURE_VARIANT to one (exit 66)" >&2; exit 66 ;; esac && export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin gate_deepseek41_prefill && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && for a in off:4096:320 mid-p0-s1:2048:$lent; do IFS=: read -r res rows n <<< "$a"; BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} env BLOOMERY_CARD_EXPERTS_CAP=$n BLOOMERY_RESIDENCY=$res BLOOMERY_PREFILL_BULK=$rows bash tools/gpu-gate.sh gate_deepseek41_prefill --bulk || exit $?; done'
 
 # V4.1 텍스트 쪽 이미지 주입(`body::prefill_media`, `Session::prompt_media`)을 게이트 배치에서: 공식 비전 오라클 세트
 # (deepseek41v, `grad-448`)의 aligner 행과 mmproj 구분자 행으로 스팬을 만들어 세 배치(프롬프트 한가운데, T_MAX 경계를

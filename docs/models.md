@@ -103,9 +103,9 @@ takes its type's room on the host or, past it, the NVMe tier. Qwen3.8's `UD-Q3_K
 IQ4_XS and IQ4_NL expert stacks are on the card, and the README's status rows name the types still not loaded.
 
 **Quant types.** A card runs a routed expert stack of Q4_K, Q5_K, Q6_K, Q8_0, MXFP4, NVFP4, IQ1_S, IQ1_M, IQ2_XXS,
-IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS (a gate·up and a down), and the down of a Q3_K, Q5_0, Q5_1 or IQ4_NL stack. The
-types with no card kernel are Q2_K, Q2_0, Q4_0, Q4_1, Q8_1, Q8_K, Q1_0, TQ1_0 and TQ2_0; of those only Q2_K and Q2_0
-have a host matmul, so a `UD-Q2_K_XL` file loads. GLM-5.3's token embedding may be q4_K, q5_K or q6_K. On GLM-5.3 a
+IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and Q1_0 (a gate·up and a down), the gate·up of a Q2_K stack, and the down of a
+Q3_K, Q5_0, Q5_1, IQ4_NL or Q2_0 stack. A layer with a stack in none of these runs its experts on the host, which has a
+matmul for Q2_K and Q2_0, so a `UD-Q2_K_XL` file loads. The types with neither are Q4_0, Q4_1, Q8_1, Q8_K, TQ1_0 and TQ2_0. GLM-5.3's token embedding may be q4_K, q5_K or q6_K. On GLM-5.3 a
 layer whose down is Q6_K runs its experts on the card beside a card gate and up.
 
 **Recommended** (the configuration the maintainers' numbers in the README ran on): a 32-core AVX2 CPU with 8 DDR4

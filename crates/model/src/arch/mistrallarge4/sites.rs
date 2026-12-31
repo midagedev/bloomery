@@ -450,6 +450,14 @@ mod tests {
             Ok(Launch::GateUp(GateUpEntry::Iq1m))
         );
         assert_eq!(
+            launch("blk.4.ffn_gate_exps.weight", GgmlType::Q2_K),
+            Ok(Launch::GateUp(GateUpEntry::Q2k))
+        );
+        assert_eq!(
+            launch("blk.4.ffn_down_exps.weight", GgmlType::Q1_0),
+            Ok(Launch::Down(DownEntry::Q1_0))
+        );
+        assert_eq!(
             launch("blk.4.ffn_down_exps.weight", GgmlType::IQ2_XS),
             Ok(Launch::Down(DownEntry::Iq2xs))
         );

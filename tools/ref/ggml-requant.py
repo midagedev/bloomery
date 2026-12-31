@@ -35,7 +35,7 @@ TYPES = {"f32": (0, 1, 4), "f16": (1, 1, 2), "q8_0": (8, 32, 34), "q2_k": (10, 2
          "q4_k": (12, 256, 144), "q5_k": (13, 256, 176), "q6_k": (14, 256, 210), "iq2_xxs": (16, 256, 66),
          "iq2_xs": (17, 256, 74), "iq3_xxs": (18, 256, 98), "iq1_s": (19, 256, 50), "iq4_nl": (20, 32, 18),
          "iq3_s": (21, 256, 110), "iq2_s": (22, 256, 82), "iq4_xs": (23, 256, 136), "iq1_m": (29, 256, 56),
-         "bf16": (30, 1, 2)}
+         "bf16": (30, 1, 2), "q1_0": (41, 128, 18)}
 BY_ID = {v[0]: k for k, v in TYPES.items()}
 WIDEN = {"q2_k": "dequantize_row_q2_K", "q3_k": "dequantize_row_q3_K", "q4_k": "dequantize_row_q4_K",
          "q5_k": "dequantize_row_q5_K", "q6_k": "dequantize_row_q6_K", "q8_0": "dequantize_row_q8_0"}
@@ -316,6 +316,7 @@ def self_test():
         assert [(t[0], t[2]) for t in h.tensors] == [("a", "f32"), ("b", "f32")], h.tensors
         rules = {"a": "f32", "b": "f32"}
         plan([h], rules)
+        assert size("q1_0", [512, 3]) == 3 * 4 * 18 and BY_ID[41] == "q1_0", "Q1_0 is 18 bytes a block of 128 values"
         same, new = os.path.join(d, "same"), os.path.join(d, "new")
         write(h, same, rules, {}, None, None, None)
         assert open(same, "rb").read() == body, "a copy with no change is not the source"

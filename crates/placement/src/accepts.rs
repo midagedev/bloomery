@@ -238,6 +238,8 @@ pub const fn qwen35_gate_up(ty: GgmlType) -> Option<GateUpEntry> {
         | GateUpEntry::Iq2s
         | GateUpEntry::Iq1s
         | GateUpEntry::Iq1m
+        | GateUpEntry::Q1_0
+        | GateUpEntry::Q2k
         | GateUpEntry::Iq3xxs
         | GateUpEntry::Iq3s
         | GateUpEntry::Iq4xs
@@ -271,6 +273,7 @@ pub const fn qwen35_down(ty: GgmlType) -> Option<DownEntry> {
         | DownEntry::Iq2s
         | DownEntry::Iq1s
         | DownEntry::Iq1m
+        | DownEntry::Q1_0
         | DownEntry::Iq3xxs
         | DownEntry::Iq3s
         | DownEntry::Iq4nl
@@ -289,7 +292,7 @@ pub const fn qwen35_down(ty: GgmlType) -> Option<DownEntry> {
 /// leg launches for the stacks no other family's plan reads) of the types whose
 /// prompt GEMM the table names ([`kernels::gemm`]). The wide arm reads that
 /// GEMM. The i-quants (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S,
-/// IQ4_XS) and Q6_K have one and the leg runs them. MXFP4, which has none,
+/// IQ4_XS), Q1_0 and Q6_K have one and the leg runs them. MXFP4, which has none,
 /// stays on the host by name; NVFP4 is not admitted (no qwen35 file or fixture
 /// proves it).
 #[must_use]
@@ -911,7 +914,7 @@ fn bolt_leg_card(ty: GgmlType) -> Option<CardFormat> {
 /// The Inkling 2 body's gate·up arm: NVFP4 in its planes, Q8_0 in the file's blocks or MXFP8 in
 /// its planes (the forms the official checkpoint and the Q4_K_XL file hold), and the i-quant and
 /// K-quant stacks of the dynamic mixes (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
-/// IQ4_XS, Q4_K, Q5_K: the common leg's gate·up entries whose prompt GEMM the kernel table names,
+/// IQ4_XS, Q1_0, Q4_K, Q5_K: the common leg's gate·up entries whose prompt GEMM the kernel table names,
 /// [`prompt_leg_gate_up`]) in the file's blocks. A fused gate·up stack is split at upload into the
 /// halves the arm reads, in its own resident form.
 #[must_use]
@@ -1121,6 +1124,7 @@ mod tests {
             T::MXFP8,
             T::IQ1_S,
             T::IQ1_M,
+            T::Q1_0,
             T::IQ2_XXS,
             T::IQ2_XS,
             T::IQ2_S,
@@ -1283,10 +1287,54 @@ mod tests {
         );
     }
 
+    /// Every routed layer of three published GSQ-RCO files runs on a card, by the types their stacks
+    /// hold (each file's gate and up are of one type in every layer): the V4.1 IQ1_S file's in the
+    /// chain's step and in its one-pass prompt, the Hy4.1 IQ2_S and IQ2_XXS files' on the common leg,
+    /// each stack in the file's blocks with a prompt GEMM over the 128-value form. A Q2_K gate and up
+    /// runs beside each down of the Hy4.1 Q2_K_XL and Q3_K_S files that has an entry. Mutant: Q1_0 out
+    /// of [`kernels::card_gate_up_runs`] or [`kernels::card_down_runs`], or its `gemm` column empty.
+    #[test]
+    fn the_published_gsq_rco_routed_layers_run_on_a_card() {
+        use GgmlType::{
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, Q1_0, Q2_K, Q3_K, Q4_K,
+            Q5_K,
+        };
+        type File = (Program, &'static [GgmlType], &'static [GgmlType]);
+        const HY: &[GgmlType] = &[IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, Q1_0];
+        let files: [File; 2] = [
+            (
+                Program::Deepseek41Chain,
+                &[IQ1_S, IQ2_XS, Q1_0],
+                &[IQ1_M, IQ1_S, IQ2_XS, IQ2_XXS, Q1_0],
+            ),
+            (Program::Hy4Body, HY, HY),
+        ];
+        for (p, gate_ups, downs) in files {
+            let RoutedRule::Leg { gate_up, down, .. } = routed_rule(p) else {
+                panic!("{p:?}: a leg rule");
+            };
+            for &g in gate_ups {
+                for &d in downs {
+                    assert_eq!(leg_runs(p, [g, g, d]), Some(true), "{p:?} {g} {d}");
+                    assert_eq!(gate_up(g), Some(CardFormat::KQuant), "{p:?} {g}");
+                    assert_eq!(down(d), Some(CardFormat::KQuant), "{p:?} {d}");
+                    assert_eq!(ds41_bulk_refuses([g, g, d]), None, "{p:?} {g} {d}");
+                }
+            }
+        }
+        for d in [Q3_K, Q4_K, Q5_K, IQ4_XS] {
+            assert_eq!(
+                leg_runs(Program::Hy4Body, [Q2_K, Q2_K, d]),
+                Some(true),
+                "{d}"
+            );
+        }
+    }
+
     /// V4.1's card layers over every (gate, up, down) triple of the file
     /// format's types: the fused layer (a Q3_K gate and up, a Q4_K or Q5_K
     /// down) or a gate and up of one type the common leg launches with a down
-    /// it reads over the 128-value form (IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS,
+    /// it reads over the 128-value form (Q1_0, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS,
     /// IQ3_S, IQ3_XXS, IQ4_XS, Q4_K, Q5_K, MXFP4 gate·up), never a Q3_K gate
     /// and up beside another down. The plan's rule, its host-only list and the
     /// load's check ([`leg_runs`]) read the one pair. An expert tier runs the
@@ -1387,10 +1435,13 @@ mod tests {
     #[test]
     fn ds41_bulk_runs_every_mix_the_grouped_gemm_reads() {
         use GgmlType::{
-            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, Q3_K, Q4_K, Q5_K, Q6_K,
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, Q1_0, Q3_K, Q4_K, Q5_K,
+            Q6_K,
         };
+        // PIN(2026-12-31): Q1_0 joined with its grouped GEMM (`gemm_q1_0`).
         let reads = [
             Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS,
+            Q1_0,
         ];
         for gate in types() {
             for up in types() {
@@ -1411,7 +1462,7 @@ mod tests {
     /// layers whose graph the load's reference holds); a Q4_K, Q5_K, Q6_K,
     /// IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_XS or Q8_0 gate and up of one type with a
     /// Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_XS, Q5_1, Q8_0 or IQ4_NL
-    /// down (IQ2_XS, IQ2_S, IQ1_S and IQ1_M also, on either side, and Q2_0 on the down) are the rest of the common
+    /// down (IQ2_XS, IQ2_S, IQ1_S, IQ1_M and Q1_0 also, on either side, and Q2_0 on the down) are the rest of the common
     /// leg's ([`LegSplit::Common`]); every other triple, a gate and up of two
     /// types among them, is the host tier's. The sets are spelled out, so a
     /// type entering or leaving an arm goes red here. Mutant: the dispatch
@@ -1420,13 +1471,15 @@ mod tests {
     #[test]
     fn qwen35_leg_is_the_dispatch_for_its_types_and_the_common_leg_for_the_rest() {
         use GgmlType::{
-            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, Q3_K, Q4_K,
-            Q5_1, Q5_K, Q6_K, Q8_0,
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q1_0, Q2_0, Q3_K,
+            Q4_K, Q5_1, Q5_K, Q6_K, Q8_0,
         };
         // PIN(2026-10-25): IQ2_XS, IQ2_S, IQ1_S and IQ1_M joined both arms with their prompt
         // GEMMs (IQ2_XS had a gate·up and a down and no GEMM).
+        // PIN(2026-12-31): Q1_0 joined both arms with its gate·up, down and prompt GEMM.
         let gate_up = [
             Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q8_0,
+            Q1_0,
         ];
         // PIN(2026-11-14): Q2_0 joined the down arm (`q2_0_gemv_sel32` and the `gemm_q2_0` prompt
         // GEMM, both over the 32-value form).
@@ -1435,7 +1488,7 @@ mod tests {
         // layers are the common leg's.
         let down = [
             Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M,
-            Q5_1, Q8_0, IQ4_NL, Q2_0,
+            Q5_1, Q8_0, IQ4_NL, Q2_0, Q1_0,
         ];
         let dispatch_gate_up = [Q4_K, Q5_K];
         let dispatch_down = [Q4_K, Q5_K, Q6_K];
@@ -1505,7 +1558,7 @@ mod tests {
     }
 
     /// Qwen3.8's arms are the card leg's launches: a Q4_K, Q5_K, IQ2_XXS,
-    /// IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M or NVFP4 gate·up and
+    /// IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q1_0 or NVFP4 gate·up and
     /// a Q5_1, Q8_0, IQ4_NL, Q2_0 or NVFP4 down, no other type. Mutants: the prompt
     /// GEMM left out of the gate·up (MXFP4 joins it); the down's form left out
     /// (the `Q8Act` downs join it).
@@ -1516,6 +1569,7 @@ mod tests {
     // run on the card leg and card route rather than falling back to the host.
     // PIN(2026-12-24): and Q3_K, whose `q3k_down_sel` the common leg launches and whose prompt
     // GEMM the table names.
+    // PIN(2026-12-31): and Q1_0 on both arms, with its gate·up, down and prompt GEMM.
     #[test]
     fn qwen38_arms_are_its_legs_launches() {
         for ty in types() {
@@ -1533,6 +1587,7 @@ mod tests {
                         | GgmlType::IQ2_S
                         | GgmlType::IQ4_XS
                         | GgmlType::IQ1_M
+                        | GgmlType::Q1_0
                         | GgmlType::NVFP4
                 ),
                 "{ty} gate·up"
@@ -1557,6 +1612,7 @@ mod tests {
                         | GgmlType::IQ1_M
                         | GgmlType::IQ4_NL
                         | GgmlType::Q2_0
+                        | GgmlType::Q1_0
                         | GgmlType::NVFP4
                 ),
                 "{ty} down"
@@ -1568,7 +1624,7 @@ mod tests {
     /// NVFP4's in its planes, its downs over either form, and its plan rule
     /// reads them part by part (NVFP4 in its planes, the rest in the file's
     /// blocks): a Q4_K, Q5_K, MXFP4, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S,
-    /// IQ2_S, IQ4_XS, IQ1_M or NVFP4 gate·up and those or a Q5_1, Q8_0 or IQ4_NL down; no Q6_K
+    /// IQ2_S, IQ4_XS, IQ1_M, Q1_0, Q2_K or NVFP4 gate·up and those but Q2_K or a Q5_1, Q8_0 or IQ4_NL down; no Q6_K
     /// down, which
     /// the host tier keeps. The common leg's plan, over 128-value buffers alone,
     /// keeps NVFP4 and the 32-value downs on the host. Mutants: glm5next's rule
@@ -1578,12 +1634,14 @@ mod tests {
     fn glm5next_arms_are_the_leg_with_planes_over_both_forms() {
         use GgmlType::{
             IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, NVFP4,
-            Q2_0, Q3_K, Q4_K, Q5_1, Q5_K, Q6_K, Q8_0,
+            Q1_0, Q2_0, Q2_K, Q3_K, Q4_K, Q5_1, Q5_K, Q6_K, Q8_0,
         };
         // PIN(2026-10-25): IQ2_S, IQ1_S and IQ1_M joined both arms with their gate·up and down
         // entries.
+        // PIN(2026-12-31): Q1_0 joined both arms and Q2_K the gate·up arm (`q2_k_gate_up_sel`).
         let gate_up = [
             Q4_K, Q5_K, MXFP4, NVFP4, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M,
+            Q1_0, Q2_K,
         ];
         // PIN(2026-10-22): Q6_K joined the down arm (`card_down_runs` runs it over the 128-value
         // form, which this body's buffers hold for the layers whose down reads it).
@@ -1592,7 +1650,7 @@ mod tests {
         // PIN(2026-12-24): Q3_K joined the down arm (`card_down_runs`, over the 128-value form).
         let down = [
             Q5_1, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, MXFP4, NVFP4, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S,
-            IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q2_0,
+            IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q2_0, Q1_0,
         ];
         let arms = leg_arms(Program::Glm5nextBody).expect("a card leg");
         let RoutedRule::Leg {
@@ -1847,14 +1905,14 @@ mod tests {
     /// The Ergo body's card leg runs a layer whose up and down are each of a type the relu² form
     /// reads: the 32-value-block types, MXFP4 and NVFP4, and IQ1_S and IQ2_XXS in the file's
     /// blocks (the 1.8 bpw file's routed stacks, mixed within a layer), each loaded by the plan
-    /// rule in the leg's card format; IQ2_XS, IQ1_M and the other i-quants with a gated down but
+    /// rule in the leg's card format; IQ2_XS, IQ1_M, Q1_0 and the other types with a gated down but
     /// no relu² entry stay on the host. Mutant: [`kernels::relu2_leg_runs`] without its i-quants
     /// (the 1.8 bpw file's layers stay on the host).
     #[test]
     fn the_ergo_body_runs_its_iquant_stacks_on_the_relu2_leg() {
         use GgmlType::{
             IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, NVFP4,
-            NVFP4_ROWS, Q5_0, Q5_1, Q8_0,
+            NVFP4_ROWS, Q1_0, Q5_0, Q5_1, Q8_0,
         };
         let runs = [
             Q5_0, Q5_1, Q8_0, MXFP4, NVFP4, IQ2_XXS, IQ1_S, IQ4_NL, NVFP4_ROWS,
@@ -1885,7 +1943,7 @@ mod tests {
             assert_eq!(gate_up(up), Some(CardFormat::KQuant), "{up}");
             assert_eq!(down(dn), Some(CardFormat::KQuant), "{dn}");
         }
-        for ty in [IQ2_XS, IQ1_M, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS] {
+        for ty in [IQ2_XS, IQ1_M, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q1_0] {
             assert_eq!(
                 leg_runs(Program::ErgoBody, [IQ1_S, IQ1_S, ty]),
                 Some(false),

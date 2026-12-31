@@ -1,28 +1,28 @@
 //! GPU gate for the i-quant expert-select entries over raw blocks
 //! (`bloomery_gpu::iq_sel`) on one card: the IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S,
-//! IQ1_M, IQ3_XXS, IQ3_S and IQ4_XS
+//! IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS, Q1_0 and Q2_K
 //! gate·ups (IQ2_XXS's through its shared table, Muse Spark's gated
 //! experts), the IQ4_NL down `_sel32` (Qwen3.8 UD-Q3_K_XL's card-leg formats),
-//! the IQ2_XS, IQ2_S, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S and IQ4_XS downs over `Q8Act`
+//! the IQ2_XS, IQ2_S, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS and Q1_0 downs over `Q8Act`
 //! (GLM-5.3-Flash UD-Q2_K_XL's and UD-IQ4_XS's, the V4.1 sets' IQ1_M and
 //! Unsloth's UD-IQ1_S / UD-IQ2_M), and IQ2_XXS's one-stack
 //! entry, Nemotron 3.5 Bolt's routed up and down (clauses 10, 12 and 13).
 //!
-//! IQ3_S, IQ2_S, IQ1_S and IQ1_M have no plane kernels
+//! IQ3_S, IQ2_S, IQ1_S, IQ1_M and Q1_0 have no plane kernels
 //! (`IqFormat::has_planes`), so clause 2 and the plane half of clause 10 do not
 //! apply to them. Their rule is held by clause 1 (`iq.rs`'s host rule, written
 //! from the layout: for IQ3_S index, high bit, raw sign byte and scale nibble;
 //! for IQ2_S the same with a 10-bit index; for IQ1_S and IQ1_M the `qh`
 //! halfword's index bits, delta bit and scale bits, and IQ1_M's `d` spread over
-//! the scale halfwords), clause 3 (`bloomery_gpu_gates::iq_rows::ref_dequant`:
-//! `gguf::dequant_row` for IQ3_S, ggml's decode, and for IQ2_S, IQ1_S and IQ1_M
+//! the scale halfwords; for Q1_0 a sign bit a value and a `d` each 128), clause 3 (`bloomery_gpu_gates::iq_rows::ref_dequant`:
+//! `gguf::dequant_row` for IQ3_S and Q1_0, ggml's decode, and for IQ2_S, IQ1_S and IQ1_M
 //! the gate's own port of ggml's `dequantize_row_*`, which `dequant_row` does
 //! not have) and the rest, each at K = 4,096 and 2,304.
 //!
 //! Weights. The gate·up formats take the synthetic rows `dequant_ref
 //! --synthetic` writes (`$BLOOMERY_DATA/ref-synth/<type>.blocks`: 64 rows
 //! ggml-quantized then 16 rows of random codes, 4096 values each; IQ2_XXS,
-//! which the harness does not write, and IQ2_S, IQ1_S and IQ1_M likewise, 80
+//! which the harness does not write, and IQ2_S, IQ1_S, IQ1_M and Q1_0 likewise, 80
 //! rows of seeded blocks:
 //! `bloomery_gpu_gates::iq_rows`) cut to ten
 //! super-blocks (K = 2,560, Qwen3.8's gate width) and to nine (K = 2,304, a
@@ -85,7 +85,7 @@
 //!    short `sel` or `y`, a down's activation with fewer columns than slots:
 //!    each an `Err(Shape)` of its launcher naming the case.
 //! 10. **`Q8Act` downs** (`iq2_xxs_gemv_sel`, `iq2_xs_gemv_sel`,
-//!     `iq3_xxs_gemv_sel`, `iq3_s_gemv_sel`, `iq4_xs_gemv_sel`) at K = 2,048 (GLM's down width) and K = 2,304 (a
+//!     `iq3_xxs_gemv_sel`, `iq3_s_gemv_sel`, `iq4_xs_gemv_sel`, `q1_0_gemv_sel`) at K = 2,048 (GLM's down width) and K = 2,304 (a
 //!     partial last lane iteration), 8 slots with one column a slot: the rows
 //!     equal the host rule bit for bit (`lane_partial_host` per lane plus the
 //!     butterfly), the plane entry over `IqFormat::repack` of the same rows,
@@ -241,23 +241,26 @@ mod gate {
     /// iteration (nine super-blocks).
     const KS_DOWN: [usize; 2] = [2048, 2304];
     /// The formats of the gate·ups.
-    const GU_FMTS: [IqFormat; 8] = [
+    const GU_FMTS: [IqFormat; 10] = [
         IqFormat::Iq2Xxs,
         IqFormat::Iq2Xs,
         IqFormat::Iq2S,
         IqFormat::Iq1S,
         IqFormat::Iq1M,
+        IqFormat::Q1_0,
+        IqFormat::Q2K,
         IqFormat::Iq3Xxs,
         IqFormat::Iq3S,
         IqFormat::Iq4Xs,
     ];
     /// The formats of the `Q8Act` downs.
-    const Q8_FMTS: [IqFormat; 8] = [
+    const Q8_FMTS: [IqFormat; 9] = [
         IqFormat::Iq2Xxs,
         IqFormat::Iq2Xs,
         IqFormat::Iq2S,
         IqFormat::Iq1S,
         IqFormat::Iq1M,
+        IqFormat::Q1_0,
         IqFormat::Iq3Xxs,
         IqFormat::Iq3S,
         IqFormat::Iq4Xs,
@@ -288,7 +291,14 @@ mod gate {
     /// (IQ2_S), 1.1811e-2 and 8.7798e-3 (IQ1_S), 7.5881e-3 and 7.2450e-3
     /// (IQ1_M) rounded up the way the rows above were; the assertion is the
     /// composed bound.
-    const REL_PIN_GU: [(IqFormat, usize, f64); 17] = [
+    /// PIN(2026-12-31): the two Q1_0 rows are DERIVED off the card from this
+    /// gate's own rows, columns and ids by the module rule in f64: 5.698e-3 (K =
+    /// 4,096) and 6.829e-3 (2,304), rounded up. The two Q2_K rows are DERIVED
+    /// from rows of the harness's kinds (64 quantized, 16 of random codes) of
+    /// three seeds, 5.9e-3 to 1.10e-2 over both K, rounded up. Re-pin from the
+    /// first run's printed larger-of-sweep if it exceeds these; the assertion is
+    /// the composed bound.
+    const REL_PIN_GU: [(IqFormat, usize, f64); 21] = [
         (IqFormat::Iq3Xxs, 2560, 1.2e-2),
         (IqFormat::Iq3Xxs, 2304, 2.0e-2),
         (IqFormat::Iq3Xxs, 4096, 1.4e-2),
@@ -306,6 +316,10 @@ mod gate {
         (IqFormat::Iq1S, 2304, 9.5e-3),
         (IqFormat::Iq1M, 4096, 8.0e-3),
         (IqFormat::Iq1M, 2304, 8.0e-3),
+        (IqFormat::Q1_0, 4096, 7.0e-3),
+        (IqFormat::Q1_0, 2304, 8.0e-3),
+        (IqFormat::Q2K, 4096, 1.3e-2),
+        (IqFormat::Q2K, 2304, 1.3e-2),
     ];
     /// PIN(2026-10-06): the down's, both K, the dot-level 0.4 % class
     /// widened by the sampled rows' spread.
@@ -2309,10 +2323,15 @@ mod gate {
             // Muse's gate width and the partial-lane tail; Bolt's gate-less
             // IQ2_XXS stacks stay clause 13's.
             IqFormat::Iq2Xxs => &[4096, 2304],
-            IqFormat::Iq2Xs | IqFormat::Iq2S | IqFormat::Iq1S | IqFormat::Iq1M => &[4096, 2304],
+            IqFormat::Iq2Xs
+            | IqFormat::Iq2S
+            | IqFormat::Iq1S
+            | IqFormat::Iq1M
+            | IqFormat::Q1_0
+            | IqFormat::Q2K => &[4096, 2304],
             IqFormat::Iq3Xxs => &[2560, 2304, 4096],
             IqFormat::Iq3S => &[4096, 2304],
-            IqFormat::Iq4Xs | IqFormat::Q2K => &KS,
+            IqFormat::Iq4Xs => &KS,
         }
     }
 

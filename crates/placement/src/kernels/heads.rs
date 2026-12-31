@@ -26,7 +26,7 @@ pub enum SelUp {
     Q5k,
     /// `Q6kSelKernels::enqueue_gemv_q6k_sel`.
     Q6k,
-    /// `QuantSelKernels::enqueue_gemv_sel`, which takes the i-quant's file type.
+    /// `QuantSelKernels::enqueue_gemv_sel`, which takes the file type: an i-quant's or Q1_0.
     IQuant,
 }
 
@@ -43,6 +43,7 @@ const fn sel_up(entry: DownEntry) -> Option<SelUp> {
         | DownEntry::Iq2s
         | DownEntry::Iq1s
         | DownEntry::Iq1m
+        | DownEntry::Q1_0
         | DownEntry::Iq3xxs
         | DownEntry::Iq3s
         | DownEntry::Iq4xs => Some(SelUp::IQuant),

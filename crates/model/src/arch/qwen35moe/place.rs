@@ -5934,6 +5934,7 @@ mod tests {
                 GgmlType::IQ1_S,
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
+                GgmlType::Q1_0,
                 GgmlType::IQ4_NL,
             ] {
                 assert_eq!(card_routed(ty), Some(CardFormat::KQuant), "{ty}");

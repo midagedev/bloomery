@@ -3831,7 +3831,7 @@ mod tests {
     /// A stack is card-routed when the common kernel table gives its type the entry this
     /// program's leg launches for its part, and not otherwise, for each body on the common leg
     /// ([`routed_rule`]): a Q6_K down is carded and a Q6_K gate or up is not; the 32-value downs
-    /// other families run (Q8_0 and IQ4_NL) and the types with no row (Q2_K, the floats) keep
+    /// other families run (Q8_0 and IQ4_NL) and the types with no row (the floats) keep
     /// their layer's experts on the host.
     // PIN(2026-10-11): card_runs now runs Q4_K/Q5_K through the common leg.
     // PIN(2026-10-11): the leg also runs IQ2_XS, IQ3_XXS and IQ4_XS (the raw-block entries of
@@ -3869,6 +3869,7 @@ mod tests {
             GgmlType::IQ3_XXS,
             GgmlType::IQ3_S,
             GgmlType::IQ4_XS,
+            GgmlType::Q1_0,
         ] {
             assert_eq!(arms(ty), (k, k), "{ty}");
         }
@@ -3876,10 +3877,11 @@ mod tests {
         for ty in [GgmlType::Q3_K, GgmlType::Q6_K] {
             assert_eq!(arms(ty), (None, k), "{ty}");
         }
+        // PIN(2026-12-31): Q2_K left the types with no row: a gate·up (`q2_k_gate_up_sel`) and no down.
+        assert_eq!(arms(GgmlType::Q2_K), (k, None));
         for ty in [
             GgmlType::Q8_0,
             GgmlType::IQ4_NL,
-            GgmlType::Q2_K,
             GgmlType::F32,
             GgmlType::BF16,
         ] {

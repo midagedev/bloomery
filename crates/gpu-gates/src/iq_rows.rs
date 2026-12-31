@@ -4,13 +4,13 @@
 //! Rows. [`synth_rows`] is `dequant_ref --synthetic`'s dump for `just
 //! gate-1-1` (`$BLOOMERY_DATA/ref-synth/<type>.blocks`: 64 rows ggml
 //! quantized, then 16 rows of random codes, [`SYNTH_K`] values each) for the
-//! formats the harness writes. IQ2_XXS, IQ2_S, IQ1_S and IQ1_M have no dump: a
+//! formats the harness writes. IQ2_XXS, IQ2_S, IQ1_S, IQ1_M and Q1_0 have no dump: a
 //! new synthetic type moves the harness's md5, which the dequant families pin
 //! (`crates/refset/src/arch/dequant.rs`), so their 80 rows are
 //! [`seeded_blocks`] — random code bytes under a finite `d` — which reach
 //! every grid index, sign index and scale; IQ2_XXS's decode is held to ggml's
-//! by `gguf`'s `iq2_xxs_matches_a_ggml_made_block`, the other three's by
-//! [`ref_dequant`].
+//! by `gguf`'s `iq2_xxs_matches_a_ggml_made_block`, Q1_0's by its
+//! `q1_0_matches_mainline`, the other three's by [`ref_dequant`].
 //!
 //! Reference. [`dot_host`] is the module rule of `bloomery_gpu::iq` on the
 //! host (`lane_partial_host` per lane, then the butterfly), the card's bits.
@@ -36,15 +36,18 @@ const SEED_IQ2_XXS: u64 = 0x1a2b_3c4d_5e6f_7788 ^ 16;
 const SEED_IQ2_S: u64 = 0x1a2b_3c4d_5e6f_7788 ^ 0x25;
 const SEED_IQ1_S: u64 = 0x1a2b_3c4d_5e6f_7788 ^ 0x15;
 const SEED_IQ1_M: u64 = 0x1a2b_3c4d_5e6f_7788 ^ 0x1d;
+/// Q1_0's.
+const SEED_Q1_0: u64 = 0x1a2b_3c4d_5e6f_7788 ^ 0x29;
 
 /// One activation column: value-order int8 codes and 128-value block scales.
 pub type Col = (Vec<i8>, Vec<f32>);
 
-/// The f16 scale byte offsets of a block of `fmt`; IQ1_M has none (its f16 is
-/// spread over the top nibbles of its scale halfwords, [`seeded_blocks`]).
+/// The f16 scale byte offsets of 256 values of `fmt` (Q1_0's are two blocks); IQ1_M has none
+/// (its f16 is spread over the top nibbles of its scale halfwords, [`seeded_blocks`]).
 fn scale_offsets(fmt: IqFormat) -> &'static [usize] {
     match fmt {
         IqFormat::Q2K => &[80, 82],
+        IqFormat::Q1_0 => &[0, 18],
         IqFormat::Iq1M => &[],
         IqFormat::Iq2Xxs
         | IqFormat::Iq2Xs
@@ -56,9 +59,10 @@ fn scale_offsets(fmt: IqFormat) -> &'static [usize] {
     }
 }
 
-/// Write the f16 `bits` as the scale `d` of `blk`, a block of `fmt`: its first
-/// two bytes, and for IQ1_M, which has no such field, the top nibbles of its
-/// four scale halfwords (`bits` low nibble first).
+/// Write the f16 `bits` as the scale `d` of `blk`, 256 values of `fmt`: its first
+/// two bytes, for Q1_0 those of both its blocks, for Q2_K bytes 80 and 81 (its `dmin`
+/// follows), and for IQ1_M, which has no such field, the top nibbles of its four scale
+/// halfwords (`bits` low nibble first).
 pub fn set_d(fmt: IqFormat, blk: &mut [u8], bits: u16) {
     if fmt == IqFormat::Iq1M {
         for j in 0..4 {
@@ -66,7 +70,14 @@ pub fn set_d(fmt: IqFormat, blk: &mut [u8], bits: u16) {
             blk[49 + 2 * j] = (blk[49 + 2 * j] & 0x0f) | (top << 4);
         }
     } else {
-        blk[..2].copy_from_slice(&bits.to_le_bytes());
+        let ds = match fmt {
+            IqFormat::Q2K => &[80][..],
+            IqFormat::Q1_0 => &[0, 18],
+            _ => &[0],
+        };
+        for &at in ds {
+            blk[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+        }
     }
 }
 
@@ -114,6 +125,7 @@ pub fn synth_rows(fmt: IqFormat) -> Result<Vec<u8>, GateError> {
         IqFormat::Iq2S => Some(SEED_IQ2_S),
         IqFormat::Iq1S => Some(SEED_IQ1_S),
         IqFormat::Iq1M => Some(SEED_IQ1_M),
+        IqFormat::Q1_0 => Some(SEED_Q1_0),
         _ => None,
     };
     if let Some(seed) = seed {
@@ -256,7 +268,7 @@ pub fn term_mag(fmt: IqFormat, row: &[u8], col: &Col) -> (f64, usize) {
     for (b, xq) in codes.iter().enumerate().take(n_sub) {
         let blk = &row[bb * (b / 8)..bb * (b / 8 + 1)];
         let (i, m) = sub_sums_host(fmt, blk, b % 8, xq);
-        let (si, sm) = sub_scales_host(fmt, blk);
+        let (si, sm) = sub_scales_host(fmt, blk, b % 8);
         let dx = f64::from(col.1[b / 4]);
         mag +=
             (f64::from(si) * dx * f64::from(i)).abs() + (f64::from(sm) * dx * f64::from(m)).abs();

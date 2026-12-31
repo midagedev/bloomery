@@ -2078,6 +2078,8 @@ fn gate_up_sel(
         | GateUpEntry::Iq2s
         | GateUpEntry::Iq1s
         | GateUpEntry::Iq1m
+        | GateUpEntry::Q1_0
+        | GateUpEntry::Q2k
         | GateUpEntry::Iq3xxs
         | GateUpEntry::Iq3s
         | GateUpEntry::Iq4xs
@@ -2130,7 +2132,7 @@ fn down_arm(ty: GgmlType) -> Result<DownArm, GpuError> {
                 DownAct::Q8Act
             )));
         }
-        // These read `Q8Act` columns (Q3_K, the i-quant downs of `iq_sel.rs`, MXFP4)
+        // These read `Q8Act` columns (Q3_K, the raw-block downs of `iq_sel.rs`, MXFP4)
         // and have no launch on the placed side.
         DownEntry::Q3k
         | DownEntry::Iq2xxs
@@ -2138,6 +2140,7 @@ fn down_arm(ty: GgmlType) -> Result<DownArm, GpuError> {
         | DownEntry::Iq2s
         | DownEntry::Iq1s
         | DownEntry::Iq1m
+        | DownEntry::Q1_0
         | DownEntry::Iq3xxs
         | DownEntry::Iq3s
         | DownEntry::Iq4xs
@@ -3323,8 +3326,10 @@ mod tests {
         // PIN(2026-10-25): and IQ2_S, IQ1_S and IQ1_M, whose card entries are the same kind.
         // PIN(2026-12-24): and Q3_K, whose down entry (`q3k_down_sel`) the common leg launches;
         // it was in the no-entry list below.
+        // PIN(2026-12-31): and Q1_0, whose down entry (`q1_0_gemv_sel`) is the same kind.
         for ty in [
             GgmlType::Q3_K,
+            GgmlType::Q1_0,
             GgmlType::IQ2_XS,
             GgmlType::IQ2_S,
             GgmlType::IQ1_S,

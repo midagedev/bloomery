@@ -1971,7 +1971,7 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::RoutedExperts,
         matrices: true,
         names: Some(routed_gate_up),
-        what: "routed experts gate and up (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m and q8_0)",
+        what: "routed experts gate and up (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0 and q8_0)",
         row: prompt_leg_gate_up,
     },
     RowPin {
@@ -1979,7 +1979,7 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::RoutedExperts,
         matrices: true,
         names: Some(routed_down),
-        what: "routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
+        what: "routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q5_1, q8_0, iq4_nl and q2_0)",
         row: prompt_leg_down,
     },
     RowPin {
@@ -1995,7 +1995,7 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::RoutedExperts,
         matrices: true,
         names: Some(routed_gate_up),
-        what: "routed experts gate and up (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m and q8_0)",
+        what: "routed experts gate and up (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0 and q8_0)",
         row: prompt_leg_gate_up,
     },
     RowPin {
@@ -2003,7 +2003,7 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::RoutedExperts,
         matrices: true,
         names: Some(routed_down),
-        what: "routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
+        what: "routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q5_1, q8_0, iq4_nl and q2_0)",
         row: prompt_leg_down,
     },
     RowPin {
@@ -2989,7 +2989,7 @@ mod tests {
             "routed gate q3_K".into(),
             matrix("ffn_gate_exps.weight", Role::RoutedExperts, GgmlType::Q3_K),
             &[
-                "q3_K routed experts gate and up (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m and q8_0)"
+                "q3_K routed experts gate and up (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0 and q8_0)"
                     .to_string(),
             ],
         );
@@ -3096,26 +3096,28 @@ mod tests {
     // gemm rows; an mxfp4 gate and up stand for the refused types.
     // PIN(2026-12-24): both bodies' down gains q3_K, which the common leg launches
     // (`q3k_down_sel`) beside its prompt GEMM; red on the tree before the move by that type.
+    // PIN(2026-12-31): both parts gain q1_0 (`q1_0_gate_up_sel`, `q1_0_gemv_sel`, `gemm_q1_0`).
     #[test]
     fn the_qwen3moe_bodies_read_routed_stacks_by_part() {
         use GgmlType::{
-            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q2_0, Q3_K, Q4_K,
-            Q5_1, Q5_K, Q6_K, Q8_0,
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q1_0, Q2_0, Q3_K,
+            Q4_K, Q5_1, Q5_K, Q6_K, Q8_0,
         };
         type Parts = (&'static str, &'static [GgmlType], &'static [GgmlType]);
         let rows: (Parts, Parts) = (
             (
-                "q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m and q8_0",
+                "q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0 and q8_0",
                 &[
-                    Q4_K, Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q8_0,
+                    Q4_K, Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q1_0,
+                    Q8_0,
                 ],
                 &[Q3_K, MXFP4],
             ),
             (
-                "q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0",
+                "q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q5_1, q8_0, iq4_nl and q2_0",
                 &[
                     Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M,
-                    Q5_1, Q8_0, IQ4_NL, Q2_0,
+                    Q1_0, Q5_1, Q8_0, IQ4_NL, Q2_0,
                 ],
                 &[MXFP4],
             ),
@@ -3348,13 +3350,13 @@ mod tests {
                 "ffn_gate_exps.weight",
                 Role::RoutedExperts,
                 GgmlType::MXFP4,
-                "mxfp4 routed experts gate and up (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m and q8_0)",
+                "mxfp4 routed experts gate and up (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0 and q8_0)",
             ),
             (
                 "ffn_down_exps.weight",
                 Role::RoutedExperts,
                 GgmlType::MXFP4,
-                "mxfp4 routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
+                "mxfp4 routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q5_1, q8_0, iq4_nl and q2_0)",
             ),
             (
                 "ffn_gate_shexp.weight",
@@ -3781,6 +3783,7 @@ mod tests {
             // A card format the chain's leg does not read: the layer stays on the host.
             (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS, none.clone()),
             (GgmlType::IQ1_M, GgmlType::IQ1_M, none.clone()),
+            (GgmlType::Q1_0, GgmlType::Q1_0, none.clone()),
             // The host's alone: no card format, a fused kernel.
             (GgmlType::Q2_K, GgmlType::IQ2_XXS, none.clone()),
             (GgmlType::Q2_K, GgmlType::Q2_K, none),
@@ -3796,6 +3799,23 @@ mod tests {
             wrong.is_empty(),
             "(gate and up, down, want, got) of the cases off the rule: {wrong:#?}"
         );
+        // Every pair the routed stacks of ISTA-DASLab's DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S hold
+        // (gate and up: 14 layers IQ1_S, 2 IQ2_XS, 24 Q1_0; down: 4 IQ1_M, 26 IQ1_S, 4 IQ2_XS,
+        // 2 IQ2_XXS, 4 Q1_0) is no item. The rule takes either side, so the mutant takes both:
+        // Q1_0's row of `QROWS` sized alone and Q1_0 out of `qdot`'s kernels (the items are `q1_0
+        // routed experts on a card`, a layer each). `placement`'s
+        // `the_published_gsq_rco_routed_layers_run_on_a_card` holds the card's side alone.
+        for gate_up in [GgmlType::IQ1_S, GgmlType::IQ2_XS, GgmlType::Q1_0] {
+            for down in [
+                GgmlType::IQ1_M,
+                GgmlType::IQ1_S,
+                GgmlType::IQ2_XS,
+                GgmlType::IQ2_XXS,
+                GgmlType::Q1_0,
+            ] {
+                assert_eq!(routed(gate_up, down), [], "{gate_up} {down}");
+            }
+        }
     }
 
     /// The items of the model-level tensor `name` of role `role` and type
@@ -4397,6 +4417,7 @@ mod tests {
                 GgmlType::IQ2_S,
                 GgmlType::IQ1_S,
                 GgmlType::IQ1_M,
+                GgmlType::Q1_0,
             ] {
                 assert_eq!(embed(program, ty), Vec::<String>::new(), "{program:?} {ty}");
             }

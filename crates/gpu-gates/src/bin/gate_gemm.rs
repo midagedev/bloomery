@@ -46,8 +46,8 @@
 //! IQ3_S beside its refusal of Q2_K, and the host API's refusal of IQ3_XXS
 //! and IQ4_XS on the stack by its row size.
 //!
-//! The IQ2_XS, IQ2_S, IQ1_S and IQ1_M cases (`iq2xs_*`, `iq2s_*`, `iq1s_*`,
-//! `iq1m_*`): per type a synthetic gate stack (64 experts of 640 rows, K 2560,
+//! The IQ2_XS, IQ2_S, IQ1_S, IQ1_M and Q1_0 cases (`iq2xs_*`, `iq2s_*`, `iq1s_*`,
+//! `iq1m_*`, `q1_0_*`): per type a synthetic gate stack (64 experts of 640 rows, K 2560,
 //! top 9, every slot its token's column), a down stack (64 experts of 2048
 //! rows, K 512, each slot its own column) and a 400-row ragged slab at K 1280,
 //! each under the four routings — with the same checks, the decode held to
@@ -544,7 +544,7 @@ mod gate {
     }
 
     /// One row decoded to the integers the kernel multiplies: per
-    /// super-block `d`, `dmin`; per scale group of `grp` values its scale;
+    /// super-block `d` (Q1_0: per 128-value block), `dmin`; per scale group of `grp` values its scale;
     /// per 32 values its min (Q4_K, Q5_K); per value its code.
     struct Dec {
         grp: usize,
@@ -553,6 +553,13 @@ mod gate {
         sc: Vec<i32>,
         mn: Vec<i32>,
         q: Vec<i8>,
+    }
+
+    impl Dec {
+        /// The `d` of value `v`: the row's `d`s split its values evenly.
+        fn d_of(&self, v: usize) -> f64 {
+            self.d[v / (self.q.len() / self.d.len())]
+        }
     }
 
     fn f16(b: &[u8]) -> f64 {
@@ -589,6 +596,7 @@ mod gate {
             | GemmWeight::Iq2Xs
             | GemmWeight::Iq2S
             | GemmWeight::Iq1M => 16,
+            GemmWeight::Q1_0 => 128,
         };
         let mut dec = Dec {
             grp,
@@ -853,6 +861,22 @@ mod gate {
                         }
                     }
                 }
+                GemmWeight::Q1_0 => {
+                    // Two blocks of 128 values, each `d` then a sign bit a
+                    // value (set is `+d`); no integer scale.
+                    dec.dmin.push(0.0);
+                    for blk in b.as_chunks::<18>().0 {
+                        dec.d.push(f16(&blk[0..2]));
+                        dec.sc.push(1);
+                        for v in 0..128 {
+                            dec.q.push(if (blk[2 + v / 8] >> (v % 8)) & 1 == 1 {
+                                1
+                            } else {
+                                -1
+                            });
+                        }
+                    }
+                }
                 GemmWeight::Iq4Xs => {
                     dec.d.push(f16(&b[0..2]));
                     dec.dmin.push(0.0);
@@ -893,7 +917,7 @@ mod gate {
         }
         Ok((0..k).all(|v| {
             let sb = v / 256;
-            let a = dec.d[sb] * f64::from(dec.sc[v / dec.grp]) * f64::from(dec.q[v]);
+            let a = dec.d_of(v) * f64::from(dec.sc[v / dec.grp]) * f64::from(dec.q[v]);
             let m = if dec.mn.is_empty() {
                 0.0
             } else {
@@ -915,7 +939,7 @@ mod gate {
         let (mut y, mut mag) = (0.0f64, 0.0f64);
         let mut acc = 0.0f32;
         for (b, &db) in d8.iter().enumerate() {
-            let sb = b / 2;
+            let (sb, d) = (b / 2, dec.d_of(128 * b));
             let mut isum = 0i32;
             for g in (128 * b..128 * b + 128).step_by(dec.grp) {
                 let dot: i32 = (g..g + dec.grp)
@@ -936,12 +960,12 @@ mod gate {
                 (-(dec.dmin[sb] as f32), imin as f32)
             };
             acc = scaled_sum(
-                [f64::from(dec.d[sb] as f32), f64::from(nd)],
+                [f64::from(d as f32), f64::from(nd)],
                 [isum as f32, m],
                 db,
                 f64::from(acc),
             ) as f32;
-            let dd = f64::from(db) * dec.d[sb] * f64::from(isum);
+            let dd = f64::from(db) * d * f64::from(isum);
             let mm = f64::from(db) * dec.dmin[sb] * f64::from(imin);
             y += dd - mm;
             mag += dd.abs() + mm.abs();
@@ -1014,6 +1038,7 @@ mod gate {
             GemmWeight::Iq2S => GgmlType::IQ2_S,
             GemmWeight::Iq1S => GgmlType::IQ1_S,
             GemmWeight::Iq1M => GgmlType::IQ1_M,
+            GemmWeight::Q1_0 => GgmlType::Q1_0,
             GemmWeight::Iq3Xxs => GgmlType::IQ3_XXS,
             GemmWeight::Iq3S => GgmlType::IQ3_S,
             GemmWeight::Iq4Xs => GgmlType::IQ4_XS,
@@ -1201,6 +1226,7 @@ mod gate {
                 | (GemmWeight::Iq2S, _)
                 | (GemmWeight::Iq1S, _)
                 | (GemmWeight::Iq1M, _)
+                | (GemmWeight::Q1_0, _)
                 | (GemmWeight::Iq3Xxs, _)
                 | (GemmWeight::Iq3S, _)
                 | (GemmWeight::Iq4Xs, _) => {
@@ -1287,6 +1313,7 @@ mod gate {
                 | GemmWeight::Iq2S
                 | GemmWeight::Iq1S
                 | GemmWeight::Iq1M
+                | GemmWeight::Q1_0
                 | GemmWeight::Iq3Xxs
                 | GemmWeight::Iq3S
                 | GemmWeight::Iq4Xs => {
@@ -1660,6 +1687,10 @@ mod gate {
                 | GemmWeight::Iq3Xxs
                 | GemmWeight::Iq3S
                 | GemmWeight::Iq4Xs => put_d(ty, sb, u16::from_le_bytes(a)),
+                GemmWeight::Q1_0 => {
+                    sb[0..2].copy_from_slice(&a);
+                    sb[18..20].copy_from_slice(&c);
+                }
             }
         }
         v
@@ -3873,7 +3904,7 @@ mod gate {
         Ok(ok)
     }
 
-    /// The IQ2_XS, IQ2_S, IQ1_S and IQ1_M cases (the routed stacks of the
+    /// The IQ2_XS, IQ2_S, IQ1_S, IQ1_M and Q1_0 cases (the routed stacks of the
     /// V4.1 sets and of Unsloth's UD-IQ1_S / UD-IQ2_M files): per type a
     /// synthetic gate stack of a routed shape — 64 experts of 640 rows, K
     /// 2560, top 9, every slot its token's column — a down stack of the
@@ -3881,7 +3912,7 @@ mod gate {
     /// 2048 rows, K 512, each slot its own column) and a stack of 400 rows an
     /// expert (a partial 128-row slab) at K 1280, whose odd five super-blocks
     /// a row put every other super-block at 2 mod 4 bytes (all but IQ1_M's
-    /// 56-byte block). Each runs the four routings at [`TOKENS`] through
+    /// 56-byte block and Q1_0's 36 bytes). Each runs the four routings at [`TOKENS`] through
     /// [`run_case`], whose decode is checked against ggml's own
     /// `dequantize_row_*` (the gate's port for IQ2_S, IQ1_S and IQ1_M, which
     /// `dequant_row` does not decode). The gate and down stacks also check a
@@ -3894,6 +3925,7 @@ mod gate {
             ("iq2s", GemmWeight::Iq2S, GgmlType::IQ2_S, 0x611),
             ("iq1s", GemmWeight::Iq1S, GgmlType::IQ1_S, 0x621),
             ("iq1m", GemmWeight::Iq1M, GgmlType::IQ1_M, 0x631),
+            ("q1_0", GemmWeight::Q1_0, GgmlType::Q1_0, 0x641),
         ] {
             let shapes = [
                 ("gate", 64usize, 640usize, 2560usize, Input::Shared(9)),
