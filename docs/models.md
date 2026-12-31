@@ -167,14 +167,24 @@ host of 128 GB keeps in RAM what a `Q3_K_M` pages from the drive:
 
 | Host RAM | File | Decode | An 8,302-token prompt |
 |---|---|---|---|
-| 252 GB | our `Q3_K_M` of the 1214 checkpoint | 69 tok/s | 1,217 tok/s |
-| 252 GB | `GSQ-RCO IQ1_M` | 67 tok/s | 379 tok/s |
-| limited to 118 GB | our `Q3_K_M` of the 1214 checkpoint | 36 to 51 tok/s, its experts paged from NVMe | 308 tok/s |
-| limited to 118 GB | `GSQ-RCO IQ1_M` | 67 tok/s | 378 tok/s |
+| 252 GB | our `Q3_K_M` of the 1214 checkpoint | 70 tok/s | 1,270 tok/s |
+| 252 GB | `GSQ-RCO IQ1_M` | 67 tok/s | 649 tok/s |
+| limited to 118 GB | our `Q3_K_M` of the 1214 checkpoint | 23 to 43 tok/s, its experts paged from NVMe | 214 tok/s |
+| limited to 118 GB | `GSQ-RCO IQ1_M` | 67 tok/s | 642 tok/s |
 
-Measured on one RTX 5090 with bloomery 0.4.20, `--ctx-size 32768`, one slot. The `IQ1_M` rows ran its shards joined with
-the Q8_0 Engram tables of our own file; its own `IQ4_NL` file has not been timed. With RAM for every expert take the
-`Q3_K_M`: decode is as fast and a long prompt is read three times as fast.
+Measured on one RTX 5090 with a Threadripper PRO 5975WX and a build of 0.4.22, `--ctx-size 32768`, one slot; decode is the
+mean over prose, code, Korean and the long prompt, or the range of their means. The limit is a memory cgroup on that
+machine: a PC with 128 GB in two memory channels reads its experts more slowly.
+
+The smaller file knows less. The same 1,034 questions to both files, thinking off, temperature 0:
+
+| | KMMLU (450) | MMLU-Pro (420) | HumanEval (164) | HumanEval+ (164) |
+|---|---|---|---|---|
+| our `Q3_K_M` | 74.7 % | 75.0 % | 96.3 % | 92.1 % |
+| `GSQ-RCO IQ1_M` | 70.2 % | 68.3 % | 96.3 % | 90.9 % |
+
+On the 870 knowledge questions, 95 were right with the `Q3_K_M` alone and 47 with the `IQ1_M` alone; the code scores do not
+tell the two apart. With RAM for every expert take the `Q3_K_M`. With 128 GB take the `IQ1_M`, for code above all.
 
 The Engram tables are not in the host RAM a plan counts. The plan places them on the drive and sets 4 GiB of host RAM
 aside for the rows in use, for a table a site and for one file of both alike.
