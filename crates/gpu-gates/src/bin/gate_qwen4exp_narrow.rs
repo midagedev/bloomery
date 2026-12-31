@@ -25,7 +25,9 @@
 //!   leaves, where a draft and a checkpoint read them.
 //! - (g) the ubatch walk of [`WALK`] ids with the steps' routes planted takes their experts at every
 //!   layer and leaves every row's final streams within [`walk_band`] of the step's: a routed gate and
-//!   up read by the step's launch and by the walk's GEMM, each in its own activation form.
+//!   up read by the step's launch and by the walk's GEMM, each in its own activation form. A line a
+//!   layer says how far the walk's rows stand from the steps' behind it, beside the layer's routed
+//!   types, and the first layer past its own band is named.
 //! - (r) the arm's logits are not the f32 arm's, and turned off the f32 arm's bits are back.
 
 #[cfg(feature = "gpu")]
@@ -67,6 +69,8 @@ mod gate {
     use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path, tier, verdict};
     use bloomery_levers::{CARD_BUDGET, KvHost};
     use gguf::Split;
+    use model::arch::dflash2::FeatureTap;
+    use model::arch::qwen35moe::names;
     use model::arch::qwen35moe::place::{Experts, PlanInputs};
     use runtime::prompt::CallEnd;
     use runtime::swaprule::KeptRows;
@@ -239,22 +243,87 @@ mod gate {
     /// 128 values by `2q` (the largest crest, √128). A layer's mixer and shared expert part the two
     /// walks by `2q` (`gemm_band`); a routed gate, up and down each read an activation of their own
     /// on each side, `√3 · 2q` a side. Independent, `√28 · q` a layer and `√n` of that over the
-    /// layers.
+    /// layers. It holds for stacks whose rows share no mean, as the synthetic files' do
+    /// (`tools/ref/synth-qwen4.py`): a mean common to a stack's rows reads the sum of its input, and
+    /// so its rounding, in every row at once.
     fn walk_band(n: usize) -> f64 {
         (28.0 * n as f64).sqrt() * q8_32_rel()
     }
 
+    /// How far each row of `got` is from the row of `want`, over the norm of `want`'s: rows of
+    /// `width` values. A row that is not finite is infinitely far.
+    fn far(got: &[f32], want: &[f32], width: usize) -> Vec<f64> {
+        got.chunks_exact(width.max(1))
+            .zip(want.chunks_exact(width.max(1)))
+            .map(|(g, w)| {
+                let (mut e2, mut w2) = (0.0f64, 0.0f64);
+                for (&a, &b) in g.iter().zip(w) {
+                    e2 += (f64::from(a) - f64::from(b)).powi(2);
+                    w2 += f64::from(b).powi(2);
+                }
+                let rel = (e2 / w2).sqrt();
+                if rel.is_finite() { rel } else { f64::INFINITY }
+            })
+            .collect()
+    }
+
+    /// (g)'s record: a line a layer, how far the walk's rows are from the steps' behind it
+    /// (`behind[l]`, a row a position) against [`walk_band`] of the layers so far, and the first
+    /// layer past its own. The streams' mean stands for them behind every layer but the last, whose
+    /// final streams are the clause's own.
+    fn by_layer(file: &Split, behind: &[Vec<f64>]) {
+        let ty = |name: String| {
+            file.find(&name)
+                .map_or_else(|| "none".to_string(), |(_, t)| t.ty.to_string())
+        };
+        let mut first = None;
+        for (l, rows) in behind.iter().enumerate() {
+            let band = walk_band(l + 1);
+            let (at, worst) = rows
+                .iter()
+                .copied()
+                .enumerate()
+                .fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+            let mut sorted = rows.clone();
+            sorted.sort_by(f64::total_cmp);
+            let middle = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            let mix = [
+                names::ffn_gate_exps(l),
+                names::ffn_up_exps(l),
+                names::ffn_down_exps(l),
+            ]
+            .map(ty)
+            .join(" ");
+            if worst > band && first.is_none() {
+                first = Some(format!("layer {l} ({mix})"));
+            }
+            println!(
+                "the ubatch walk behind layer {l} (gate, up, down {mix}): the farthest row {worst:.3e} \
+                 (position {at}), the middle one {middle:.3e}, of the step's (band {band:.3e})"
+            );
+        }
+        println!(
+            "the ubatch walk's first layer past its band: {}",
+            first.as_deref().unwrap_or("none")
+        );
+    }
+
     /// (g): the ubatch walk's rows against the steps'.
-    fn walk(m: &mut Qwen38Model, layers: usize) -> Result<bool, GateError> {
+    fn walk(m: &mut Qwen38Model, layers: usize, file: &Split) -> Result<bool, GateError> {
         let ids: Vec<u32> = (0..WALK).map(id).collect();
         m.reset()?;
         m.set_mode(StepMode::Eager);
         m.set_layer_taps(true)?;
-        let mut want = Vec::with_capacity(WALK);
+        // The streams' mean entering each layer past the first: behind the layer below it.
+        m.set_draft_tap_point(Some(FeatureTap::LayerInput))?;
+        m.set_draft_taps(&(1..layers).collect::<Vec<_>>())?;
+        let mut want_means: Vec<f32> = Vec::new();
+        let mut want: Vec<f32> = Vec::new();
         let mut routes: Vec<Vec<RouteTap>> = Vec::with_capacity(WALK);
         for &t in &ids {
             m.step(&[t])?;
-            want.push(m.target_streams(TargetRows::Step, 1)?);
+            want.extend(m.target_streams(TargetRows::Step, 1)?);
+            want_means.extend_from_slice(m.draft_taps(1)?);
             let (gpu, _, b) = m.body_parts("walk")?;
             routes.push(b.route_taps(gpu)?);
         }
@@ -266,9 +335,10 @@ mod gate {
             b.set_ubatch_route_taps(gpu, WALK)?;
             b.plant_ubatch_routes(gpu, Some((0, &routes)))?;
         }
-        let mut got = Vec::new();
+        let (mut got, mut got_means) = (Vec::new(), Vec::new());
         let mut sink = |m: &mut Qwen38Model, walk: TargetRows, _: u32, rows: usize| {
             got.extend(m.target_streams(walk, rows)?);
+            got_means.extend_from_slice(m.draft_taps(rows)?);
             Ok(())
         };
         m.prompt38_call(&ids, Prompt38::Gemm, CallEnd::Unread, Some(&mut sink))?;
@@ -279,6 +349,7 @@ mod gate {
             b.plant_ubatch_routes(gpu, None)?;
             ran
         };
+        m.set_draft_taps(&[])?;
         m.reset()?;
         let experts = ran.len() == WALK
             && ran
@@ -286,23 +357,25 @@ mod gate {
                 .flatten()
                 .zip(routes.iter().flatten())
                 .all(|(a, b)| a.ids == b.ids);
-        let width = want.first().map_or(0, Vec::len);
-        let whole = width > 0 && got.len() == WALK * width;
-        // A row that is not finite is infinitely far.
-        let far: Vec<f64> = got
-            .chunks_exact(width.max(1))
-            .zip(&want)
-            .map(|(g, w)| {
-                let (mut e2, mut w2) = (0.0f64, 0.0f64);
-                for (&a, &b) in g.iter().zip(w) {
-                    e2 += (f64::from(a) - f64::from(b)).powi(2);
-                    w2 += f64::from(b).powi(2);
-                }
-                let rel = (e2 / w2).sqrt();
-                if rel.is_finite() { rel } else { f64::INFINITY }
-            })
+        let width = want.len() / WALK;
+        let whole = width > 0 && got.len() == want.len() && got_means.len() == want_means.len();
+        let ends = far(&got, &want, width);
+        // A position's row of means is the tapped layers' side by side.
+        let mean = want_means.len() / WALK / (layers - 1).max(1);
+        let of = |v: &[f32], l: usize| -> Vec<f32> {
+            v.chunks_exact(mean.max(1))
+                .skip(l)
+                .step_by((layers - 1).max(1))
+                .flatten()
+                .copied()
+                .collect()
+        };
+        let mut behind: Vec<Vec<f64>> = (0..layers - 1)
+            .map(|l| far(&of(&got_means, l), &of(&want_means, l), mean))
             .collect();
-        let worst = far.iter().copied().fold(0.0, f64::max);
+        behind.push(ends.clone());
+        by_layer(file, &behind);
+        let worst = ends.iter().copied().fold(0.0, f64::max);
         let band = walk_band(layers);
         let ok = experts && whole && worst <= band;
         println!(
@@ -358,7 +431,7 @@ mod gate {
             "f32 step: graph_nodes={wide_nodes} (want {want_wide}: {folds:?}) {}",
             verdict(wide_nodes == want_wide)
         );
-        let streams = headless(&mut m)? & walk(&mut m, shape.n_layer)?;
+        let streams = headless(&mut m)? & walk(&mut m, shape.n_layer, &file)?;
         // The f32 arm's step folds a mix's norm into its down, runs a selecting layer's input sites
         // as one launch and routes in its gate·up; the narrow arm's does none of the three.
         let own = want_wide + folds.enters + folds.joined + folds.routes.len();
