@@ -1,6 +1,7 @@
 //! `gate_nvfp4 --bench-kernels`' Glimmer-sized dense NVFP4 arms: what a
 //! 30B dense body's projections cost per call at one, eight and sixteen
-//! columns through the paths that exist (`nvfp4_glim_<unit>_<path>_m<m>`).
+//! columns, and the single `gate` and `down` products at a prompt unit's,
+//! through the paths that exist (`nvfp4_glim_<unit>_<path>_m<m>`).
 //!
 //! Units: `mlp` (quantize the input, gate, up, SwiGLU into the down's input
 //! form, down: 6656 -> 19968 -> 6656), `attn` (quantize, the q, out-gate, k
@@ -13,7 +14,8 @@
 //! build (`NATIVE_FP4`) runs the block-scaled FP4 MMA) and `q8` (the same
 //! GEMM on a `GemmAct32::new` scratch: `gemm_nvfp4p`, dp4a over q8 blocks of
 //! 32). The `fp4` and `q8` arms run the one-expert table filled for their
-//! columns, as a dense site does. `w4` is the W4A16 entry (`Nvfp4Kernels::enqueue_w4a16`):
+//! columns, as a dense site does; the `fp4` products at 512 and 2,048 columns
+//! are a prompt unit's, in the tiles `BLOOMERY_FP4_DENSE` picks. `w4` is the W4A16 entry (`Nvfp4Kernels::enqueue_w4a16`):
 //! the BF16 pairs of each input, then each product on the BF16 tensor cores
 //! (the attention's q, out-gate, k and v as one launch).
 //!
@@ -38,8 +40,8 @@ use bloomery_gpu::mxfp4::{
     NV_BLOCK_BYTES, NV_BLOCK_VALUES, Nvfp4, Nvfp4Kernels, Nvfp4Weight, repack,
 };
 use bloomery_gpu::mxfp4_sel::Nvfp4Stack;
-use bloomery_gpu::{DeviceTensor, FaultSink, Gpu, GpuError, NATIVE_FP4, Q8Act};
-use bloomery_gpu_gates::GateError;
+use bloomery_gpu::{DeviceTensor, FaultSink, Gpu, GpuError, NATIVE_FP4, NodeInfo, Q8Act};
+use bloomery_gpu_gates::{Fnv1a64, GateError};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::quant::{GgmlType, dequant_row};
 
@@ -54,7 +56,7 @@ const ATTN_SETS: usize = 4;
 const TENSOR_SCALE: f32 = 0.01;
 
 /// Every arm's name: unit, path, columns.
-pub const ARMS: [&str; 43] = [
+pub const ARMS: [&str; 47] = [
     "nvfp4_glim_mlp_gemv_m1",
     "nvfp4_glim_mlp_gemvw_m1",
     "nvfp4_glim_mlpg_gemv_m1",
@@ -98,6 +100,10 @@ pub const ARMS: [&str; 43] = [
     "nvfp4_glim_head_w4_m8",
     "nvfp4_glim_head_w4_m16",
     "nvfp4_glim_mlp_w4_m8",
+    "nvfp4_glim_gate_fp4_m512",
+    "nvfp4_glim_gate_fp4_m2048",
+    "nvfp4_glim_down_fp4_m512",
+    "nvfp4_glim_down_fp4_m2048",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -702,8 +708,19 @@ fn wide_product(
 
 /// The kernel an arm's product launches name: the routed gemv entry by the arm's column count
 /// (`Nvfp4Kernels::enqueue_gemv`: the one-column entry at one column, the column loop above), the
-/// column-loop entry for `GemvCols`, the fused gate, up and SwiGLU launch for `MlpG`.
-fn kernel_of(arm: &Arm) -> &'static str {
+/// column-loop entry for `GemvCols`, the fused gate, up and SwiGLU launch for `MlpG`, and for the FP4 path the
+/// one of its tiles that the captured `nodes` launched.
+fn kernel_of(arm: &Arm, nodes: &[NodeInfo]) -> &'static str {
+    let ran = |name: &&str| {
+        let mut kernels = nodes.iter().filter_map(|n| n.kernel.as_ref());
+        kernels.any(|k| k.name == *name)
+    };
+    let dense = ["gemm_nvfp4_dense", "gemm_nvfp4_dense_c128"]
+        .into_iter()
+        .find(ran);
+    if let (Path::Fp4, Some(name)) = (arm.path, dense) {
+        return name;
+    }
     match (arm.path, NATIVE_FP4) {
         (Path::Gemv, _) if arm.unit == Unit::MlpG => "nvfp4_gate_up_silu",
         (Path::Gemv, _) if arm.m == 1 => "nvfp4_gemv1",
@@ -754,7 +771,7 @@ pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<(), GateError> {
         println!(
             "bench glim op={} kernel={} launches_a_unit={}",
             arm.name,
-            kernel_of(&arm),
+            kernel_of(&arm, &g.nodes()?),
             g.node_count() / N
         );
         if let Some(f) = gpu.take_fault()? {
@@ -806,8 +823,9 @@ pub fn check(gpu: &Gpu) -> Result<(), GateError> {
         let pass = fault.is_none() && finite && nonzero;
         ok &= pass;
         println!(
-            "bench glim check op={} fault={fault:?} finite={finite} nonzero={nonzero} rms={rms:.4} {}",
+            "bench glim check op={} fault={fault:?} finite={finite} nonzero={nonzero} rms={rms:.4} y_fnv={:016x} {}",
             arm.name,
+            Fnv1a64::default().f32s(&y).value(),
             if pass { "PASS" } else { "FAIL" }
         );
     }
