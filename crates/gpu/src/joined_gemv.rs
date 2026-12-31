@@ -247,9 +247,11 @@ unsafe fn table(tabled: u32, sh: *mut u32) -> Iq2XxsTab {
 /// Every thread of the 256-thread block calls it, before any return; `sh` is the block's own table
 /// words; the weights hold `rows` rows in all, each in its form, inside `runs`' words; `a`'s planes
 /// hold its `a.m` (1..=8, 1 at `M` 1) columns, `x` and a BF16 weight 16-byte aligned; `tabled` is
-/// not 0 where a weight is IQ2_XXS; `y` holds `rows · a.m` values.
+/// not 0 where a weight is IQ2_XXS; `y` holds `rows · a.m` values; `at` is the thread's own index in
+/// the launch, read by the entry since only a kernel's body can read it.
 #[inline(always)]
 unsafe fn joined_body<const M: usize>(
+    at: usize,
     runs: [(&[u32], u32, u32); MAX_RUNS],
     rows: u32,
     tabled: u32,
@@ -259,8 +261,8 @@ unsafe fn joined_body<const M: usize>(
 ) {
     // SAFETY: this fn's contract.
     let tab = unsafe { table(tabled, sh) };
-    let t = thread::index_1d().get() % THREADS as usize;
-    let row = (thread::index_1d().get() / THREADS as usize) * ROWS_PER_BLOCK + t / 32;
+    let t = at % THREADS as usize;
+    let row = (at / THREADS as usize) * ROWS_PER_BLOCK + t / 32;
     if row >= rows as usize {
         return;
     }
@@ -362,7 +364,7 @@ mod joined_gemv_kernels {
         };
         // SAFETY: the launch contract's lengths; the launcher counts `rows`, checks the alignments
         // a BF16 row needs and each weight's bytes a row against its form, and sets `tabled`.
-        unsafe { joined_body::<1>(runs, rows, tabled, a, sh, &mut y) }
+        unsafe { joined_body::<1>(thread::index_1d().get(), runs, rows, tabled, a, sh, &mut y) }
     }
 
     /// `y[c · rows + r]`, the columns `c < m_cols` (2..=8) of [`joined_gemv`], each row decoded
@@ -448,7 +450,7 @@ mod joined_gemv_kernels {
         };
         // SAFETY: the launch contract's lengths; the launcher counts `rows`, checks the alignments
         // a BF16 row needs and each weight's bytes a row against its form, and sets `tabled`.
-        unsafe { joined_body::<8>(runs, rows, tabled, a, sh, &mut y) }
+        unsafe { joined_body::<8>(thread::index_1d().get(), runs, rows, tabled, a, sh, &mut y) }
     }
 
     /// `y[i] = W[ids[i]] · x` over the weight `w` of `n_matrix` rows in the form `code`, one column,
