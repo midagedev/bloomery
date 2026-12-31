@@ -572,8 +572,13 @@ mod tests {
     /// Each helper the seat calls that reads levers through the seat's
     /// `Levers` itself, with the levers it reads: the seat's own text names
     /// the call, not the accessor.
-    const HELPER_READS: &[(&str, &[&str])] =
-        &[("qwen38_levers::kv_default_at(", &[bloomery_levers::KV_HOST])];
+    const HELPER_READS: &[(&str, &[&str])] = &[
+        ("qwen38_levers::kv_default_at(", &[bloomery_levers::KV_HOST]),
+        (
+            "RouteDials::from_levers(",
+            &[bloomery_levers::ROUTE_RESIDENT_BONUS],
+        ),
+    ];
 
     /// Each call of the seat that reads a Direct lever in place, with the lever.
     const DIRECT_READS: &[(&str, &str)] = &[(

@@ -120,6 +120,7 @@ use crate::qsa::{
 };
 use crate::recur::RecStore;
 use crate::rope_neox::{PartialNeoxSeqsArgs, RopeNeoxKernels};
+use crate::route_steer::Steer;
 use crate::rows::RowKernels;
 use crate::site::{self, ByName, ByNameKernels, Out};
 use crate::tensor::{DeviceTensor, Window, WindowMut};
@@ -654,6 +655,8 @@ pub(super) struct Parts38<'a> {
     pub(super) taps: Option<&'a mut Taps38>,
     pub(super) draft_taps: Option<&'a mut DraftTaps>,
     pub(super) slots: &'a DeviceTensor<u32>,
+    /// The resident bonus on the unit's picks; a prompt pass has none.
+    pub(super) steer: Option<&'a Steer>,
     pub(super) card: &'a mut Card38,
     /// The stage card's tier side on a load with an expert tier.
     pub(super) tier: Option<&'a mut TierSide38>,
@@ -975,7 +978,8 @@ impl Parts38<'_> {
 
     /// Layer `l`'s router over `x` (`None`: the arena's `ffn_x`): the routed
     /// slots, then the shared expert's with the sigmoid of its gate; its
-    /// logits and ids into layer `l`'s route taps when a gate armed them.
+    /// logits and ids into layer `l`'s route taps when a gate armed them. A resident
+    /// bonus makes the routed picks again behind the router's launch.
     fn route(
         &mut self,
         branch: &mut Branch,
@@ -1012,6 +1016,10 @@ impl Parts38<'_> {
         } else {
             let k = &self.c.k.router;
             k.enqueue_fused(stream, w, x, self.m, sink, &mut s.route)?;
+        }
+        if let Some(steer) = self.steer {
+            let row = (self.slots.buf(), l * self.c.geo.experts);
+            steer.enqueue(stream, l, row, self.m, &mut s.route)?;
         }
         if let Some(fork) = fork {
             // The card leg waits for the quantize alone; the shared expert runs

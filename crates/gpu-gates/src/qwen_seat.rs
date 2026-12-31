@@ -6,7 +6,7 @@
 
 use crate::GateError;
 use crate::model_file::refuse_decision_model;
-use bloomery_levers::Qwen35Tile;
+use bloomery_levers::{BonusPick, Qwen35Tile};
 use gguf::Split;
 use model::arch::models::shape::gqa_row;
 use model::arch::models::{Ffn, ModelSpec};
@@ -149,10 +149,22 @@ pub fn tile_pick(asked: Qwen35Tile, long_rounds: bool, sites: usize) -> TilePick
     }
 }
 
+/// The load line of a resident bonus on a qwen4exp file's router: `pick` over the `layers` it steers,
+/// 0 where the card holds every expert or none. Nothing without a bonus.
+#[must_use]
+pub fn bonus_line(pick: BonusPick, layers: usize) -> Option<String> {
+    let lo = pick.lambda?;
+    let hi = pick.lambda_hi.map_or(String::new(), |hi| format!(":{hi}"));
+    Some(format!(
+        "load route_bonus={lo}{hi} route_bonus_layers={layers}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Family, Program, TilePick, decode_mma, tile_pick};
+    use super::{Family, Program, TilePick, bonus_line, decode_mma, tile_pick};
     use crate::model_file::test_header;
+    use bloomery_levers::BonusAsk;
     use bloomery_levers::Qwen35Tile;
     use gguf::Value;
 
@@ -206,6 +218,20 @@ mod tests {
                 TilePick::From { rows: 2, set: true }
             );
         }
+    }
+
+    #[test]
+    fn a_bonus_says_itself_and_none_says_nothing() {
+        let line = |ask: BonusAsk| bonus_line(ask.pick(0.0, None), 48);
+        assert_eq!(
+            line(BonusAsk::Lambda(0.5)).as_deref(),
+            Some("load route_bonus=0.5 route_bonus_layers=48")
+        );
+        assert_eq!(
+            line(BonusAsk::Ramp { lo: 0.1, hi: 0.7 }).as_deref(),
+            Some("load route_bonus=0.1:0.7 route_bonus_layers=48")
+        );
+        assert_eq!(line(BonusAsk::Off), None);
     }
 
     #[test]
