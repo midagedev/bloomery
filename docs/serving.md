@@ -25,18 +25,19 @@ bloomery-serve -m /path/to/Qwen3.8-Flash-Next-FP4-Local               # serve a 
 picks the seat, the engine of that model family; the [README's Use table](../README.md#use) lists them. `--model
 <seat>` names the seat yourself, and `bloomery-serve --model <seat> --help` prints the flags that seat takes.
 
-**An Engram file of its own.** Some DeepSeek-V4.1 sets keep the Engram tables, which the model looks rows up in as it
-runs, in a file beside the shards; ISTA-DASLab's GSQ-RCO builds share one. Download it with the shards and `-m` is enough:
+**An Engram file of its own.** Some DeepSeek-V4.1 and Hy4.1-Flash sets keep the Engram tables (Hy4's n-gram table), which
+the model looks rows up in as it runs, in a file beside the shards; ISTA-DASLab's GSQ-RCO builds of a model share one.
+Download it with the shards and `-m` is enough:
 
 ```sh
 bloomery-serve -m /models/v41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf   # the tables lie beside it
 bloomery-serve -m <first shard> --ple /data/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf    # the tables lie elsewhere
 ```
 
-`--ple FILE`, llama.cpp's flag, names the file; `BLOOMERY_V41_ENGRAM` is the same setting as a variable, and naming two
-different files with them is refused, as is a path that is no file, before anything is downloaded. With neither, the start takes the file the model's header names, or the one GGUF
-beside the first shard that holds the model's tables. Two that fit, and none, are refused by name; the second says what to
-download. A file of another checkpoint, row count or row width is refused, and so is `--ple` for a model that holds its
+`--ple FILE`, llama.cpp's flag, names the file on both seats; `BLOOMERY_V41_ENGRAM` is the same setting as a variable for
+V4.1, and naming two different files with them is refused, as is a path that is no file, before anything is downloaded.
+With neither, the start takes the file the model's header names, or the one GGUF beside the first shard that holds the
+model's tables. Two that fit, and none, are refused by name; the second says what to download. A file of another checkpoint, row count or row width is refused, and so is `--ple` for a model that holds its
 own tables. The checkpoint is told by the names the two files state, a date such as 1214 among them, since the tables of
 two checkpoints have one shape: where either file states no name, the file is taken. An `engram tables:` line names the file the start took. `--hf` downloads the shards and
 not this file. The tables stay on the drive and their rows are read as they are needed, so put the file on an NVMe drive.
@@ -377,7 +378,15 @@ draft's card bytes (the layer's weights, one attention layer's K/V a position, t
 verdict of a dense file and of a routed one, so the contexts the rule compares are the ones each load opens with. The draft also goes off under
 `--place gate` and with stores shorter than one window. On Qwen3.8 it also goes off on a plan that pages experts from
 NVMe (section 5.4) and on a checkpoint folder without the MTP layer. Each prints a `load draft=off` record with the
-reason, never a refusal.
+reason, never a refusal. A next-token layer, an embedding or an `output` of a type the draft does not read turns it off the
+same way: the record names the tensor and the model serves without the draft (`BLOOMERY_DRAFT=mtp` on such a file stops the
+load instead).
+
+**Which rows the draft scores (Qwen3.8 and Qwen4).** The MTP draft borrows the model's own `output` in every type the seat's
+head runs. On a Q8_0, Q6_K or BF16 one it can score a list of the rows instead of all of them (`BLOOMERY_MTP_HEAD_ROWS`),
+which costs a draft less; unset, a model of Qwen3.8's tokenizer takes the list that ships with the engine. On any other type,
+such as the Q5_K `output` of ISTA-DASLab's `IQ2_S` build, the draft scores the whole vocabulary: a list you name is refused
+by name, and unset the load's `mtp head` record says `from=whole-output`. An answer's tokens are the same either way.
 
 **The draft's store grows with the sequence (Qwen3.8).** The MTP draft keeps its own K/V store, backed with card pages as a
 sequence's positions grow, past what the load backed. A request whose draft store the card cannot give pages for does
@@ -1862,7 +1871,7 @@ with the seat's usage, before `--hf` downloads anything.
 | `mistrallarge4` | N or `auto` | no, slots step in turn | yes | no | yes (Pixtral) | |
 | `flint` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `glimmer` | N or `auto` | yes, eight slots a pass; the lookup draft's windows step in turn, and so do the slots with layers on the host (`--host-layers` above 0, or the layers a GGUF file that does not fit puts there) or under `BLOOMERY_PREFILL=steps` | yes | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`), `--host-layers N\|auto` (a GGUF file) |
-| `hy4` | N or `auto` | no, slots step in turn | yes | no | yes | `--prefill pass\|steps`, `--draft-model DIR` |
+| `hy4` | N or `auto` | no, slots step in turn | yes | no | yes | `--prefill pass\|steps`, `--draft-model DIR`, `--ple FILE` |
 | `musespark` | N or `auto` | no, slots step in turn | yes | no | no | |
 | `ergo` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55` | N or `auto` | no, slots step in turn | no | no | no | |
@@ -2037,8 +2046,9 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   It opens Tencent's `Q4_K_M` files (AngelSlim), the `Q4_K_M` files llama.cpp's own converter makes and bloomery's own
   file, whose dense weights and head are Q4_K, Q5_K and Q6_K
   ([quantize.md](quantize.md#bloomerys-own-hy41-flash-file)); the `IQ2_M` of that converter passes the header checks
-  and has not been run. The template of a converted file and of bloomery's own takes the efforts `no_think` and `high`
-  alone: `medium` and `max` go to it as `high`, and `low`, `minimal` and `xhigh` are a 400. A file whose routed gate
+  and has not been run. ISTA-DASLab's GSQ-RCO builds keep the n-gram table in a file of its own, which `--ple` names
+  where it is not beside the build (section 1). The template of a converted file and of bloomery's own takes the efforts
+  `no_think` and `high` alone: `medium` and `max` go to it as `high`, and `low`, `minimal` and `xhigh` are a 400. A file whose routed gate
   or up experts are Q3_K, or whose token embedding is
   BF16 (Tencent's `IQ2_AH`), is refused before anything loads, by the tensor's name. The n-gram table stays in the
   file: a token reads 64 of its rows (54 or 96 bytes each) from wherever the file is. On an SSD the seat asks the

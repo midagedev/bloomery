@@ -14,6 +14,7 @@ use gguf::arch::hy_v4_flash as released;
 
 use super::names::{ENGRAM_TABLE, OUTPUT_HC_BASE, OUTPUT_HC_FN, OUTPUT_HC_SCALE};
 use super::roles::{KINDS, Kind, stems_of};
+use super::table::TableRows;
 use crate::arch::classify;
 use crate::arch::delta_mla::{Mla, dense_lead_of};
 use crate::arch::hybrid::layers_agree;
@@ -66,6 +67,8 @@ pub struct Engram {
     /// The table's rows: the last bucket's offset and size, `ple.head_offsets` and
     /// `ple.head_vocab_sizes`.
     pub rows: u64,
+    /// Bytes of one row in the type the file holds the table in ([`TableRows::row_bytes`]).
+    pub row_bytes: usize,
 }
 
 impl Engram {
@@ -178,6 +181,7 @@ const READ: &[&str] = &[
     "ple.layer_multipliers",
     "ple.head_offsets",
     "ple.head_vocab_sizes",
+    "ple.file",
     "embedding_length_per_layer_input",
     "engram.pad_token_id",
     "engram.token_map",
@@ -327,7 +331,7 @@ impl Hparams {
         };
         let n_vocab = n_vocab(split)?;
         let sections = rope_sections(split, mla.pe)?;
-        let hp = Hparams {
+        let mut hp = Hparams {
             n_block,
             n_layer,
             n_embd: positive(split, "embedding_length")?,
@@ -360,7 +364,9 @@ impl Hparams {
         )?;
         hp.model_dims_agree(split)?;
         types_agree(split, hp.n_block)?;
-        trunk_types_agree(split, hp.n_layer)?;
+        if let Some(g) = &mut hp.engram {
+            g.row_bytes = TableRows::of(split, g.key_length, g.rows)?.row_bytes();
+        }
         Ok(hp)
     }
 
@@ -604,6 +610,7 @@ impl Engram {
             heads,
             key_length: positive(split, "embedding_length_per_layer_input")?,
             rows: 0,
+            row_bytes: 0,
         };
         let (sites, cols) = (g.layers.len(), g.n_cols());
         if sites * cols > 64 {
@@ -681,10 +688,4 @@ impl Engram {
 /// ([`released::allowed_types`]), refused as the Hy4-flash reader ([`classify::types_agree`]).
 fn types_agree(split: &Split, n_block: usize) -> Result<(), PlacementError> {
     classify::types_agree(split, n_block, "Hy4-flash", released::allowed_types)
-}
-
-/// Every tensor of the trunk's blocks is in a type its site runs, where the next-token block's BF16
-/// has none ([`released::trunk_types`]).
-fn trunk_types_agree(split: &Split, n_layer: usize) -> Result<(), PlacementError> {
-    classify::types_agree(split, n_layer, "Hy4-flash trunk", released::trunk_types)
 }

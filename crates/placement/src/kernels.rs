@@ -1493,9 +1493,17 @@ mod tests {
         // PIN(2026-12-24): and f32, an index pool's projection requantized the same way (a
         // llama.cpp-converted Hy4.1-flash file keeps the two in f32); derivation: the same planes
         // for the same rows, `gguf::card`'s `an_f32_matrix_in_q8_0_planes_counts_whole_blocks`.
+        // PIN(2026-12-31): and bf16, the same projections and the per-head latent matrices of a file
+        // kept close to its checkpoint (Hy4.1-flash's GSQ-RCO files); derivation: as f32's, a row of k
+        // values is k bytes of codes and k / 16 of scales whatever width the file's values have.
         assert_eq!(
             held(CardFormat::Q8_0Planes),
-            [GgmlType::F32, GgmlType::Q8_0, GgmlType::Q6_K]
+            [
+                GgmlType::F32,
+                GgmlType::Q8_0,
+                GgmlType::Q6_K,
+                GgmlType::BF16
+            ]
         );
         for (f, ty) in [
             (CardFormat::Q5_0, GgmlType::Q5_0),

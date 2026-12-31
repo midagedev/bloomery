@@ -2144,7 +2144,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     if levers.mtp_draft().is_none()
         && !path.is_dir()
         && family_unfit
-        && model::arch::qwen35moe::mtp::mtp_in_file(&split, &inputs.spec)?.is_some()
+        && model::arch::qwen35moe::mtp::has_in_file(&split, &inputs.spec)
     {
         draft_path = path.clone();
         draft_from = DraftFrom::Beside;

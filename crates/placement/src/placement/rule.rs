@@ -330,6 +330,7 @@ pub(super) fn place_whole(
     let (segment, read_bytes) = match t.role {
         Role::Attention
         | Role::IndexPool
+        | Role::LatentHeads
         | Role::HyperConnection
         | Role::Router
         | Role::FfnNorm

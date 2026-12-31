@@ -20,22 +20,23 @@
 //!   one tensor) and its twelve `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}` tensors, and the
 //!   model level carries no query.
 //!
-//! A key or stem of the other dialect is refused by name, and a `loop.varying` flag (the
-//! research checkpoint's serve-time pass count over shared cache slots) is refused by its own
-//! name: this reader describes the fixed loop, whose every pass keeps its own slots. The
-//! dialect's authority is llama.cpp's `src/models/inkling2.cpp` (`src/models/inkling2-loop.cpp`
+//! A key or stem of the other dialect is refused by name. The master dialect also carries
+//! `loop.varying`, whether the checkpoint was trained over a varying number of passes: llama.cpp runs
+//! `loop.count` passes for either value, every pass over its own cache slots, and lets the count be 1
+//! where it is on. This reader takes both values by that rule. The dialect's authority is llama.cpp's `src/models/inkling2.cpp` (`src/models/inkling2-loop.cpp`
 //! for the second spelling).
 
 use gguf::Split;
 use models::{RouterNorm, Score};
 
-use super::names;
+use super::names::{self, Ctrl, CtrlPart};
 use super::roles::{self, KINDS, LayerKind, stems_of};
 use crate::arch::delta_mla::Situ;
 use crate::arch::hybrid::{layers_agree, no_nextn};
 use crate::arch::{
     INKLING2_LOOP, TOKENS, check_kv, dims_agree, expert_counts, finite_positive, meta_arr,
-    meta_f32, meta_usize, metadata, mul, optional_usize, per_layer_count, positive, unread_keys_of,
+    meta_bool, meta_f32, meta_usize, metadata, mul, optional_usize, per_layer_count, positive,
+    unread_keys_of,
 };
 use crate::placement::PlacementError;
 
@@ -53,6 +54,68 @@ pub enum Dialect {
     Unsloth,
     /// `inkling2_loop`: llama.cpp master's, `block_count` the stored layers.
     Master,
+}
+
+/// Where a file holds one of a core layer's message queries: a tensor of its own rows, and the row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryRow {
+    pub tensor: String,
+    /// The rows the tensor holds.
+    pub rows: usize,
+    pub row: usize,
+}
+
+impl Dialect {
+    /// The name of one projection of core layer `l`'s message controller of `module`.
+    #[must_use]
+    pub fn controller(self, l: usize, module: Ctrl, part: CtrlPart) -> String {
+        match self {
+            Dialect::Unsloth => names::loop_ctrl_pr(l, module, part),
+            Dialect::Master => names::loop_ctrl_master(l, module, part),
+        }
+    }
+
+    /// Where core layer `l` of `loop_` has the message query of `module`: a row of the two model
+    /// tables (the attention's and the feed-forward's in one, the k's and the v's in the other, a pair
+    /// a core layer), or of the layer's own tensor, whose rows are the q, k, v and ffn queries.
+    // llama.cpp conversion/inkling2.py:387-390 (master): `[q[2i], kv[2i], kv[2i + 1], q[2i + 1]]`.
+    #[must_use]
+    pub fn query(self, l: usize, loop_: Loop, module: Ctrl) -> QueryRow {
+        match self {
+            Dialect::Unsloth => {
+                let (tensor, second) = match module {
+                    Ctrl::Attn => (names::LOOP_RES_QUERY, 0),
+                    Ctrl::Ffn => (names::LOOP_RES_QUERY, 1),
+                    Ctrl::K => (names::LOOP_KV_RES_QUERY, 0),
+                    Ctrl::V => (names::LOOP_KV_RES_QUERY, 1),
+                };
+                QueryRow {
+                    tensor: tensor.to_owned(),
+                    rows: 2 * (loop_.core_end - loop_.core_start),
+                    row: 2 * (l - loop_.core_start) + second,
+                }
+            }
+            Dialect::Master => QueryRow {
+                tensor: names::loop_msg_query(l),
+                rows: 4,
+                row: match module {
+                    Ctrl::Attn => 0,
+                    Ctrl::K => 1,
+                    Ctrl::V => 2,
+                    Ctrl::Ffn => 3,
+                },
+            },
+        }
+    }
+}
+
+/// The passes `split`'s own header gives its loop, in either dialect; `None` for a file with no loop.
+#[must_use]
+pub fn trained_passes(split: &Split) -> Option<u64> {
+    split.arch_get_u64(match dialect_of(split)? {
+        Dialect::Unsloth => "num_loops",
+        Dialect::Master => "loop.count",
+    })
 }
 
 /// llama.cpp's LLAMA_MAX_LAYERS bounds the visits a loop expands to.
@@ -175,7 +238,13 @@ const LOOP_UNSLOTH: &[&str] = &[
 ];
 
 /// The loop keys of [`Dialect::Master`]: `loop.gate_rank` both dialects share.
-const LOOP_MASTER: &[&str] = &["loop.start", "loop.end", "loop.count", "loop.gate_rank"];
+const LOOP_MASTER: &[&str] = &[
+    "loop.start",
+    "loop.end",
+    "loop.count",
+    "loop.gate_rank",
+    "loop.varying",
+];
 
 /// The architecture keys and `general.sampling.*` keys of `split` that [`Hparams::read`] does not
 /// read: listed, not refused.
@@ -576,9 +645,13 @@ fn read_loop(split: &Split, dialect: Dialect) -> Result<Option<Loop>, PlacementE
             gate_rank: positive(split, "loop.gate_rank")?,
         },
     };
-    let core = loop_.core_end - loop_.core_start;
-    let visits = loop_.core_end + (loop_.passes - 1) * core;
-    if loop_.passes < 2 {
+    // llama.cpp src/models/inkling2-loop.cpp:14-19 (master): the flag lowers the least count from 2 to
+    // 1 and reaches nothing else.
+    const VARYING: &str = "loop.varying";
+    let varying = dialect == Dialect::Master
+        && split.value(&split.arch_key(VARYING)).is_some()
+        && meta_bool(split, VARYING)?;
+    if loop_.passes < 2 && !varying {
         return Err(metadata(
             split,
             &loop_key(split, "num_loops", "loop.count"),
@@ -595,6 +668,8 @@ fn read_loop(split: &Split, dialect: Dialect) -> Result<Option<Loop>, PlacementE
             format!("is {} at core_end {}", loop_.core_start, loop_.core_end),
         ));
     }
+    let core = loop_.core_end - loop_.core_start;
+    let visits = loop_.core_end + (loop_.passes - 1) * core;
     let n_blocks = meta_usize(split, "block_count")?;
     let bound = match dialect {
         Dialect::Unsloth => visits,
@@ -633,20 +708,15 @@ fn read_loop(split: &Split, dialect: Dialect) -> Result<Option<Loop>, PlacementE
     Ok(Some(loop_))
 }
 
-/// The loop keys and the varying flag of the other dialect, refused by name.
+/// The loop keys of the other dialect, refused by name.
 fn refuse_other_dialect(split: &Split, dialect: Dialect) -> Result<(), PlacementError> {
-    let (others, word) = match dialect {
+    let (others, word): (&[&str], _) = match dialect {
         Dialect::Unsloth => (
-            ["loop.start", "loop.end", "loop.count", "loop.varying"],
+            &["loop.start", "loop.end", "loop.count", "loop.varying"],
             INKLING2_LOOP,
         ),
         Dialect::Master => (
-            [
-                "num_loops",
-                "loop.core_start",
-                "loop.core_end",
-                "loop.varying",
-            ],
+            &["num_loops", "loop.core_start", "loop.core_end"],
             "inkling2",
         ),
     };
@@ -1499,8 +1569,19 @@ pub(super) mod tests {
             })
         );
         assert!(hp.defaults.is_empty(), "{:?}", hp.defaults);
-        // The unsloth keys are the other dialect's, and so is the varying flag; the master's own
-        // keys are required. Each case builds its keys anew: the synthetic value enum is no
+        // The flag of a varying pass count reads as the same loop for either value.
+        for on in [false, true] {
+            let kv = with_in(master_keys(), "loop.varying", Some(V::Bool(on)));
+            let of = read_of("master-varying", crate::arch::INKLING2_LOOP, &kv, &t);
+            let of = of.unwrap_or_else(|e| panic!("varying {on}: {e}"));
+            assert_eq!(of.loop_, hp.loop_, "varying {on}");
+        }
+        // On, it lets the count be one, a walk of the stored layers.
+        let kv = with_in(master_keys(), "loop.varying", Some(V::Bool(true)));
+        let kv = with_in(kv, "loop.count", Some(V::U32(1)));
+        let one = read_of("master-one", crate::arch::INKLING2_LOOP, &kv, &t).expect("one pass");
+        assert_eq!(one.loop_.map(|l| l.passes), Some(1));
+        // The unsloth keys are the other dialect's; the master's own keys are required. Each case builds its keys anew: the synthetic value enum is no
         // clone. A stem of the other dialect refuses in the classifier, the spec tests'
         // (`the_dialects_stems_do_not_mix`).
         let base = || master_keys();
@@ -1512,10 +1593,20 @@ pub(super) mod tests {
                 "num_loops",
             ),
             (
-                "master-varying",
-                with_in(base(), "loop.varying", Some(V::Bool(true))),
+                "master-varying-number",
+                with_in(base(), "loop.varying", Some(V::U32(1))),
                 t.clone(),
                 "loop.varying",
+            ),
+            (
+                "master-fixed-one-pass",
+                with_in(
+                    with_in(base(), "loop.varying", Some(V::Bool(false))),
+                    "loop.count",
+                    Some(V::U32(1)),
+                ),
+                t.clone(),
+                "loop.count",
             ),
             (
                 "master-no-count",
@@ -1555,6 +1646,40 @@ pub(super) mod tests {
             mixed
         })
         .expect("the hparams read stops before the classifier");
+    }
+
+    /// The two dialects' places of one core layer's queries and controllers: the unsloth tables hold a
+    /// pair of rows a core layer, the attention's and the feed-forward's in one and the k's and v's in
+    /// the other; llama.cpp master's converter stacks the same four as rows q, k, v, ffn of the layer's
+    /// own tensor. Mutant: `Dialect::query`'s master rows in the unsloth pairs' order (q, ffn, k, v).
+    #[test]
+    fn the_dialects_name_the_same_four_messages() {
+        use super::super::names::{Ctrl, CtrlPart};
+        let lp = Loop {
+            core_start: 6,
+            core_end: 18,
+            passes: 3,
+            gate_rank: 64,
+        };
+        let rows = |d: Dialect| {
+            [Ctrl::Attn, Ctrl::K, Ctrl::V, Ctrl::Ffn].map(|m| {
+                let q = d.query(8, lp, m);
+                (q.tensor, q.rows, q.row)
+            })
+        };
+        let own = || "blk.8.loop_msg_query.weight".to_owned();
+        assert_eq!(
+            rows(Dialect::Master),
+            [(own(), 4, 0), (own(), 4, 1), (own(), 4, 2), (own(), 4, 3)]
+        );
+        let (q, kv) = ("loop_res_query.weight", "loop_kv_res_query.weight");
+        assert_eq!(
+            rows(Dialect::Unsloth),
+            [(q, 4), (kv, 4), (kv, 5), (q, 5)].map(|(t, r)| (t.to_owned(), 24, r))
+        );
+        let down = |d: Dialect| d.controller(8, Ctrl::Ffn, CtrlPart::Down);
+        assert_eq!(down(Dialect::Unsloth), "blk.8.loop_mlp_down.weight");
+        assert_eq!(down(Dialect::Master), "blk.8.loop_ffn_ctrl_down.weight");
     }
 
     /// Another architecture's file is refused by `general.architecture`, whatever its keys hold.

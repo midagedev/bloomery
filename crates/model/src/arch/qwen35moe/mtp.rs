@@ -33,6 +33,7 @@ use crate::arch::names::blk;
 use crate::arch::{
     architecture_is, meta_arr, meta_f32, meta_usize, metadata, n_vocab, qwen35moe_variant, spec_u32,
 };
+use crate::placement::kernels::{self, HeadEntry};
 use crate::placement::{ModelTensor, ModelTensors, PlacementError};
 
 /// The layer's own stems: the input's norms and projection and the
@@ -91,6 +92,14 @@ pub fn mtp_in_file(target: &Split, spec: &ModelSpec) -> Result<Option<DraftSpec>
         return Ok(None);
     }
     mtp_read(target, target, spec, true).map(Some)
+}
+
+/// Whether `target` carries a next-token layer of its own, one the draft's reader refuses included:
+/// what an unset draft asks before it reads the layer, so that a refusal turns the draft off with its
+/// reason and does not end the start.
+#[must_use]
+pub fn has_in_file(target: &Split, spec: &ModelSpec) -> bool {
+    !matches!(mtp_in_file(target, spec), Ok(None))
 }
 
 /// Whether `draft` and `target` refer to the same GGUF split carrying trunk
@@ -211,10 +220,14 @@ fn mtp_read(
     let (hidden_u, vocab_u) = (u64::from(spec.hidden), u64::from(spec.vocab));
     // The types as well as the shape: `token_embd` admits every embedding form
     // the card runs (`kernels::embed`, matching `PlanInputs::mtp_borrows` and
-    // `Mtp38`), `output` admits `output_form` (Q8_0, Q6_K or BF16).
+    // `Mtp38`), `output` admits `output_form`.
     for (name, borrowed, kinds) in [
-        (EMBEDDING, borrows.embedding, "Q8_0, BF16 or K-quant/IQ4_NL"),
-        (HEAD, borrows.head, "Q8_0, Q6_K or BF16"),
+        (
+            EMBEDDING,
+            borrows.embedding,
+            "Q8_0, BF16 or K-quant/IQ4_NL".to_string(),
+        ),
+        (HEAD, borrows.head, output_types()),
     ] {
         let (file, whose) = if borrowed {
             (target, "the target's")
@@ -521,13 +534,25 @@ pub fn target_usable(target: &Split, checkpoint: Option<&str>) -> Result<(), Pla
 
 /// The borrowed `output.weight`'s form, as [`mtp_of`] admitted it: Q8_0
 /// planes, the Q6_K rows the card head's quantizer feeds
-/// (`bloomery_gpu::q6k_ids`), or BF16 words (a target the load keeps in
-/// them, `ModelTensors::bf16_words`), which read the f32 rows as Q8_0 does.
+/// (`bloomery_gpu::q6k_ids`), BF16 words (a target the load keeps in
+/// them, `ModelTensors::bf16_words`), which read the f32 rows as Q8_0 does, or
+/// any other type of the head table, which the dense matmul of its type
+/// (`bloomery_gpu::site::kgemv`) reads over the same quantized rows as Q6_K's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BorrowedHead {
     Q8_0,
     Q6K,
     Bf16,
+    Site(GgmlType),
+}
+
+impl BorrowedHead {
+    /// Whether a launch of the draft's head reads the rows a list names
+    /// (`HeadSet::List`) out of a matrix of this form; one that does not reads it whole.
+    #[must_use]
+    pub fn reads_rows(self) -> bool {
+        !matches!(self, BorrowedHead::Site(_))
+    }
 }
 
 /// The head [`mtp_of`] admitted for the `target`'s `output.weight`: the form
@@ -541,8 +566,8 @@ pub fn head_kind(target: &Split, hidden: u32, vocab: u32) -> Result<BorrowedHead
         .ok_or_else(|| PlacementError::Tensor {
             name: HEAD.to_string(),
             detail: format!(
-                "is absent in the target file; the MTP layer reads a Q8_0, Q6_K or BF16 \
-                 [{hidden}, {vocab}] matrix"
+                "is absent in the target file; the MTP layer reads a {} [{hidden}, {vocab}] matrix",
+                output_types()
             ),
         })?;
     match output_form(found.ty) {
@@ -550,26 +575,43 @@ pub fn head_kind(target: &Split, hidden: u32, vocab: u32) -> Result<BorrowedHead
         _ => Err(PlacementError::Tensor {
             name: HEAD.to_string(),
             detail: format!(
-                "is {} {:?} in the target file; the MTP layer reads a Q8_0, Q6_K or BF16 \
-                 [{hidden}, {vocab}] matrix",
-                found.ty, found.dims
+                "is {} {:?} in the target file; the MTP layer reads a {} [{hidden}, {vocab}] matrix",
+                found.ty,
+                found.dims,
+                output_types()
             ),
         }),
     }
 }
 
-/// The form the draft's borrowed head reads an `output` matrix of, `None`
-/// for a type no gemv of its program runs — the one owner of that list,
-/// matched by [`head_kind`] and asked by
+/// The form the draft's borrowed head reads an `output` matrix of: every type
+/// the kernel table's head entry reads (`kernels::head`), a type with no launch
+/// of the draft's own through the dense matmul of its type (`kernels::dense`).
+/// `None` for a type neither reads. The one owner of that list, matched by
+/// [`head_kind`] and asked by
 /// [`PlanInputs::mtp_borrows`](super::place::PlanInputs::mtp_borrows), so
 /// the borrow check and the reader admit the same types.
 #[must_use]
 pub fn output_form(ty: GgmlType) -> Option<BorrowedHead> {
-    match ty {
-        GgmlType::Q8_0 => Some(BorrowedHead::Q8_0),
-        GgmlType::Q6_K => Some(BorrowedHead::Q6K),
-        GgmlType::BF16 => Some(BorrowedHead::Bf16),
-        _ => None,
+    match kernels::head(ty)? {
+        HeadEntry::Q8_0 => Some(BorrowedHead::Q8_0),
+        HeadEntry::Q6k => Some(BorrowedHead::Q6K),
+        HeadEntry::Bf16 => Some(BorrowedHead::Bf16),
+        _ => kernels::dense(ty).map(|_| BorrowedHead::Site(ty)),
+    }
+}
+
+/// The types [`output_form`] names, for a refusal's text: `q4_K, q5_K or q8_0`.
+#[must_use]
+pub fn output_types() -> String {
+    let names: Vec<String> = gguf::qtype::QROWS
+        .iter()
+        .filter(|r| output_form(r.ty).is_some())
+        .map(|r| r.ty.to_string())
+        .collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.concat(),
     }
 }
 
@@ -1070,8 +1112,10 @@ mod tests {
 
     use super::super::hparams::tests::{keys, tensors};
     use super::super::hparams::{ATTN_STEMS, EXP_LAYER_STEMS};
-    use super::{BorrowedHead, EMBEDDING, HEAD, NEXTN_STEMS, head_kind, mtp_of};
+    use super::{BorrowedHead, EMBEDDING, HEAD, NEXTN_STEMS, head_kind, mtp_of, output_form};
     use crate::arch::synthetic::{Ty, V, header_typed};
+    use crate::placement::kernels;
+    use gguf::GgmlType;
 
     /// The small target of the `hparams` tests: four layers, the last one
     /// attention (its `attn_q` writing the gate), 64 values, a two-token
@@ -1787,13 +1831,17 @@ mod tests {
         );
     }
 
-    /// A borrowed matrix is the target's, held to the forms it reads: an
-    /// F32 or Q4_K target head is refused by name.
+    // PIN(2026-12-31): the head takes every type `kernels::head` names. derivation: a type with no
+    // launch of the draft's own runs the dense matmul the target's own head of it runs
+    // (`BorrowedHead::Site`), so Q4_K moves to the test of the admitted types and F16, which the
+    // head table has no entry for, stands here.
+    /// A borrowed matrix is the target's, held to the forms it reads: a target
+    /// head of a type the kernel table has no head entry for is refused by name.
     #[test]
-    fn a_target_head_not_q8_0_or_q6_k_is_refused() {
+    fn a_target_head_the_table_does_not_name_is_refused() {
         for (tag, ty, shown) in [
             ("mtp-thead-f32", Ty::F32, "f32"),
-            ("mtp-thead-q4k", Ty::Q4K, "q4_K"),
+            ("mtp-thead-f16", Ty::F16, "f16"),
         ] {
             let mut c = Case::wide();
             for t in &mut c.target {
@@ -1837,6 +1885,35 @@ mod tests {
         let got = head_kind(&target, 256, 2).expect("the target's head reads");
         assert_eq!(got, BorrowedHead::Q6K);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Every other type the head table names is admitted through the dense matmul of its type, whatever
+    /// the list of launches the draft has of its own; the form answers no row list.
+    #[test]
+    fn a_target_head_of_any_type_the_table_names_is_admitted() {
+        for (tag, ty, form) in [
+            ("mtp-thead-q5k", Ty::Q5K, GgmlType::Q5_K),
+            ("mtp-thead-q4k", Ty::Q4K, GgmlType::Q4_K),
+            ("mtp-thead-nvfp4", Ty::Nvfp4, GgmlType::NVFP4),
+        ] {
+            let mut c = Case::wide();
+            for t in &mut c.target {
+                if t.0 == HEAD {
+                    t.2 = ty;
+                }
+            }
+            c.read(tag).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            assert_eq!(output_form(form), Some(BorrowedHead::Site(form)), "{tag}");
+            assert!(!BorrowedHead::Site(form).reads_rows(), "{tag}");
+        }
+        for row in gguf::qtype::QROWS {
+            assert_eq!(
+                output_form(row.ty).is_some(),
+                kernels::head(row.ty).is_some(),
+                "{}: a head entry the draft does not read",
+                row.name
+            );
+        }
     }
 
     /// A target whose load keeps its BF16 head and embedding in their words

@@ -1641,6 +1641,12 @@ fixture-requant FAMILY TAG:
 fixture-engram-upstream:
     env -u BLOOMERY_FIXTURE_VARIANT BLOOMERY_MODEL=deepseek41 BLOOMERY_TIER=fixture ./tools/box.sh 'bash tools/ref/fixture-engram-upstream.sh'
 
+# The Inkling 2 fixture as llama.cpp master's converter spells the same model (`inkling2_loop`: `fixture other-form`, every weight's
+# bytes the fixture's), beside it as <stem>.llama-cpp.gguf, which gate-inkling2-e2e's clause master_form_is_the_same_model loads.
+# Under BLOOMERY_FIXTURE_VARIANT the variant's file and its own twin. A file that is there already is kept when it is the same.
+fixture-inkling2-llama-cpp:
+    BLOOMERY_MODEL=inkling2 BLOOMERY_TIER=fixture ./tools/box.sh '. tools/ref/ref-paths.sh && cargo build --release -p bloomery-model-hf --bin fixture && target/release/fixture other-form "$FIXTURE_FILE" "${FIXTURE_FILE%-00001-of-00001.gguf}.llama-cpp.gguf"'
+
 # The V4.1 original-format fixture folder at <fixture root>/v41-folder (the reader gate-gpu-ds41-tp opens), written by
 # `fixture ds41-folder` from the Hub repo at the pinned revision: each shard a sparse file of its listed size with its
 # header at the front, read by HTTP Range into a temporary folder beside the output and removed after the write, so
@@ -2366,7 +2372,8 @@ gate-gpu-qwen4exp-nvfp4-cut:
 # l_out and the head's logits within their derived bands, the router's flips named, the argmax ik's where its margin
 # clears the band — the row-list head against the full head, the target's streams paired with ik's hidden rows, the
 # captured walks = the eager ones, and the refusals and the NaN fault. Loads the whole host set: alone in a batch, under
-# the big-load lock.
+# the big-load lock. On the fixture variant q38glue (BLOOMERY_FIXTURE_VARIANT) the draft borrows a Q4_K embedding and a
+# Q5_K output, which no row-list launch reads: every walk projects the whole output, and a list is refused by name.
 # solo-real, reason r1 (the whole host set under the big-load lock; not both cards, no host-memory pin): the fixture tier balances it.
 [group('solo-real')]
 [group('v41-load')]
@@ -5214,7 +5221,7 @@ gate-gpu-glimmer-slots:
 # machine), printed. The fixture clause (`hw_inkling2_fixture`) reads the family's planted fixture — the profile names it
 # (BLOOMERY_MODEL=inkling2), the fixture tier resolving the same file — and is red until the landing plants it
 # (`fixture generate ... /models/fixtures/inkling2`). The lib half runs the synthetic refusals (the master dialect's too,
-# which no file on the box carries); the test half is the files under /models and, with them (`--include-ignored`), the two
+# whose published headers `cargo test -p bloomery-model --test inkling2_gsq` reads with no file); the test half is the files under /models and, with them (`--include-ignored`), the two
 # clauses on the Small's header checked in beside the test (`inkling2_small_*`: it reads as the file does, and it stops at the
 # coverage list), which need no file. Headers only, seconds.
 gate-inkling2-meta:
@@ -5240,7 +5247,8 @@ gate-inkling2-moe:
 
 # Inkling 2's whole decode step on one card (gate_inkling2_e2e's doc): the card body's visits of the looped trunk, the message bank at the
 # pass edges and the head's mix, one prompt id a step, against the node dumps of whichever tier this run holds (BLOOMERY_TIER=fixture: the
-# fixture file and its fx_ref_inkling2_* sets; the real tier: the Mini's file and ref_inkling2_*), the teacher-forced argmax against the
+# fixture file and its fx_ref_inkling2_* sets, and the same model as `just fixture-inkling2-llama-cpp` wrote it, to the same bits; the real
+# tier: the Mini's file and ref_inkling2_*), the teacher-forced argmax against the
 # greedy tables, the captured step's node count against the walk's and the graph against the eager chain.
 gate-inkling2-e2e:
     BLOOMERY_MODEL=inkling2 ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_e2e && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_e2e'

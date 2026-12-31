@@ -180,7 +180,7 @@ use bloomery_levers::{
 };
 use gguf::Split;
 use model::arch::Arch;
-use model::arch::inkling2::hparams::{Hparams, PASSES_OVERRIDE};
+use model::arch::inkling2::hparams::{Hparams, PASSES_OVERRIDE, trained_passes};
 use model::arch::inkling2::place::{self, Inputs};
 use model::arch::place_hybrid::PlaceError;
 use model::placement::accepts::fused_w13_runs;
@@ -703,9 +703,9 @@ impl Weights {
         let header = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let header = match passes {
             Some(p) => {
-                let trained = header.arch_get_u64("num_loops").ok_or_else(|| {
+                let trained = trained_passes(&header).ok_or_else(|| {
                     format!(
-                        "{}={p}: {} carries no num_loops: it holds no loop to run at another count",
+                        "{}={p}: {} carries no pass count: it holds no loop to run at another count",
                         bloomery_levers::INK2_PASSES,
                         path.display()
                     )
