@@ -6671,7 +6671,9 @@ mod tests {
         let line = |pass: &str, ahead: &str| {
             format!(
                 "{} rereads=0 reread_bytes=0 reread_us=0{ahead}",
-                PASS_OLD.replace("driver", pass)
+                PASS_OLD
+                    .replace("driver", pass)
+                    .replace("kept=1 ", "kept=1 rows=1 ")
             )
         };
         let read = |lines: &[String]| {
