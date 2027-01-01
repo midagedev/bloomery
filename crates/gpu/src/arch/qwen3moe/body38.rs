@@ -6223,14 +6223,16 @@ impl GpuModel<Body38> {
         let start = self.pos();
         let history = self.body_parts(WHAT_P)?.2.hybrid.call_history(start);
         let tapped = sink.is_some();
-        let next = heat_call(
+        // What a call of whole layers leaves behind it, the lent slots' way back and the pick of the
+        // card's experts, waits for the next call ([`Body38::settle_bulk`]), not for this one's token.
+        heat_call(
             self,
             history,
             |m, returns| m.stream_begin(resolved, tokens.len(), (returns, tapped)),
             |m| m.feed_marked(tokens, resolved, sink, head),
             |m, kept, ok| {
                 let (gpu, _, body) = m.body_parts(WHAT_P)?;
-                let back = body.end_whole(gpu);
+                let back = body.end_whole(gpu, ok);
                 let ended = m.stream_end(kept).and(back);
                 if !ok {
                     // A unit that failed past its launch recorded rows its
@@ -6243,10 +6245,7 @@ impl GpuModel<Body38> {
                 }
                 ended
             },
-        )?;
-        let (gpu, _, body) = self.body_parts(WHAT_P)?;
-        body.reseat_behind(gpu.stream())?;
-        Ok(next)
+        )
     }
 
     /// The card bytes the plan's K/V floor still counts for the planned slots but
@@ -8957,8 +8956,8 @@ impl Body38 {
 impl TierBody for Body38 {
     type Experts = HostRun;
 
-    /// The slots the last long prompt lent hold their experts again
-    /// ([`Body38::settle_bulk`]).
+    /// The slots the last long prompt lent hold their experts again, and the card's experts are those
+    /// it chose ([`Body38::settle_bulk`]).
     fn residency_ready(&mut self) -> Result<(), GpuError> {
         self.settle_bulk()
     }

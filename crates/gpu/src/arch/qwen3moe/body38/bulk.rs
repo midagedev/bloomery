@@ -33,7 +33,9 @@
 //!
 //! The copies choose no expert for the card, as the ubatches' walk does while it streams. A call that
 //! begins a sequence therefore has the card's experts chosen behind it, by what its last rows routed to
-//! ([`crate::host::reseat`]).
+//! ([`crate::host::reseat`]). Neither that pick nor the lent slots' way back holds the call's own token: both
+//! are made ahead of the next thing that reads or moves the card's experts, whatever sequence it is of
+//! ([`Body38::settle_bulk`]).
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -50,7 +52,7 @@ use model::arch::qwen35moe::bulk::{
 use runtime::bulk::{beside, even_walks};
 use runtime::reseat::{Policy, TOKENS};
 
-use super::{Body38, LOST, Plant, TargetRows, Unit38, WHAT, WalkRows38, dense_rows, geo, planted};
+use super::{Body38, Plant, TargetRows, Unit38, WHAT, WalkRows38, dense_rows, geo, planted};
 use crate::arch::qwen3moe::card38::Walk38;
 use crate::arch::qwen3moe::scratch38::final_res;
 use crate::arch::qwen3moe::wide38::{Carried38, KeepIds, RouteBy};
@@ -442,8 +444,8 @@ impl Body38 {
         })
     }
 
-    /// What the pick behind the last call that began a sequence did; `None` where none ran since the last
-    /// reading.
+    /// What the pick behind the last call that began a sequence did, once something after the call made it
+    /// ([`Body38::settle_bulk`]); `None` where none ran since the last reading.
     pub fn take_bulk_reseat(&mut self) -> Option<Reseated> {
         self.bulk.as_deref_mut()?.did.take()
     }
@@ -482,23 +484,30 @@ impl Body38 {
     /// A gate's read of the card's experts ([`BulkLayers::card_digests`]). Refused by name: a load with no
     /// long prompt armed.
     pub fn card_digests(&mut self, gpu: &Gpu) -> Result<BTreeMap<(usize, u32), u64>, GpuError> {
+        self.settle_bulk()?;
         let bulk = self.bulk.as_deref_mut().ok_or(NONE)?;
         let machine = self.hybrid.swap().ok_or(NONE)?;
         bulk.layers.card_digests(machine, gpu.stream())
     }
 
-    /// Wait until the slots the last long prompt lent hold their experts again ([`BulkLayers::settle`]):
-    /// before anything reads or moves the card's experts. Refused by name while a call holds them, and for
-    /// good behind one that unwound.
+    /// Wait until the slots the last long prompt lent hold their experts again ([`BulkLayers::settle`]), and
+    /// make the pick it still owes ([`Body38::pick_behind`]): before anything reads or moves the card's
+    /// experts. Refused by name while a call holds them, and for good behind one that unwound.
     pub(super) fn settle_bulk(&mut self) -> Result<(), GpuError> {
-        match self.bulk.as_deref_mut() {
-            Some(b) if b.open.is_some() => Err(GpuError::state(
+        let Some(bulk) = self.bulk.as_deref_mut() else {
+            return Ok(());
+        };
+        if bulk.open.is_some() {
+            return Err(GpuError::state(
                 WHAT,
                 "the end of the prompt call that borrows the card's experts",
-            )),
-            Some(b) => b.layers.settle(),
-            None => Ok(()),
+            ));
         }
+        bulk.layers.settle()?;
+        if std::mem::take(&mut bulk.picks) {
+            self.pick_behind()?;
+        }
+        Ok(())
     }
 
     /// Whether a ubatch call of `n` ids asks for walks of whole layers wherever its K/V lies.
@@ -526,11 +535,12 @@ impl Body38 {
         (begins, tapped): (bool, bool),
     ) -> Result<bool, GpuError> {
         let end = start + launch_u32(WHAT, "positions", n)?;
+        self.settle_bulk()?;
         let reads = self.reads_in_place(end as usize);
         let Some(bulk) = self.bulk.as_deref_mut() else {
             return Ok(false);
         };
-        (bulk.asked, bulk.picks) = (None, false);
+        bulk.asked = None;
         let (least, widths) = (bulk.least.of(reads), [bulk.most, bulk.most / 2]);
         let route = bulk.route;
         if !bulk_asks(n, least, bulk.most) {
@@ -1064,10 +1074,11 @@ impl Body38 {
         Ok(())
     }
 
-    /// The prompt call's end, whatever it came to: a loan its units left open is one of a call that failed
-    /// ([`Body38::give_back`]). Nothing of it is the next call's.
-    pub(super) fn end_whole(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+    /// The prompt call's end, `ok` when its units all ran: a loan they left open is one of a call that failed
+    /// ([`Body38::give_back`]), which owes no pick either. Nothing of it is the next call's.
+    pub(super) fn end_whole(&mut self, gpu: &Gpu, ok: bool) -> Result<(), GpuError> {
         let end = |body: &mut Body38, bulk: &mut Box<Bulk38>| {
+            bulk.picks &= ok;
             if bulk.open.is_none() {
                 bulk.asked = None;
                 return Ok(());
@@ -1078,42 +1089,25 @@ impl Body38 {
         beside(self, |body| &mut body.bulk, end).unwrap_or(Ok(()))
     }
 
-    /// Behind a call that began a sequence as walks of whole layers: the card's experts by the rows it just
-    /// routed ([`crate::host::reseat`]). The lent slots hold theirs again first, and a move is made that pays
-    /// back within [`TOKENS`] tokens. The last layer keeps its experts: it ran the rows something read
-    /// alone. Nothing behind any other call.
+    /// The pick a call that began a sequence as walks of whole layers owes: the card's experts by the rows it
+    /// routed ([`crate::host::reseat`]), the lent slots holding theirs again. A move is made that pays back
+    /// within [`TOKENS`] tokens. The last layer keeps its experts: it ran the rows something read alone.
     ///
     /// # Errors
-    /// The model then refuses every call until its reset: the caller gets no token for the rows the stores
-    /// took.
-    pub(super) fn reseat_behind(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
-        let Some(bulk) = self.bulk.as_deref_mut() else {
-            return Ok(());
-        };
-        if !std::mem::take(&mut bulk.picks) {
-            return Ok(());
-        }
+    /// The machine's, behind which every layer keeps the set it had: the error is the call's that came for
+    /// the experts, which has launched nothing, and the stores stand where the prompt left them.
+    fn pick_behind(&mut self) -> Result<(), GpuError> {
         let layers = 0..self.plans.len().saturating_sub(1);
-        let picked = (bulk.layers.settle())
-            .and_then(|()| bulk.tail.close())
-            .and_then(|()| {
-                let tail = &bulk.tail;
-                self.hybrid.reseat(
-                    stream,
-                    (layers, self.geo.experts),
-                    Policy::Pays { tokens: TOKENS },
-                    |l, counts| tail.count(&[l], counts),
-                )
-            });
-        match picked {
-            Ok(did) => {
-                bulk.did = did;
-                self.residency_moved()
-            }
-            Err(e) => {
-                self.held = LOST;
-                Err(e)
-            }
-        }
+        let stream = Arc::clone(&self.engine);
+        let bulk = self.bulk.as_deref_mut().ok_or(NONE)?;
+        bulk.tail.close()?;
+        let tail = &bulk.tail;
+        bulk.did = self.hybrid.reseat(
+            &stream,
+            (layers, self.geo.experts),
+            Policy::Pays { tokens: TOKENS },
+            |l, counts| tail.count(&[l], counts),
+        )?;
+        self.residency_moved()
     }
 }

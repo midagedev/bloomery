@@ -26,8 +26,13 @@
 //! needs where a launch ran and not where none did, and no checkpoint of a call that failed is there to cut back
 //! to; and with too few experts left on the card the prompt runs as ubatches, names why once, and as walks again
 //! when they are back. There too the prompt walks on a second slot, whose neighbour's stores stand still, and
-//! last, the card with no room for a copy of the K/V and the least number of ids the load's own, as two calls,
+//! the card with no room for a copy of the K/V and the least number of ids the load's own, as two calls,
 //! each of them under that number and sent on a walk by what its ubatches would read of the host in place.
+//!
+//! A call's id comes ahead of the lent slots' way back and of the pick behind the call: the pick is not made
+//! when the call returns, and is when the next call has come, the call's own second one, another slot's or a
+//! step. The step right behind the id says what it says once the slots are whole again, within
+//! [`ARMS_MAX_DLOGIT`]: the seats the picks leave may differ, and a slot's bytes that are not back yet may not.
 //!
 //! A loan of two segments takes a file of more layers: the fixture's four lend at most 256 slots each, and
 //! two segments of 512 leave nothing of them for the rows. Six would do: 6 · 248 slots against the 1,024 and
@@ -45,6 +50,7 @@ use bloomery_gpu::arch::qwen3moe::{
 use bloomery_gpu::draft_taps::CardTaps;
 use bloomery_gpu::host::bulk::{HeldFailure, LoanStep};
 use bloomery_gpu::host::bulk_layers::Seats;
+use bloomery_gpu::host::served::TierBody as _;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::kv_format::KvQ8;
 use bloomery_gpu::{ElasticBody as _, GpuError, KvRoomBody as _};
@@ -522,16 +528,20 @@ impl Case {
         let parts = got.parted(want);
         let body = m.body_parts(WHAT)?.2;
         let (took, went) = (body.take_bulk().unwrap_or_default(), body.bulk_went());
-        let picked = body.take_bulk_reseat().is_some();
+        // The first call's pick is the second one's to make; a lone call's is still owed.
+        let made = body.take_bulk_reseat().is_some();
+        body.residency_ready()?;
+        let picked = made || body.take_bulk_reseat().is_some();
         let ok = parts.is_empty()
             && (took.ids, took.walks) == (IDS, walks)
             && took.lane.experts >= off_card * walks as u64
             && picked
+            && made == (from > 0)
             && went.is_none();
         println!(
             "{WHAT} {what}: {} ids in {} walks of whole layers (want {IDS} in {walks}), {} experts copied (at \
-             least {off_card} a walk), a pick behind them: {picked}, said {went:?}; apart from the whole \
-             card's ubatches: {parts:?} {}",
+             least {off_card} a walk), a pick behind them: {picked}, made by the call's end: {made}, said \
+             {went:?}; apart from the whole card's ubatches: {parts:?} {}",
             took.ids,
             took.walks,
             took.lane.experts,
@@ -863,6 +873,7 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
     let what = format!("two calls, the second from {START}");
     ok &= Case::holds_from(m, &what, held, (own.walks, off_card), START)?;
     ok &= returned(m, &before, "behind the two calls")?;
+    ok &= next_step(m, ids)?;
     Ok(ok)
 }
 
@@ -979,8 +990,10 @@ fn neighbour(
     m.prompt38(&other, Prompt38::Gemm)?;
     let (stood, ring) = stores(m)?;
     let body = m.body_parts(WHAT)?.2;
-    let walked = body.take_bulk().is_some() && body.take_bulk_reseat().is_some();
+    let walked = body.take_bulk().is_some() && body.take_bulk_reseat().is_none();
     m.select_slot(1)?;
+    m.reset()?;
+    let picked = m.body_parts(WHAT)?.2.take_bulk_reseat().is_some();
     let mut ok = Case::holds(m, "a second slot", held, (1, off_card))?;
     m.reset()?;
     m.select_slot(0)?;
@@ -989,11 +1002,42 @@ fn neighbour(
         && (now.iter().zip(&stood)).all(|(a, b)| a.same_bits(b))
         && same_bits(&now_ring, &ring);
     println!(
-        "{WHAT} the first slot behind the second's walk: its own walked: {walked}, its stores stand still: \
-         {still} {}",
-        verdict(walked && still)
+        "{WHAT} the first slot behind the second's walk: its own walked and left its pick: {walked}, which the \
+         second slot's first call made: {picked}, its stores stand still: {still} {}",
+        verdict(walked && picked && still)
     );
-    ok &= walked && still;
+    ok &= walked && picked && still;
+    Ok(ok)
+}
+
+/// The step behind the prompt's id, once the lent slots are whole again and then at once.
+fn next_step(m: &mut Qwen38Model, ids: &[u32]) -> Result<bool, GateError> {
+    let mut said = Vec::new();
+    for whole in [true, false] {
+        fresh(m)?;
+        m.residency_reset()?;
+        let id = m.prompt38(ids, Prompt38::Gemm)?;
+        let body = m.body_parts(WHAT)?.2;
+        let owed = body.take_bulk().is_some() && body.take_bulk_reseat().is_none();
+        if whole {
+            body.residency_ready()?;
+        }
+        m.step(&[id])?;
+        let picked = m.body_parts(WHAT)?.2.take_bulk_reseat().is_some();
+        said.push((id, owed && picked, m.logits()?));
+    }
+    let [(id, a, settled), (again, b, at_once)] = said.as_slice() else {
+        return Err(format!("{WHAT} {} steps of two", said.len()).into());
+    };
+    let far = (settled.iter().zip(at_once))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let ok = id == again && *a && *b && far.is_finite() && far <= ARMS_MAX_DLOGIT;
+    println!(
+        "{WHAT} the step behind the id {id} and {again}: the pick left to it: {a}, {b}; its logits at once and \
+         behind the lent slots' way back {far:.3e} apart (at most {ARMS_MAX_DLOGIT}) {}",
+        verdict(ok)
+    );
     Ok(ok)
 }
 

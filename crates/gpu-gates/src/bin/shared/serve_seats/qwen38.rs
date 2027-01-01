@@ -534,6 +534,7 @@ use bloomery_gpu::checkpoint::restore::restore_streamed;
 use bloomery_gpu::checkpoint::saved::SaveLane;
 use bloomery_gpu::host::costs::{Source, Store};
 use bloomery_gpu::host::route_trace::RouteTrace;
+use bloomery_gpu::host::served::TierBody as _;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::kv_format::{KvChoice, KvFrom, KvQ8};
 use bloomery_gpu::model::ChainBody;
@@ -4316,6 +4317,8 @@ impl Q38 {
             return Ok(());
         }
         let body = self.s.model_mut().body_parts("bloomery-serve-qwen38")?.2;
+        // The pick behind a long call is made now, so that its record is not the next call's.
+        body.residency_ready()?;
         drop(body.take_stream_records());
         drop(body.take_xstream_records());
         drop(body.take_residency_passes());
