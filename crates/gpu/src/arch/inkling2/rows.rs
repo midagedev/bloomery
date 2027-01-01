@@ -59,7 +59,7 @@ pub(in crate::arch::inkling2) struct VerifyBufs {
     pub(super) part_v: DeviceBuffer<f32>,
     pub(super) part_ms: DeviceBuffer<f32>,
     pub(super) mix: MixStepScratch,
-    /// The projections of a layer `norm_proj` does not run.
+    /// The output projections of every layer, and the others of a layer `norm_proj` does not run.
     pub(super) by: ByName,
     leg: LegBufs,
 }

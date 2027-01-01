@@ -209,6 +209,12 @@ fn draft(s: Stated, target: Target) -> Result<Draft, Error> {
             s.heads, s.kv_heads
         )));
     }
+    if s.heads.checked_mul(s.head_dim).is_none() || s.rank.checked_mul(3).is_none() {
+        return Err(Error::Unsupported(format!(
+            "{} heads of {} and a rank of {}: a row past the address range",
+            s.heads, s.head_dim, s.rank
+        )));
+    }
     let shape = DsparkShape {
         block: s.block,
         row0_drafts: false,
@@ -1300,6 +1306,19 @@ mod tests {
         assert!(matches!(
             read_gguf(&short, mini()),
             Err(Error::Unsupported(m)) if m.contains("200000 ids for a target of 200058")
+        ));
+        // 2^57 + 24 heads of 128 wrap to the file's own 3,072.
+        let wraps = published(|kvs, _| {
+            for (_, v) in kvs
+                .iter_mut()
+                .filter(|(k, _)| k == "dflash.attention.head_count")
+            {
+                *v = GgufValue::U64((1 << 57) + 24);
+            }
+        });
+        assert!(matches!(
+            read_gguf(&wraps, mini()),
+            Err(Error::Unsupported(m)) if m.contains("past the address range")
         ));
         let bare = published(|_, t| t.retain(|(n, _)| n != "markov_ctx_mix.weight"));
         assert!(matches!(
