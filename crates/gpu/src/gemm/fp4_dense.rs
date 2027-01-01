@@ -47,8 +47,9 @@ const ROWS: usize = 128;
 /// 65,536 shared out, or 256 threads of 255.
 const WIDE: usize = 256;
 const NARROW: usize = 128;
-/// The width the launchers take: [`WIDE`] while ptxas holds each of its three entries in 128 registers with no spill
-/// (`gate-ptx-spill`), else [`NARROW`]. An entry that wants a 129th register keeps its sums in local memory.
+/// The width the launchers take: [`WIDE`] while ptxas holds the K walk of each of its three entries in 128 registers,
+/// else [`NARROW`]: a walk that wants a 129th register keeps its sums in local memory. The fused entry stores four
+/// registers before its walk and reads them after it (the pins of `gate-ptx-spill`).
 const COLS: usize = WIDE;
 /// Code stages. A step's copies land two steps ahead.
 const STAGES: usize = 3;

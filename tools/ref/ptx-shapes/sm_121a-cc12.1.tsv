@@ -1092,7 +1092,7 @@ generate_ds41 sigmoid_grouped_512_8_router 0 0
 generate_ds41 sigmoid_grouped_512_8_router_pick 0 0
 generate_ds41 sigmoid_grouped_64_8_router 0 0
 generate_ds41 sigmoid_grouped_64_8_router_pick 0 0
-# PIN(2026-12-31): the wide form of the grouped GEMM (crates/gpu/src/gemm/wide.rs), a block of 512 threads alone on its SM, at 0/0 [derived: every array of its walk is indexed by constants once unrolled, and the count of live values is about 100 to 116 of the 128 registers launch_bounds(512, 1) leaves a thread; IQ2_S, IQ2_XS and Q6_K are the nearest to it]. Not measured.
+# PIN(2026-12-31): the wide form of the grouped GEMM (crates/gpu/src/gemm/wide.rs), a block of 512 threads alone on its SM, at 0/0 [derived: every array of its walk is indexed by constants once unrolled, and the count of live values is about 100 to 116 of the 128 registers launch_bounds(512, 1) leaves a thread; IQ2_S, IQ2_XS and Q6_K are the nearest to it]. Not measured on this arch/capability; the first scan of the entries (sm_120a cc 12.0, 2027-01-01) read 8 to 488 B of spill, so the count is short: the 0/0 rows stay as strict pins until this pair is scanned, not a no-spill claim.
 generate_ds41 gemm_iq1m_wide 0 0
 generate_ds41 gemm_iq1s_wide 0 0
 generate_ds41 gemm_iq2s_wide 0 0
@@ -1117,3 +1117,105 @@ generate_ds41 gemm_q8_0p_even 0 0
 generate_ds41 gemm_q8_0p_even_bf16 0 0
 # PIN(2026-12-31): best_part_rows (crates/gpu/src/best.rs), best_part's body over a group of a wider head's rows: unmeasured on this arch/capability; strict 0/0 pins until a scan reads it, not a measured no-spill claim.
 generate_ds41 best_part_rows 0 0
+# PIN(2027-01-01): the interleaved-column kernels (crates/gpu/src/cols4.rs), 13 types at one and two banks of four columns, and their quantizer: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim. The sm_120a scan of this day reads q5_k_cols4 16/8, q6_k_cols4 44/24 and the rest 0/0.
+generate_ds41 iq1_m_cols4 0 0
+generate_ds41 iq1_m_cols4_two 0 0
+generate_ds41 iq1_m_cols8 0 0
+generate_ds41 iq1_m_cols8_two 0 0
+generate_ds41 iq1_s_cols4 0 0
+generate_ds41 iq1_s_cols4_two 0 0
+generate_ds41 iq1_s_cols8 0 0
+generate_ds41 iq1_s_cols8_two 0 0
+generate_ds41 iq2_s_cols4 0 0
+generate_ds41 iq2_s_cols4_two 0 0
+generate_ds41 iq2_s_cols8 0 0
+generate_ds41 iq2_s_cols8_two 0 0
+generate_ds41 iq2_xs_cols4 0 0
+generate_ds41 iq2_xs_cols4_two 0 0
+generate_ds41 iq2_xs_cols8 0 0
+generate_ds41 iq2_xs_cols8_two 0 0
+generate_ds41 iq2_xxs_cols4 0 0
+generate_ds41 iq2_xxs_cols4_two 0 0
+generate_ds41 iq2_xxs_cols8 0 0
+generate_ds41 iq2_xxs_cols8_two 0 0
+generate_ds41 iq3_s_cols4 0 0
+generate_ds41 iq3_s_cols4_two 0 0
+generate_ds41 iq3_s_cols8 0 0
+generate_ds41 iq3_s_cols8_two 0 0
+generate_ds41 iq3_xxs_cols4 0 0
+generate_ds41 iq3_xxs_cols4_two 0 0
+generate_ds41 iq3_xxs_cols8 0 0
+generate_ds41 iq3_xxs_cols8_two 0 0
+generate_ds41 iq4_xs_cols4 0 0
+generate_ds41 iq4_xs_cols4_two 0 0
+generate_ds41 iq4_xs_cols8 0 0
+generate_ds41 iq4_xs_cols8_two 0 0
+generate_ds41 q2_0_cols4 0 0
+generate_ds41 q2_0_cols4_two 0 0
+generate_ds41 q2_0_cols8 0 0
+generate_ds41 q2_0_cols8_two 0 0
+generate_ds41 q2_k_cols4 0 0
+generate_ds41 q2_k_cols4_two 0 0
+generate_ds41 q2_k_cols8 0 0
+generate_ds41 q2_k_cols8_two 0 0
+generate_ds41 q4_k_cols4 0 0
+generate_ds41 q4_k_cols4_two 0 0
+generate_ds41 q4_k_cols8 0 0
+generate_ds41 q4_k_cols8_two 0 0
+generate_ds41 q5_k_cols4 0 0
+generate_ds41 q5_k_cols4_two 0 0
+generate_ds41 q5_k_cols8 0 0
+generate_ds41 q5_k_cols8_two 0 0
+generate_ds41 q6_k_cols4 0 0
+generate_ds41 q6_k_cols4_two 0 0
+generate_ds41 q6_k_cols8 0 0
+generate_ds41 q6_k_cols8_two 0 0
+generate_ds41 quantize_q8_1_cols4 0 0
+# PIN(2027-01-01): the routed gate and up into q8_1 (crates/gpu/src/raw_gate_up_q8.rs): unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim. The sm_120a scan of this day reads iq3_s_gate_up_q8 64/32 and the rest 0/0.
+generate_ds41 iq1_m_gate_up_q8 0 0
+generate_ds41 iq1_s_gate_up_q8 0 0
+generate_ds41 iq2_s_gate_up_q8 0 0
+generate_ds41 iq2_xs_gate_up_q8 0 0
+generate_ds41 iq2_xxs_gate_up_q8 0 0
+generate_ds41 iq3_s_gate_up_q8 0 0
+generate_ds41 iq3_xxs_gate_up_q8 0 0
+generate_ds41 iq4_xs_gate_up_q8 0 0
+# PIN(2027-01-01): the NVFP4 tiles of 256 and 128 columns (crates/gpu/src/gemm/fp4_dense.rs): unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim. The sm_120a scan of this day reads gate_up_nvfp4_dense 44/80, gate_up_nvfp4_dense_c128 0/64 and the rest 0/0.
+generate_ds41 gate_up_nvfp4_dense 0 0
+generate_ds41 gate_up_nvfp4_dense_c128 0 0
+generate_ds41 gemm_nvfp4_dense 0 0
+generate_ds41 gemm_nvfp4_dense_bf16 0 0
+generate_ds41 gemm_nvfp4_dense_bf16_c128 0 0
+generate_ds41 gemm_nvfp4_dense_c128 0 0
+# PIN(2027-01-01): a low-bit matrix as NVFP4 planes (crates/gpu/src/gemm/twin.rs) and q8_1 rows as FP4 ones (gemm/fp4_rows.rs): unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim.
+generate_ds41 q8_1_rows_as_fp4 0 0
+generate_ds41 twin_iq1m 0 0
+generate_ds41 twin_iq1s 0 0
+generate_ds41 twin_iq2s 0 0
+generate_ds41 twin_iq2xs 0 0
+generate_ds41 twin_iq2xxs 0 0
+generate_ds41 twin_iq3s 0 0
+generate_ds41 twin_iq3xxs 0 0
+generate_ds41 twin_iq4xs 0 0
+generate_ds41 twin_q2_0 0 0
+generate_ds41 twin_q2k 0 0
+generate_ds41 twin_q3k 0 0
+generate_ds41 twin_q4k 0 0
+generate_ds41 twin_q5k 0 0
+generate_ds41 twin_q6k 0 0
+# PIN(2027-01-01): the verify pass's kernels: wide joins (dense_join.rs), the delta layers' rows (linear/{conv_rows,delta_verify,norm_gate}.rs), the steered pick (route_steer.rs), two rows' attention (flash_gqa_rows.rs) and the listed head rows (head_rows.rs): unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim.
+generate_ds41 dense_join_wide_2 0 0
+generate_ds41 dense_join_wide_4 0 0
+generate_ds41 gdn_conv_rows 0 0
+generate_ds41 gdn_delta_verify 0 0
+generate_ds41 gdn_norm_gate_cols4 0 0
+generate_ds41 gqa_flash_seg_mma_256_r2g6 0 0
+generate_ds41 iq4_xs_gemv_ids 0 0
+generate_ds41 q4k_gemv_ids 0 0
+generate_ds41 q5k_gemv_ids 0 0
+generate_ds41 softmax_route_steer_512 0 0
+# PIN(2027-01-01): Ling 3.3's delta records (linear/kda_records.rs) and its router of 128 experts in groups (route_body.rs): unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim.
+generate_ds41 kda_delta_records 0 0
+generate_ds41 kda_delta_settle 0 0
+generate_ds41 sigmoid_grouped_128_4_router 0 0
+generate_ds41 sigmoid_grouped_128_4_router_pick 0 0

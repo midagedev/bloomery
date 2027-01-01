@@ -1067,6 +1067,8 @@ generate_mistral5 wide_write_read 0 0
 # ptxas 13.3.73, sm_120a, JIT on the RTX 5090, each unpinned (FAIL) first, then pinned at its 0/0.
 generate_mistral5 latent_sum_norm_hsum_768 0 0
 generate_mistral5 wide_write_read_3x3072 0 0
+# PIN(2027-01-01): the draft block's lane form (crates/gpu-mistral5/src/wide.rs), its first reading, by gate-ptx-spill of 2027-01-01 on tree 3b3a2a30e (ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09): 0/0.
+generate_mistral5 wide_write_read_1x3072 0 0
 # The router of a step and of a verify of up to four rows. Measured 2026-12-22 on ptxas 13.3.73, sm_120a, JIT on the RTX 5090,
 # unpinned (FAIL) first, then pinned at its 0/0.
 generate_mistral5 route_rows_512_10 0 0
@@ -1163,28 +1165,131 @@ generate_ds41 sigmoid_grouped_512_8_router 0 0
 generate_ds41 sigmoid_grouped_512_8_router_pick 0 0
 generate_ds41 sigmoid_grouped_64_8_router 0 0
 generate_ds41 sigmoid_grouped_64_8_router_pick 0 0
-# PIN(2026-12-31): the wide form of the grouped GEMM (crates/gpu/src/gemm/wide.rs), a block of 512 threads alone on its SM, at 0/0 [derived: every array of its walk is indexed by constants once unrolled, and the count of live values is about 100 to 116 of the 128 registers launch_bounds(512, 1) leaves a thread; IQ2_S, IQ2_XS and Q6_K are the nearest to it]. Not measured.
-generate_ds41 gemm_iq1m_wide 0 0
-generate_ds41 gemm_iq1s_wide 0 0
-generate_ds41 gemm_iq2s_wide 0 0
-generate_ds41 gemm_iq2xs_wide 0 0
-generate_ds41 gemm_iq2xxs_wide 0 0
-generate_ds41 gemm_iq3s_wide 0 0
-generate_ds41 gemm_iq3xxs_wide 0 0
-generate_ds41 gemm_iq4xs_wide 0 0
-generate_ds41 gemm_iq4xs_wide_bf16 0 0
-generate_ds41 gemm_q1_0_wide 0 0
-generate_ds41 gemm_q2k_wide 0 0
-generate_ds41 gemm_q3k_wide 0 0
-generate_ds41 gemm_q3k_wide_bf16 0 0
-generate_ds41 gemm_q4k_wide 0 0
-generate_ds41 gemm_q4k_wide_bf16 0 0
-generate_ds41 gemm_q5k_wide 0 0
-generate_ds41 gemm_q5k_wide_bf16 0 0
-generate_ds41 gemm_q6k_wide 0 0
-generate_ds41 gemm_q6k_wide_bf16 0 0
+# PIN(2027-01-01): the wide form of the grouped GEMM (crates/gpu/src/gemm/wide.rs), a block of 512 threads alone on its SM, its first reading, by gate-ptx-spill of 2027-01-01 on tree 3b3a2a30e (ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09): all nineteen entries spill, 8 B (IQ1_S) to 488 B (Q5_K as BF16). The 0/0 before it was [derived] from about 100 to 116 live values of the 128 registers launch_bounds(512, 1) leaves a thread, a count the scan shows short.
+generate_ds41 gemm_iq1m_wide 24 16
+generate_ds41 gemm_iq1s_wide 8 8
+generate_ds41 gemm_iq2s_wide 152 72
+generate_ds41 gemm_iq2xs_wide 160 72
+generate_ds41 gemm_iq2xxs_wide 72 40
+generate_ds41 gemm_iq3s_wide 96 48
+generate_ds41 gemm_iq3xxs_wide 72 40
+generate_ds41 gemm_iq4xs_wide 96 48
+generate_ds41 gemm_iq4xs_wide_bf16 96 48
+generate_ds41 gemm_q1_0_wide 32 16
+generate_ds41 gemm_q2k_wide 136 64
+generate_ds41 gemm_q3k_wide 16 8
+generate_ds41 gemm_q3k_wide_bf16 16 8
+generate_ds41 gemm_q4k_wide 348 96
+generate_ds41 gemm_q4k_wide_bf16 348 96
+generate_ds41 gemm_q5k_wide 472 104
+generate_ds41 gemm_q5k_wide_bf16 488 104
+generate_ds41 gemm_q6k_wide 448 104
+generate_ds41 gemm_q6k_wide_bf16 448 104
 # PIN(2026-12-31): gemm_q8_0p's walk over a one-expert table's slots in the launch's own equal tiles (crates/gpu/src/gemm/gemm32.rs), at gemm_q8_0p's 0/0 [derived: the walk is the same, the tile's start and length come from two divisions before it]. Not measured.
 generate_ds41 gemm_q8_0p_even 0 0
 generate_ds41 gemm_q8_0p_even_bf16 0 0
 # PIN(2026-12-31): best_part_rows (crates/gpu/src/best.rs), best_part's body over a group of a wider head's rows: unmeasured on this arch/capability; strict 0/0 pins until a scan reads it, not a measured no-spill claim.
 generate_ds41 best_part_rows 0 0
+# PIN(2027-01-01): gate-ptx-spill of 2027-01-01 on tree 3b3a2a30e (ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09) read every row of this table: the new entries below at the values it read, the gemm_nvfp4p and gemm_q8_0p_slab families above their pins, and each row above whose line says «unmeasured» or «not measured» with no later line at the 0/0 it is pinned to.
+# PIN(2027-01-01): the interleaved-column kernels (crates/gpu/src/cols4.rs), 13 types at one and two banks of four columns, and their quantizer, their first reading, by the scan above: q5_k_cols4 and q6_k_cols4 alone spill: a pass holds two strides of Q5_K and four of Q6_K ahead of its dots, 138 and 141 live words at the peak of their PTX [derived: live ranges of the entries' PTX] against the 128 registers ptxas takes for the block. Q6_K's pair form holds half as many strides and reads 0/0.
+generate_ds41 iq1_m_cols4 0 0
+generate_ds41 iq1_m_cols4_two 0 0
+generate_ds41 iq1_m_cols8 0 0
+generate_ds41 iq1_m_cols8_two 0 0
+generate_ds41 iq1_s_cols4 0 0
+generate_ds41 iq1_s_cols4_two 0 0
+generate_ds41 iq1_s_cols8 0 0
+generate_ds41 iq1_s_cols8_two 0 0
+generate_ds41 iq2_s_cols4 0 0
+generate_ds41 iq2_s_cols4_two 0 0
+generate_ds41 iq2_s_cols8 0 0
+generate_ds41 iq2_s_cols8_two 0 0
+generate_ds41 iq2_xs_cols4 0 0
+generate_ds41 iq2_xs_cols4_two 0 0
+generate_ds41 iq2_xs_cols8 0 0
+generate_ds41 iq2_xs_cols8_two 0 0
+generate_ds41 iq2_xxs_cols4 0 0
+generate_ds41 iq2_xxs_cols4_two 0 0
+generate_ds41 iq2_xxs_cols8 0 0
+generate_ds41 iq2_xxs_cols8_two 0 0
+generate_ds41 iq3_s_cols4 0 0
+generate_ds41 iq3_s_cols4_two 0 0
+generate_ds41 iq3_s_cols8 0 0
+generate_ds41 iq3_s_cols8_two 0 0
+generate_ds41 iq3_xxs_cols4 0 0
+generate_ds41 iq3_xxs_cols4_two 0 0
+generate_ds41 iq3_xxs_cols8 0 0
+generate_ds41 iq3_xxs_cols8_two 0 0
+generate_ds41 iq4_xs_cols4 0 0
+generate_ds41 iq4_xs_cols4_two 0 0
+generate_ds41 iq4_xs_cols8 0 0
+generate_ds41 iq4_xs_cols8_two 0 0
+generate_ds41 q2_0_cols4 0 0
+generate_ds41 q2_0_cols4_two 0 0
+generate_ds41 q2_0_cols8 0 0
+generate_ds41 q2_0_cols8_two 0 0
+generate_ds41 q2_k_cols4 0 0
+generate_ds41 q2_k_cols4_two 0 0
+generate_ds41 q2_k_cols8 0 0
+generate_ds41 q2_k_cols8_two 0 0
+generate_ds41 q4_k_cols4 0 0
+generate_ds41 q4_k_cols4_two 0 0
+generate_ds41 q4_k_cols8 0 0
+generate_ds41 q4_k_cols8_two 0 0
+generate_ds41 q5_k_cols4 16 8
+generate_ds41 q5_k_cols4_two 0 0
+generate_ds41 q5_k_cols8 0 0
+generate_ds41 q5_k_cols8_two 0 0
+generate_ds41 q6_k_cols4 44 24
+generate_ds41 q6_k_cols4_two 0 0
+generate_ds41 q6_k_cols8 0 0
+generate_ds41 q6_k_cols8_two 0 0
+generate_ds41 quantize_q8_1_cols4 0 0
+# PIN(2027-01-01): the routed gate and up into q8_1 (crates/gpu/src/raw_gate_up_q8.rs), their first reading, by the scan above: iq3_s_gate_up_q8 alone spills: a lane holds a row pair and the next one, eight sub-blocks' raw words, and IQ3_S's are the widest of the eight types, 8 words (IQ2_S 7, IQ3_XXS and IQ4_XS 6) [derived: 64 words of weights beside 18 of the column, before the decode, of the 128 registers a 512-thread block leaves a thread].
+generate_ds41 iq1_m_gate_up_q8 0 0
+generate_ds41 iq1_s_gate_up_q8 0 0
+generate_ds41 iq2_s_gate_up_q8 0 0
+generate_ds41 iq2_xs_gate_up_q8 0 0
+generate_ds41 iq2_xxs_gate_up_q8 0 0
+generate_ds41 iq3_s_gate_up_q8 64 32
+generate_ds41 iq3_xxs_gate_up_q8 0 0
+generate_ds41 iq4_xs_gate_up_q8 0 0
+# PIN(2027-01-01): the NVFP4 tiles of 256 and 128 columns (crates/gpu/src/gemm/fp4_dense.rs), their first reading, by the scan above: the two fused entries keep their two stacks' four slices in a local array, 64 B; the 256-column one also stores 16 B of registers before the K walk and reads 28 B back after it. Neither is in the K loop [read from the entry's SASS: its stores and loads stand before the loop's head and behind its last branch].
+generate_ds41 gate_up_nvfp4_dense 44 80
+generate_ds41 gate_up_nvfp4_dense_c128 0 64
+generate_ds41 gemm_nvfp4_dense 0 0
+generate_ds41 gemm_nvfp4_dense_bf16 0 0
+generate_ds41 gemm_nvfp4_dense_bf16_c128 0 0
+generate_ds41 gemm_nvfp4_dense_c128 0 0
+# PIN(2027-01-01): a low-bit matrix as NVFP4 planes (crates/gpu/src/gemm/twin.rs) and q8_1 rows as FP4 ones (gemm/fp4_rows.rs), their first reading, by the scan above: 0/0.
+generate_ds41 q8_1_rows_as_fp4 0 0
+generate_ds41 twin_iq1m 0 0
+generate_ds41 twin_iq1s 0 0
+generate_ds41 twin_iq2s 0 0
+generate_ds41 twin_iq2xs 0 0
+generate_ds41 twin_iq2xxs 0 0
+generate_ds41 twin_iq3s 0 0
+generate_ds41 twin_iq3xxs 0 0
+generate_ds41 twin_iq4xs 0 0
+generate_ds41 twin_q2_0 0 0
+generate_ds41 twin_q2k 0 0
+generate_ds41 twin_q3k 0 0
+generate_ds41 twin_q4k 0 0
+generate_ds41 twin_q5k 0 0
+generate_ds41 twin_q6k 0 0
+# PIN(2027-01-01): the verify pass's kernels: wide joins (dense_join.rs), the delta layers' rows (linear/{conv_rows,delta_verify,norm_gate}.rs), the steered pick (route_steer.rs), two rows' attention (flash_gqa_rows.rs) and the listed head rows (head_rows.rs), their first reading, by the scan above: 0/0.
+generate_ds41 dense_join_wide_2 0 0
+generate_ds41 dense_join_wide_4 0 0
+generate_ds41 gdn_conv_rows 0 0
+generate_ds41 gdn_delta_verify 0 0
+generate_ds41 gdn_norm_gate_cols4 0 0
+generate_ds41 gqa_flash_seg_mma_256_r2g6 0 0
+generate_ds41 iq4_xs_gemv_ids 0 0
+generate_ds41 q4k_gemv_ids 0 0
+generate_ds41 q5k_gemv_ids 0 0
+generate_ds41 softmax_route_steer_512 0 0
+# PIN(2027-01-01): Ling 3.3's delta records (linear/kda_records.rs) and its router of 128 experts in groups (route_body.rs), their first reading, by the scan above: 0/0.
+generate_ds41 kda_delta_records 0 0
+generate_ds41 kda_delta_settle 0 0
+generate_ds41 sigmoid_grouped_128_4_router 0 0
+generate_ds41 sigmoid_grouped_128_4_router_pick 0 0
