@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, sys};
+use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, DeviceCopy, sys};
 
 use super::nvtier::DirectScratch;
 use super::page_hint::{self, HintCounts, Hinter};
@@ -1698,6 +1698,7 @@ pub struct Rooms {
     base: sys::CUdeviceptr,
     bytes: usize,
     at: usize,
+    views: usize,
     ctx: Arc<CudaContext>,
 }
 
@@ -1711,6 +1712,7 @@ impl Rooms {
             base: span.cu_deviceptr(),
             bytes: span.num_bytes(),
             at: 0,
+            views: 0,
             ctx: Arc::clone(ctx),
         }
     }
@@ -1733,6 +1735,7 @@ impl Rooms {
         }
         let at = self.base + self.at as u64;
         self.at = (self.at + bytes.next_multiple_of(ALIGN)).min(self.bytes);
+        self.views += bytes;
         // SAFETY: inside the span, which outlives the view ([`Rooms::over`]'s contract).
         Ok(unsafe { crate::tensor::borrowed(at, len, &self.ctx) })
     }
@@ -1747,6 +1750,13 @@ impl Rooms {
     #[must_use]
     pub fn left(&self) -> usize {
         self.bytes - self.at
+    }
+
+    /// The bytes of every view cut so far, those cut again from a mark each time: what the views'
+    /// holders report as theirs and the span holds once.
+    #[must_use]
+    pub fn views(&self) -> usize {
+        self.views
     }
 
     /// Where the next view starts, to cut the same bytes again ([`Rooms::back_to`]).
@@ -1764,6 +1774,54 @@ impl Rooms {
     /// Move on to byte `mark` at least.
     pub fn past(&mut self, mark: usize) {
         self.at = self.at.max(mark.min(self.bytes));
+    }
+}
+
+/// Where a scratch's buffers come from: allocations of their own, zeroed, or views of a room that
+/// other scratches cut too, holding whatever was last written there.
+pub struct Cells<'a> {
+    stream: &'a CudaStream,
+    room: Option<&'a mut Rooms>,
+}
+
+impl<'a> Cells<'a> {
+    /// Allocations of their own.
+    pub fn own(stream: &'a CudaStream) -> Cells<'a> {
+        Cells { stream, room: None }
+    }
+
+    /// Views of `room`.
+    pub fn of(stream: &'a CudaStream, room: &'a mut Rooms) -> Cells<'a> {
+        Cells {
+            stream,
+            room: Some(room),
+        }
+    }
+
+    /// The next buffer of `len` elements; an empty one takes nothing of a room.
+    pub fn take<T: DeviceCopy>(&mut self, len: usize) -> Result<DeviceBuffer<T>, GpuError> {
+        match &mut self.room {
+            Some(room) if len > 0 => room.take(len),
+            _ => Ok(DeviceBuffer::zeroed(self.stream, len)?),
+        }
+    }
+
+    /// The room to cut from; `None` for allocations.
+    pub fn room(&mut self) -> Option<&mut Rooms> {
+        self.room.as_deref_mut()
+    }
+
+    /// Where the room's next view starts ([`Rooms::mark`]); 0 for allocations.
+    #[must_use]
+    pub fn mark(&self) -> usize {
+        self.room.as_deref().map_or(0, Rooms::mark)
+    }
+
+    /// Cut the room again from `mark` ([`Rooms::back_to`]); nothing for allocations.
+    pub fn back_to(&mut self, mark: usize) {
+        if let Some(room) = &mut self.room {
+            room.back_to(mark);
+        }
     }
 }
 

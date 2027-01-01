@@ -289,7 +289,6 @@ fn prove(folder: &Path, gguf: &Path) -> (usize, usize) {
         held_by: None,
         integrated: false,
         margin_bytes: None,
-        compute_capability: None,
         granule_bytes: workstation::GRANULE,
     };
     let plan = |inputs: &PlanInputs| {

@@ -80,14 +80,6 @@ impl DeviceInfo {
     }
 }
 
-/// Whether a device of compute capability `major`.x runs the dense prompt
-/// sites on the BF16 tensor-core tile: the one rule the load
-/// (`gpu::dense_mma`) and a plan ([`CardSpec::dense_mma`]) read.
-#[must_use]
-pub const fn dense_mma(major: u32) -> bool {
-    major == 12
-}
-
 /// The class of card a format order is kept for: the formats a card runs
 /// fastest follow its compute capability and the build's native FP4 products,
 /// and an integrated device ranks beside them by its own pool.
@@ -164,7 +156,6 @@ pub fn spec_of_device(d: &DeviceInfo) -> CardSpec {
         held_by: held_word(&d.held_by),
         integrated: d.integrated,
         margin_bytes: None,
-        compute_capability: d.compute_capability,
         granule_bytes: d.granule_bytes.unwrap_or(GRANULE),
     }
 }

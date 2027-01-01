@@ -12,6 +12,7 @@ use super::f32tile::{
 use super::{BlockOrder, GemmAct32, GemmRoute};
 use crate::GpuError;
 use crate::elem::{RMS_THREADS, RMS_WARPS, gated_value, rms_scale_checked, rms_warp_tree};
+use crate::host::bulk::Rooms;
 use crate::linear::norm_gate::{NormGateTail, gate_act};
 use crate::mxfp6::{self, Mxfp6Bytes};
 use crate::q8f32::{E4m3Scales, E4m3Weight, Fp8B128Bytes, Mxfp8Bytes};
@@ -60,6 +61,16 @@ impl Act {
             q: DeviceBuffer::zeroed(stream, cols * k / 8)?,
             e: DeviceBuffer::zeroed(stream, cols * k / 64)?,
             scale: DeviceBuffer::zeroed(stream, cols)?,
+            gate_up: None,
+        })
+    }
+
+    /// [`Act::new`]'s planes as views of `room`.
+    pub(super) fn cut(room: &mut Rooms, cols: usize, k: usize) -> Result<Self, GpuError> {
+        Ok(Self {
+            q: room.take(cols * k / 8)?,
+            e: room.take(cols * k / 64)?,
+            scale: room.take(cols)?,
             gate_up: None,
         })
     }
