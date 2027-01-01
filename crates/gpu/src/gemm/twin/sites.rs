@@ -1,16 +1,20 @@
-//! The MXFP8 twins of a body's dense sites, by name ([`Fp8Twin`]): what a prompt unit of [`TWIN_ROWS`](super::TWIN_ROWS)
-//! rows or more reads in place of a low-bit matrix whose own product is slower and whose NVFP4 twin moves the answers too
-//! far.
+//! The 8-bit twins of a body's dense sites, by name: what a prompt unit of [`TWIN_ROWS`](super::TWIN_ROWS) rows or more
+//! reads in place of a low-bit matrix whose own product is slower and whose NVFP4 twin moves the answers too far. All of
+//! one [`TwinForm`], the load's: MXFP8 ([`Fp8Twin`]) or int8 ([`Int8Twin`]).
 //!
-//! A slot is written only when it holds another matrix than the one asked for ([`Fp8Sites::stand`]): a walk whose units
+//! A slot is written only when it holds another matrix than the one asked for ([`Twin8Sites::stand`]): a walk whose units
 //! follow each other within a layer, with a slot for each matrix a layer reads, writes each once whatever the units; one
 //! whose units each run every layer writes each once a unit, in a slot its sites share. The load lists the sites by slot,
-//! and the slots' bytes follow from the list alone ([`Fp8Sites::bytes_of`]), which its plan counts before it.
+//! and the slots' bytes follow from the list alone ([`TwinForm::slot_bytes`]), which its plan counts before it.
 
 use super::fp8::{Fp8Planes, Fp8Twin};
+use super::int8::{Int8Planes, Int8Twin, Outliers};
+use crate::fault::FaultSink;
+use crate::gemm::{GemmAct32, MmaForm};
 use crate::weights::{DevWeight, Weights};
 use crate::{Gpu, GpuError};
-use model::placement::kernels::mxfp8_slot_bytes;
+use cuda_core::{CudaStream, DeviceBuffer};
+use model::placement::kernels::TwinForm;
 
 /// One matrix that can stand in a slot.
 struct Site {
@@ -20,45 +24,54 @@ struct Site {
     slot: usize,
 }
 
-/// Named sites' MXFP8 planes, in slots they take turns in.
-pub struct Fp8Sites {
-    twin: Fp8Twin,
+/// The slots, in the load's form.
+enum Slots {
+    Mxfp8(Fp8Twin),
+    Int8(Int8Twin),
+}
+
+/// A site's planes, and for int8 ones the twin whose kernels multiply them.
+pub(crate) enum Planes8<'a> {
+    Mxfp8(Fp8Planes<'a>),
+    Int8(&'a Int8Twin, Int8Planes<'a>),
+}
+
+/// Named sites' 8-bit planes, in slots they take turns in.
+pub struct Twin8Sites {
+    twin: Slots,
     sites: Vec<Site>,
     /// The site each slot was last written for; `None` before its first and behind a write that failed.
     held: Vec<Option<usize>>,
     writes: u64,
 }
 
-impl Fp8Sites {
-    /// Whether the resident weight `w` has an MXFP8 twin on this build.
+impl Twin8Sites {
+    /// Whether the resident weight `w` has a twin of `form` on this build.
     #[must_use]
-    pub fn takes(w: &DevWeight) -> bool {
-        matches!(w, DevWeight::KQuant { ty, .. } if Fp8Twin::takes(*ty))
+    pub fn takes(form: TwinForm, w: &DevWeight) -> bool {
+        matches!(w, DevWeight::KQuant { ty, .. } if crate::NATIVE_FP4 && form.takes(*ty))
     }
 
-    /// The device bytes of a slot a list of `slots`, each list the values of the matrices that take turns in it; an empty
-    /// list makes none.
-    #[must_use]
-    pub fn bytes_of(slots: &[Vec<usize>]) -> usize {
-        let most = slots.iter().filter_map(|values| values.iter().max());
-        most.map(|&values| mxfp8_slot_bytes(values as u64) as usize)
-            .sum()
-    }
-
-    /// A slot a list of `slots`, the resident matrices that take turns in it, as large as the largest of them; an empty
-    /// list makes none. Load-time only. Refused by name: no matrix at all, one whose type has no twin
-    /// ([`Fp8Sites::takes`]), a width of no whole super-blocks, one listed twice, and a build without the native FP8
-    /// product.
-    pub fn new(gpu: &Gpu, w: &Weights, slots: &[Vec<&str>]) -> Result<Fp8Sites, GpuError> {
-        const WHAT: &str = "Fp8Sites::new";
-        let (mut sites, mut made): (Vec<Site>, Vec<Vec<usize>>) = (Vec::new(), Vec::new());
+    /// A slot a list of `slots` in `form`, the resident matrices that take turns in it, as large as the largest of them;
+    /// an empty list makes none. Load-time only. Refused by name: no matrix at all, one whose type has no twin
+    /// ([`Twin8Sites::takes`]), a width of no whole super-blocks, one listed twice, and a build without the native
+    /// products.
+    pub fn new(
+        gpu: &Gpu,
+        w: &Weights,
+        form: TwinForm,
+        slots: &[Vec<&str>],
+    ) -> Result<Twin8Sites, GpuError> {
+        const WHAT: &str = "Twin8Sites::new";
+        let mut sites: Vec<Site> = Vec::new();
+        let mut made: Vec<(usize, usize)> = Vec::new();
         for names in slots.iter().filter(|names| !names.is_empty()) {
-            let mut values = Vec::with_capacity(names.len());
+            let (mut values, mut scales) = (0, 0);
             for &name in names {
                 let weight = w.resident(WHAT, name)?;
                 let (rows, k) = (weight.rows(), weight.k());
-                if !Fp8Sites::takes(weight) {
-                    return Err(GpuError::tensor(WHAT, name, "a type with an MXFP8 twin"));
+                if !Twin8Sites::takes(form, weight) {
+                    return Err(GpuError::tensor(WHAT, name, "a type with an 8-bit twin"));
                 }
                 if rows == 0 || k == 0 || !k.is_multiple_of(256) {
                     return Err(GpuError::shape(
@@ -69,7 +82,8 @@ impl Fp8Sites {
                 if sites.iter().any(|s| s.name == name) {
                     return Err(GpuError::shape(WHAT, format!("{name}: listed twice")));
                 }
-                values.push(rows * k);
+                values = values.max(rows * k);
+                scales = scales.max(super::int8::scales(rows, k));
                 sites.push(Site {
                     name: name.to_string(),
                     rows,
@@ -77,20 +91,42 @@ impl Fp8Sites {
                     slot: made.len(),
                 });
             }
-            made.push(values);
+            made.push((values, scales));
         }
         if sites.is_empty() {
             return Err(GpuError::shape(WHAT, "no site"));
         }
-        let most: Vec<usize> = (made.iter())
-            .filter_map(|values| values.iter().max().copied())
-            .collect();
-        Ok(Fp8Sites {
-            twin: Fp8Twin::new(gpu, &most)?,
-            held: vec![None; most.len()],
+        let twin = match form {
+            TwinForm::Mxfp8 => {
+                let values: Vec<usize> = made.iter().map(|&(values, _)| values).collect();
+                Slots::Mxfp8(Fp8Twin::new(gpu, &values)?)
+            }
+            TwinForm::Int8 => Slots::Int8(Int8Twin::new(gpu, &made)?),
+        };
+        Ok(Twin8Sites {
+            twin,
+            held: vec![None; made.len()],
             sites,
             writes: 0,
         })
+    }
+
+    /// The form of the sites' planes.
+    #[must_use]
+    pub fn form(&self) -> TwinForm {
+        match self.twin {
+            Slots::Mxfp8(_) => TwinForm::Mxfp8,
+            Slots::Int8(_) => TwinForm::Int8,
+        }
+    }
+
+    /// The form of its rows a site's product reads.
+    #[must_use]
+    pub(crate) fn rows_form(&self) -> MmaForm {
+        match self.twin {
+            Slots::Mxfp8(_) => MmaForm::Mxfp8,
+            Slots::Int8(_) => MmaForm::Int8,
+        }
     }
 
     fn at(&self, name: &str) -> Option<usize> {
@@ -112,13 +148,25 @@ impl Fp8Sites {
     /// Device bytes of the slots.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.twin.bytes()
+        match &self.twin {
+            Slots::Mxfp8(t) => t.bytes(),
+            Slots::Int8(t) => t.bytes(),
+        }
+    }
+
+    /// The int8 blocks made since the last call of this and the outliers' among them ([`Outliers`]); `None` for none, and for
+    /// MXFP8, whose scale covers 32 values. It waits for the card where there are any.
+    pub fn take_outliers(&self, stream: &CudaStream) -> Result<Option<Outliers>, GpuError> {
+        match &self.twin {
+            Slots::Mxfp8(_) => Ok(None),
+            Slots::Int8(t) => t.take_outliers(stream),
+        }
     }
 
     /// Site `name`'s planes stand in its slot for the products enqueued next: one launch on the engine stream, and none
     /// where the slot was last written for it. No allocation, no wait.
     pub fn stand(&mut self, gpu: &Gpu, w: &Weights, name: &str) -> Result<(), GpuError> {
-        const WHAT: &str = "Fp8Sites::stand";
+        const WHAT: &str = "Twin8Sites::stand";
         let at =
             (self.at(name)).ok_or_else(|| GpuError::tensor(WHAT, name, "a site with a slot"))?;
         let Site { rows, k, slot, .. } = self.sites[at];
@@ -129,24 +177,45 @@ impl Fp8Sites {
             return Err(GpuError::tensor(WHAT, name, "the file's blocks"));
         };
         self.held[slot] = None;
-        self.twin.write(gpu, slot, (*ty, w), rows * k)?;
+        match &mut self.twin {
+            Slots::Mxfp8(t) => t.write(gpu, slot, (*ty, w), rows * k)?,
+            Slots::Int8(t) => t.write(gpu, slot, (*ty, w), (rows, k))?,
+        }
         self.held[slot] = Some(at);
         self.writes += 1;
         Ok(())
     }
 
     /// Site `name`'s planes, refused by name where its slot was last written for another.
-    pub(crate) fn planes(&self, what: &'static str, name: &str) -> Result<Fp8Planes<'_>, GpuError> {
+    pub(crate) fn planes(&self, what: &'static str, name: &str) -> Result<Planes8<'_>, GpuError> {
         let at =
             (self.at(name)).ok_or_else(|| GpuError::tensor(what, name, "a site with a slot"))?;
         let Site { rows, k, slot, .. } = self.sites[at];
         if self.held[slot] != Some(at) {
             return Err(GpuError::shape(
                 what,
-                format!("{name}: its slot of the MXFP8 twins was not written for it"),
+                format!("{name}: its slot of the 8-bit twins was not written for it"),
             ));
         }
-        self.twin.planes(slot, (rows, k))
+        Ok(match &self.twin {
+            Slots::Mxfp8(t) => Planes8::Mxfp8(t.planes(slot, (rows, k))?),
+            Slots::Int8(t) => Planes8::Int8(t, t.planes(slot, (rows, k))?),
+        })
+    }
+
+    /// The int8 form of the first `m` columns of the f32 rows `x` into `act`, by the twin's own launch
+    /// ([`Int8Twin::columns`]); refused by name on MXFP8 twins, whose rows the 32-value kernels write.
+    pub(crate) fn int8_columns(
+        &self,
+        stream: &CudaStream,
+        (x, m): (&DeviceBuffer<f32>, usize),
+        act: &mut GemmAct32,
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
+        match &self.twin {
+            Slots::Int8(t) => t.columns(stream, x, m, act, fault),
+            Slots::Mxfp8(_) => Err(GpuError::state("Twin8Sites::int8_columns", "int8 twins")),
+        }
     }
 }
 
@@ -154,8 +223,8 @@ impl Fp8Sites {
 mod tests {
     use super::super::TWIN_ROWS;
     use super::super::tests::stack;
-    use super::Fp8Sites;
-    use crate::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute, MmaForm};
+    use super::{Planes8, Twin8Sites};
+    use crate::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute, Int8Host, MmaForm};
     use crate::kquant::Act;
     use crate::mxfp8_sel::{block_scale, e4m3_int};
     use crate::site::{self, DenseActs, Gated, GatedIo, Reads, SwigluRows, WideKernels};
@@ -163,6 +232,7 @@ mod tests {
     use crate::{DeviceTensor, Gpu, GpuError};
     use cuda_core::DeviceBuffer;
     use gguf::GgmlType;
+    use model::placement::kernels::TwinForm;
 
     /// A unit's rows, no whole tiles of them.
     const COLS: usize = TWIN_ROWS + 2;
@@ -273,16 +343,36 @@ mod tests {
         Ok(w)
     }
 
-    /// Every cell of `y` is the f64 dot of `name`'s planes with the MXFP8 form of its rows, to the f32 rounding of its `K`
-    /// terms taken in any order; `file`, the product at the file's values, is not.
+    /// Every cell of `y` is the f64 dot of `name`'s MXFP8 planes with the MXFP8 form of its rows, to the f32 rounding of its
+    /// `K` terms taken in any order, or of its int8 planes the rule's bits ([`Int8Host::cell`]), every fifth cell of them;
+    /// `file`, the product at the file's values, is not.
     fn dots(
         card: &Card,
-        (sites, name): (&Fp8Sites, &str),
+        (sites, name): (&Twin8Sites, &str),
         (x, acts): (&DeviceBuffer<f32>, &DenseActs),
         (y, file): (&[f32], &[f32]),
     ) -> Result<(), GpuError> {
         let stream = card.gpu.stream();
-        let p = sites.planes("the test", name)?;
+        let p = match sites.planes("the test", name)? {
+            Planes8::Mxfp8(p) => p,
+            Planes8::Int8(_, p) => {
+                let p = Int8Host::of(stream, p, (x, COLS, &acts.q32))?;
+                let (mut seen, mut apart) = (0, 0);
+                for i in (0..COLS * ROWS).step_by(5) {
+                    let (r, c) = (i % ROWS, i / ROWS);
+                    let want = p.cell(r, c).to_bits();
+                    assert_eq!(
+                        y[i].to_bits(),
+                        want,
+                        "{name}, row {r} of column {c}: the planes' rule"
+                    );
+                    seen += 1;
+                    apart += usize::from(file[i].to_bits() != want);
+                }
+                assert!(2 * apart > seen, "{name}: the file's values pass");
+                return Ok(());
+            }
+        };
         let (q, e) = (
             p.dense().qs.buf().to_host_vec(stream)?,
             p.dense().e.buf().to_host_vec(stream)?,
@@ -315,20 +405,20 @@ mod tests {
         Ok(())
     }
 
-    /// A long unit's product at a site with MXFP8 planes is those planes' dot with its rows' MXFP8 form, by the owner every
+    /// A long unit's product at a site with 8-bit planes is those planes' dot with its rows' same form, by the owner every
     /// walk calls ([`site::resident_gemm`]), and a gated block's gate and up are the same products. Two matrices that take
     /// turns in a slot are each written once for the units that follow one another, and again behind the other; the one the
     /// slot no longer holds is refused by name. A block of zeros keeps its row on the tile. A unit under
     /// [`TWIN_ROWS`] rows, a load with no planes and a site the planes do not name read the file's values, the bits of the
     /// resident weight's own product. The slots' bytes are the ones a plan counts.
     ///
-    /// Mutants: [`Fp8Sites::stand`] returning for a slot that holds any site ("was not written for it", at the up), and
+    /// Mutants: `site::write_forms` leaving the int8 form unwritten ("the int8 form of its rows"); [`Twin8Sites::stand`] returning for a slot that holds any site ("was not written for it", at the up), and
     /// writing at every call ("writes": 6, not 3); [`Reads::of_unit`] without its filter ("a short unit"); `Reads::src`
     /// without the twin ("the planes'", at the first cell); `round::LEAST` at 1 (row 0 of the gate, replayed over the f32
     /// rows).
     #[test]
     #[ignore = "needs a native FP4 card"]
-    fn hw_a_long_unit_reads_its_sites_mxfp8_planes() -> Result<(), GpuError> {
+    fn hw_a_long_unit_reads_its_sites_8_bit_planes() -> Result<(), GpuError> {
         let types: [(GgmlType, usize, &[usize]); 5] = [
             (GgmlType::IQ3_S, 110, &[0]),
             (GgmlType::IQ4_XS, 136, &[0]),
@@ -345,16 +435,16 @@ mod tests {
                 .collect();
             units.push(DeviceBuffer::from_host(stream, &x)?);
         }
-        for (ty, bb, d_at) in types {
+        let forms = [TwinForm::Mxfp8, TwinForm::Int8];
+        for (form, (ty, bb, d_at)) in forms.into_iter().flat_map(|f| types.map(|t| (f, t))) {
             let w = block(gpu, ty, bb, d_at)?;
             let names = [GATE, UP];
-            let mut shared = Fp8Sites::new(gpu, &w, &[names.to_vec()])?;
-            let values = ROWS * K;
-            assert_eq!(shared.bytes(), values / 32 * 33);
-            assert_eq!(shared.bytes(), Fp8Sites::bytes_of(&[vec![values; 2]]));
+            let mut shared = Twin8Sites::new(gpu, &w, form, &[names.to_vec()])?;
+            let planned = form.slot_bytes([(ROWS as u64, K as u64); 2]);
+            assert_eq!(shared.bytes() as u64, planned);
             let alone = Reads::from(&w);
             let wants = site::resident_wants(alone, &names);
-            let mut acts = DenseActs::new(stream, wants, (COLS, K), &[MmaForm::Mxfp8])?;
+            let mut acts = DenseActs::new(stream, wants, (COLS, K), &[shared.rows_form()])?;
 
             let mut files = Vec::new();
             for x in &units {
@@ -385,13 +475,20 @@ mod tests {
                     let short = Reads::of_unit(&w, Some(&shared), TWIN_ROWS - 1);
                     card.forms((short, &[name]), x, &mut acts)?;
                     let y = card.product(short, name, (x, &acts))?;
-                    assert!(bits(&y) == bits(&file[at]), "{ty:?} {name}: a short unit");
+                    assert!(
+                        bits(&y) == bits(&file[at]),
+                        "{form:?} {ty:?} {name}: a short unit"
+                    );
                 }
-                assert_eq!(shared.counts(), (2, turn as u64 + 1), "{ty:?}: writes");
+                assert_eq!(
+                    shared.counts(),
+                    (2, turn as u64 + 1),
+                    "{form:?} {ty:?}: writes"
+                );
             }
 
             // The gated block, its gate and up a slot each and its down the file's.
-            let mut own = Fp8Sites::new(gpu, &w, &[vec![GATE], vec![UP]])?;
+            let mut own = Twin8Sites::new(gpu, &w, form, &[vec![GATE], vec![UP]])?;
             for name in names {
                 own.stand(gpu, &w, name)?;
             }
@@ -428,15 +525,24 @@ mod tests {
             site::gated(gpu, &card.kernels(), &blk, (COLS, COLS), io, sink)?;
             for (name, got, want) in [(GATE, &gate, &want[0]), (UP, &up, &want[1])] {
                 let got = got.to_host_vec(stream)?;
-                assert!(bits(&got) == bits(want), "{ty:?} {name}: in a gated block");
+                assert!(
+                    bits(&got) == bits(want),
+                    "{form:?} {ty:?} {name}: in a gated block"
+                );
             }
             let y = y.to_host_vec(stream)?;
-            assert!(y.iter().all(|v| v.is_finite()), "{ty:?}: the block's rows");
+            assert!(
+                y.iter().all(|v| v.is_finite()),
+                "{form:?} {ty:?}: the block's rows"
+            );
         }
         assert!(gpu.take_fault()?.is_none());
         let w = block(gpu, GgmlType::Q4_K, 144, &[0, 2])?;
         for slots in [vec![], vec![vec![]], vec![vec![GATE], vec![GATE]]] {
-            assert!(Fp8Sites::new(gpu, &w, &slots).is_err(), "{slots:?}");
+            assert!(
+                Twin8Sites::new(gpu, &w, TwinForm::Int8, &slots).is_err(),
+                "{slots:?}"
+            );
         }
         Ok(())
     }

@@ -853,6 +853,9 @@ pub enum PassWeights {
     Fp8,
     /// That rounding at the shared expert's gate and up alone.
     Fp8Shared,
+    /// Its int8 rounding under int8 rows, an f32 scale a 256 values of each, at the sites [`PassWeights::Fp8`] reads as
+    /// MXFP8 on a Flash-Next load.
+    Int8,
     /// That rounding under 8-bit rows: what the weights' rounding alone moves.
     Fp4Weights,
     /// The file's values under rows rounded to FP4: what the rows' rounding alone moves.
@@ -861,7 +864,8 @@ pub enum PassWeights {
 
 impl PassWeights {
     /// What an unset `BLOOMERY_PASS_WEIGHTS` runs on a Flash-Next load that can run it: [`PassWeights::File`],
-    /// [`PassWeights::Fp8Shared`] or [`PassWeights::Fp8`]. The row's default and the plan read it.
+    /// [`PassWeights::Int8`], [`PassWeights::Fp8Shared`] or [`PassWeights::Fp8`]. The row's default, its tests and the plan
+    /// read it.
     pub const UNSET_QWEN38: PassWeights = PassWeights::File;
 
     /// The word as the row spells it.
@@ -872,6 +876,7 @@ impl PassWeights {
             PassWeights::Fp4 => "fp4",
             PassWeights::Fp8 => "fp8",
             PassWeights::Fp8Shared => "fp8-shared",
+            PassWeights::Int8 => "int8",
             PassWeights::Fp4Weights => "fp4-weights",
             PassWeights::Fp4Rows => "fp4-rows",
         }
@@ -2471,6 +2476,7 @@ impl Levers {
             "fp4" => PassWeights::Fp4,
             "fp8" => PassWeights::Fp8,
             "fp8-shared" => PassWeights::Fp8Shared,
+            "int8" => PassWeights::Int8,
             "fp4-weights" => PassWeights::Fp4Weights,
             "fp4-rows" => PassWeights::Fp4Rows,
             other => panic!("{PASS_WEIGHTS} holds {other:?}, a word its row does not take"),

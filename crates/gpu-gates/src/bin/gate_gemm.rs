@@ -4950,12 +4950,11 @@ mod gate {
             Ok(())
         }
 
-        /// The int8 twins' arms: a dense matrix's product over its file's own codes decoded once
-        /// ([`bloomery_gpu::gemm::Int8Twin`], `int8`) and over its values rounded to int8 under a scale a 256 values or a row
-        /// ([`bloomery_gpu::gemm::Int8Wide`], `int8w` and `int8w_row`), beside the file's product and the MXFP8 twin's. `qkv`
+        /// The int8 twin's arms: a dense matrix's product over its values rounded to int8 under a scale a 256 values
+        /// ([`bloomery_gpu::gemm::Int8Arm`]), with its f32 and its BF16 store, beside the file's product and the MXFP8 twin's. `qkv`
         /// is 10240 × 2560 and `out` 2560 × 6144, each under 4,096 rows; the file's product runs first and last. Every case
         /// then prints each arm's distance from the exact product of the file's values ([`Int8Rig::errors`]).
-        /// `--bench-arm int8` runs the four cases, `int8w` those and the one of outliers ([`Values::Outliers`], not timed),
+        /// `--bench-arm int8` runs the four cases and the one of outliers ([`Values::Outliers`], not timed),
         /// `int8_<shape>_<type>` one.
         fn int8_arms(gpu: &bloomery_gpu::Gpu, arm: &str) -> Result<bool, GateError> {
             use super::GgmlType;
@@ -4973,8 +4972,7 @@ mod gate {
             ];
             let mut ran = false;
             for (word, shape, ggml, values) in CASES {
-                let all = arm == "int8w" || (arm == "int8" && values == Values::Random);
-                if all || arm == format!("int8_{word}") {
+                if arm == "int8" || arm == format!("int8_{word}") {
                     ran = true;
                     let op = format!("int8_{word}");
                     let mut rig = Int8Rig::new(gpu, shape, ggml, values)?;
@@ -5065,10 +5063,11 @@ mod gate {
             act8: bloomery_gpu::gemm::GemmAct32,
             route: bloomery_gpu::gemm::GemmRoute,
             fp8: bloomery_gpu::gemm::TwinArm,
-            int8: bloomery_gpu::gemm::Int8Twin,
-            /// The wide twins: a scale a 256 values, and one a row.
-            wide: [bloomery_gpu::gemm::Int8Wide; 2],
+            int8: bloomery_gpu::gemm::Int8Arm,
+            /// The rows' int8 form.
+            acti: bloomery_gpu::gemm::GemmAct32,
             y: DeviceBuffer<f32>,
+            h: DeviceBuffer<u16>,
         }
 
         impl Int8Rig {
@@ -5081,8 +5080,8 @@ mod gate {
                 values: Values,
             ) -> Result<Int8Rig, GateError> {
                 use bloomery_gpu::gemm::{
-                    Gemm32Kernels, GemmAct, GemmAct32, GemmKernels, GemmRoute, Int8Twin, Int8Wide,
-                    MmaForm, TWIN_SLOTS, TwinArm, WideRule,
+                    Gemm32Kernels, GemmAct, GemmAct32, GemmKernels, GemmRoute, Int8Arm, MmaForm,
+                    TWIN_SLOTS, TwinArm,
                 };
                 let cols = Int8Rig::COLS;
                 let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
@@ -5117,24 +5116,16 @@ mod gate {
                 g32.enqueue_quantize_gemm32(stream, &xs, cols, &mut act8, sink)?;
                 g32.enqueue_mxfp8_cols(stream, &xs, cols, &mut act8)?;
                 let mut fp8 = TwinArm::new(gpu, 1, (rows, k))?;
-                let mut int8 = Int8Twin::new(gpu, TWIN_SLOTS, (rows, k), cols)?;
-                int8.columns(stream, &act8, cols)?;
-                let mut wide = [
-                    Int8Wide::new(gpu, TWIN_SLOTS, (rows, k), cols, WideRule::Block)?,
-                    Int8Wide::new(gpu, TWIN_SLOTS, (rows, k), cols, WideRule::Row)?,
-                ];
+                let mut int8 = Int8Arm::new(gpu, (rows, k))?;
+                let mut acti = GemmAct32::new(stream, cols, k)?.with_form(stream, MmaForm::Int8)?;
+                int8.columns(stream, (&xs, cols), &mut acti, sink)?;
                 for (at, w) in ws.iter().enumerate() {
                     fp8.write_fp8(gpu, at, (ggml, w))?;
                     int8.write(gpu, at, (ggml, w))?;
-                    for twin in &mut wide {
-                        twin.write(gpu, at, (ggml, w))?;
-                    }
-                }
-                for twin in &mut wide {
-                    twin.columns(stream, &xs, cols, sink)?;
                 }
                 Ok(Int8Rig {
                     y: DeviceBuffer::<f32>::zeroed(stream, cols * rows)?,
+                    h: DeviceBuffer::<u16>::zeroed(stream, cols * rows)?,
                     gk,
                     g32,
                     ty,
@@ -5151,7 +5142,7 @@ mod gate {
                     route,
                     fp8,
                     int8,
-                    wide,
+                    acti,
                 })
             }
 
@@ -5162,7 +5153,7 @@ mod gate {
                 arm: &str,
                 at: usize,
             ) -> Result<(), bloomery_gpu::GpuError> {
-                use bloomery_gpu::gemm::{GemmArgs, GemmInput};
+                use bloomery_gpu::gemm::{GemmArgs, GemmInput, ProductOut};
                 let cols = Int8Rig::COLS;
                 match arm {
                     "file" => self.gk.enqueue_gemm(
@@ -5181,10 +5172,14 @@ mod gate {
                         let x = (&self.xs, &self.act8, cols);
                         self.fp8.gemm_fp8((&self.g32, s), at, x, &mut self.y)
                     }
-                    "int8" => self.int8.gemm(s, at, &self.act8, &mut self.y),
-                    "int8w" => self.wide[0].gemm(s, at, 128, &mut self.y),
-                    "int8w_row" => self.wide[1].gemm(s, at, 128, &mut self.y),
-                    "int8w_row_c256" => self.wide[1].gemm(s, at, 256, &mut self.y),
+                    "int8" => {
+                        let x = (&self.xs, cols, &self.acti);
+                        self.int8.gemm(s, at, x, &mut self.y)
+                    }
+                    "int8_bf16" => {
+                        let x = (&self.xs, cols, &self.acti);
+                        self.int8.gemm(s, at, x, ProductOut::Bf16(&mut self.h))
+                    }
                     arm => Err(bloomery_gpu::GpuError::shape(
                         "Int8Rig::product",
                         format!("{arm}: no arm"),
@@ -5192,7 +5187,7 @@ mod gate {
                 }
             }
 
-            /// Every arm's product, and the twins' writes and the wide columns, each burst over the matrices in turn.
+            /// Every arm's product, and the int8 twin's writes and columns, each burst over the matrices in turn.
             fn times(&mut self, gpu: &bloomery_gpu::Gpu, op: &str) -> Result<(), GateError> {
                 use bloomery_gpu::gemm::TWIN_SLOTS;
                 let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
@@ -5202,35 +5197,24 @@ mod gate {
                 for what in [
                     "file",
                     "fp8_gemm",
+                    "int8_columns",
                     "int8_write",
                     "int8_gemm",
+                    "int8_bf16_gemm",
                     "int8_write_gemm",
-                    "int8w_columns",
-                    "int8w_write",
-                    "int8w_gemm",
-                    "int8w_write_gemm",
-                    "int8w_row_columns",
-                    "int8w_row_write",
-                    "int8w_row_gemm",
-                    "int8w_row_c256_gemm",
                     "file_again",
                 ] {
                     let arm = what.trim_end_matches("_again").trim_end_matches("_gemm");
                     let twin = arm.trim_end_matches("_write").trim_end_matches("_columns");
-                    let by_row = usize::from(twin == "int8w_row");
                     let us = burst(stream, &mut |s| {
                         let at = turn % TWIN_SLOTS;
                         turn += 1;
                         if arm.ends_with("_columns") {
-                            return self.wide[by_row].columns(s, &self.xs, Int8Rig::COLS, sink);
+                            let x = (&self.xs, Int8Rig::COLS);
+                            return self.int8.columns(s, x, &mut self.acti, sink);
                         }
                         if arm.ends_with("_write") {
-                            let w = (self.ggml, &self.ws[at]);
-                            if twin == "int8" {
-                                self.int8.write(gpu, at, w)?;
-                            } else {
-                                self.wide[by_row].write(gpu, at, w)?;
-                            }
+                            self.int8.write(gpu, at, (self.ggml, &self.ws[at]))?;
                         }
                         if what.ends_with("_write") {
                             return Ok(());
@@ -5251,26 +5235,22 @@ mod gate {
                 let today = (mean["file"] + mean["file_again"]) / 2.0;
                 let x = |what: &str| today / mean[what];
                 println!(
-                    "bench op={op} rows={} k={} cols={} x_fp8={:.3} x_int8={:.3} x_int8_once={:.3} x_int8w={:.3} \
-                     x_int8w_once={:.3} x_int8w_row={:.3} x_int8w_row_c256={:.3}",
+                    "bench op={op} rows={} k={} cols={} x_fp8={:.3} x_int8={:.3} x_int8_bf16={:.3} x_int8_once={:.3}",
                     self.rows,
                     self.k,
                     Int8Rig::COLS,
                     x("fp8_gemm"),
                     x("int8_gemm"),
+                    x("int8_bf16_gemm"),
                     x("int8_write_gemm"),
-                    x("int8w_gemm"),
-                    x("int8w_write_gemm"),
-                    x("int8w_row_gemm"),
-                    x("int8w_row_c256_gemm"),
                 );
                 Ok(())
             }
 
             /// Each arm's rel_rms over 64 rows by 64 columns of the first matrix against the exact product of the file's
-            /// values and the f32 rows, in f64; for the wide twins also with their weights alone rounded, and their rows
-            /// alone. `over_rest` is what turns a rel_rms into the error's size beside the same product without each 256
-            /// values' largest. A wide output that is not its planes' rule bit for bit ends the run, and so does `int8` or `int8w`
+            /// values and the f32 rows, in f64; for the int8 twin also with its weights alone rounded, and its rows
+            /// alone, and the share of its blocks an outlier holds. `over_rest` is what turns a rel_rms into the error's size beside the same product without each 256
+            /// values' largest. An int8 output that is not its planes' rule bit for bit ends the run, and so does `int8`
             /// over 0.02 on [`Values::Random`].
             fn errors(&mut self, gpu: &bloomery_gpu::Gpu, op: &str) -> Result<(), GateError> {
                 const SIDE: usize = 64;
@@ -5322,14 +5302,7 @@ mod gate {
                 let mut line =
                     format!("bench op={op} error rows={SIDE} cols={SIDE} over_rest={over_rest:.2}");
                 let mut wrong = Vec::new();
-                for arm in [
-                    "file",
-                    "fp8",
-                    "int8",
-                    "int8w",
-                    "int8w_row",
-                    "int8w_row_c256",
-                ] {
+                for arm in ["file", "fp8", "int8"] {
                     self.product(stream, arm, 0)?;
                     let y = self.y.to_host_vec(stream)?;
                     let cells =
@@ -5337,16 +5310,14 @@ mod gate {
                     let got: Vec<f64> = cells().map(|(r, c)| f64::from(y[c * rows + r])).collect();
                     let err = rel(&got);
                     line += &format!(" rel_rms_{arm}={err:.4}");
-                    let held = matches!(arm, "int8" | "int8w") && self.values == Values::Random;
+                    let held = arm == "int8" && self.values == Values::Random;
                     if err.is_nan() || (held && err > 0.02) {
                         wrong.push(format!("{arm}: {err:.4} from the exact product, over 0.02"));
                     }
-                    let twin = match arm {
-                        "int8w" => &self.wide[0],
-                        "int8w_row" | "int8w_row_c256" => &self.wide[1],
-                        _ => continue,
-                    };
-                    let p = twin.planes(stream, 0)?;
+                    if arm != "int8" {
+                        continue;
+                    }
+                    let p = self.int8.host(stream, 0, (&self.xs, cols, &self.acti))?;
                     let off = cells()
                         .filter(|&(r, c)| p.cell(r, c).to_bits() != y[c * rows + r].to_bits());
                     let off = off.count();
@@ -5356,15 +5327,20 @@ mod gate {
                             SIDE * SIDE
                         ));
                     }
-                    if arm != "int8w_row_c256" {
-                        let pw: Vec<Vec<f64>> = (0..SIDE).map(|i| p.row(at_row(i))).collect();
-                        let px: Vec<Vec<f64>> = (0..SIDE).map(|i| p.column(at_col(i))).collect();
-                        line += &format!(
-                            " {arm}_weights_alone={:.4} {arm}_rows_alone={:.4}",
-                            rel(&times(&pw, &x)),
-                            rel(&times(&w, &px))
-                        );
-                    }
+                    let pw: Vec<Vec<f64>> = (0..SIDE).map(|i| p.row_values(at_row(i))).collect();
+                    let px: Vec<Vec<f64>> = (0..SIDE).map(|i| p.column_values(at_col(i))).collect();
+                    let made = self
+                        .int8
+                        .take_outliers(stream)?
+                        .ok_or("no int8 block made")?;
+                    let share = |[over, made]: [u64; 2]| over as f64 / made as f64;
+                    line += &format!(
+                        " {arm}_weights_alone={:.4} {arm}_rows_alone={:.4} outliers_weights={:.4} outliers_rows={:.4}",
+                        rel(&times(&pw, &x)),
+                        rel(&times(&w, &px)),
+                        share(made.weights),
+                        share(made.rows)
+                    );
                 }
                 println!("{line}");
                 if wrong.is_empty() {

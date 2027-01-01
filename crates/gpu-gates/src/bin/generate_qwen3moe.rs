@@ -1292,6 +1292,9 @@ mod cli {
                 r.print();
             }
         }
+        if let Some(o) = m.body("prefill")?.take_prompt_outliers(m.gpu())? {
+            record::stat_int8(&o).print();
+        }
         Ok(())
     }
 
@@ -1690,7 +1693,7 @@ mod cli {
     /// on the host (`workstation::reserve_stream_staging`) where its plan has host experts to
     /// stream (`workstation::plan_streams`, of [`PlanInputs::plan_target`]). The stage card sets
     /// aside the room of the matrices long prompts read as MXFP8 where the load holds them
-    /// (`PlanInputs::settle_prompt_fp8`, of `levers`' `BLOOMERY_PASS_WEIGHTS`).
+    /// (`PlanInputs::settle_prompt_twins`, of `levers`' `BLOOMERY_PASS_WEIGHTS`).
     fn machine38(
         (place, levers, path): (Place, &Levers, Prompt38),
         inputs: &PlanInputs,
@@ -1731,7 +1734,7 @@ mod cli {
         let plan_levers = PlanLevers::from_levers(levers)?;
         let integrated = place.card_specs()?[0].integrated;
         let on = (levers.pass_weights(), bloomery_gpu::NATIVE_FP4, integrated);
-        inputs.settle_prompt_fp8(&mut machine, ub, on, |m| {
+        inputs.settle_prompt_twins(&mut machine, ub, on, |m| {
             let plan = inputs.plan_target(m, (ctx, ub), &plan_levers, experts, mtp, slots);
             plan.map(drop)
         })?;

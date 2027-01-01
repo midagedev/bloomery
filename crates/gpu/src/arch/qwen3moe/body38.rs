@@ -159,7 +159,7 @@ use crate::draft::{
 };
 use crate::draft_taps::{CardTapsSink, DraftTaps, TapRowsSink};
 use crate::folder::{Folder, Model};
-use crate::gemm::Fp8Sites;
+use crate::gemm::{Outliers, Twin8Sites};
 use crate::head::{Head, HeadNorm};
 use crate::host::costs::ExpertShape;
 use crate::host::nvtier::NvTier;
@@ -2606,31 +2606,33 @@ impl Body38 {
             model::arch::qwen35moe::place::act_forms_bytes(c, ub as u64)
                 .map_err(|e| GpuError::shape(WHAT, e.to_string()))
         })?;
-        // The matrices the long units read as MXFP8 take the stage card's reserve for them, which a
+        // The matrices the long units read as 8-bit planes take the stage card's reserve for them, which a
         // plan that reads the file's values at every length does not hold.
-        let (read, fp8_room, fp8_want) =
+        let (read, twin_room, twin_want) =
             (plan.machine.cards.first()).map_or(Ok((PassWeights::File, 0, 0)), |c| {
-                let held = inputs.prompt_fp8_held(c, ub as u64);
-                held.map(|(read, room)| (read, room, inputs.prompt_fp8_bytes(c, ub as u64, read)))
+                let held = inputs.prompt_twin_held(c, ub as u64);
+                held.map(|(read, room)| (read, room, inputs.prompt_twin_bytes(c, ub as u64, read)))
                     .map_err(|e| GpuError::shape(WHAT, e.to_string()))
             })?;
-        let fp8 = (fp8_room > 0)
-            .then(|| {
-                let slots = inputs.prompt_fp8_slots(read);
+        let twins = (model::arch::qwen35moe::place::prompt_twin_form(read))
+            .filter(|_| twin_room > 0)
+            .map(|form| {
+                let slots = inputs.prompt_twin_slots(read);
                 let names: Vec<Vec<&str>> = (slots.iter())
                     .map(|slot| slot.iter().map(|m| m.name.as_str()).collect())
                     .collect();
-                Fp8Sites::new(gpu, w, &names)
+                Twin8Sites::new(gpu, w, form, &names)
             })
             .transpose()?;
-        let wide_forms = WideForms::of(gpu, w, &plans, forms > 0, fp8)?;
-        let fp8_bytes = wide_forms.fp8_bytes(ub) as u64;
-        if fp8_room > 0 && fp8_bytes != fp8_want {
+        let wide_forms = WideForms::of(gpu, w, &plans, forms > 0, twins)?;
+        let twin_bytes = wide_forms.twin_bytes(ub) as u64;
+        if twin_room > 0 && twin_bytes != twin_want {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
-                    "the long units' MXFP8 matrices take {fp8_bytes} card bytes at a ubatch of {ub}, \
-                     the plan counts {fp8_want}"
+                    "the long units' {} matrices take {twin_bytes} card bytes at a ubatch of {ub}, \
+                     the plan counts {twin_want}",
+                    read.as_str()
                 ),
             ));
         }
@@ -2673,7 +2675,7 @@ impl Body38 {
         };
         let wide_bytes =
             (walk_room.with(wa.bytes() + wide.bytes()) + wr.bytes() + wide_hsum.num_bytes()) as u64;
-        let counted = counted + forms + fp8_room;
+        let counted = counted + forms + twin_room;
         if wide_bytes > counted {
             return Err(GpuError::shape(
                 WHAT,
@@ -3607,12 +3609,19 @@ impl Body38 {
         self.wide.last_rows()
     }
 
-    /// The matrices the walk's units of 128 rows or more read as MXFP8 planes, and the writes their
-    /// slots have taken since the load ([`Fp8Sites::counts`]); `None` on a load that reads the
+    /// The int8 blocks the prompts' long units made since the last call of this, `[outliers', all]` of the matrices and of
+    /// the rows they multiplied ([`Outliers`]); `None`, with nothing read, where they made none. It waits for the card: a
+    /// call's stat line reads it behind the call's last row.
+    pub fn take_prompt_outliers(&self, gpu: &Gpu) -> Result<Option<Outliers>, GpuError> {
+        self.wide.take_outliers(gpu.stream())
+    }
+
+    /// The matrices the walk's units of 128 rows or more read as 8-bit planes, and the writes their
+    /// slots have taken since the load ([`Twin8Sites::counts`]); `None` on a load that reads the
     /// file's values. Gate use.
     #[must_use]
     pub fn prompt_planes(&self) -> Option<(usize, u64)> {
-        self.wide.fp8_counts()
+        self.wide.twin_counts()
     }
 
     /// The tokens one run of the ubatch walk's card route takes

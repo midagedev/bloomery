@@ -760,7 +760,7 @@ pub(crate) struct Place38 {
     stream: u64,
     /// `BLOOMERY_PASS_WEIGHTS`' word, `None` unset: what the load's long prompts read of a low-bit
     /// dense matrix, whose MXFP8 planes every machine of the placement reserves on the stage card
-    /// where the load holds them (`PlanInputs::settle_prompt_fp8`).
+    /// where the load holds them (`PlanInputs::settle_prompt_twins`).
     pass: Option<PassWeights>,
 }
 
@@ -945,7 +945,7 @@ impl Place38 {
                 .push((POINT_ROWS_RESERVE.to_owned(), pinned(slots, bytes)));
         }
         let on = (self.pass, bloomery_gpu::NATIVE_FP4, self.spec()?.integrated);
-        inputs.settle_prompt_fp8(&mut machine, ub, on, |m| {
+        inputs.settle_prompt_twins(&mut machine, ub, on, |m| {
             let plan = inputs.plan_target(m, (ctx, ub), levers, experts, mtp, slots);
             plan.map(drop)
         })?;
@@ -2902,7 +2902,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // A state another word's prompts wrote is another model's: a load that asks for the file's values never continues a
     // rounded one. The file's values add no word, as the files of a load with no such matrix.
     let stage = machine.cards.first().ok_or("a plan with no stage card")?;
-    let identity = match inputs.prompt_fp8_held(stage, u64::try_from(ub)?)?.0 {
+    let identity = match inputs.prompt_twin_held(stage, u64::try_from(ub)?)?.0 {
         PassWeights::File => identity,
         word => identity.with_config(&format!("pass_weights={}", word.as_str())),
     };
@@ -4270,7 +4270,7 @@ impl Q38 {
     /// of the boundaries since, on stderr, nothing of them without the
     /// residency; last, why a long prompt stopped reading whole layers, said
     /// once, and under [`Q38::stats`] what the call's walks of them took and
-    /// the pick of the card's experts behind it.
+    /// the pick of the card's experts behind it; before the picks, the int8 blocks its units made.
     fn print_passes(&mut self) -> Result<(), GateError> {
         self.print_host_yields()?;
         if self.warming {
@@ -4278,6 +4278,13 @@ impl Q38 {
         }
         self.print_census()?;
         self.print_room()?;
+        if self.stats {
+            let m = self.s.model();
+            let body = m.body("bloomery-serve-qwen38")?;
+            if let Some(o) = body.take_prompt_outliers(m.gpu())? {
+                record::stat_int8(&o).eprint();
+            }
+        }
         if !self.residency {
             return Ok(());
         }
@@ -4335,6 +4342,11 @@ impl Q38 {
     /// What [`Q38::print_passes`] would print, taken and dropped: the elastic warm-up's calls
     /// leave no record behind.
     fn drain_passes(&mut self) -> Result<(), GateError> {
+        if self.stats {
+            let m = self.s.model();
+            m.body("bloomery-serve-qwen38")?
+                .take_prompt_outliers(m.gpu())?;
+        }
         if !self.residency {
             return Ok(());
         }

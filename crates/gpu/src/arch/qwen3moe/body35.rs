@@ -113,7 +113,7 @@ use crate::cols4::COLS;
 use crate::flash_gqa_rows::GROUP_6;
 use crate::folder::{Model, Origin};
 use crate::gemm::{
-    BlockOrder, Fp8Sites, Gemm32Kernels, Nvfp4Twin, TWIN_ROWS, finer_than_twin, twin_slot_bytes,
+    BlockOrder, Gemm32Kernels, Nvfp4Twin, TWIN_ROWS, Twin8Sites, finer_than_twin, twin_slot_bytes,
 };
 use crate::head::Head;
 use crate::host::prompt_stream::PromptStream;
@@ -148,6 +148,7 @@ use model::arch::models::headpick::{HeadSet, vocab_sha256};
 use model::arch::models::shape::MoeShape;
 use model::arch::models::{Ffn, LayerSpec, Mixer, ModelSpec, Moe, MtpDraft, OutGate};
 pub(super) use model::arch::names::blk;
+use model::placement::kernels::{TwinForm, mxfp8_slot_bytes};
 use model::placement::{CardFormat, Plan, WholeLoad};
 use runtime::prompt::{CallEnd, fold_marks, heat_call};
 use runtime::seqstate::{Kept, Price};
@@ -271,12 +272,14 @@ fn late_fp8_sites<'p>(
 /// lists, with the MXFP8 slot of [`late_fp8_sites`]), 0 with none.
 pub(super) fn twin_need(weights: PassWeights, plans: &[LayerPlan], d: &Dims) -> usize {
     let late = late_fp8_sites(weights, plans, d);
-    let fp8 = Fp8Sites::bytes_of(&[late.into_iter().map(|(_, values)| values).collect()]);
+    let fp8 = late
+        .iter()
+        .map(|&(_, values)| mxfp8_slot_bytes(values as u64) as usize);
     let fp4 = twin_sites(weights, plans, d).into_iter().map(|slot| {
         let most = slot.iter().map(|&(_, values)| values).max();
         most.map_or(0, twin_slot_bytes) + slot.len() * 2 * size_of::<f32>()
     });
-    fp8 + fp4.sum::<usize>()
+    fp8.max().unwrap_or(0) + fp4.sum::<usize>()
 }
 
 /// The last position a prompt may end at for its calls to read every site of the twin under [`PassWeights::Fp4`]; a
@@ -654,7 +657,7 @@ fn chain_twin(
     let late = late_fp8_sites(weights, plans, d);
     if !late.is_empty() {
         let slot = late.into_iter().map(|(name, _)| name).collect();
-        twin.late_as_fp8(Fp8Sites::new(gpu, w, &[slot])?)?;
+        twin.late_as_fp8(Twin8Sites::new(gpu, w, TwinForm::Mxfp8, &[slot])?)?;
     }
     let need = twin_need(weights, plans, d);
     if twin.bytes() != need {
@@ -1337,6 +1340,11 @@ impl Pre35 {
         let plans = layer_plans(file, WHAT, &pd, &kinds, &spec.layers, &Sites35::CARD, mode)?;
         if weights != PassWeights::File {
             let why = match mode {
+                _ if weights == PassWeights::Int8 => Some((
+                    "mxfp8-rows",
+                    "a dense trunk's rows have room for an MXFP8 form and none for an int8 one; fp8 reads the matrices fp4 \
+                     leaves",
+                )),
                 _ if weights == PassWeights::Fp8Shared => Some((
                     "shared-expert",
                     "a dense trunk has no shared expert; fp8 reads the matrices fp4 leaves",

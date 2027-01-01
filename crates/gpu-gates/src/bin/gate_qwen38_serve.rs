@@ -5117,7 +5117,7 @@ mod gate {
     /// beside the target), rounded to the stage card's allocation granule as
     /// the census read it, and the room of the matrices the long prompts read
     /// as MXFP8 under `levers`, where `plan` takes the machine with it
-    /// (`PlanInputs::settle_prompt_fp8`). The seat's checkpoint reserves and
+    /// (`PlanInputs::settle_prompt_twins`). The seat's checkpoint reserves and
     /// its route widening are its own.
     fn route_machine(
         levers: &bloomery_levers::Levers,
@@ -5143,7 +5143,7 @@ mod gate {
         )?;
         let native = bloomery_gpu::NATIVE_FP4;
         let on = (levers.pass_weights(), native, stage.integrated);
-        inputs.settle_prompt_fp8(&mut machine, ub, on, plan)?;
+        inputs.settle_prompt_twins(&mut machine, ub, on, plan)?;
         Ok(machine)
     }
 

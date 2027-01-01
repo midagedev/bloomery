@@ -1,10 +1,12 @@
-//! A kernel bench's door to the matrices the card writes anew ([`StackTwin`], [`Fp8Twin`]) and to the products over them:
-//! `gate_gemm --bench-kernels --bench-arm twin` prices a write and a product beside the file type's own GEMM. No model
+//! A kernel bench's door to the matrices the card writes anew ([`StackTwin`], [`Fp8Twin`], [`Int8Twin`]) and to the products
+//! over them: `gate_gemm --bench-kernels --bench-arm twin`, and `int8`, price a write and a product beside the file type's own GEMM. No model
 //! reads through it.
 
 use super::fp8::Fp8Twin;
+use super::int8::{Int8Host, Int8Twin, Outliers, scales};
 use super::stack::StackTwin;
-use crate::gemm::{Gemm32Args, Gemm32Kernels, GemmAct32, GemmInput, GemmRoute};
+use crate::fault::FaultSink;
+use crate::gemm::{Gemm32Args, Gemm32Kernels, GemmAct32, GemmInput, GemmRoute, ProductOut};
 use crate::tensor::DeviceTensor;
 use crate::{Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -92,5 +94,76 @@ impl TwinArm {
     ) -> Result<(), GpuError> {
         let planes = (self.fp8).planes(at, (self.experts * self.rows, self.k))?;
         g32.enqueue_mxfp8_w8a8(stream, planes.dense(), x, act, n, y)
+    }
+}
+
+/// Room for [`TWIN_SLOTS`] matrices of `rows × k` as int8 planes, and the launch that makes their columns.
+pub struct Int8Arm {
+    twin: Int8Twin,
+    dims: (usize, usize),
+}
+
+impl Int8Arm {
+    /// Load-time only. Refused by name on a build without the native tensor-core products.
+    pub fn new(gpu: &Gpu, (rows, k): (usize, usize)) -> Result<Int8Arm, GpuError> {
+        Ok(Int8Arm {
+            twin: Int8Twin::new(gpu, &[(rows * k, scales(rows, k)); TWIN_SLOTS])?,
+            dims: (rows, k),
+        })
+    }
+
+    /// The matrix `w` of type `ty` written at place `at`: one launch.
+    pub fn write(
+        &mut self,
+        gpu: &Gpu,
+        at: usize,
+        w: (GgmlType, &DeviceTensor<u32>),
+    ) -> Result<(), GpuError> {
+        self.twin.write(gpu, at, w, self.dims)
+    }
+
+    /// The int8 form of the first `n` columns of `x` into `act`: one launch.
+    pub fn columns(
+        &self,
+        stream: &CudaStream,
+        (x, n): (&DeviceBuffer<f32>, usize),
+        act: &mut GemmAct32,
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
+        self.twin.columns(stream, x, n, act, fault)
+    }
+
+    /// The product over place `at` and the first `n` columns of `x`, whose int8 form `act` holds: refused by name where it
+    /// does not.
+    pub fn gemm<'a>(
+        &self,
+        stream: &CudaStream,
+        at: usize,
+        x: (&DeviceBuffer<f32>, usize, &GemmAct32),
+        y: impl Into<ProductOut<'a>>,
+    ) -> Result<(), GpuError> {
+        let planes = self.twin.planes(at, self.dims)?;
+        if self.twin.gemm(stream, planes, x, y.into())? {
+            return Ok(());
+        }
+        Err(GpuError::state(
+            "Int8Arm::gemm",
+            "the int8 form of the columns",
+        ))
+    }
+
+    /// Place `at`'s planes and the columns' on the host. It waits for the card.
+    pub fn host(
+        &self,
+        stream: &CudaStream,
+        at: usize,
+        x: (&DeviceBuffer<f32>, usize, &GemmAct32),
+    ) -> Result<Int8Host, GpuError> {
+        Int8Host::of(stream, self.twin.planes(at, self.dims)?, x)
+    }
+
+    /// The blocks made since the last call of this and the outliers' among them, `None` for none. It waits for the card.
+    pub fn take_outliers(&self, stream: &CudaStream) -> Result<Option<Outliers>, GpuError> {
+        self.twin.take_outliers(stream)
     }
 }

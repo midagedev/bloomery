@@ -133,7 +133,7 @@ impl<'a> Open38<'a> {
     }
 
     /// [`Open38::plan`] for a load whose prompts read the low-bit dense matrices as `read` names,
-    /// the word refused by name where the load cannot run it (`PlanInputs::settle_prompt_fp8`).
+    /// the word refused by name where the load cannot run it (`PlanInputs::settle_prompt_twins`).
     /// `plan` is the file's values at every length, whatever an unset `BLOOMERY_PASS_WEIGHTS` runs.
     pub fn plan_reading(
         &self,
@@ -165,7 +165,7 @@ impl<'a> Open38<'a> {
             self.kv_host,
         )?;
         let on = (Some(read), bloomery_gpu::NATIVE_FP4, self.card.integrated);
-        inputs.settle_prompt_fp8(&mut machine, ub, on, |_| Ok(()))?;
+        inputs.settle_prompt_twins(&mut machine, ub, on, |_| Ok(()))?;
         let (machine, ()) = widen_card_route(
             machine,
             ub,

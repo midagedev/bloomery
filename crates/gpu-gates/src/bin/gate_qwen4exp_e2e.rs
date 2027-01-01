@@ -175,7 +175,7 @@
 //!   graph steps, eager steps, passes and verifies one program's bits; its steps within
 //!   [`narrow_band`] of the f32 arm's and not its bits; turned off, the f32 arm's bits again.
 //! - (pw) the prompt's long units under each named `BLOOMERY_PASS_WEIGHTS`
-//!   ([`pass_planes`]): a walk writes each matrix's MXFP8 planes once, in one
+//!   ([`pass_planes`]): a walk writes each matrix's 8-bit planes once, in one
 //!   unit or two, with the same bits; a unit of 127 rows is the file's; the
 //!   stores that move are those the word's matrices reach. Runs on a file with
 //!   such matrices (the fixture variants q38gsq, q38dense and q38v31).
@@ -530,7 +530,7 @@ mod gate {
     use gguf::quant::{GgmlType, half_to_f32};
     use model::arch::dflash2::FeatureTap;
     use model::arch::qwen35moe::names;
-    use model::arch::qwen35moe::place::{Experts, PlanInputs, PromptFp8, machine_for_experts};
+    use model::arch::qwen35moe::place::{Experts, PlanInputs, PromptTwin, machine_for_experts};
     use model::placement::{Device, PlanLevers};
     use refset::arch::qwen4exp::fixture;
     use refset::arch::qwen4exp::{BATCH, D1K, D3K, IK, MODEL, STEP4, STEP4_EVERY_NODE};
@@ -6533,35 +6533,40 @@ mod gate {
 
     /// (pw) What the prompt's long units read of the file's low-bit dense matrices under each
     /// named `BLOOMERY_PASS_WEIGHTS`, on loads whose every layer keeps its host leg and so every row
-    /// of its units. `file` holds no planes. Under `fp8-shared` and `fp8`, on D3K's prefill:
-    /// - the load holds the planes of the plan's list (`PlanInputs::prompt_fp8_slots`);
+    /// of its units. `file` holds no planes. Under `fp8-shared`, `fp8` and `int8`, on D3K's
+    /// prefill:
+    /// - the load holds the planes of the plan's list (`PlanInputs::prompt_twin_slots`);
     /// - a unit of 127 rows writes none and is `file`'s, bit for bit;
     /// - a walk of one unit writes each matrix once, and the same rows as two units
     ///   ([`SplitWalk::Every`]) write again only the matrices that take turns in a slot, each once,
     ///   and leave the one unit's last token, logits and every store bit for bit;
+    /// - under `int8` alone the walks count int8 blocks ([`bloomery_gpu::gemm::Outliers`]): none in
+    ///   127 rows, and in one unit every 256 values of each matrix once and of the rows at least
+    ///   those its matrices read ([`row_blocks`]), no more outliers than blocks;
     /// - the stores that differ from `file`'s are those of every layer from the first a matrix of
     ///   the word reaches: its own for one that feeds its layer's store (the recurrent qkv, an
     ///   attention layer's k and v), the next layer's for any other.
     ///
-    /// A file with no such matrix, and a build without the native FP8 product, print that the clause
+    /// A file with no such matrix, and a build without the native FP8 and int8 products, print that the clause
     /// did not run.
     ///
-    /// FAIL-first: `Fp8Sites::stand` writing whatever the slot holds writes each matrix twice in
+    /// FAIL-first: `Twin8Sites::stand` writing whatever the slot holds writes each matrix twice in
     /// two units; `Reads::of_unit` without its row count gives the 127 rows the planes, refused as
-    /// not written; `place::prompt_fp8_roles` listing every role for `fp8-shared` moves its first
+    /// not written; `wide38::mix` keeping the int8 form of the rows its buffer held before makes too
+    /// few row blocks; `place::prompt_twin_roles` listing every role for `fp8-shared` moves its first
     /// layer to 0.
     fn pass_planes() -> Result<bool, GateError> {
         const WHAT: &str = "pass weights";
         let inputs = PlanInputs::describe(&open_split()?)?;
-        let words = [PassWeights::Fp8Shared, PassWeights::Fp8]
-            .map(|word| (word, inputs.prompt_fp8_slots(word)));
+        let words = [PassWeights::Fp8Shared, PassWeights::Fp8, PassWeights::Int8]
+            .map(|word| (word, inputs.prompt_twin_slots(word)));
         if !bloomery_gpu::NATIVE_FP4 || words.iter().all(|(_, slots)| slots.is_empty()) {
             println!(
                 "{WHAT}: NOT RUN: {}",
                 if bloomery_gpu::NATIVE_FP4 {
-                    "no dense matrix of this file has MXFP8 planes"
+                    "no dense matrix of this file has 8-bit planes"
                 } else {
-                    "this build has no native FP8 product"
+                    "this build has no native FP8 and int8 products"
                 }
             );
             return Ok(true);
@@ -6600,7 +6605,7 @@ mod gate {
         for (word, slots) in words {
             let name = word.as_str();
             let Some(first) = first_store(&slots)? else {
-                println!("{WHAT} {name}: NOT RUN: no matrix of its sites has MXFP8 planes");
+                println!("{WHAT} {name}: NOT RUN: no matrix of its sites has 8-bit planes");
                 continue;
             };
             let sites: usize = slots.iter().map(Vec::len).sum();
@@ -6610,8 +6615,13 @@ mod gate {
                 m.body(WHAT)?.pass_weights().0,
                 m.body(WHAT)?.prompt_planes(),
             );
+            let blocks = |m: &Qwen38Model| -> Result<_, GateError> {
+                Ok(m.body(WHAT)?.take_prompt_outliers(m.gpu())?)
+            };
             let (few, _, few_writes) = planes_walk(&mut m, short, SplitWalk::Off)?;
+            let few_blocks = blocks(&m)?;
             let (one, units, writes) = planes_walk(&mut m, &prefill, SplitWalk::Off)?;
+            let one_blocks = blocks(&m)?;
             let (two, two_units, two_writes) = planes_walk(&mut m, &prefill, SplitWalk::Every)?;
             drop(m);
             let want = (sites as u64, turns as u64);
@@ -6630,6 +6640,25 @@ mod gate {
                 want.1,
                 verdict(counts)
             );
+            let values: u64 = slots.iter().flatten().map(|m| m.rows * m.k).sum();
+            let rows = row_blocks(&slots, prefill.len() as u64)?;
+            let counted = match (word, few_blocks, one_blocks) {
+                (PassWeights::Int8, None, Some(o)) => {
+                    o.weights[1] == values / 256
+                        && o.rows[1] >= rows
+                        && o.weights[0] <= o.weights[1]
+                        && o.rows[0] <= o.rows[1]
+                }
+                (PassWeights::Int8, ..) => false,
+                (_, few, one) => few.is_none() && one.is_none(),
+            };
+            println!(
+                "{WHAT} {name}: int8 blocks: 127 rows {few_blocks:?} (want None), one unit \
+                 {one_blocks:?} (want {} of the matrices and {rows} or more of the rows under int8, None \
+                 else) {}",
+                values / 256,
+                verdict(counted)
+            );
             let (layers, ring) = store_diff(&one, &file);
             let reach = layers.iter().copied().eq(first..n_layer()) && !same_last(&one, &file);
             println!(
@@ -6638,7 +6667,7 @@ mod gate {
                 n_layer(),
                 verdict(reach)
             );
-            ok &= counts && reach;
+            ok &= counts && counted && reach;
             ok &= same_run(
                 &format!("{name}: 127 rows vs file"),
                 &few,
@@ -6650,9 +6679,9 @@ mod gate {
         Ok(ok)
     }
 
-    /// The first layer whose store the MXFP8 planes of `slots` move: a matrix's own layer where its
+    /// The first layer whose store the 8-bit planes of `slots` move: a matrix's own layer where its
     /// product is stored, the next layer otherwise; `None` for no matrix.
-    fn first_store(slots: &[Vec<PromptFp8>]) -> Result<Option<usize>, GateError> {
+    fn first_store(slots: &[Vec<PromptTwin>]) -> Result<Option<usize>, GateError> {
         let mut first = None;
         for m in slots.iter().flatten() {
             let mut parts = m.name.split('.').skip(1);
@@ -6664,6 +6693,28 @@ mod gate {
             first = Some(first.map_or(at, |f: usize| f.min(at)));
         }
         Ok(first)
+    }
+
+    /// The int8 blocks one unit of `m` rows makes of the rows the matrices of `slots` multiply, of every
+    /// layer but the last, whose rows a walk may cut: a layer's shared expert reads one input, its
+    /// mixer's projections one and its output projection one.
+    fn row_blocks(slots: &[Vec<PromptTwin>], m: u64) -> Result<u64, GateError> {
+        let mut inputs = std::collections::BTreeMap::new();
+        for w in slots.iter().flatten() {
+            let mut parts = w.name.split('.').skip(1);
+            let (Some(layer), Some(site)) = (parts.next(), parts.next()) else {
+                return Err(format!("{}: not a layer's matrix", w.name).into());
+            };
+            let input = match site {
+                "ffn_gate_shexp" | "ffn_up_shexp" => 0,
+                "ssm_out" | "attn_output" => 2,
+                _ => 1,
+            };
+            if layer.parse::<usize>()? + 1 < n_layer() {
+                inputs.insert((layer.to_string(), input), w.k);
+            }
+        }
+        Ok(inputs.into_values().map(|k| m * k / 256).sum())
     }
 
     /// The digest of the selected slot's whole resident state: every store

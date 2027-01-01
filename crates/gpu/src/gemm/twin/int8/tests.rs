@@ -1,0 +1,262 @@
+use super::{BIAS, RUN, col_scale_at, round, row_scale_at};
+
+/// A scale has 22 significant bits and is a 127th of the magnitude or the next such value over it, so no code
+/// passes 127 and a value is off by at most half a scale; a block of zeros has a finite scale; a magnitude that is not
+/// finite has a NaN one. Mutants: the two low bits kept, 128 for 127, the bias left out of the code.
+#[test]
+fn a_scale_covers_its_values() {
+    for amax in [
+        0.0f32,
+        1e-38,
+        3.1e-5,
+        0.999_999_9,
+        1.0,
+        127.0,
+        4.5e7,
+        3.4e38,
+    ] {
+        let (s, inv) = round::scale(amax);
+        assert!(s.is_normal() && inv.is_normal(), "{amax:e}: {s:e} {inv:e}");
+        assert_eq!(s.to_bits() & 3, 0, "{amax:e}");
+        let exact = f64::from(BIAS) * f64::from(s);
+        assert!(exact > f64::from(f32::MAX) || f64::from(exact as f32) == exact);
+        assert!(f64::from(amax) <= 127.000_1 * f64::from(s), "{amax:e}");
+        if amax > 1e-30 {
+            assert!(f64::from(amax) >= 126.999 * f64::from(s), "{amax:e}");
+        }
+        for i in 0..=1000 {
+            let v = amax * (i as f32 / 500.0 - 1.0);
+            let code = round::word([v, -v, 0.0, amax], inv)
+                .to_le_bytes()
+                .map(|b| b as i8);
+            assert_eq!((code[0], code[2]), (-code[1], 0), "{v:e}");
+            let off = (f64::from(code[0]) * f64::from(s) - f64::from(v)).abs();
+            assert!(off <= 0.500_1 * f64::from(s), "{v:e} under {s:e}");
+        }
+    }
+    assert_eq!(
+        round::word([1.0, -1.0, 0.0, 0.5], round::scale(1.0).1),
+        0x4000_817f
+    );
+    for amax in [f32::INFINITY, f32::NAN] {
+        // The writers hand a magnitude that is not finite on as an infinity; a NaN is none either.
+        assert!(round::scale(amax).0.is_nan());
+    }
+}
+
+/// The scale planes' indices are one to one over whole tiles, and the eight a lane reads are its own rows' and
+/// columns'. Mutants: `row / 8 % 8` by `row / 16`, the pair's bit dropped.
+#[test]
+fn the_scale_planes_have_a_place_a_scale() {
+    const BLOCKS: usize = 3;
+    for (n, at) in [
+        (256, row_scale_at as fn(usize, usize, usize) -> usize),
+        (256, col_scale_at),
+    ] {
+        let mut seen = vec![false; n * BLOCKS];
+        for line in 0..n {
+            for b in 0..BLOCKS {
+                assert!(!std::mem::replace(&mut seen[at(line, b, BLOCKS)], true));
+            }
+        }
+    }
+    for b in 0..BLOCKS {
+        for i in 0..8 {
+            assert_eq!(
+                row_scale_at(64 + 5 + 8 * i, b, BLOCKS),
+                row_scale_at(64 + 5, b, BLOCKS) + i
+            );
+            assert_eq!(
+                col_scale_at(96 + 6 + 8 * (i / 2) + i % 2, b, BLOCKS),
+                col_scale_at(96 + 6, b, BLOCKS) + i
+            );
+        }
+        assert!(row_scale_at(69, b, BLOCKS).is_multiple_of(8));
+        assert!(col_scale_at(102, b, BLOCKS).is_multiple_of(8));
+    }
+}
+/// A block counts as an outlier's from a largest value eleven times its root mean square: where its codes are off by more
+/// than MXFP8's 0.024. Mutants: the 256 left out, `>` by `<`, `PEAK` at 4 or 16.
+#[test]
+fn an_outliers_block_is_one_int8_rounds_worse_than_mxfp8() {
+    for (peak, over) in [
+        (1.5f32, false),
+        (5.0, false),
+        (13.0, false),
+        (25.0, true),
+        (50.0, true),
+    ] {
+        let mut v: [f32; RUN] = std::array::from_fn(|i| 1.0 + i as f32 / 512.0);
+        v[77] = -peak;
+        let squares = (v.as_chunks::<4>().0.iter())
+            .map(|v| round::squares(*v))
+            .sum::<f32>();
+        assert_eq!(round::over(peak, squares), over, "{peak}");
+        let (s, inv) = round::scale(peak);
+        let off = v.iter().map(|&v| {
+            let code = round::word([v; 4], inv) as u8 as i8;
+            (f64::from(code) * f64::from(s) - f64::from(v)).powi(2)
+        });
+        let off = (off.sum::<f64>() / f64::from(squares)).sqrt();
+        assert!(off < 0.036 && (off > 0.024) == over, "{peak}: off by {off}");
+    }
+    assert!(!round::over(0.0, 0.0), "a block of zeros");
+}
+
+/// The card's planes of every type hold the file's values to half a scale, the scale the least of its run; a product is
+/// [`super::Int8Host::cell`] bit for bit, and its BF16 store that cell's rounding, over one column and over widths at each
+/// side of a tile's, and writes no cell past its columns; a matrix written in another's place takes nothing of it. The
+/// outliers' blocks are counted, a matrix's and the columns'. A column with a value that is not finite raises
+/// `QuantColumn`, its outputs are NaN and the others keep their bits. Mutants: `col < o.n`
+/// dropped from the store, the last run's close skipped, the scales read at the run's last stage of the run before, the
+/// columns counted into word 0.
+#[cfg(bloomery_nvfp4_mma)]
+#[test]
+#[ignore = "needs a card with the native tensor-core products"]
+fn hw_an_int8_product_is_its_rule_at_every_width() -> Result<(), crate::GpuError> {
+    use super::{Int8Host, Int8Twin, scales};
+    use crate::FaultSite;
+    use crate::gemm::twin::tests::stack;
+    use crate::gemm::{GemmAct32, MmaForm};
+    use cuda_core::DeviceBuffer;
+    use gguf::GgmlType;
+    const ROWS: usize = 200;
+    const K: usize = 512;
+    const COLS: usize = 300;
+    const SPARE: f32 = 7.5;
+    let types: [(GgmlType, usize, &[usize]); 5] = [
+        (GgmlType::Q4_K, 144, &[0, 2]),
+        (GgmlType::Q5_K, 176, &[0, 2]),
+        (GgmlType::IQ4_XS, 136, &[0]),
+        (GgmlType::IQ3_S, 110, &[0]),
+        (GgmlType::Q6_K, 210, &[208]),
+    ];
+    let gpu = crate::Gpu::new()?;
+    let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut x: Vec<f32> = (0..COLS * K)
+        .map(|i| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let v = (state >> 40) as f32 / 8_388_608.0 - 1.0;
+            if i % 769 == 5 { 50.0 } else { v }
+        })
+        .collect();
+    let column_outliers = (0..COLS * K / RUN)
+        .filter(|b| (b * RUN..(b + 1) * RUN).any(|i| i % 769 == 5))
+        .count() as u64;
+    let good = DeviceBuffer::from_host(stream, &x)?;
+    x[3 * K + 300] = f32::INFINITY;
+    x[130 * K] = f32::NAN;
+    let bad = DeviceBuffer::from_host(stream, &x)?;
+    let dims = (ROWS, K);
+    let mut twin = Int8Twin::new(&gpu, &[(ROWS * K, scales(ROWS, K)); 2])?;
+    assert_eq!(twin.bytes(), 2 * (ROWS * K + 4 * 256 * K / RUN));
+    let act = || GemmAct32::with_planes(stream, COLS, K, false)?.with_form(stream, MmaForm::Int8);
+    let mut a = act()?;
+    twin.columns(stream, &good, COLS, &mut a, sink)?;
+    let counts = twin.take_outliers(stream)?.expect("blocks made");
+    assert_eq!(counts.rows, [column_outliers, (COLS * K / RUN) as u64]);
+    assert_eq!(counts.weights, [0, 0]);
+    for (ty, bb, d_at) in types {
+        let (words, want) = stack(ty, bb, ROWS * K / RUN, d_at);
+        let w = crate::DeviceTensor::upload(stream, &words, 1, words.len())?;
+        twin.write(&gpu, 0, (ty, &w), dims)?;
+        let p = Int8Host::of(stream, twin.planes(0, dims)?, (&good, COLS, &a))?;
+        for (r, want) in want.as_chunks::<K>().0.iter().enumerate() {
+            let (got, scales) = (p.row_values(r), p.row(r));
+            for (b, want) in want.as_chunks::<RUN>().0.iter().enumerate() {
+                let s = f64::from(scales[b * RUN].1);
+                let amax = want.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));
+                assert!(
+                    amax <= 127.001 * s && amax >= 126.999 * s,
+                    "{ty} row {r}: {s:e} for {amax:e}"
+                );
+                for (got, want) in got[b * RUN..].iter().zip(want) {
+                    let off = (got - f64::from(*want)).abs();
+                    assert!(off <= 0.501 * s, "{ty} row {r}: {got:e} for {want:e}");
+                }
+            }
+        }
+    }
+    let made = (types.len() * ROWS * K / RUN) as u64;
+    let counts = twin.take_outliers(stream)?.expect("blocks made");
+    assert_eq!((counts.weights[1], counts.rows), (made, [0, 0]));
+    assert_eq!(twin.take_outliers(stream)?, None);
+    let p = Int8Host::of(stream, twin.planes(0, dims)?, (&good, COLS, &a))?;
+    let rule: Vec<f32> = (0..COLS * ROWS)
+        .map(|i| p.cell(i % ROWS, i / ROWS))
+        .collect();
+    // To nearest even, of a finite value.
+    let bf16 = |v: f32| {
+        let bits = v.to_bits();
+        ((bits + 0x7fff + (bits >> 16 & 1)) >> 16) as u16
+    };
+    for n in [1usize, 127, 129, 256, COLS] {
+        let mut y = DeviceBuffer::from_host(stream, &vec![SPARE; COLS * ROWS + 64])?;
+        let mut h = DeviceBuffer::from_host(stream, &vec![0x1234u16; COLS * ROWS + 64])?;
+        twin.columns(stream, &good, n, &mut a, sink)?;
+        let w = twin.planes(0, dims)?;
+        assert!(twin.gemm(stream, w, (&good, n, &a), (&mut y).into())?);
+        assert!(twin.gemm(
+            stream,
+            w,
+            (&good, n, &a),
+            crate::gemm::ProductOut::Bf16(&mut h)
+        )?);
+        assert!(
+            !twin.gemm(stream, w, (&bad, n, &a), (&mut y).into())?,
+            "other rows"
+        );
+        let (got, got16) = (y.to_host_vec(stream)?, h.to_host_vec(stream)?);
+        for (i, want) in rule.iter().take(n * ROWS).enumerate() {
+            let at = (i % ROWS, i / ROWS);
+            assert_eq!(got[i].to_bits(), want.to_bits(), "{n} columns: cell {at:?}");
+            assert_eq!(got16[i], bf16(*want), "{n} columns as BF16: cell {at:?}");
+        }
+        let past = (&got[n * ROWS..], &got16[n * ROWS..]);
+        assert!(
+            past.0.iter().all(|v| *v == SPARE) && past.1.iter().all(|v| *v == 0x1234),
+            "{n} columns: a cell past the last"
+        );
+    }
+    assert_eq!(gpu.take_fault()?, None);
+    let mut y = DeviceBuffer::from_host(stream, &vec![SPARE; COLS * ROWS])?;
+    twin.columns(stream, &bad, COLS, &mut a, sink)?;
+    assert!(twin.gemm(
+        stream,
+        twin.planes(0, dims)?,
+        (&bad, COLS, &a),
+        (&mut y).into()
+    )?);
+    let fault = gpu.take_fault()?.expect("a refused column");
+    assert_eq!(fault.code, FaultSite::QuantColumn as u32);
+    for (i, (got, want)) in y.to_host_vec(stream)?.iter().zip(&rule).enumerate() {
+        let (r, c) = (i % ROWS, i / ROWS);
+        if c == 3 || c == 130 {
+            assert!(got.is_nan(), "row {r} of the refused column {c}");
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "row {r} column {c} beside them"
+            );
+        }
+    }
+    let w = crate::DeviceTensor::upload(stream, &[0u32; 36], 1, 36)?;
+    assert!(
+        twin.write(&gpu, 0, (GgmlType::Q8_0, &w), dims).is_err(),
+        "a type with no twin"
+    );
+    assert!(
+        twin.write(&gpu, 0, (GgmlType::Q4_K, &w), (ROWS + 1, K))
+            .is_err(),
+        "past the slot"
+    );
+    assert!(
+        Int8Twin::new(&gpu, &[(200, 1)]).is_err(),
+        "no whole super-block"
+    );
+    Ok(())
+}

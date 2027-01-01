@@ -28,13 +28,14 @@ use gguf::GgmlType;
 
 pub mod arm;
 pub(crate) mod fp8;
-pub mod int8;
+pub(crate) mod int8;
 pub mod sites;
 pub(crate) mod stack;
 
 /// The fewest rows a unit reads twins at. A layer's re-encoding costs the time of its low-bit GEMMs over
 /// about a hundred rows [derived from an RTX 5090's launches at 512 rows, Glimmer's widths].
 pub const TWIN_ROWS: usize = 128;
+use model::placement::kernels::TwinForm;
 const _: () = assert!(TWIN_ROWS as u64 == model::placement::kernels::TWIN_ROWS);
 
 /// Whether an unset `BLOOMERY_PASS_WEIGHTS` leaves a matrix of type `ty` at the file's values: a type finer than Q4_K, or
@@ -93,7 +94,7 @@ pub struct Nvfp4Twin {
     all: bool,
     /// The late sites' MXFP8 planes, which a walk that leaves those reads in place of the file's values
     /// ([`Nvfp4Twin::late_as_fp8`]).
-    fp8: Option<sites::Fp8Sites>,
+    fp8: Option<sites::Twin8Sites>,
     slots: Vec<Slot>,
     /// [`Site::frame`] of each site: the products' tensor scale.
     frames: DeviceBuffer<f32>,
@@ -238,9 +239,10 @@ impl Nvfp4Twin {
 
     /// A walk that leaves the late sites reads `fp8`'s planes of them. Load-time only. Refused by name: a late site `fp8`
     /// does not hold, which would read the file's values beside the others' planes.
-    pub(crate) fn late_as_fp8(&mut self, fp8: sites::Fp8Sites) -> Result<(), GpuError> {
+    pub(crate) fn late_as_fp8(&mut self, fp8: sites::Twin8Sites) -> Result<(), GpuError> {
         const WHAT: &str = "Nvfp4Twin::late_as_fp8";
-        if let Some(s) = (self.sites.iter()).find(|s| s.late && !fp8.holds(&s.name)) {
+        let mxfp8 = fp8.form() == TwinForm::Mxfp8;
+        if let Some(s) = (self.sites.iter()).find(|s| s.late && !(mxfp8 && fp8.holds(&s.name))) {
             return Err(GpuError::tensor(WHAT, &s.name, "a slot of MXFP8 planes"));
         }
         self.fp8 = Some(fp8);
@@ -249,7 +251,7 @@ impl Nvfp4Twin {
 
     /// The MXFP8 planes a walk reads the late sites by now; `None` where it reads every site as NVFP4, or none of them so.
     #[must_use]
-    pub fn late_fp8(&self) -> Option<&sites::Fp8Sites> {
+    pub fn late_fp8(&self) -> Option<&sites::Twin8Sites> {
         self.fp8.as_ref().filter(|_| !self.all)
     }
 
@@ -279,7 +281,7 @@ impl Nvfp4Twin {
     /// Device bytes of the slots, the late sites' MXFP8 ones among them, and of a frame and a peak a site.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.fp8.as_ref().map_or(0, sites::Fp8Sites::bytes)
+        self.fp8.as_ref().map_or(0, sites::Twin8Sites::bytes)
             + 2 * self.frames.num_bytes()
             + self
                 .slots
@@ -304,7 +306,7 @@ impl Nvfp4Twin {
 
     /// Write site `name`'s planes into its slot: one launch on the engine stream, no allocation, no wait,
     /// capturable. The products that read them are enqueued after it, before the slot's next site is written. A late site
-    /// a walk reads as MXFP8 takes its planes there ([`sites::Fp8Sites::stand`]).
+    /// a walk reads as MXFP8 takes its planes there ([`sites::Twin8Sites::stand`]).
     pub fn write(&mut self, gpu: &Gpu, w: &Weights, name: &str) -> Result<(), GpuError> {
         const WHAT: &str = "Nvfp4Twin::write";
         if self.reads_as(name) == Some(SiteTy::Mxfp8)
