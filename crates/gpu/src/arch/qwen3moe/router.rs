@@ -3138,6 +3138,7 @@ pub mod gated {
         use super::*;
         use crate::Gpu;
         use crate::route_softmax::RouterDims;
+        use gguf::quant::fp32_to_bf16_bits;
         use model::arch::models::shape::{MoeShape, rules};
         use std::collections::HashMap;
 
@@ -3166,13 +3167,15 @@ pub mod gated {
         /// The split entries' outputs are the same bits at every grid, one row
         /// a block to sixteen: logits, probabilities, ids and weights of 1, 3
         /// and 8 tokens at 256 and 512 experts, over F32 and BF16 weights; and
-        /// a BF16 weight's over F32 activations are its over their pairs, on a
-        /// device of [`crate::dense_mma`], whose fused entry it is.
+        /// a BF16 weight's over F32 activations are its over their pairs, each
+        /// value rounded to nearest even as `elem::to_bf16_pairs` packs them, on
+        /// a device of [`crate::dense_mma`], whose fused entry it is.
         ///
         /// Mutants, each red at "8 rows a block: logits": the body's `row0` by
         /// [`FRAGMENT_ROWS`] instead of `per`; `off < per` left out. Red at
-        /// "f32 activations" alone: the two values of one of [`F32Vecs`]'
-        /// pairs exchanged.
+        /// "f32 activations, 1 tokens, 16 rows a block: logits against the
+        /// pairs'": the two values of one of [`F32Vecs`]' pairs exchanged, or
+        /// cut to BF16 (`cvt_rz_bf16x2_f32`) instead of rounded.
         #[test]
         #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
         fn hw_a_pairs_router_is_its_bits_at_every_rows_a_block() {
@@ -3181,7 +3184,10 @@ pub mod gated {
             let mut kernels = RouterKernels::load(gpu.context()).expect("the router");
             let bf16 = |v: &[f32]| -> Vec<u32> {
                 (v.as_chunks::<2>().0.iter())
-                    .map(|[a, b]| a.to_bits() >> 16 | b.to_bits() & 0xffff_0000)
+                    .map(|&[a, b]| {
+                        let (a, b) = (fp32_to_bf16_bits(a), fp32_to_bf16_bits(b));
+                        u32::from(a) | u32::from(b) << 16
+                    })
                     .collect()
             };
             let noise = |seed: u32, n: usize, scale: f32| -> Vec<f32> {
@@ -3222,6 +3228,7 @@ pub mod gated {
                     for m in [1usize, 3, tokens] {
                         // The fused launch's are the bits the pairs of its rows left.
                         let mut want = fused.then(|| of_bf16[&m].clone());
+                        let held_to = if fused { "the pairs'" } else { "16 rows'" };
                         for per in [16usize, 8, 4, 2, 1] {
                             // The fewest units that give a launch these rows a block.
                             kernels.sms = if per == FRAGMENT_ROWS {
@@ -3268,7 +3275,7 @@ pub mod gated {
                                 .zip(got.iter().zip(want))
                             {
                                 let off = got.iter().zip(want).position(|(a, b)| a != b);
-                                assert_eq!(off, None, "{at}: {part}");
+                                assert_eq!(off, None, "{at}: {part} against {held_to}");
                             }
                         }
                     }
