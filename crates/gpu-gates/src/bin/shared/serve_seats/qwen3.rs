@@ -275,7 +275,7 @@ use model::placement::ctx_ask::{Chosen, DEFAULT_SLOTS, Probe, Rule};
 use runtime::Target as _;
 use runtime::prompt::CallEnd;
 use runtime::seqstate::Why;
-use runtime::width::Mode as WidthMode;
+use runtime::width::{Mode as WidthMode, Rule as WidthRule};
 #[cfg(feature = "vision")]
 use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{CacheNote, DraftProps, Drafted, EngineProps, Saved, ServeError};
@@ -1845,9 +1845,14 @@ impl Q35Mtp {
         let at = u32::try_from(ctx).map_err(|_| format!("--ctx {ctx} passes u32"))?;
         let mut s = app::Session::from_model(m, at);
         let mut log = Quiet;
-        let drafted = SlotDrafts::<Body35, MTP_ROWS>::open(&mut s, 1, width, &mut log, |m| {
-            open_draft(m, Prompt35, StepMode::Eager)
-        })?;
+        // A placed load has no MTP verify, so the trunk is whole on the card.
+        let drafted = SlotDrafts::<Body35, MTP_ROWS>::open(
+            &mut s,
+            1,
+            (width, WidthRule::ON_CARD),
+            &mut log,
+            |m| open_draft(m, Prompt35, StepMode::Eager),
+        )?;
         let (layer, resident, scratch) = {
             let d = s
                 .model()

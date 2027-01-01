@@ -3643,9 +3643,17 @@ impl Q38 {
         }
         let (drafts, bytes) = s.made_by(|s| -> Result<_, GateError> {
             Ok(match (a.mtp, a.lookup) {
-                (true, _) => SlotDrafts::open(s, a.slots, a.width, &mut Captures, |m| {
-                    app::mtp::open_draft(m, Prompt38::Auto, StepMode::Graph)
-                })?,
+                (true, _) => {
+                    // Host experts of a row's own make a width's share of the step the text's.
+                    let rule = if s.model().body(WHAT)?.has_host_leg() {
+                        WidthRule::DEFAULT
+                    } else {
+                        WidthRule::ON_CARD
+                    };
+                    SlotDrafts::open(s, a.slots, (a.width, rule), &mut Captures, |m| {
+                        app::mtp::open_draft(m, Prompt38::Auto, StepMode::Graph)
+                    })?
+                }
                 (false, true) => SlotDrafts::lookup(s, a.slots, a.width, &mut Captures)?,
                 (false, false) => SlotDrafts::none(),
             })

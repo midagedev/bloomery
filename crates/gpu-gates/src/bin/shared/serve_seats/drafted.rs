@@ -55,7 +55,7 @@ use bloomery_gpu_gates::bind::call_token;
 use bloomery_gpu_gates::record::{self, Record};
 use runtime::prompt::CallEnd;
 use runtime::stores::PASS_ROWS;
-use runtime::width::{Choosing, Chosen, Clock, Mode as WidthMode, Wall};
+use runtime::width::{Choosing, Chosen, Clock, Mode as WidthMode, Rule as WidthRule, Wall};
 use runtime::{
     Advance, Argmax, BestPick, Committed, Draft, Drawn, HistoryDraft, Lookup, Pick, Plain,
     RowLogits, Rule, Speculative, Target, Verify, Want, WidthError, Widths, Window,
@@ -830,7 +830,7 @@ where
 
     /// One draft a resident slot, `slots` of them, each opened by the seat's
     /// `open` (the draft's prompt path and step mode are the seat's) and set
-    /// behind the width chooser of `mode` (`runtime::width`), each driven
+    /// behind the width chooser of `mode` and `rule` (`runtime::width`), each driven
     /// through [`Session::with_draft`] with its slot selected, which captures
     /// every width's verify pass on that slot (`log` told of each), and its
     /// draft's walks captured on it ([`GpuModel::capture_seq`]): each slot
@@ -842,7 +842,7 @@ where
     pub(crate) fn open(
         s: &mut Session<B>,
         slots: usize,
-        mode: WidthMode,
+        (mode, rule): (WidthMode, WidthRule),
         log: &mut impl RowsLog,
         mut open: impl FnMut(&GpuModel<B>) -> Result<MtpDraft<B>, SessionError>,
     ) -> Result<Self, GateError>
@@ -856,7 +856,7 @@ where
             return Err("the MTP drafts of no slot".into());
         }
         let choose = |d: MtpDraft<B>| -> Result<Choosing<MtpDraft<B>>, SessionError> {
-            Ok(d.choosing(mode)?)
+            Ok(d.choosing_by(mode, rule, Wall::new())?)
         };
         let mut specs = Vec::with_capacity(slots);
         for slot in 0..slots {

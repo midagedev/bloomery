@@ -108,7 +108,7 @@ macro_rules! flint_family {
                 Ok(Box::new(SlotDrafts::<$body, MTP_ROWS>::open(
                     s,
                     1,
-                    width,
+                    (width, runtime::width::Rule::DEFAULT),
                     &mut log,
                     |m| open_draft(m, (), StepMode::Eager),
                 )?))
