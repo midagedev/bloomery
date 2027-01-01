@@ -38,7 +38,7 @@
 //!   that holds them; `steps`, one decode step an id and no reserve. The `prompt_pass` record or the
 //!   line `prompt steps: BLOOMERY_PREFILL=steps` says which. A low-bit file's units read NVFP4 made of its
 //!   matrices on the card where `BLOOMERY_PASS_WEIGHTS` is unset and the card holds all the start asks for beside
-//!   that ([`fits_whole`]); the `load` record says which (`pass_weights`) and why not (`pass_weights_why`).
+//!   that ([`give_way`]); the `load` record says which (`pass_weights`) and why not (`pass_weights_why`).
 //! - A prompt call ends on its last id: the pass (the steps feed alike) leaves the stores and the
 //!   head's row where that id's step would, so [`Seat::prefill_row`] and [`Seat::prefill_next`] are
 //!   one closing call and the row is read after it ([`bloomery_gpu_gates::bind::prefill_closing`]).
@@ -200,7 +200,7 @@ pub struct Flags {
     /// `BLOOMERY_DRAFT` is unset and the DFlash2 draft beside the model is served ([`find_draft`]).
     found: bool,
     /// The card holds the start's trunk, draft and context only with a prompt pass over the file's values
-    /// ([`fits_whole`]).
+    /// ([`give_way`]).
     no_room: bool,
 }
 
@@ -331,30 +331,62 @@ fn fits(
         .is_ok())
 }
 
-/// [`fits`] of the whole trunk, an unset `BLOOMERY_PASS_WEIGHTS` the first to give way: `flags` is left with the file's
-/// values ([`Flags::no_room`]) where the card holds the trunk with them alone, and where it holds it with neither.
-fn fits_whole(
-    whole: &Split,
-    flags: &mut Flags,
-    to: &Fit<'_>,
-    place: Place,
-    ctx: usize,
-) -> Result<bool, GateError> {
-    for no_room in [false, true] {
-        flags.no_room = no_room;
-        if fits(whole, flags, to, place, (0, ctx))? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// What a start asks its card to hold of what it may give up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Share {
+    /// The NVFP4 an unset `BLOOMERY_PASS_WEIGHTS` settles on; without it the pass over the file's values
+    /// ([`Flags::no_room`]).
+    nvfp4: bool,
+    /// The draft found beside the model ([`Flags::found`]).
+    draft: bool,
+    /// The first layers the host runs.
+    layers: usize,
 }
 
-/// The fewest first layers of the file the host runs for the stage card to hold the rest as the start
-/// asks for it (`to`: its context, slots and placement; `flags`: its K/V formats), left in
-/// `flags.host`; none for a file it holds whole, and none under `--host-layers 0`. NVFP4 weights no word
-/// asked for give way first ([`fits_whole`]), then a draft no word asked for ([`find_draft`]), where the card holds the
-/// whole trunk only without it, or not at all, and only then a layer. A file no split of which fits is left whole, so the
-/// run's own plan refuses it with its figures.
+/// The share a start of a trunk of `layers` layers takes of its card, `holds` saying of one whether the card does. What no
+/// word asked for gives way first and one at a time: the NVFP4 weights, then the `draft`, where one was found, with the
+/// weights asked about again in its room. Only then a layer, where `split` lets one: the fewest the card holds the rest
+/// without. A trunk no share of which it holds is left whole.
+fn give_way<E>(
+    draft: bool,
+    (layers, split): (usize, bool),
+    mut holds: impl FnMut(Share) -> Result<bool, E>,
+) -> Result<Share, E> {
+    let drafts: &[bool] = if draft { &[true, false] } else { &[false] };
+    for &draft in drafts {
+        for nvfp4 in [true, false] {
+            let whole = Share {
+                nvfp4,
+                draft,
+                layers: 0,
+            };
+            if holds(whole)? {
+                return Ok(whole);
+            }
+        }
+    }
+    let rest = |layers| Share {
+        nvfp4: false,
+        draft: false,
+        layers,
+    };
+    // More layers on the host leave the card less: the least that fits, by bisection.
+    let (mut no, mut yes) = (0, layers);
+    while split && yes - no > 1 {
+        let mid = no + (yes - no) / 2;
+        if holds(rest(mid))? {
+            yes = mid;
+        } else {
+            no = mid;
+        }
+    }
+    Ok(rest(if yes == layers { 0 } else { yes }))
+}
+
+/// Settles what the stage card holds of the start (`to`: its context, slots and placement; `flags`: its K/V formats) in
+/// `flags`, by [`give_way`]: the draft and the weights the start keeps, and the first layers the host runs, none for a file
+/// the card holds whole and none under `--host-layers 0`. A file no split of which fits is left whole, so the run's own
+/// plan refuses it with its figures.
 fn fit_host(whole: &Split, flags: &mut Flags, to: &Fit<'_>) -> Result<(), GateError> {
     let layers = whole
         .arch_get_u64("block_count")
@@ -363,38 +395,22 @@ fn fit_host(whole: &Split, flags: &mut Flags, to: &Fit<'_>) -> Result<(), GateEr
     let census = bloomery_gpu_gates::gpu_census::census()?;
     let place = Place::choose_untiered(to.place, &census, "glimmer")?.place;
     let whole_ctx = to.ctx.unwrap_or(WHOLE_CTX);
-    let held = fits_whole(whole, flags, to, place, whole_ctx)?;
-    if flags.found {
-        if held {
-            return Ok(());
-        }
-        flags.found = false;
-        draft_gives_way(&format!(
-            "the card does not hold the whole trunk at {whole_ctx} positions beside it"
-        ));
-        return fit_host(whole, flags, to);
-    }
-    if flags.host_asked == Some(0) {
-        flags.host = HostSide::of(whole, 0, to.ctx.unwrap_or(HOST_CTX))?;
-        return Ok(());
-    }
     let ctx = to.ctx.unwrap_or(HOST_CTX);
-    let mut yes = 0;
-    if !held {
-        // More layers on the host leave the card less: the least that fits, by bisection.
-        let mut no = 0;
-        yes = layers;
-        while yes - no > 1 {
-            let mid = no + (yes - no) / 2;
-            if fits(whole, flags, to, place, (mid, ctx))? {
-                yes = mid;
-            } else {
-                no = mid;
-            }
+    let split = flags.host_asked != Some(0);
+    let share = give_way(flags.found, (layers, split), |share| {
+        if flags.found && !share.draft {
+            flags.found = false;
+            draft_gives_way(&format!(
+                "the card does not hold the whole trunk at {whole_ctx} positions beside it"
+            ));
         }
+        flags.no_room = !share.nvfp4;
+        let at = if share.layers == 0 { whole_ctx } else { ctx };
+        fits(whole, flags, to, place, (share.layers, at))
+    })?;
+    if !share.draft {
+        flags.host = HostSide::of(whole, share.layers, ctx)?;
     }
-    let layers = if yes == layers { 0 } else { yes };
-    flags.host = HostSide::of(whole, layers, ctx)?;
     Ok(())
 }
 
@@ -1383,4 +1399,80 @@ pub fn check(
     GateError,
 > {
     tiered::check::<Glimmer>(args, read_levers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Flags, HostSide, Share, give_way};
+
+    /// The share a start takes of a card of `room`, and every one it asked about in order: a trunk of ten layers of 10 each,
+    /// the NVFP4 weights 5 and a draft 20 beside it.
+    fn taken(room: usize, draft: bool, split: bool) -> (Share, Vec<Share>) {
+        let mut asked = Vec::new();
+        let share = give_way(draft, (10, split), |s: Share| {
+            asked.push(s);
+            let need = 10 * (10 - s.layers) + 5 * usize::from(s.nvfp4) + 20 * usize::from(s.draft);
+            Ok::<_, std::convert::Infallible>(need <= room)
+        });
+        let Ok(share) = share;
+        (share, asked)
+    }
+
+    /// The order a start gives way in as its card shrinks: the NVFP4 weights no word asked for, then the draft found beside
+    /// the model, the weights back in its room, then neither, and only then layers, the fewest; and a trunk no share of
+    /// which fits, or one `--host-layers 0` keeps whole, stays whole.
+    #[test]
+    fn the_weights_give_way_before_the_draft_and_the_draft_before_a_layer() {
+        let share = |nvfp4, draft, layers| Share {
+            nvfp4,
+            draft,
+            layers,
+        };
+        for (room, takes) in [
+            (125, share(true, true, 0)),
+            (124, share(false, true, 0)),
+            (120, share(false, true, 0)),
+            (119, share(true, false, 0)),
+            (105, share(true, false, 0)),
+            (104, share(false, false, 0)),
+            (100, share(false, false, 0)),
+            (99, share(false, false, 1)),
+            (75, share(false, false, 3)),
+            (10, share(false, false, 9)),
+            (9, share(false, false, 0)),
+        ] {
+            assert_eq!(taken(room, true, true).0, takes, "room {room}");
+        }
+        let (kept, asked) = taken(99, true, false);
+        assert_eq!(kept, share(false, false, 0));
+        assert_eq!(
+            asked,
+            [(true, true), (false, true), (true, false), (false, false)]
+                .map(|(nvfp4, draft)| share(nvfp4, draft, 0))
+        );
+        // No draft found: none is asked about.
+        let (kept, asked) = taken(100, false, true);
+        assert_eq!(kept, share(false, false, 0));
+        assert_eq!(asked, [share(true, false, 0), share(false, false, 0)]);
+    }
+
+    /// The word a start hands the pass against NVFP4: the host's layers first, whatever the room, then the room.
+    #[test]
+    fn host_layers_say_why_before_the_room_does() {
+        let word = |layers, no_room| {
+            Flags {
+                host: HostSide {
+                    layers,
+                    ..HostSide::default()
+                },
+                no_room,
+                ..Flags::default()
+            }
+            .weights_held()
+        };
+        assert_eq!(word(0, false), None);
+        assert_eq!(word(0, true), Some("no-room"));
+        assert_eq!(word(3, true), Some("host-layers"));
+        assert_eq!(word(3, false), Some("host-layers"));
+    }
 }

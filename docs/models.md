@@ -123,8 +123,8 @@ host matmul are Q4_0, Q4_1, Q8_1, Q8_K, TQ1_0 and TQ2_0. A dense weight of Muse 
 block's gate, up or down) may be of a type of its own, tensor by tensor: Q2_K to Q6_K, Q8_0, Q2_0, BF16, NVFP4, or IQ1_S,
 IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS. Its output head may be Q3_K to Q6_K, Q8_0, IQ3_S, IQ4_XS or
 NVFP4, and its token embedding any of the head's types, IQ1_M, IQ2_S, IQ4_NL or BF16. Those are the types of
-ISTA-DASLab's [`GSQ-RCO`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) files; no published one
-has been timed or scored here yet. Qwen3.8-27B takes the same low-bit types in every attention, gated-delta and feed-forward weight,
+ISTA-DASLab's [`GSQ-RCO`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) files; what reading
+a prompt of two of them through NVFP4 costs is in [`serving.md`](serving.md). Qwen3.8-27B takes the same low-bit types in every attention, gated-delta and feed-forward weight,
 with BF16 β and α, an IQ1_M or IQ2_S token embedding and an IQ4_XS or Q4_K head. Qwen3.8-Flash-Next takes them in its
 dense weights and its shared expert, whose Q2_0, Q4_0, Q5_0 or IQ4_NL down loads as Q8_0 planes of the same values.
 Those are the types of the `GSQ-RCO` files

@@ -1777,22 +1777,35 @@ than 128 rows and Q8_0 matrices read the file's values under both words. The cop
 0.2 GB for the whole load, whatever the layer count. On Glimmer the word brings the FP4 projections, the 2,048-row units and
 the joined norms with it.
 
-Unset, Glimmer runs `fp4` where it can and `file` elsewhere: a build for another card, an integrated card (GB10), a named
-`BLOOMERY_PASS_MLP=split`, layers on the host, or a card that holds the model, its draft and the context asked for only
-without the copies. Its pass of 2,048 rows with the copies takes about 75 MB less of the card than the pass of 512 rows on
-`file`, so only a load with a DFlash draft, which keeps a unit's rows for the draft, or a named `BLOOMERY_PASS_ROWS=512` can
-lack that room. For the exact values set
-`BLOOMERY_PASS_WEIGHTS=file`. A named `fp4` the load cannot run (a file that routes experts, a load with layers on the host),
-and one beside `BLOOMERY_PASS_MLP=split` or `BLOOMERY_PREFILL=steps`, stop the start by name.
+Unset, Glimmer runs `fp4` where it can and `file` elsewhere: a build for another card, a file with a matrix finer than Q4_K,
+an integrated card (GB10), a named `BLOOMERY_PASS_MLP=split`, layers on the host, or a card that holds the model, its draft
+and the context asked for only without the copies. A finer matrix is one of Q5_K, Q6_K or more bits in the attention's
+projections or the dense blocks, k and v at Q8_0 aside: no such file is scored, and it has more to lose to the rounding
+(`pass_weights_why=fine-type`). A named `fp4` runs on it. The pass of 2,048 rows with the copies takes about 75 MB less of the
+card than the pass of 512 rows on `file`, so only a load with a DFlash draft, which keeps a unit's rows for the draft, or a
+named `BLOOMERY_PASS_ROWS=512` can lack that room. For the exact values set `BLOOMERY_PASS_WEIGHTS=file`. A named `fp4` the
+load cannot run (a file that routes experts, a load with layers on the host), and one beside `BLOOMERY_PASS_MLP=split` or
+`BLOOMERY_PREFILL=steps`, stop the start by name.
 
-What `fp4` costs on Glimmer's `GSQ-RCO IQ3_XXS`, on an RTX 5090: over 30 documents of 512 to 16,384 prompt ids (English,
-Korean and code, 128 scored positions each) the mean KL divergence from the exact rows is 0.0100 ± 0.0008 nat, where `file`
-stands at 0.0014; the perplexity ratio is 1.0037 ± 0.0025 and the top token the same at 95.9 % of the positions. At 65,536
-ids, six documents against `file`, they are 0.0114 ± 0.0022 and 1.0097 ± 0.0050. The files of other types are not scored. On
-Qwen3.8-27B an unset load keeps `file`: its `IQ3_XXS` under `fp4` stands at 0.0104 ± 0.0010 from `file` up to 16,384 ids,
-but at 0.0223 ± 0.0043 and a perplexity ratio of 1.037 ± 0.009 at 65,536. Two more words measure the two roundings apart and are slower: `fp4-weights`
-reads the NVFP4 copies with 8-bit rows, `fp4-rows` the file's values with rows rounded to 4 bits. A cache in host memory
-holds what the running server's word wrote; no server of the two families writes one to a file.
+What `fp4` costs on Glimmer, on an RTX 5090, over documents in English, Korean and code (at 65,536 ids English, technical
+notes and code), 128 scored positions each:
+
+| file | prompt ids | documents | against | mean KL divergence, nat | worst group | perplexity ratio | same top token |
+|---|---|---|---|---|---|---|---|
+| `GSQ-RCO IQ3_XXS` | 512 to 16,384 | 30 | the exact rows | 0.0100 ± 0.0008 | 0.0136 | 1.0037 ± 0.0025 | 95.9 % |
+| `GSQ-RCO IQ3_XXS` | 65,536 | 6 | `file` | 0.0114 ± 0.0022 | 0.0161 | 1.0097 ± 0.0050 | 96.4 % |
+| `GSQ-RCO IQ2_S` | 512 to 16,384 | 30 | `file` | 0.0097 ± 0.0008 | 0.0156 | 1.0062 ± 0.0029 | 95.9 % |
+| `INT4-Q4_K` | 512 to 16,384 | 30 | `file` | 0.0143 ± 0.0025 | 0.0313 | 1.0037 ± 0.0046 | 95.2 % |
+| `INT4-Q4_K` | 65,536 | 6 | `file` | 0.0131 ± 0.0015 | 0.0154 | 1.0042 ± 0.0079 | 94.9 % |
+
+`file` itself stands 0.0014 from the exact rows on the `IQ3_XXS`. The worst groups are code at 16,384 ids (both `GSQ-RCO`
+files), the technical notes at 65,536 (both files read there; the perplexity ratio 1.024 on the `IQ3_XXS`, 1.011 on the
+`Q4_K`) and English at 4,096. The `IQ2_S` is not read at 65,536 ids.
+
+On Qwen3.8-27B an unset load keeps `file`: its `IQ3_XXS` under `fp4` stands at 0.0104 ± 0.0010 from `file` up to 16,384 ids,
+but at 0.0223 ± 0.0043 and a perplexity ratio of 1.037 ± 0.009 at 65,536. Two more words measure the two roundings apart and
+are slower: `fp4-weights` reads the NVFP4 copies with 8-bit rows, `fp4-rows` the file's values with rows rounded to 4 bits. A
+cache in host memory holds what the running server's word wrote; no server of the two families writes one to a file.
 
 The load line names them (`proj_act=fp4 pass_attn=tiles pass_mlp=fused pass_join=fused`, and `pass_rows=2048`), with the
 reason after a word the load fell back to (`proj_act=q8 proj_act_why=projections-not-nvfp4`,

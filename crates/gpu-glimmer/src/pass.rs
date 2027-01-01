@@ -29,6 +29,8 @@ use bloomery_gpu::site::{BY_NAME_COLS, ByName, SiteTy};
 use bloomery_gpu::{Gpu, GpuError, Window, WindowMut};
 use bloomery_levers::PassWeights;
 use cuda_core::CudaStream;
+use gguf::GgmlType;
+use model::arch::glimmer::names;
 use model::arch::glimmer::place::PlanInputs;
 use model::placement::kernels::attention::{Forms, Head128Scratch};
 use model::placement::kernels::ffn::dense_route_bytes;
@@ -54,6 +56,10 @@ pub const PASS_ROWS: usize = runtime::stores::PROMPT_BATCH as usize;
 /// in chunks of the rows a ring keeps, and every GEMM runs over all its rows. At 512 rows a down product is 416 blocks and
 /// a key projection 16 on a card that runs 340 at a time; at 2,048 they are 1,664 and 64.
 pub const PASS_ROWS_MAX: usize = 4 * PASS_ROWS;
+
+/// The finest type an unset `BLOOMERY_PASS_WEIGHTS` makes NVFP4 of ([`finer_site`]): as many bits a value as NVFP4 itself, and
+/// the finest a file was scored at. A finer matrix loses to the rounding what its file was made to keep.
+const TWIN_FINEST: GgmlType = GgmlType::Q4_K;
 
 /// The rows a wider unit's partial attention segments hold ([`bloomery_gpu::attention_h128::Scratch::new_prompt`]): past the
 /// tensor-core walk's least rows, so only a tail or a load on `BLOOMERY_PASS_ATTN=rows` writes them.
@@ -106,8 +112,9 @@ impl PassShape {
     /// (`weights`, `rows`, `dense`; `None` unset), and why unset weights are the file's, one word. `held` is what the load
     /// itself, past its description, has against NVFP4: host layers, no room.
     ///
-    /// Unset weights are [`PassWeights::Fp4`] where the load can run it ([`twin_missing`]) on a card with memory of its own
-    /// ([`fused_unset`]), unless a named `dense` is [`DenseArm::Split`] or `held` says otherwise ([`PassWeights::settle`]).
+    /// Unset weights are [`PassWeights::Fp4`] where the load can run it ([`twin_missing`]) and no site it would round is of a
+    /// type finer than [`TWIN_FINEST`] ([`finer_site`]), on a card with memory of its own ([`fused_unset`]), unless a named
+    /// `dense` is [`DenseArm::Split`] or `held` says otherwise ([`PassWeights::settle`]).
     /// Unset `dense` is the fused launch over [`PassWeights::Fp4`] and, over the file's values, where the build and every
     /// dense block take it ([`fused_why_not`]) on such a card; else the split launches. Unset `rows` is [`PASS_ROWS_MAX`]
     /// beside a fused arm, which holds no gate and up rows of them, else [`PASS_ROWS`], as on an integrated card.
@@ -123,6 +130,7 @@ impl PassShape {
         let on = LoadKind {
             fused: fused_why_not(inputs)?.is_none(),
             twin: twin_missing(inputs)?,
+            finer: (inputs.model.tensors.iter()).any(|t| finer_site(t.role, &t.name, t.ty)),
             integrated: device_integrated()?,
         };
         PassShape::settled_on(on, weights, (rows, dense), held)
@@ -136,6 +144,7 @@ impl PassShape {
         held: Option<&'static str>,
     ) -> Result<(PassShape, Option<&'static str>), GpuError> {
         let held = (on.twin.map(|(word, _)| word))
+            .or(on.finer.then_some("fine-type"))
             .or((!fused_unset(on.integrated)).then_some("integrated-card"))
             .or((dense == Some(DenseArm::Split)).then_some("pass-mlp-split"))
             .or(held);
@@ -240,6 +249,8 @@ struct LoadKind {
     fused: bool,
     /// What it lacks for NVFP4 twins ([`twin_missing`]).
     twin: Option<(&'static str, &'static str)>,
+    /// Whether a site NVFP4 would stand in for is of a finer type ([`finer_site`]).
+    finer: bool,
     /// Whether its card is an integrated one.
     integrated: bool,
 }
@@ -318,6 +329,20 @@ fn twin_missing(inputs: &PlanInputs) -> Result<Option<(&'static str, &'static st
     } else {
         None
     })
+}
+
+/// Whether tensor `name` of `role` and type `ty` keeps an unset `BLOOMERY_PASS_WEIGHTS` on the file's values: a dense block's
+/// matrix or an attention projection of a type finer than [`TWIN_FINEST`], or of none a file names. A k or v projection of
+/// Q8_0 does not: it has no twin, and a file of coarser matrices holds the two so.
+fn finer_site(role: Role, name: &str, ty: GgmlType) -> bool {
+    let is = |stems: &[&str]| stems.iter().any(|stem| name.ends_with(stem));
+    let read = match role {
+        Role::DenseFfn => true,
+        Role::Attention if is(&[names::ATTN_K, names::ATTN_V]) => ty != GgmlType::Q8_0,
+        Role::Attention => is(&[names::ATTN_Q, names::ATTN_GATE, names::ATTN_OUTPUT]),
+        _ => false,
+    };
+    read && ty.finer_than(TWIN_FINEST) != Some(false)
 }
 
 /// Why an unset `BLOOMERY_PASS_MLP` of a load of `inputs` runs `split`, one word; `None` where it runs `fused`: the device
@@ -1139,13 +1164,15 @@ mod tests {
     const LOW_BIT: LoadKind = LoadKind {
         fused: false,
         twin: None,
+        finer: false,
         integrated: false,
     };
 
     /// The unset weights of a load ([`PassShape::settled`]): NVFP4 made on the card, the fused launch and the widest unit
     /// with it, where the load can run them; the file's values, the shape a load without the word made, and the one word why
-    /// where it cannot: each lack of the description, an integrated card, a named split launch, and what the seat holds
-    /// against it, in that order. A named word is not settled: the same lack refuses it.
+    /// where it does not: each lack of the description, a finer type in the file, an integrated card, a named split launch,
+    /// and what the seat holds against it, in that order. A named word is not settled: a lack refuses it, and a finer type
+    /// does not.
     #[test]
     fn unset_weights_are_nvfp4_where_the_load_can_run_it() {
         let rows = DenseArm::Fused(BlockOrder::Rows);
@@ -1184,7 +1211,15 @@ mod tests {
             integrated: true,
             ..LOW_BIT
         };
+        let finer = LoadKind {
+            finer: true,
+            ..LOW_BIT
+        };
+        let finer_beside = |on| LoadKind { finer: true, ..on };
         for (on, dense, held, why) in [
+            (finer, None, Some("no-room"), "fine-type"),
+            (finer_beside(integrated), None, None, "fine-type"),
+            (finer_beside(lacks("dense-type")), None, None, "dense-type"),
             (integrated, None, None, "integrated-card"),
             (LOW_BIT, Some(DenseArm::Split), None, "pass-mlp-split"),
             (LOW_BIT, None, Some("host-layers"), "host-layers"),
@@ -1208,6 +1243,10 @@ mod tests {
             (fp4, None)
         );
         assert_eq!(
+            named(finer, PassWeights::Fp4).expect("fp4 named over a finer type"),
+            (fp4, None)
+        );
+        assert_eq!(
             named(LOW_BIT, PassWeights::File).expect("file"),
             (PassShape::SPLIT, None)
         );
@@ -1218,6 +1257,45 @@ mod tests {
             said.contains("BLOOMERY_PASS_WEIGHTS=fp4") && said.contains("in words"),
             "{said}"
         );
+    }
+
+    /// The sites whose type keeps unset weights on the file's values: a layer's eight matrices, at a type of more bytes a
+    /// value than Q4_K. Not a k or v projection of Q8_0, as a low-bit file holds them, nor the norms, the embedding and the
+    /// head beside them.
+    #[test]
+    fn a_site_finer_than_q4_k_keeps_the_files_values() {
+        use GgmlType as T;
+        let attention = |stem: &str, ty| finer_site(Role::Attention, &format!("blk.7.{stem}"), ty);
+        let block = |stem: &str, ty| finer_site(Role::DenseFfn, &format!("blk.7.{stem}"), ty);
+        for (ty, finer) in [
+            (T::Q5_K, true),
+            (T::Q6_K, true),
+            (T::Q8_0, true),
+            (T::BF16, true),
+            (T::Q4_K, false),
+            (T::IQ4_XS, false),
+            (T::Q3_K, false),
+            (T::IQ1_S, false),
+            (T::Q2_0, false),
+        ] {
+            for stem in [names::ATTN_Q, names::ATTN_GATE, names::ATTN_OUTPUT] {
+                assert_eq!(attention(stem, ty), finer, "{stem} {ty:?}");
+            }
+            for stem in [names::FFN_GATE, names::FFN_UP, names::FFN_DOWN] {
+                assert_eq!(block(stem, ty), finer, "{stem} {ty:?}");
+            }
+            for stem in [names::ATTN_K, names::ATTN_V] {
+                assert_eq!(attention(stem, ty), finer && ty != T::Q8_0, "{stem} {ty:?}");
+            }
+        }
+        assert!(!attention(names::ATTN_Q_NORM, T::F32));
+        assert!(!finer_site(Role::FfnNorm, "blk.7.ffn_norm.weight", T::F32));
+        assert!(!finer_site(Role::Head, "output.weight", T::Q6_K));
+        assert!(!finer_site(
+            Role::TokenEmbedding,
+            "token_embd.weight",
+            T::BF16
+        ));
     }
 
     /// The prompt reserve of unset weights is that of the word they settle on: held from NVFP4, to the byte what a load on

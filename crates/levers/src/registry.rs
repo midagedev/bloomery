@@ -2427,7 +2427,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         name: PASS_WEIGHTS,
         class: Class::A,
         kind: Kind::Words(&["file", "fp4", "fp4-weights", "fp4-rows"]),
-        default: Unset::Means("`fp4` where a Glimmer load can run it, else `file`"),
+        default: Unset::Means(
+            "`fp4` where a Glimmer load can run it and no matrix is finer than Q4_K, else `file`",
+        ),
         doc: "What the matrix products of a long prompt unit read where a site is a low-bit K- or I-quant or \
               Q2_0 (the Glimmer seat reads it, and a dense Qwen3.5 to Qwen3.8 load). `file` reads the file's \
               values, the exact option. `fp4` rounds each such matrix to NVFP4 on the card once a unit of 128 rows \
@@ -2437,9 +2439,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               What `fp4` costs, on Muse Glimmer 1.5 GSQ-RCO IQ3_XXS and an RTX 5090: over 30 documents of up to \
               16,384 prompt ids, a mean KL divergence of 0.0100 nat from the exact rows where `file` stands at 0.0014 \
               and a perplexity ratio of 1.0037 +- 0.0025; at 65,536 ids, six documents against `file`, 0.0114 and \
-              1.0097 +- 0.0050. Other files' types are not scored. \
-              Unset, a Glimmer load runs `fp4` where it can and `file` where it cannot: a build with no native FP4 \
-              product, dense blocks that are NVFP4 as they are or of a type with no twin, an integrated card (GB10), a named \
+              1.0097 +- 0.0050 (the worst two, technical documents, 0.0161 and 1.024). Against `file` up to 16,384 ids, its \
+              IQ2_S file stands at 0.0097 and 1.0062 +- 0.0029, its Q4_K file at 0.0143 and 1.0037 +- 0.0046 (at 65,536, \
+              0.0131 and 1.0042 +- 0.0079). \
+              Unset, a Glimmer load runs `fp4` where it can and `file` elsewhere: a build with no native FP4 \
+              product, dense blocks that are NVFP4 as they are or of a type with no twin, a projection or a dense block of a \
+              type finer than Q4_K (Q5_K, Q6_K; k and v at Q8_0 aside), an integrated card (GB10), a named \
               `BLOOMERY_PASS_MLP=split`, layers on the host, or a card that holds what the start asks for without the \
               scratch alone. The load line says why (`pass_weights_why`). Unset, a Qwen3.5 to Qwen3.8 load runs `file`: \
               on Qwen3.8-27B IQ3_XXS `fp4` stands at 0.0104 from `file` up to 16,384 ids, but at 0.0223 and a \
