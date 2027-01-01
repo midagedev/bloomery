@@ -57,8 +57,9 @@
 //! sets of that cut (refset `fx-hf-qwen4exp-nvfp4`), each oracle clause the fixture-oracle clause
 //! of its name `on the cut`. Every plan is made under the card budget the cut records
 //! (`BLOOMERY_CARD_BUDGET`), which holds every routed expert, so the plan is the same on any card
-//! of that budget; (s) falls short of (l)'s card bytes by an eighth of them instead of
-//! `SPLIT_HOST`. Then the `qwen4exp-fp4l` profile's cut (the same layers of
+//! of that budget; (s) falls short of (l)'s card bytes by a quarter of them instead of
+//! `SPLIT_HOST`: the plan first moves the token table, over an eighth of the cut's bytes, to the host,
+//! and only what is short past it leaves experts there. Then the `qwen4exp-fp4l` profile's cut (the same layers of
 //! `nvidia/Qwen3.8-Flash-Next-FP4-Local`, whose routed stacks keep their `csf` block scales and
 //! whose dense projections are MXFP8) is loaded under the same budget: no oracle set holds its
 //! forward, so (l), the route taps' self-consistency of (c) and (rt) run on it.
@@ -718,7 +719,7 @@ mod gate {
         let card_bytes = open.plan(model_of(path)?)?.facts().card_bytes;
         let short = match Tier::from_env()? {
             Tier::Real => SPLIT_HOST,
-            Tier::Fixture => card_bytes / 8,
+            Tier::Fixture => card_bytes / 4,
         };
         let budget_bytes = (card_bytes + spec.margin()).saturating_sub(short);
         let budget = PlanLevers {
