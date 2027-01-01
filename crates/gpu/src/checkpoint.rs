@@ -37,9 +37,10 @@
 //! these points away and hands them back: [`Checkpoints::read_point`] copies
 //! a point's slot out, [`Checkpoints::adopt`] makes a point of host bytes.
 //! A save off the request path has the copy-out run on its copy stream
-//! ([`Checkpoints::enqueue_points`]): the slots it reads are not written
-//! ([`Checkpoints::take`], [`Checkpoints::open_take`], [`Checkpoints::adopt`])
-//! or freed before it lands, and a write that reaches one is refused by name.
+//! ([`Checkpoints::enqueue_point`]): a take or an open take that the ledger
+//! gives a slot it still reads has its own copy wait for that on the card, an
+//! adopt waits here, any other runs beside it, and no slot is freed before it
+//! lands.
 //!
 //! A body whose every store is a plane of positions takes no checkpoint: its
 //! state is the rows alone ([`planes`]).
@@ -69,6 +70,7 @@ pub mod planes;
 pub mod pointed;
 pub mod restore;
 pub mod saved;
+pub mod sheet;
 pub mod staging;
 
 use std::ffi::c_void;
@@ -274,6 +276,11 @@ impl Pending {
     pub fn at(&self) -> u32 {
         self.at
     }
+
+    /// Nothing is enqueued into its slot yet.
+    fn untouched(&self) -> bool {
+        !self.sent.iter().chain(&self.rows).any(|&s| s)
+    }
 }
 
 /// One model's checkpoints: the ledger, the stores' lengths, the slots. A
@@ -302,10 +309,10 @@ pub struct Checkpoints {
     open: usize,
     /// The spacing of a prompt call's inner checkpoints (`seqstate::marks`).
     every: u32,
-    /// The ends of the saves whose copy of a point's slots may still run
-    /// ([`Checkpoints::enqueue_points`]): no slot is written while one has
-    /// not completed.
-    reading: Mutex<Vec<Arc<CudaEvent>>>,
+    /// The saves' copies of a point's slot that may still run
+    /// ([`Checkpoints::enqueue_point`]): the slot each reads, not written
+    /// before its end.
+    reading: Mutex<Vec<(usize, CudaEvent)>>,
     ctx: Arc<CudaContext>,
 }
 
@@ -768,7 +775,6 @@ impl Checkpoints {
         stores: &mut [&mut DeviceBuffer<f32>],
         planes: &mut [&mut DeviceBuffer<u16>],
     ) -> Result<Take, GpuError> {
-        self.unread("a take")?;
         // The ledger may hand this take the slot the last one is filling.
         self.kick(planes)?;
         self.land()?;
@@ -817,7 +823,6 @@ impl Checkpoints {
         stores: &mut [&mut DeviceBuffer<f32>],
         planes: &mut [&mut DeviceBuffer<u16>],
     ) -> Result<Option<Pending>, GpuError> {
-        self.unread("an open take")?;
         self.settle(planes)?;
         self.apply_with(stream, stores, planes)?;
         self.check(stores)?;
@@ -866,6 +871,9 @@ impl Checkpoints {
                     win.store_len()
                 ),
             });
+        }
+        if pending.untouched() {
+            self.unread_on(stream, pending.slot)?;
         }
         let dst = self
             .slots
@@ -943,6 +951,9 @@ impl Checkpoints {
                 ),
             });
         }
+        if pending.untouched() {
+            self.unread_on(stream, pending.slot)?;
+        }
         let dst = self
             .slots
             .get_mut(pending.slot)
@@ -951,7 +962,8 @@ impl Checkpoints {
                 what: WHAT,
                 missing: "the open take's slot",
             })?;
-        // SAFETY: `dst` is the open take's slot's, which nothing else reads,
+        // SAFETY: `dst` is the open take's slot's, which nothing else reads
+        // (a save's copy of it ends before this one starts: `unread_on`),
         // writes or frees until the take is sealed (recording `slot.done` or
         // synchronizing the stream) or abandoned (synchronizing the stream), or
         // the checkpoints drop (synchronizing the context).
@@ -1166,97 +1178,100 @@ impl Checkpoints {
         put_slot(stream, self.slot_of(at)?, stores)
     }
 
-    /// The points at `ats`' stores copied after the work `stream` holds, into
-    /// `dst` (`ats.len()` checkpoints' f32s, each in [`Checkpoints::read_point`]'s
-    /// layout, one after another): a host copy the driver runs in the stream's
-    /// order, so the call returns once it is queued. Refused by name, nothing
-    /// queued, as [`Checkpoints::read_point`] refuses. Follow it with
-    /// [`Checkpoints::guard_points`] on the event that ends the copy.
+    /// The point at `at`'s stores copied after the work `stream` holds, into
+    /// `dst` in [`Checkpoints::read_point`]'s layout: a host copy the driver
+    /// runs in the stream's order, so the call returns once it is queued, and
+    /// the slot is not written before it has completed. Refused by name,
+    /// nothing queued, as [`Checkpoints::read_point`] refuses.
     ///
     /// # Safety
     ///
     /// `dst .. dst + dst_len` must be writable pinned memory that nothing
     /// reads, writes or frees until the copy has completed, and `self` must
     /// outlive the copy or be waited for first (its drop does).
-    pub unsafe fn enqueue_points(
+    pub unsafe fn enqueue_point(
         &self,
         stream: &CudaStream,
-        ats: &[u32],
+        at: u32,
         dst: *mut f32,
         dst_len: usize,
     ) -> Result<(), GpuError> {
-        self.plain("a copy of points out")?;
-        let one: usize = self.lens.iter().sum();
-        if dst_len != one * ats.len() {
-            return Err(GpuError::Shape {
-                what: WHAT,
-                detail: format!("{dst_len} host f32s for {} checkpoints of {one}", ats.len()),
-            });
+        self.plain("a copy of a point out")?;
+        self.fits(dst_len)?;
+        let src = self.slot_of(at)?;
+        let mut parts: Vec<(usize, usize, usize)> = Vec::with_capacity(src.bufs.len());
+        let mut off = 0;
+        for b in &src.bufs {
+            // SAFETY: `off + b.len()` is within `dst_len` (the lens sum to it).
+            let to = unsafe { dst.add(off) };
+            parts.push((b.as_slice().as_ptr() as usize, to as usize, b.len() * 4));
+            off += b.len();
         }
-        let mut parts: Vec<(usize, usize, usize)> = Vec::new();
-        for (i, &at) in ats.iter().enumerate() {
-            let src = self.slot_of(at)?;
-            let mut off = one * i;
-            for b in &src.bufs {
-                // SAFETY: `off + b.len()` is within `dst_len` (the lens sum to `one`).
-                let to = unsafe { dst.add(off) };
-                parts.push((b.as_slice().as_ptr() as usize, to as usize, b.len() * 4));
-                off += b.len();
-            }
-        }
+        let slot = self.points.iter().find(|&&(p, _)| p == at);
+        let &(_, slot) = slot.ok_or(GpuError::State {
+            what: WHAT,
+            missing: "the point a copy reads",
+        })?;
         let data = Box::into_raw(Box::new(parts)).cast::<c_void>();
-        // SAFETY: `data` is the box `copy_points` takes back, once; the
-        // addresses in it are the slots' pinned buffers (not written or freed
-        // while a copy reads them: `unread`, `Drop`) and the caller's `dst`.
-        let rc = unsafe { sys::cuLaunchHostFunc(stream.cu_stream(), Some(copy_points), data) };
+        // SAFETY: `data` is the box `copy_point` takes back, once; the
+        // addresses in it are the slot's pinned buffers (not written or freed
+        // while a copy reads them: `unread`, `unread_on`, `Drop`) and the
+        // caller's `dst`.
+        let rc = unsafe { sys::cuLaunchHostFunc(stream.cu_stream(), Some(copy_point), data) };
         if rc != sys::cudaError_enum_CUDA_SUCCESS {
-            // SAFETY: the launch failed, so `copy_points` never takes it.
+            // SAFETY: the launch failed, so `copy_point` never takes it.
             drop(unsafe { Box::from_raw(data.cast::<Vec<(usize, usize, usize)>>()) });
         }
-        cu(rc, "cuLaunchHostFunc")
+        cu(rc, "cuLaunchHostFunc")?;
+        let end = match stream.record_event(None) {
+            Ok(end) => end,
+            Err(e) => {
+                stream.synchronize()?;
+                return Err(e.into());
+            }
+        };
+        let mut reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        // One that failed is kept: whoever writes its slot is told.
+        reading.retain(|(_, end)| !matches!(end.query(), Ok(true)));
+        reading.push((slot, end));
+        Ok(())
     }
 
-    /// `end` marks the end of the copy [`Checkpoints::enqueue_points`] queued:
-    /// no slot is written before it has completed.
-    pub fn guard_points(&self, end: Arc<CudaEvent>) {
-        self.reading
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(end);
+    /// What `stream` is given from here on starts once no save's copy reads
+    /// `slot` ([`Checkpoints::enqueue_point`]), which the caller is about to
+    /// have it write; the call waits for nothing.
+    fn unread_on(&self, stream: &CudaStream, slot: usize) -> Result<(), GpuError> {
+        let reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, end) in reading.iter().filter(|&&(read, _)| read == slot) {
+            stream.wait(end)?;
+        }
+        Ok(())
     }
 
-    /// Refused by name, nothing changed, while a copy of a point's slots
-    /// ([`Checkpoints::enqueue_points`]) has not completed: `what` would write
-    /// a slot under it, and the caller waits for the save first
-    /// ([`saved::Pending::land`]).
-    fn unread(&self, what: &str) -> Result<(), GpuError> {
+    /// Waits for the saves whose copy still reads `slot`
+    /// ([`Checkpoints::enqueue_point`]), which the caller is about to write
+    /// from the host; the ones that have completed are let go.
+    fn unread(&self, slot: usize) -> Result<(), GpuError> {
         let mut reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
         let mut live = Vec::new();
         let mut failed = None;
-        for e in reading.drain(..) {
-            match e.query() {
+        for (read, end) in reading.drain(..) {
+            let done = if read == slot {
+                end.synchronize().map(|()| true)
+            } else {
+                end.query()
+            };
+            match done {
                 Ok(true) => {}
-                Ok(false) => live.push(e),
+                Ok(false) => live.push((read, end)),
                 Err(err) => {
                     failed.get_or_insert(err);
-                    live.push(e);
+                    live.push((read, end));
                 }
             }
         }
         *reading = live;
-        if let Some(err) = failed {
-            return Err(err.into());
-        }
-        if reading.is_empty() {
-            return Ok(());
-        }
-        Err(GpuError::Shape {
-            what: WHAT,
-            detail: format!(
-                "save in flight: {what} would write a slot a saved state's point copy still \
-                 reads; wait for the save to land first"
-            ),
-        })
+        failed.map_or(Ok(()), |err| Err(err.into()))
     }
 
     /// A point at `at` whose stores are `src` ([`Checkpoints::read_point`]'s
@@ -1274,7 +1289,6 @@ impl Checkpoints {
     /// its rows are put beside the stores ([`Checkpoints::adopt_rows`]), so a point adopted without them is
     /// refused by every read and restore of it.
     fn adopt_stores(&mut self, at: u32, src: &[f32]) -> Result<(), GpuError> {
-        self.unread("an adopt")?;
         self.fits(src.len())?;
         let whole = self.win.is_none();
         let take = self.ledger_mut()?.take(at).map_err(refused)?;
@@ -1285,22 +1299,34 @@ impl Checkpoints {
             });
         };
         self.took(at, slot, evicted);
-        let Some(dst) = self.slots.get_mut(slot) else {
-            self.clear();
-            return Err(GpuError::State {
-                what: WHAT,
-                missing: "the adopted point's slot",
-            });
-        };
-        dst.wait_done()?;
-        let mut off = 0;
-        for b in &mut dst.bufs {
-            let n = b.len();
-            b.as_mut_slice().copy_from_slice(&src[off..off + n]);
-            off += n;
+        match self.adopted_slot(slot) {
+            Ok(dst) => {
+                let mut off = 0;
+                for b in &mut dst.bufs {
+                    let n = b.len();
+                    b.as_mut_slice().copy_from_slice(&src[off..off + n]);
+                    off += n;
+                }
+                dst.holds = whole.then_some(at);
+                Ok(())
+            }
+            Err(e) => {
+                // The slot holds another point's bytes: none may name it.
+                self.clear();
+                Err(e)
+            }
         }
-        dst.holds = whole.then_some(at);
-        Ok(())
+    }
+
+    /// Slot `slot` for the host to write, once no copy reads or fills it.
+    fn adopted_slot(&mut self, slot: usize) -> Result<&mut Slot, GpuError> {
+        self.unread(slot)?;
+        let dst = self.slots.get_mut(slot).ok_or(GpuError::State {
+            what: WHAT,
+            missing: "the adopted point's slot",
+        })?;
+        dst.wait_done()?;
+        Ok(dst)
     }
 
     /// The window rows `src` of the point [`Checkpoints::adopt_stores`] put at `at`, every plane's one after
@@ -1376,6 +1402,7 @@ impl Checkpoints {
     ) -> Result<(), GpuError> {
         let win = self.win;
         let lane = self.lane.clone();
+        self.unread_on(stream, slot)?;
         let dst = self.slots.get_mut(slot).ok_or(GpuError::State {
             what: WHAT,
             missing: "the checkpoint's slot",
@@ -1886,14 +1913,14 @@ unsafe fn enqueue_window(
     Ok(())
 }
 
-/// The host copy [`Checkpoints::enqueue_points`] queues: `(from, to, bytes)`
+/// The host copy [`Checkpoints::enqueue_point`] queues: `(from, to, bytes)`
 /// each, as addresses. Runs on the driver's thread in the stream's order and
 /// makes no driver call.
-unsafe extern "C" fn copy_points(data: *mut c_void) {
-    // SAFETY: the box `enqueue_points` leaked for this one call.
+unsafe extern "C" fn copy_point(data: *mut c_void) {
+    // SAFETY: the box `enqueue_point` leaked for this one call.
     let parts = unsafe { Box::from_raw(data.cast::<Vec<(usize, usize, usize)>>()) };
     for &(from, to, bytes) in parts.iter() {
-        // SAFETY: both ranges are pinned memory `enqueue_points`' contract
+        // SAFETY: both ranges are pinned memory `enqueue_point`'s contract
         // keeps unwritten and unfreed until this copy has completed, and they
         // are different buffers.
         unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, bytes) };

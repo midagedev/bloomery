@@ -280,7 +280,16 @@ pub fn seq_save_async<B: PlaneBody>(
     lane: &SaveLane,
 ) -> Result<SavedAsync<B>, GpuError> {
     let pending = take(m, |engine, who, pos, lent| {
-        SeqState::save_rows_async(Streams { lane, engine }, who, pos, lent)
+        SeqState::save_rows_async(
+            Streams {
+                lane,
+                engine,
+                front: None,
+            },
+            who,
+            pos,
+            lent,
+        )
     })?;
     Ok(pending.map(|pending| (PlaneSeq::new(pending.shared()), pending)))
 }

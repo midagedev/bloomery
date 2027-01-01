@@ -81,8 +81,11 @@
 //!   [`GRAPH_NODES`] nodes; two own rows (`DraftFeed::Own`) in a row, captured
 //!   then replayed, equal them eager, and the first equals a host walk of
 //!   the previous walk's last token and streams; a window's chain
-//!   (`GpuModel::mtp_chain`: a refresh and two own walks, one readback)
-//!   reads back each walk's last id and probability, bit for bit.
+//!   (`GpuModel::mtp_chain`: a refresh of 1 to 4 rows and two own walks, one
+//!   readback) reads back each walk's last id and probability, bit for bit
+//!   — a walk of a chain computes its last row alone past the append
+//!   (`RowsOut::Last`), the walks beside it every row — and leaves that
+//!   row's streams and logits.
 //! - (f) the walk's refusals by name — its own row before any walk and
 //!   after a reset, no rows, nine rows eager, five captured, rows past the
 //!   store, a walk past the positions the store holds for the sequence, a
@@ -307,8 +310,8 @@ mod gate {
     use bloomery_gpu::GpuError;
     use bloomery_gpu::arch::qwen3moe::{
         Body38, CHECKPOINT_EVERY, MTP_GRAPH_ROWS, MTP_ROWS, MTP_STORE_ROWS_LEAST,
-        MTP_STORE_ROWS_MOST, Mtp38, MtpNode, MtpTaps, Prompt38, Qwen38Model, Seq38, SplitWalk,
-        Store38Host, TargetRows, checkpoint_bytes, seq_positional_bytes, seq38_bytes,
+        MTP_STORE_ROWS_MOST, Mtp38, MtpNode, MtpTaps, Prompt38, Qwen38Model, RowsOut, Seq38,
+        SplitWalk, Store38Host, TargetRows, checkpoint_bytes, seq_positional_bytes, seq38_bytes,
     };
     use bloomery_gpu::checkpoint::bytes::Put;
     use bloomery_gpu::draft::{DraftFeed, DraftHead, Feed, Hidden, Proposal, WalkMode};
@@ -2284,55 +2287,76 @@ mod gate {
             verdict(chain_ok),
             verdict(host_ok)
         );
-        // A window's chain — a refresh of two rows, then two own walks, one
-        // readback — against the same walks one by one: each walk's last id
-        // and probability, bit for bit.
-        let chain = m.mtp_chain(rows_of(2), 2, scored(), WalkMode::Graph)?;
-        let one = [
-            walk(m, rows_of(2), scored(), WalkMode::Eager)?,
-            walk(m, own(g.pos[0] + 2), scored(), WalkMode::Eager)?,
-            walk(m, own(g.pos[0] + 3), scored(), WalkMode::Eager)?,
-        ];
-        let want: Vec<(u32, u32)> = one
-            .iter()
-            .map(|w| {
-                let last = w.draft.tokens.len() - 1;
-                (w.draft.tokens[last], w.draft.p[last].to_bits())
-            })
-            .collect();
-        let got: Vec<(u32, u32)> = chain
-            .tokens
-            .iter()
-            .zip(&chain.p)
-            .map(|(&t, p)| (t, p.to_bits()))
-            .collect();
-        let chain_walks = got == want;
-        ok &= chain_walks;
-        println!(
-            "(g) a chain of two rows and two own walks = its walks one by one: ids {:?} {}",
-            chain.tokens,
-            verdict(chain_walks)
-        );
+        // A window's chain — a refresh, then two own walks, one readback —
+        // against the same walks one by one: each walk's last id and
+        // probability, bit for bit. The chain's refresh computes its last row
+        // alone past the append, the walk beside it every row. Then a chain
+        // of the refresh alone, whose last walk is that row's: its streams and
+        // logits are the last row's of the walk.
+        for k in 1..=MTP_GRAPH_ROWS {
+            let after = g.pos[0] + u32::try_from(k)?;
+            for mode in [WalkMode::Graph, WalkMode::Eager] {
+                let chain = m.mtp_chain(rows_of(k), 2, scored(), mode)?;
+                let one = [
+                    walk(m, rows_of(k), scored(), WalkMode::Eager)?,
+                    walk(m, own(after), scored(), WalkMode::Eager)?,
+                    walk(m, own(after + 1), scored(), WalkMode::Eager)?,
+                ];
+                let want: Vec<(u32, u32)> = one
+                    .iter()
+                    .map(|w| {
+                        let last = w.draft.tokens.len() - 1;
+                        (w.draft.tokens[last], w.draft.p[last].to_bits())
+                    })
+                    .collect();
+                let got: Vec<(u32, u32)> = chain
+                    .tokens
+                    .iter()
+                    .zip(&chain.p)
+                    .map(|(&t, p)| (t, p.to_bits()))
+                    .collect();
+                let chain_walks = got == want;
+                m.mtp_chain(rows_of(k), 0, scored(), mode)?;
+                let (l_out, (logits, _)) = (m.mtp_l_out()?, m.mtp_logits()?);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                let row: Vec<f32> = (one[0].logits.iter().skip(k - 1).step_by(k))
+                    .copied()
+                    .collect();
+                let last_row = bits(&l_out) == bits(&one[0].l_out[(k - 1) * WIDE..])
+                    && bits(&logits) == bits(&row);
+                ok &= chain_walks && last_row;
+                println!(
+                    "(g) a chain of {k} rows and two own walks, {mode:?} = its walks one by one: \
+                     ids {:?} {}; its refresh's one row of streams and logits = the walk's last {}",
+                    chain.tokens,
+                    verdict(chain_walks),
+                    verdict(last_row)
+                );
+            }
+        }
         let nodes = m
             .body("graphs")?
             .mtp()
             .map(|d| d.graph_nodes())
             .unwrap_or_default();
         let output = output_ty(&open_target()?)?;
-        for (rows, own, head, n) in &nodes {
+        for (rows, own, head, out, n) in &nodes {
+            let read = if *out == RowsOut::Last { 1 } else { *rows };
             let want = GRAPH_NODES
                 .get(rows - 1)
-                .map_or(0, |n| n + head_nodes(output, *head, *rows));
+                .map_or(0, |n| n + head_nodes(output, *head, read));
             let fits = *n == want;
             ok &= fits;
             println!(
-                "(g) capture rows={rows} own={own} head={head:?}: {n} nodes (want {want}) {}",
+                "(g) capture rows={rows} own={own} head={head:?} out={out:?}: {n} nodes (want {want}) {}",
                 verdict(fits)
             );
         }
-        // The opened head's walks of 1 to `MTP_GRAPH_ROWS` rows and its own walk, and beside a list
-        // the full head's walk of one row.
-        let want = MTP_GRAPH_ROWS + 1 + usize::from(scored() != DraftHead::Full);
+        // The opened head's walks of 1 to `MTP_GRAPH_ROWS` rows and its own walk, the chains' of 2 rows
+        // and more, and beside a list the full head's walk of one row.
+        let last = nodes.iter().filter(|n| n.3 == RowsOut::Last).count();
+        ok &= last == MTP_GRAPH_ROWS - 1;
+        let want = 2 * MTP_GRAPH_ROWS + usize::from(scored() != DraftHead::Full);
         let all = nodes.len() == want;
         ok &= all;
         println!(

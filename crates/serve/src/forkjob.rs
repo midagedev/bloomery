@@ -712,7 +712,7 @@ impl Slot {
             if n == 0 {
                 self.rows()?.reset()?;
             } else {
-                self.rows()?.cut(n)?;
+                self.rows_past(n)?.cut(n)?;
             }
             self.held.truncate(n);
         }

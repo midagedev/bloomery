@@ -63,7 +63,7 @@ use std::time::{Duration, Instant};
 
 use bloomery_gpu::GpuError;
 use bloomery_gpu::checkpoint::bytes::{Fail, Take};
-use bloomery_gpu::checkpoint::saved::{Pending as Saving, SeqView};
+use bloomery_gpu::checkpoint::saved::{FrontEnd, LaneCopy, Pending as Saving, SaveCost, SeqView};
 use bloomery_gpu::checkpoint::staging::NoRoom;
 use bloomery_gpu::model::{SlotRows, slots_a_pass};
 use bloomery_levers::Levers;
@@ -2348,8 +2348,9 @@ pub trait Seat: 'static {
     /// [`Seat::snapshot`] whose copy may still run when the call returns:
     /// the state's positions, bytes and rules are known at once, its bytes
     /// are read only after the [`Pending`]'s flight has landed, and the
-    /// slot's rows are not cut, reset or replaced before then
-    /// (`serve::Engine::snapshot_begin`). The default is the snapshot, landed
+    /// slot's rows are not cut, reset or replaced before then, but by a call
+    /// that keeps what the copy's front leaves to it ([`Landing::front`],
+    /// `serve::Engine::snapshot_begin`). The default is the snapshot, landed
     /// already.
     fn snapshot_begin(&mut self) -> Result<Pending, GateError> {
         Ok(Pending::landed(self.snapshot()?))
@@ -4136,6 +4137,22 @@ pub trait Landing: Send + Sync {
     /// Waits for the copy to land and returns what it cost; the same answer
     /// on every call.
     fn land(&self) -> Result<Landed, GpuError>;
+    /// The parts of the copy a call waits for alone, where it has any
+    /// ([`Pending::with_front`]).
+    fn parts(&self) -> Vec<FrontEnd> {
+        Vec::new()
+    }
+}
+
+/// What a copy on a lane cost, as the server notes it.
+fn landed_of(c: SaveCost) -> Landed {
+    Landed {
+        copy_ms: c.copy_ms,
+        slot_ms: c.slot_ms,
+        front_ms: c.front_ms,
+        calls: c.calls,
+        alloc_ms: c.alloc_ms,
+    }
 }
 
 impl<T: Send + Sync> Landing for Saving<T> {
@@ -4144,12 +4161,25 @@ impl<T: Send + Sync> Landing for Saving<T> {
     }
 
     fn land(&self) -> Result<Landed, GpuError> {
-        let c = Saving::land(self)?;
-        Ok(Landed {
-            copy_ms: c.copy_ms,
-            calls: c.calls,
-            alloc_ms: c.alloc_ms,
-        })
+        Saving::land(self).map(landed_of)
+    }
+
+    fn parts(&self) -> Vec<FrontEnd> {
+        Saving::parts(self).cloned().collect()
+    }
+}
+
+impl Landing for LaneCopy {
+    fn ready(&self) -> Result<bool, GpuError> {
+        LaneCopy::ready(self)
+    }
+
+    fn land(&self) -> Result<Landed, GpuError> {
+        LaneCopy::land(self).map(landed_of)
+    }
+
+    fn parts(&self) -> Vec<FrontEnd> {
+        LaneCopy::parts(self).cloned().collect()
     }
 }
 
@@ -4174,6 +4204,21 @@ impl Flight for Flying {
 
     fn wait(&self) -> Result<Landed, StateError> {
         self.0.land().map_err(|e| Flying::failed(&e))
+    }
+}
+
+/// A part of a [`Flying`] copy, whose cost is the whole copy's.
+struct FlyingFront(FrontEnd);
+
+impl Flight for FlyingFront {
+    fn poll(&self) -> Result<Option<Landed>, StateError> {
+        let ready = self.0.ready().map_err(|e| Flying::failed(&e))?;
+        Ok(ready.then(Landed::default))
+    }
+
+    fn wait(&self) -> Result<Landed, StateError> {
+        self.0.wait().map_err(|e| Flying::failed(&e))?;
+        Ok(Landed::default())
     }
 }
 
@@ -4293,7 +4338,9 @@ impl<S: SeqView, D: Send + Sync + 'static> Saved for Cached<S, D> {
 /// body's async save answered, its state and the copy's [`Landing`] or the
 /// pool's [`NoRoom`], which goes up as the seat's error for the server to
 /// read ([`seat_failure`]: evict, retry, then the request path); `side` is
-/// the seat's part of the state, taken once the copy is begun.
+/// the seat's part of the state, taken once the copy is begun. A request goes
+/// on once the parts of the copy that read what it writes have landed
+/// ([`Landing::parts`]).
 pub fn begin<S: SeqView, D: Send + Sync + 'static>(
     copy: Result<(S, Arc<dyn Landing>), NoRoom>,
     side: impl FnOnce() -> Result<D, GateError>,
@@ -4314,7 +4361,11 @@ pub fn begin_with<S: SeqView, D: Send + Sync + 'static>(
         landing: Some(Arc::clone(&landing)),
         put,
     };
-    Ok(Pending::new(Arc::new(cached), Arc::new(Flying(landing))))
+    let parts = landing.parts();
+    let pending = Pending::new(Arc::new(cached), Arc::new(Flying(landing)));
+    Ok(parts.into_iter().fold(pending, |p, part| {
+        p.with_front(part.keeps() as usize, Arc::new(FlyingFront(part)))
+    }))
 }
 
 /// What a seat gives [`put_back`]: the body's state and the seat's side of
@@ -7869,6 +7920,8 @@ mod tests {
         /// What a landed copy cost.
         const COST: Landed = Landed {
             copy_ms: 1.5,
+            slot_ms: 1.5,
+            front_ms: None,
             calls: 6,
             alloc_ms: 0.0,
         };

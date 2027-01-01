@@ -99,7 +99,7 @@ use super::kv_planes::{KvPlanes, PlaneRows};
 use super::stage::Inbox;
 use super::w4a16::{self, Cols, Nv4Matrix, Nv4Rows, Out, W4a16};
 use super::wide::{WIDE, WideAppend};
-use super::{DraftLayers, LayersMark, OwnHeld, Q8Rows, planes_to_card, planes_to_host};
+use super::{DraftLayers, LayersContext, LayersMark, OwnHeld, Q8Rows, planes_to_card};
 use crate::flash_gqa::{
     FlashGqaKernels, GROUP, GqaArgs, GqaRingArgs, HEAD, HEAD_256, PACK_4, partials_ms_len,
     partials_v_len, partials_v_len_256,
@@ -2682,12 +2682,12 @@ impl DraftLayers for DenseLayers {
         }
     }
 
-    fn mark(&self, gpu: &Gpu, last: Option<LayersMark>) -> Result<Option<LayersMark>, GpuError> {
-        Ok(Some(LayersMark {
-            planes: planes_to_host(gpu, &self.planes(), last)?,
+    fn context(&self) -> Option<LayersContext<'_>> {
+        Some(LayersContext {
             base: self.base,
             count: self.count,
-        }))
+            planes: self.planes(),
+        })
     }
 
     fn put(&mut self, gpu: &Gpu, mark: &LayersMark) -> Result<(), GpuError> {

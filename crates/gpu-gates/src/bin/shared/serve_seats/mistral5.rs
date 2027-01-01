@@ -60,15 +60,16 @@ use std::time::Duration;
 
 use app::{Prompt, Session};
 use bloomery_gpu::checkpoint::bytes::{Put, Take};
+use bloomery_gpu::checkpoint::saved::SaveLane;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::{GpuModel, best};
-use bloomery_gpu_gates::bind::{Cached, PutBack, byte_failure, put_back};
+use bloomery_gpu_gates::bind::{Cached, Landing, PutBack, begin_with, byte_failure, put_back};
 use bloomery_gpu_gates::generate::Place;
 use bloomery_gpu_gates::{GateError, model_file, record, side_seat};
 use bloomery_gpu_mistral5::body::Body;
 use bloomery_gpu_mistral5::body::seq::{
-    SAVED_POINTS, Seq5, seq_bytes, seq_put, seq_restore, seq_resume, seq_resume_prefix, seq_save,
-    seq_save_bytes, seq_take,
+    SAVED_POINTS, Seq5, seq_bytes, seq_lane, seq_put, seq_restore, seq_resume, seq_resume_prefix,
+    seq_save, seq_save_async, seq_save_bytes, seq_take,
 };
 use bloomery_gpu_mistral5::body::walk::{self, MtpWalk};
 use bloomery_levers::DraftWord;
@@ -88,7 +89,7 @@ use runtime::prompt::CallEnd;
 use runtime::width::Mode as WidthMode;
 use serve::Drafted;
 use serve::reasoning::ThinkTags;
-use serve::{Saved, ServeError, StateError};
+use serve::{Pending, Saved, ServeError, StateError};
 
 use super::drafted::{SampleRow, reads_best};
 use super::hybrid::{Family, UnsetDraft, drafting};
@@ -504,6 +505,18 @@ impl Family for Mistral5 {
         Ok(Arc::new(
             Cached::<Seq5, ()>::landed(seq_save(m)?, ()).with_put(put_seq),
         ))
+    }
+
+    fn save_lane(m: &mut GpuModel<Body>, limit: u64) -> Result<Option<SaveLane>, GateError> {
+        Ok(Some(seq_lane(m, limit)?))
+    }
+
+    /// The same state copied on the lane ([`seq_save_async`]); a staging with no room is the server's
+    /// `NoRoom`.
+    fn snapshot_begin(m: &mut GpuModel<Body>, lane: &SaveLane) -> Result<Pending, GateError> {
+        let copy = seq_save_async(m, lane)?
+            .map(|(state, copy)| (state, Arc::new(copy) as Arc<dyn Landing>));
+        begin_with(copy, || Ok(()), Some(put_seq))
     }
 
     /// The state put back ([`seq_resume`]) after the model's reset.

@@ -448,9 +448,9 @@ mod gate {
         m.reset()?;
         prompt(m, &ids[..MARK_AT])?;
         seq_prompt_end(m)?;
-        seq_mark(m)?;
+        seq_mark(m, None)?;
         prompt(m, &ids[MARK_AT..WRAP_IDS])?;
-        let saved = seq_save(m)?;
+        let (saved, _) = seq_save(m, None)?;
         let beside = host::save(m)?.ok_or("a split load saved no host layers")?;
         m.rollback(MARK_AT as u32)?;
         let got = continued(m, ids)?;

@@ -3331,7 +3331,7 @@ pub static CACHE_SAVE: Kind = Kind {
 pub static CACHE_LANDED: Kind = Kind {
     name: "cache_landed",
     head: "cache landed",
-    doc: "The copy of a saved state landed on the host: its positions and bytes, the copy calls it took, its time on the copy stream, the pinned staging it allocated for itself, and the time the request path waited for it (0 when it had landed before a request needed it).",
+    doc: "The copy of a saved state landed on the host: its positions and bytes, the copy calls it took, its time on the copy stream, the pinned staging it allocated for itself, the time the request path waited for it (0 when it had landed before a request needed it), and how much of its time it read the slot, which is what a request that starts another conversation waits for.",
     parts: &[
         key("positions", U64, "positions"),
         key("bytes", U64, "B"),
@@ -3339,6 +3339,7 @@ pub static CACHE_LANDED: Kind = Kind {
         key("copy_ms", F64(3), "ms"),
         key("alloc_ms", F64(3), "ms"),
         key("waited_ms", F64(3), "ms"),
+        key("slot_ms", F64(3), "ms"),
     ],
 };
 
@@ -7253,7 +7254,7 @@ mod tests {
     fn an_off_path_save_reads_by_field() {
         let log = Log::of(
             "cache save positions=46 bytes=1000 ms=0.500 entries=2 cache_bytes=2000 off_path=true fallback=none\n\
-             cache landed positions=46 bytes=1000 calls=97 copy_ms=15.000 alloc_ms=0.000 waited_ms=0.000\n\
+             cache landed positions=46 bytes=1000 calls=97 copy_ms=15.000 alloc_ms=0.000 waited_ms=0.000 slot_ms=4.500\n\
              cache load positions=46 common=40 kept=38 slot_kept=10 bytes=1000 ms=1.500 resumed=38 waited_ms=2.500\n\
              cache save positions=60 bytes=1500 ms=9.000 entries=3 cache_bytes=3500 off_path=false fallback=fragmented",
             BLOOMERY_SERVE_DS41,
