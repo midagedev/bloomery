@@ -164,8 +164,9 @@
 //!     (itself `iq_rows::ref_dequant`'s bit for bit, for the nine),
 //!     and a NaN `d` in row 5 making exactly that row NaN in every column. At
 //!     one column an id past the one expert raises `ExpertId` and leaves its
-//!     column at the sentinel; at three the matrix is read once for all of them
-//!     (`raw_cols.rs`), no id is read and the rows stand; a type with no such
+//!     column at the sentinel, and at three too for a type outside
+//!     `narrow::INTERLEAVED` (Q1_0); a type on that list is read once for all
+//!     three (`cols4.rs`), no id is read and the rows stand. A type with no such
 //!     launch (Q4_K) is refused.
 //!
 //! 17. **The Q2_0 gate·up** (`q2_0_gate_up_sel`, Qwen3.8 and Qwen4 files' low-bit layers) over the
@@ -248,6 +249,7 @@ mod gate {
     use gguf::Split;
     use gguf::iq_tables::KVALUES_IQ4NL;
     use gguf::quant::{GgmlType, dequant_row, half_to_f32};
+    use model::placement::kernels::narrow;
     use runtime::words::stream_words;
 
     /// Slots a column: a token's run (Qwen3.8 routes ten).
@@ -2914,8 +2916,9 @@ mod gate {
                 }
             });
             let clean = fault.is_none() && fault2.is_none() && fault3.is_none();
-            // An id past the one expert in the last column: the one-column `_sel` launch names it; past one
-            // column the matrix is read once for all of them and no id is read, so the rows stand.
+            // An id past the one expert in the last column: the `_sel` launch names it. A type of the
+            // interleaved list past one column is read once for all of them and no id is read, so the rows
+            // stand.
             let mut past = one.clone();
             past[m - 1] = 1;
             let (y_past, fault4) = launch(ty, &w, &act, &past)?;
@@ -2925,7 +2928,7 @@ mod gate {
                     .to_string()
                     .contains("expert_id")
             });
-            let ids = if m == 1 {
+            let ids = if m == 1 || !narrow::INTERLEAVED.contains(&ty) {
                 named
                     && y_past[split..]
                         .iter()
