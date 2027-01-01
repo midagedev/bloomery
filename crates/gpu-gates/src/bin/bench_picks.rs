@@ -47,10 +47,16 @@
 //!   (`runtime::hc_gated::MixForm`). The `_warm` rows read one weight copy over and over, out of L2: what a mix costs
 //!   without the way from memory. A `kcal hcmix` row gives the µs a mix and a pass that `ahead` saves.
 //!
-//! - `qsascore_n<n>`: the selection of a prompt chunk of 152 rows behind `n` cache rows over a cache of 131,072, four heads
+//! - `qsascore_n<n>`: the selection of a prompt run of 168 rows behind `n` cache rows over a cache of 131,072, four heads
 //!   and 512 pools kept (Qwen3.8-Flash-Next's): the score pass over every pool of the cache (`grid`,
 //!   `QsaKernels::enqueue_select`) against the heads in a launch of their own and the score pass over the live pools
-//!   (`live`, `enqueue_select_live`), each with the top-k pass behind it. The heads, scores, lists and lengths are compared.
+//!   (`live`, `enqueue_select_live`, the engine's) and that pass on the tensor cores (`mma`, `enqueue_select_mma`), each with
+//!   the top-k pass behind it. The heads, scores, lists and lengths of the first two are the same bits; the third adds a
+//!   score's products in another order, so its heads and scores are held within `MMA_BAND` of theirs.
+//! - `selflash_n<n>`: the attention of a prompt run of 168 rows over the lists of 512 pools and a tail each row keeps of `n`
+//!   cache rows, 24 query heads over two key heads, the query norm and the out gate with it (Qwen3.8-Flash-Next's): a block
+//!   of whole tiles an SM (`tiles`, `FlashGqaPrefill::enqueue_256_p12_sel_gated_tiles`) against the smaller block an SM holds
+//!   two of (`ring`, `enqueue_256_p12_sel_gated`, the engine's).
 //! - `placemap_places`, `placemap_route`: what a route of 8,192 rows of ten slots over 512 experts pays to read where its
 //!   experts lie, in `ds41_ffn_places` and in `gemm_route_remap`: the places in mapped host memory, where a whole-layer walk
 //!   leaves them (`host`), against the same words in the card's (`card`). Every launch reads another row of places.
@@ -94,6 +100,8 @@ mod picks {
     use bloomery_gpu::autotune::Mcol;
     use bloomery_gpu::card_slots::{CardJoin, CardSlotKernels, DownRows, Places, SharedJoin};
     use bloomery_gpu::cols4::{self, Cols4Kernels, Q8Cols};
+    use bloomery_gpu::flash_gqa::{CachePlanes, GqaListArgs};
+    use bloomery_gpu::flash_gqa_prefill::{FlashGqaPrefill, HEAD_256, QueryNorm};
     use bloomery_gpu::fused::readback_q8act;
     use bloomery_gpu::gemm::{
         GEMM_BN, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmKernels,
@@ -557,6 +565,8 @@ mod picks {
             "join"
         } else if cfg.family == "longroute" {
             "route"
+        } else if cfg.family == "selflash" {
+            "flash"
         } else if cands.len() == 1 {
             "single"
         } else {
@@ -2515,11 +2525,15 @@ mod picks {
     /// The cache, a prompt chunk's rows and the pools kept of Flash-Next's selecting layers, and the cache rows the last of
     /// a chunk's rows sees.
     const SCORE_CTX: usize = 131_072;
-    const SCORE_ROWS: usize = 152;
+    const SCORE_ROWS: usize = 168;
     const SCORE_KEPT: usize = 512;
     const SCORE_DEPTHS: [usize; 3] = [4_096, 20_480, 38_912];
     /// Pooled planes the launches take in turn.
     const SCORE_PLANES: usize = 4;
+    /// How far the tensor cores' scores may lie from the others', rms: both forms' additions round within 2^-15 of a score's
+    /// products taken without their signs, some seven times a score here, and their rms is some hundredth of that bound;
+    /// scores without the heads' second f16 part are off by 1e-4.
+    const MMA_BAND: f64 = 1e-5;
 
     /// The selection of a prompt chunk over the whole cache's pools and over the live ones (module doc).
     fn qsascore(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
@@ -2554,13 +2568,13 @@ mod picks {
                 .map(u32::try_from)
                 .collect::<Result<_, _>>()?;
             let counts = DeviceBuffer::from_host(stream, &counts)?;
-            let left = [(); 2].map(|()| QsaScratch::new(stream, m, SCORE_CTX, SCORE_KEPT));
-            let [grid, live] = left;
-            let left = [RefCell::new(grid?), RefCell::new(live?)];
-            let cands: Vec<Cand<'_>> = [("grid", None), ("live", Some(n))]
+            let left = (0..3)
+                .map(|_| QsaScratch::new(stream, m, SCORE_CTX, SCORE_KEPT).map(RefCell::new))
+                .collect::<Result<Vec<_>, _>>()?;
+            let cands: Vec<Cand<'_>> = ["grid", "live", "mma"]
                 .into_iter()
                 .zip(&left)
-                .map(|((name, live), left)| {
+                .map(|(name, left)| {
                     let (k, q, gain, table) = (&k, &q, &gain, &table);
                     let (planes, n_keys) = (&planes, &counts);
                     let enq: Enq<'_> = Box::new(move |s, c, _| {
@@ -2577,12 +2591,14 @@ mod picks {
                             fault: sink,
                             scratch: &mut left.borrow_mut(),
                         };
-                        match live {
-                            None => k.enqueue_select(s, a),
-                            Some(rows) => k.enqueue_select_live(s, a, rows),
+                        match name {
+                            "grid" => k.enqueue_select(s, a),
+                            "live" => k.enqueue_select_live(s, a, n),
+                            _ => k.enqueue_select_mma(s, a, n),
                         }
                     });
                     let mut cand = Cand::new(name, Layout::Col, enq);
+                    cand.within = (name == "mma").then_some(MMA_BAND);
                     cand.readback = Some(Box::new(move |s, _| {
                         let at = left.borrow();
                         let mut all = at.q_out.to_host_vec(s)?;
@@ -2602,7 +2618,121 @@ mod picks {
                 m: 1,
                 copies: SCORE_PLANES,
                 bytes: (n / qsa::POOL * qsa::DIM * 2) as u64,
-                rule: "grid",
+                rule: "live",
+            };
+            run_cfg(gpu, o, &cfg, &cands)?;
+            if let Some(f) = gpu.take_fault()? {
+                return Err(format!("bench_picks: {}: a launch raised {f:?}", cfg.label).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows of a prompt's selecting run on the 5090, the query heads and key heads, and the cache rows its last row sees.
+    const FLASH_ROWS: usize = 168;
+    const FLASH_HEADS: (usize, usize) = (24, 2);
+    const FLASH_DEPTHS: [usize; 4] = [4_096, 20_480, 38_912, 129_536];
+
+    /// The cache rows a run's rows keep, `width` a row, and the lists' lengths: of row `t`'s complete pools one of each of
+    /// `SCORE_KEPT` equal spans, which one turning with the row, then the tail of its last, incomplete pool.
+    fn kept_lists(counts: &[u32], width: usize) -> (Vec<u32>, Vec<u32>) {
+        let pool = qsa::POOL as u32;
+        let (mut list, mut lens) = (Vec::with_capacity(counts.len() * width), Vec::new());
+        for (t, &c) in counts.iter().enumerate() {
+            let span = (c / pool) as usize / SCORE_KEPT;
+            let from = list.len();
+            for i in 0..SCORE_KEPT {
+                let at = (i * span + (i * 7 + t * (1 + i % 3)) % span) as u32;
+                list.extend((0..pool).map(|k| pool * at + k));
+            }
+            list.extend(c / pool * pool..c);
+            lens.push((list.len() - from) as u32);
+            list.resize(from + width, 0);
+        }
+        (list, lens)
+    }
+
+    /// The selecting rows' attention by whole tiles and by the ring of parts (module doc).
+    fn selflash(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
+        let label = |n: usize| format!("selflash_n{n}");
+        if !FLASH_DEPTHS.iter().any(|&n| o.keeps(&label(n))) {
+            return Ok(());
+        }
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let k = FlashGqaPrefill::load(gpu.context())?;
+        let (m, (n_head, n_kv), ctx) = (FLASH_ROWS, FLASH_HEADS, SCORE_CTX);
+        let width = qsa::list_width(SCORE_KEPT);
+        let up = |v: &[f32]| DeviceBuffer::from_host(stream, v);
+        let qg = up(&mix_noise(m * n_head * 2 * HEAD_256, 5))?;
+        let gains: Vec<f32> = mix_noise(HEAD_256, 3)
+            .iter()
+            .map(|v| 1.0 + 0.1 * v)
+            .collect();
+        let (gain, table) = (up(&gains)?, up(&mix_noise(ctx * qsa::ROT, 11))?);
+        // Finite f16 values of 2^-3 to 1 either side of zero.
+        let half = |w: u32| ((w & 0x83ff) | (12 + (w >> 20) % 3) << 10) as u16;
+        let plane = |salt: usize| {
+            let words = fill_pattern(n_kv * ctx * HEAD_256 + salt).split_off(salt);
+            DeviceBuffer::from_host(stream, &words.into_iter().map(half).collect::<Vec<_>>())
+        };
+        // One layer's planes: a prompt's runs of a layer read them again and again.
+        let (kc, vc) = (plane(0)?, plane(13)?);
+        for n in FLASH_DEPTHS {
+            if !o.keeps(&label(n)) {
+                continue;
+            }
+            let counts: Vec<u32> = (n + 1 - m..=n)
+                .map(u32::try_from)
+                .collect::<Result<_, _>>()?;
+            let (list, lens) = kept_lists(&counts, width);
+            let pos: Vec<u32> = counts.iter().map(|c| c - 1).collect();
+            let keys: usize = lens.iter().map(|&l| l as usize).sum();
+            let list = DeviceBuffer::from_host(stream, &list)?;
+            let n_sel = DeviceBuffer::from_host(stream, &lens)?;
+            let pos = DeviceBuffer::from_host(stream, &pos)?;
+            let cands: Vec<Cand<'_>> = ["tiles", "ring"]
+                .into_iter()
+                .map(|name| {
+                    let (k, qg, gain, table) = (&k, &qg, &gain, &table);
+                    let (kc, vc, list, n_sel, pos) = (&kc, &vc, &list, &n_sel, &pos);
+                    let enq: Enq<'_> = Box::new(move |s, _, y| {
+                        let a = GqaListArgs {
+                            q: qg,
+                            kv: CachePlanes::F16 { kc, vc },
+                            list,
+                            n_sel,
+                            width,
+                            scale: 0.0625,
+                            n_kv,
+                            ctx,
+                            m,
+                            fault: sink,
+                            y,
+                        };
+                        let query = QueryNorm {
+                            gain,
+                            table,
+                            pos,
+                            eps: 1e-6,
+                        };
+                        if name == "ring" {
+                            k.enqueue_256_p12_sel_gated(s, a, n_head, query)
+                        } else {
+                            k.enqueue_256_p12_sel_gated_tiles(s, a, n_head, query)
+                        }
+                    });
+                    Cand::new(name, Layout::Col, enq)
+                })
+                .collect();
+            let cfg = Cfg {
+                label: label(n),
+                family: "selflash",
+                fields: format!("ctx={ctx} live_rows={n} run={m} keys={keys}"),
+                rows: m * n_head * HEAD_256,
+                m: 1,
+                copies: 1,
+                bytes: (keys * n_kv * 2 * HEAD_256 * 2) as u64,
+                rule: "ring",
             };
             run_cfg(gpu, o, &cfg, &cands)?;
             if let Some(f) = gpu.take_fault()? {
@@ -2897,6 +3027,7 @@ mod picks {
         hcmix(&gpu, &o)?;
         headscan(&gpu, &o)?;
         qsascore(&gpu, &o)?;
+        selflash(&gpu, &o)?;
         placemap(&gpu, &o, &g32)?;
         cardjoin(&gpu, &o)?;
         longroute(&gpu, &o, &g32)?;

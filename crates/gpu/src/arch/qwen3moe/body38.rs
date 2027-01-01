@@ -2661,7 +2661,7 @@ impl Body38 {
                 router_dims,
                 (ub, UBATCH_MOST, final_res(&plans)),
                 &mut walk_room,
-                ctx,
+                (ctx, kv),
                 (by_none()?, by_none()?),
             )?;
             let tiered = tier.is_some();
