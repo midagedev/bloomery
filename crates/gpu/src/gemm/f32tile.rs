@@ -57,6 +57,9 @@
 
 use super::act32::ColsForm;
 use super::gemm32::{GEMM32_GROUP, raster32};
+mod fine;
+pub(crate) use fine::{bf16_mma_fine_body, fine_grid};
+
 use super::kernels32::Gemm32Kernels;
 use super::{GemmAct32, MmaForm};
 use crate::fault::FaultSink;

@@ -15,10 +15,12 @@
 //!   (its norm first applies the previous layer's combine in place; layer 0
 //!   starts every stream from the embedding); on the PLE layer the previous
 //!   combine alone, the PLE site into the other stream buffer, then a plain
-//!   mix; the mixer — the gated delta rule ([`GdnPlan`]) or the selecting
-//!   attention ([`QsaPlan`]), the projection it reads last (the delta rule's
-//!   `z`, the attention's q) on the walk's [`Branch`] beside its other
-//!   launches up to that read; the feed-forward site's mix, its combine of the
+//!   mix (its key and value, over rows the host delivers after the launch, on
+//!   a branch of their own from the layer before); the mixer — the gated
+//!   delta rule ([`GdnPlan`]) or the selecting attention ([`QsaPlan`]), the
+//!   projection it reads last (the delta rule's `z`, the attention's q) on
+//!   the walk's [`Branch`] beside its other launches up to that read; the
+//!   feed-forward site's mix, its combine of the
 //!   mixer's output first; the router, on a layer with card experts with the
 //!   card leg's q8_1 of the same rows and then the shared expert on the
 //!   branch; the host leg's send (the step's handoff and go, the pass's
@@ -668,6 +670,15 @@ pub(super) struct Parts38<'a> {
     /// (`linear::delta`'s `enqueue_delta_recovery`); else the last row's state
     /// back into the committed lane.
     pub(super) each: bool,
+    /// The PLE rows a step's or a verify's host delivers after the launch; `None` where they are in the arena before it.
+    pub(super) arrival: Option<Arrival38<'a>>,
+}
+
+/// A walk's staged PLE rows (row 0 of `rows`, the walk's first positions) and the branch their products run on ahead of
+/// the PLE layer ([`Parts38::start_ple`]).
+pub(super) struct Arrival38<'a> {
+    pub(super) rows: &'a StagedRows<f32>,
+    pub(super) branch: WalkBranch<'a>,
 }
 
 /// The sequences a walk's unit binds: one over every row of the unit — the
@@ -810,17 +821,38 @@ fn tap(
 }
 
 impl Parts38<'_> {
-    /// On layer `l` with the PLE site, the walk's rows of `arrival`'s row 0
-    /// enqueued over the arena's PLE values ([`StagedRows::enqueue_prefix`]):
-    /// the rows the host delivers after the launch reach the site before it
-    /// reads them.
-    fn arrive(&mut self, arrival: Option<&StagedRows<f32>>, l: usize) -> Result<(), GpuError> {
-        if let Some(arrival) = arrival
-            && plan_of(self.plans, l)?.ple.is_some()
-        {
-            let len = self.m * self.c.geo.hidden;
-            arrival.enqueue_prefix(self.c.gpu.stream(), 0, len, &mut self.s.ple.e, 0)?;
+    /// Whether the PLE site `pp`'s key and value run ahead of its layer: the walk's rows come by an arrival, and each
+    /// product reads them alone ([`site::reads_rows_alone`]), so it shares nothing with the launches beside it.
+    fn ple_early(&self, pp: &PlePlan) -> Result<bool, GpuError> {
+        Ok(self.arrival.is_some()
+            && site::reads_rows_alone(self.c.w, &pp.key)?
+            && site::reads_rows_alone(self.c.w, &pp.value)?)
+    }
+
+    /// At the front of the layer before the PLE site's, where [`Parts38::ple_early`]: the rows' arrival, then the site's
+    /// key and value over them, on the arrival's branch, left open until the site's gate ([`Parts38::front`]). Nothing
+    /// else of the walk touches the arena's `e`, `key` and `value` in between, and neither product reads the streams.
+    fn start_ple(&mut self, l: usize) -> Result<(), GpuError> {
+        let Some(pp) = self.plans.get(l + 1).and_then(|p| p.ple.as_ref()) else {
+            return Ok(());
+        };
+        if !self.ple_early(pp)? {
+            return Ok(());
         }
+        let (c, m, sink) = (&self.c, self.m, self.c.gpu.layer_sink(l + 1)?);
+        let Some(a) = &mut self.arrival else {
+            return Ok(());
+        };
+        let fork = a.branch.fork()?;
+        let (stream, s) = (fork.stream(), &mut *self.s);
+        let pl = &mut s.ple;
+        a.rows
+            .enqueue_prefix(stream, 0, m * c.geo.hidden, &mut pl.e, 0)?;
+        for (name, y) in [(&pp.key, &mut pl.key), (&pp.value, &mut pl.value)] {
+            let x = (&pl.e).into();
+            c.project_on(stream, &mut s.by, name, x, m, sink, Out::whole(y))?;
+        }
+        fork.leave();
         Ok(())
     }
 
@@ -834,10 +866,17 @@ impl Parts38<'_> {
         let p = plan_of(plans, l)?;
         let sink = gpu.layer_sink(l)?;
         let stream = gpu.stream();
+        if l == 0 {
+            embed(&self.c, &self.seqs, self.s)?;
+        }
+        self.start_ple(l)?;
+        let early = match &p.ple {
+            Some(pp) => self.ple_early(pp)?,
+            None => false,
+        };
         let c = &self.c;
         let s = &mut *self.s;
         if l == 0 {
-            embed(c, &self.seqs, s)?;
             if let Some((dt, slot)) = self.draft_taps.as_deref_mut().and_then(|dt| {
                 let slot = dt.slot_at(0, FeatureTap::LayerInput)?;
                 Some((dt, slot))
@@ -855,6 +894,10 @@ impl Parts38<'_> {
                 &mut s.mixed,
             )?;
         } else if let Some(pp) = &p.ple {
+            if let (false, Some(a)) = (early, &self.arrival) {
+                a.rows
+                    .enqueue_prefix(stream, 0, m * c.geo.hidden, &mut s.ple.e, 0)?;
+            }
             let prev = gpu.layer_sink(l - 1)?;
             c.k.hc
                 .enqueue_combine(stream, &mut s.res[self.cur], &s.y, m, prev, &s.hc)?;
@@ -873,22 +916,14 @@ impl Parts38<'_> {
             }
             let w = c.w;
             let pl = &mut s.ple;
-            c.project(
-                &mut s.by,
-                &pp.key,
-                (&pl.e).into(),
-                m,
-                sink,
-                Out::whole(&mut pl.key),
-            )?;
-            c.project(
-                &mut s.by,
-                &pp.value,
-                (&pl.e).into(),
-                m,
-                sink,
-                Out::whole(&mut pl.value),
-            )?;
+            match &mut self.arrival {
+                Some(a) if early => a.branch.rejoin()?,
+                _ => {
+                    for (name, y) in [(&pp.key, &mut pl.key), (&pp.value, &mut pl.value)] {
+                        c.project(&mut s.by, name, (&pl.e).into(), m, sink, Out::whole(y))?;
+                    }
+                }
+            }
             let x = &s.res[self.cur];
             c.k.ple.enqueue_gate_row(
                 stream,
@@ -2200,14 +2235,11 @@ unsafe fn kv_attend(
     )
 }
 
-/// The captured decode step's walk `(1, 1, Step)`, into `head`. Its PLE
-/// rows' `arrival` (one staged row's first position) is enqueued at its PLE
-/// site ([`StagedRows::enqueue`]), as a verify's is.
+/// The captured decode step's walk `(1, 1, Step)`, into `head`.
 pub(super) struct Step38<'a> {
     pub(super) branch: WalkBranch<'a>,
     pub(super) p: Parts38<'a>,
     pub(super) head: &'a mut Head,
-    pub(super) arrival: &'a StagedRows<f32>,
 }
 
 impl<'a> Step38<'a> {
@@ -2230,7 +2262,6 @@ impl<'a> LayerProgram for Step38<'a> {
     /// then the handoff into the page and the go.
     fn front(&mut self, port: &mut StepLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
         let l = at.layer;
-        self.p.arrive(Some(self.arrival), l)?;
         self.p.front(&mut self.branch, l)?;
         let hy = port.hybrid();
         self.p.ffn_mix(l, Some(hy.boundary_mut().normed_mut()))?;
@@ -2277,16 +2308,14 @@ impl<'a> LayerProgram for Step38<'a> {
 /// into its store's record, then the head's mix over the `m` columns into
 /// `head`, a head of `m` rows (one projection and one argmax for every
 /// row), and each of `copies` after it. Each row is bit for bit its step.
-/// A verify's walk enqueues its PLE rows' `arrival` (one staged row of its
-/// rows' values) at its PLE site, over the arena's rows
-/// ([`StagedRows::enqueue`]); a pass of several slots has its rows in the
-/// arena before its launch.
+/// A verify's PLE rows come by an arrival as a step's do
+/// ([`Parts38::arrival`]); a pass of several slots has its rows in the arena
+/// before its launch.
 pub(super) struct Verify38<'a> {
     pub(super) branch: WalkBranch<'a>,
     pub(super) p: Parts38<'a>,
     pub(super) head: &'a mut Head,
     pub(super) copies: Vec<RowsCopy<'a>>,
-    pub(super) arrival: Option<&'a StagedRows<f32>>,
 }
 
 /// The nodes a step's or a verify's PLE arrival adds to its capture
@@ -2340,7 +2369,6 @@ impl<'a> LayerProgram for Verify38<'a> {
     /// in one launch and the go.
     fn front(&mut self, port: &mut StepLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
         let l = at.layer;
-        self.p.arrive(self.arrival, l)?;
         self.p.front(&mut self.branch, l)?;
         let hy = port.hybrid();
         self.p.ffn_mix(l, Some(hy.boundary_mut().normed_mut()))?;

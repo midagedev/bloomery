@@ -43,9 +43,15 @@
 //! - `hcmix_<model>_m<m>`: one hyper-connection mix, norm to up, at Qwen4-35B-A3B's shapes (`qwen4`: Q8_0, four streams of
 //!   2,048, rank 256) and Qwen3.8-Flash-Next's (`fnext`: BF16, 2,560, rank 320), at one to four, six and eight rows, behind
 //!   the combine alone (`hc_gated_combine_4`), which lets nothing start under it and costs every arm the same. `behind` is
-//!   the launches that start once their norm has ended, `ahead` the ones with their weights on their way before that
+//!   the launches that start once their norm has ended, `ahead` the ones with their weights on their way before that, the
+//!   engine's from two rows on, and `held` the BF16 ones whose down and up wait with their rows in registers
 //!   (`runtime::hc_gated::MixForm`). The `_warm` rows read one weight copy over and over, out of L2: what a mix costs
-//!   without the way from memory. A `kcal hcmix` row gives the µs a mix and a pass that `ahead` saves.
+//!   without the way from memory. A `kcal hcmix` row gives the µs a mix and a pass that `ahead` saves over `behind`, and
+//!   `held` over the engine's form of that width.
+//! - `hcdown_fnext_m<m>`: one prompt mix of Qwen3.8-Flash-Next's shapes, combine to up, whose down product runs in blocks of
+//!   128 rows by 128 columns (`whole`, the engine's) or of 32 by 64 (`fine`, `runtime::hc_gated::DownTile`): the other
+//!   launches are the same, so the arms differ by the down alone. A `kcal hcdown` row gives the µs a mix and the ms a call
+//!   that `fine` saves.
 //!
 //! - `qsascore_n<n>`: the selection of a prompt chunk of 152 rows behind `n` cache rows over a cache of 131,072, four heads
 //!   and 512 pools kept (Qwen3.8-Flash-Next's): the score pass over every pool of the cache (`grid`,
@@ -92,7 +98,8 @@ mod picks {
         GemmRoute, Q8_0pEntry,
     };
     use bloomery_gpu::hc_gated::{
-        Before, HcGatedKernels, HcMatrix, HcScratch, MixArgs, STREAMS, SiteWeights,
+        Before, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels, HcWideScratch, MixArgs,
+        STREAMS, SiteWeights, Streams, WideMixArgs,
     };
     use bloomery_gpu::hc_narrow::{HcNarrowKernels, HcPairs};
     use bloomery_gpu::kquant::{Act, GateUpAct, SelDown};
@@ -108,7 +115,7 @@ mod picks {
     use bloomery_gpu_gates::{GateError, GateRng};
     use cuda_core::{CudaStream, DeviceBuffer};
     use gguf::quant::GgmlType;
-    use runtime::hc_gated::{Geometry, MAX_COLS, MixForm};
+    use runtime::hc_gated::{DownTile, Geometry, MAX_COLS, MixForm, mix_form};
     use std::cell::RefCell;
     use std::fmt::Write as _;
     use std::time::Instant;
@@ -2102,8 +2109,12 @@ mod picks {
             mixes: 96.0,
         },
     ];
-    const MIX_FORMS: [(&str, MixForm); 2] =
-        [("behind", MixForm::Behind), ("ahead", MixForm::Ahead)];
+    /// The forms, the engine's from two rows on first: its second capture is the A/A arm. The last is BF16's alone.
+    const MIX_FORMS: [(&str, MixForm); 3] = [
+        ("ahead", MixForm::Ahead),
+        ("behind", MixForm::Behind),
+        ("held", MixForm::Held),
+    ];
     /// Rows of a pass, and whether its mixes read their weights from memory or, one copy over and over, from L2.
     const MIX_ROWS: [(usize, bool); 8] = [
         (1, true),
@@ -2284,8 +2295,9 @@ mod picks {
                 if !o.keeps(&label) {
                     continue;
                 }
-                let states = [from(0)?, from(0)?];
-                let cands: Vec<Cand<'_>> = (MIX_FORMS.iter().zip(&states))
+                let forms = &MIX_FORMS[..if model.q8_0 { 2 } else { 3 }];
+                let states = [from(0)?, from(0)?, from(0)?];
+                let cands: Vec<Cand<'_>> = (forms.iter().zip(&states))
                     .map(|(&(name, form), state)| {
                         let enq: Enq<'_> = Box::new(move |s, n, y| mix(s, form, (n, m), state, y));
                         Cand::new(name, Layout::Col, enq)
@@ -2314,21 +2326,154 @@ mod picks {
                     m,
                     copies: if cold { sites.len() } else { 1 },
                     bytes,
-                    rule: "behind",
+                    rule: if mix_form(true, m) == MixForm::Ahead {
+                        "ahead"
+                    } else {
+                        "behind"
+                    },
                 };
                 let us = run_cfg_with(gpu, o, &cfg, &cands, Some(&oracle))?;
-                let [behind, ahead] = us[..] else {
-                    continue;
+                let (ahead, behind, held) = match us[..] {
+                    [ahead, behind] => (ahead, behind, None),
+                    [ahead, behind, held] => (ahead, behind, Some(held)),
+                    _ => continue,
                 };
                 let saved = behind - ahead;
+                let picked = if cfg.rule == "ahead" { ahead } else { behind };
+                let held = held.map_or_else(String::new, |held| {
+                    let saved = picked - held;
+                    format!(
+                        " held_us={held:.2} held_saved_us={saved:.2} held_saved_pass_us={:.0}",
+                        saved * model.mixes
+                    )
+                });
                 println!(
                     "kcal hcmix model={} m={m} weights={} behind_us={behind:.2} ahead_saved_us={saved:.2} \
-                     ahead_saved_pass_us={:.0}",
+                     ahead_saved_pass_us={:.0} engine={}{held}",
                     model.name,
                     if cold { "memory" } else { "l2" },
-                    saved * model.mixes
+                    saved * model.mixes,
+                    cfg.rule,
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// Columns of a prompt call's mixes: a short chat's first turn, a block's worth, and a long prompt's.
+    const DOWN_COLS: [usize; 4] = [12, 41, 128, 512];
+
+    /// What an arm's prompt mixes write, its own: a combine adds to the streams in place.
+    struct WideState {
+        res: DeviceBuffer<f32>,
+        scratch: HcWideScratch,
+    }
+
+    /// A prompt's hyper-connection mix with its down in the engine's tile and in the finer one (module doc).
+    fn hcdown(gpu: &Gpu, o: &Opts, g32: &Gemm32Kernels) -> Result<(), GateError> {
+        let model = &MIX_MODELS[1];
+        let label = |m: usize| format!("hcdown_{}_m{m}", model.name);
+        if !DOWN_COLS.iter().any(|&m| o.keeps(&label(m))) {
+            return Ok(());
+        }
+        if !bloomery_gpu::dense_mma(gpu.context())? {
+            println!("kcal hcdown skipped: no dense MMA tile on this card");
+            return Ok(());
+        }
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let kernels = HcWideKernels::load(gpu.context())?;
+        let q8f32 = Q8F32Kernels::load(gpu.context(), gpu.fault_word())?;
+        let gemm = GemmKernels::load(gpu.context())?;
+        let (rank, hidden, wide) = (model.rank, model.hidden, STREAMS * model.hidden);
+        let geo = Geometry::new(STREAMS as u32, rank as u32, hidden as u32)
+            .map_err(|e| format!("bench_picks: {}: {e}", model.name))?;
+        let down = MixWords::new(model.q8_0, rank, wide, 1);
+        let up = MixWords::new(model.q8_0, wide, rank, 7);
+        let inject: Vec<f32> = (mix_noise(STREAMS * wide, 13).iter())
+            .map(|v| v * 0.02)
+            .collect();
+        let bytes = (4 * rank * wide + 4 * inject.len()) as u64;
+        let sites = (0..copies(bytes))
+            .map(|_| {
+                Ok(MixSite {
+                    down: down.upload(stream, rank, wide)?,
+                    up: up.upload(stream, wide, rank)?,
+                    inject: DeviceTensor::upload(stream, &inject, STREAMS, wide)?,
+                })
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let gains: Vec<f32> = mix_noise(wide, 3).iter().map(|v| 1.0 + 0.1 * v).collect();
+        let gamma = DeviceBuffer::from_host(stream, &gains)?;
+        for m in DOWN_COLS {
+            if !o.keeps(&label(m)) {
+                continue;
+            }
+            let mut dense = GemmRoute::new(stream, m, 1)?;
+            gemm.enqueue_route_dense(stream, m, &mut dense, sink)?;
+            let out = DeviceBuffer::from_host(stream, &mix_noise(m * hidden, 19))?;
+            let starts = mix_noise(m * wide, 23);
+            let state = || -> Result<_, GpuError> {
+                let mut scratch = HcWideScratch::new(stream, geo, m, true)?;
+                // The gates before the first combine: an arm's are its mix before's from the second launch on.
+                let gates = mix_noise(scratch.wgt.len(), 29);
+                scratch.wgt = DeviceBuffer::from_host(stream, &gates)?;
+                let res = DeviceBuffer::from_host(stream, &starts)?;
+                Ok(RefCell::new(WideState { res, scratch }))
+            };
+            let states = [state()?, state()?];
+            let (kernels, q8f32, dense, out) = (&kernels, &q8f32, &dense, &out);
+            let (sites, gamma) = (&sites, &gamma);
+            let tiles = [("whole", DownTile::Whole), ("fine", DownTile::Fine)];
+            let cands: Vec<Cand<'_>> = (tiles.iter().zip(&states))
+                .map(|(&(name, tile), state)| {
+                    let enq: Enq<'_> = Box::new(move |s, n, y| {
+                        let st = &mut *state.borrow_mut();
+                        let site = &sites[n % sites.len()];
+                        let a = WideMixArgs {
+                            res: Streams::F32(&mut st.res),
+                            before: Before::Combine { y: out },
+                            w: SiteWeights {
+                                gamma,
+                                down: site.down.of(),
+                                up: site.up.of(),
+                                inject: Some(&site.inject),
+                            },
+                            eps: 1e-6,
+                            m,
+                            fault: sink,
+                            scratch: &mut st.scratch,
+                            gemm: g32,
+                            q8f32,
+                            dense,
+                            mixed: y,
+                            out: None,
+                        };
+                        kernels.enqueue_mix_in(s, tile, a)
+                    });
+                    Cand::new(name, Layout::Col, enq)
+                })
+                .collect();
+            let cfg = Cfg {
+                label: label(m),
+                family: "hcdown",
+                fields: format!("model={} rank={rank} hidden={hidden} type=bf16", model.name),
+                rows: hidden,
+                m,
+                copies: sites.len(),
+                bytes,
+                rule: "whole",
+            };
+            let us = run_cfg_with(gpu, o, &cfg, &cands, None)?;
+            let [whole, fine] = us[..] else {
+                continue;
+            };
+            let saved = whole - fine;
+            println!(
+                "kcal hcdown model={} m={m} whole_us={whole:.2} fine_us={fine:.2} fine_saved_us={saved:.2} \
+                 fine_saved_call_ms={:.2}",
+                model.name,
+                saved * model.mixes / 1e3
+            );
         }
         Ok(())
     }
@@ -2727,6 +2872,7 @@ mod picks {
         beside(&gpu, &o)?;
         ffncols(&gpu, &o)?;
         hcmix(&gpu, &o)?;
+        hcdown(&gpu, &o, &g32)?;
         headscan(&gpu, &o)?;
         qsascore(&gpu, &o)?;
         placemap(&gpu, &o, &g32)?;

@@ -236,17 +236,17 @@ unsafe fn down_rows<const M: usize, const T: usize>(
     }
 }
 
-/// Inject block `ib` of the down ([`down_inject`]'s values): each warp four of the row's eight chunks, its weights
-/// held ahead of the entry's wait, which this makes, and two columns of the streams a trip.
+/// Inject block `ib` of the down ([`down_inject`]'s values): each of the block's `WARPS` warps `CHUNKS` of the row's eight
+/// chunks, its weights held ahead of the entry's wait, which this makes, and two columns of the streams a trip.
 ///
 /// # Safety
-/// [`down_inject`]'s, for a block of [`TILE_THREADS`], `hid` at most [`WIDEST`].
+/// [`down_inject`]'s, for a block of `WARPS` warps, `WARPS · CHUNKS` the row's chunks, `hid` at most [`WIDEST`].
 #[inline(always)]
 #[allow(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-unsafe fn down_inject_held(
+pub(super) unsafe fn down_inject_held<const WARPS: usize, const CHUNKS: usize>(
     inj: &[f32],
     xn: &[f32],
     (hid, m, ib): (usize, usize, usize),
@@ -259,13 +259,13 @@ unsafe fn down_inject_held(
     let (o, s) = (ib / STREAMS, ib % STREAMS);
     let chunk = hid / DOWN_WARPS;
     let steps = chunk / 32;
-    let mut wv = [[0.0f32; CHUNK_STEPS]; WARP_CHUNKS];
-    for k in 0..WARP_CHUNKS {
+    let mut wv = [[0.0f32; CHUNK_STEPS]; CHUNKS];
+    for k in 0..CHUNKS {
         thread::__unroll_config::<0>();
         for t in 0..CHUNK_STEPS {
             thread::__unroll_config::<0>();
             if t < steps {
-                let at = s * hid + (wp + k * TILE_WARPS) * chunk + 32 * t + lane;
+                let at = s * hid + (wp + k * WARPS) * chunk + 32 * t + lane;
                 // SAFETY: at < STREAMS·hid, a value of inject row o < 4.
                 wv[k][t] = unsafe { *inj.get_unchecked(o * STREAMS * hid + at) };
             }
@@ -274,16 +274,16 @@ unsafe fn down_inject_held(
     wait_for_last();
     let mut c0 = 0;
     while c0 < m {
-        let mut xv = [[[0.0f32; CHUNK_STEPS]; WARP_CHUNKS]; 2];
+        let mut xv = [[[0.0f32; CHUNK_STEPS]; CHUNKS]; 2];
         for c in 0..2 {
             thread::__unroll_config::<0>();
             if c0 + c < m {
-                for k in 0..WARP_CHUNKS {
+                for k in 0..CHUNKS {
                     thread::__unroll_config::<0>();
                     for t in 0..CHUNK_STEPS {
                         thread::__unroll_config::<0>();
                         if t < steps {
-                            let at = s * hid + (wp + k * TILE_WARPS) * chunk + 32 * t + lane;
+                            let at = s * hid + (wp + k * WARPS) * chunk + 32 * t + lane;
                             // SAFETY: column c0 + c < m of STREAMS·hid values.
                             xv[c][k][t] =
                                 unsafe { *xn.get_unchecked((c0 + c) * STREAMS * hid + at) };
@@ -295,7 +295,7 @@ unsafe fn down_inject_held(
         for c in 0..2 {
             thread::__unroll_config::<0>();
             if c0 + c < m {
-                for k in 0..WARP_CHUNKS {
+                for k in 0..CHUNKS {
                     thread::__unroll_config::<0>();
                     let mut f = 0.0f32;
                     for t in 0..CHUNK_STEPS {
@@ -306,8 +306,8 @@ unsafe fn down_inject_held(
                     }
                     let v = warp::reduce_sum_f32(f);
                     if lane == 0 {
-                        // SAFETY: chunk wp + 2k < DOWN_WARPS of column c0 + c < MAX_COLS.
-                        unsafe { *ip.add((wp + k * TILE_WARPS) * MAX_COLS + c0 + c) = v };
+                        // SAFETY: chunk wp + k·WARPS < DOWN_WARPS of column c0 + c < MAX_COLS.
+                        unsafe { *ip.add((wp + k * WARPS) * MAX_COLS + c0 + c) = v };
                     }
                 }
             }
@@ -556,7 +556,7 @@ mod ahead_kernels {
                 unsafe {
                     let ip = SharedArray::as_raw_mut_ptr(&raw mut IP);
                     let at = (hid, m as usize, b - blocks);
-                    down_inject_held(inj, xn, at, fault, &mut ipart, ip);
+                    down_inject_held::<TILE_WARPS, WARP_CHUNKS>(inj, xn, at, fault, &mut ipart, ip);
                 }
             }
             return; // block-uniform
@@ -675,12 +675,14 @@ impl HcGatedKernels {
             && geo.d().is_multiple_of(TRIP)
     }
 
-    /// [`HcGatedKernels::enqueue_mix_in`]'s [`MixForm::Ahead`] (module doc of [`self`]). Refused by name: a site
-    /// [`HcGatedKernels::goes_ahead`] does not take, and what the other form refuses.
+    /// [`HcGatedKernels::enqueue_mix_in`]'s [`MixForm::Ahead`] (module doc of [`self`]) and [`MixForm::Held`] (of
+    /// [`super::held`]), which share the norm. Refused by name: a site [`HcGatedKernels::goes_ahead`] does not take, and
+    /// what the form behind its norm refuses.
     pub(super) fn enqueue_ahead_mix(
         &self,
         what: &'static str,
         stream: &CudaStream,
+        form: MixForm,
         a: MixArgs<'_>,
     ) -> Result<(), GpuError> {
         let geo = a.scratch.geo;
@@ -738,10 +740,23 @@ impl HcGatedKernels {
             &mut s.xn,
         )?;
         drop(wgt);
-        let grid = geo.r() / TILE_ROWS * STREAMS + if inject == 1 { DOWN_INJ_BLOCKS } else { 0 };
-        let grid = launch_u32(what, "down grid", grid)?;
         // A site without an inject hands the down a slice no launch writes, since it takes that one for settled.
         let inj = a.w.inject.map_or(a.w.gamma, |t| t.buf());
+        if form == MixForm::Held {
+            let a = held::HeldArgs {
+                down: down.buf(),
+                up: up.buf(),
+                inj,
+                inject,
+                m: mu,
+                fault: a.fault,
+                scratch: s,
+                mixed: a.mixed,
+            };
+            return self.held.enqueue_products(what, stream, a);
+        }
+        let grid = geo.r() / TILE_ROWS * STREAMS + if inject == 1 { DOWN_INJ_BLOCKS } else { 0 };
+        let grid = launch_u32(what, "down grid", grid)?;
         let cfg = LaunchConfig1D::new(grid, TILE_THREADS as u32, 0);
         let prep = k.prepare_hc_ahead_down_bf16_4(cfg)?;
         k.hc_ahead_down_bf16_4(

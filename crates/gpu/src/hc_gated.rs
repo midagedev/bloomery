@@ -86,8 +86,9 @@ use crate::gemm::{
     Bf16Cols, Bf16Out, Bf16Rows, Bf16WordCols, F32Cols, F32Rows, Gemm32Args, Gemm32Kernels,
     Gemm32Weight, GemmAct32, GemmInput, GemmRoute, HcUpMixArgs, MMA_COLS, MMA_ROWS, MMA_THREADS,
     MMA_WARP_COLS, MMA_WARP_ROWS, MMA_WARP_SCRATCH, MmaCols, MmaForm, MmaRows, MmaTile, OutForm,
-    STAGE_FLOATS, STAGES, TileRows, bf16_mma_body, bf16_mma_launch, bf16_mma_tile, form_col,
-    land_values, mma_launch_words, mma_tile_origin, store_refused,
+    STAGE_FLOATS, STAGES, TileRows, bf16_mma_body, bf16_mma_fine_body, bf16_mma_launch,
+    bf16_mma_tile, fine_grid, form_col, land_values, mma_launch_words, mma_tile_origin,
+    store_refused,
 };
 use crate::host::bulk::Cells;
 use crate::linear::{sigmoid, silu};
@@ -109,12 +110,13 @@ use cuda_host::cuda_module;
 use gguf::quant::GgmlType;
 use runtime::hc_gated::card::{DOWN_WARPS, NORM_THREADS, NORM_WARPS};
 use runtime::hc_gated::{
-    Geometry, HcRefused, INSTANCES, MAX_COLS, MixForm, Sizes, may_go_ahead, mix_form,
+    DownTile, Geometry, HcRefused, INSTANCES, MAX_COLS, MixForm, Sizes, may_go_ahead, mix_form,
 };
 use std::sync::Arc;
 
 pub mod ahead;
 mod enter;
+pub mod held;
 
 /// Streams of the instances these kernels are built for.
 pub const STREAMS: usize = 4;
@@ -2064,6 +2066,7 @@ pub struct HcGatedKernels {
     module: hc_kernels::LoadedModule,
     enter: enter::EnterKernels,
     ahead: ahead::AheadKernels,
+    held: held::HeldKernels,
     /// [`takes_ahead`] of the device.
     takes_ahead: bool,
 }
@@ -2085,10 +2088,12 @@ impl HcGatedKernels {
         let module = unsafe { crate::shared_module!(hc_kernels, ctx)? };
         let enter = enter::EnterKernels::load(ctx)?;
         let ahead = ahead::AheadKernels::load(ctx)?;
+        let held = held::HeldKernels::load(ctx)?;
         Ok(HcGatedKernels {
             module,
             enter,
             ahead,
+            held,
             takes_ahead: takes_ahead(ctx)?,
         })
     }
@@ -2105,8 +2110,8 @@ impl HcGatedKernels {
     }
 
     /// [`HcGatedKernels::enqueue_mix`] in the form `form`, the same bits in
-    /// either. [`MixForm::Ahead`] is refused by name at a site
-    /// [`HcGatedKernels::goes_ahead`] does not take.
+    /// each. [`MixForm::Ahead`] and [`MixForm::Held`] are refused by name at a
+    /// site [`HcGatedKernels::goes_ahead`] does not take.
     pub fn enqueue_mix_in(
         &self,
         stream: &CudaStream,
@@ -2114,8 +2119,8 @@ impl HcGatedKernels {
         a: MixArgs<'_>,
     ) -> Result<(), GpuError> {
         let what = "hc_gated::enqueue_mix";
-        if form == MixForm::Ahead {
-            return self.enqueue_ahead_mix(what, stream, a);
+        if form != MixForm::Behind {
+            return self.enqueue_ahead_mix(what, stream, form, a);
         }
         let geo = a.scratch.geo;
         let m = geo.cols(a.m).map_err(|e| refused(what, e))?;
@@ -3300,6 +3305,54 @@ mod hc_wide_kernels {
             )
         };
     }
+
+    /// [`hc_gated_down_mma_4`]'s values in blocks of 32 rows by 64 columns
+    /// (`bf16_mma_fine_body`).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            hidden > 0,
+            rank > 0,
+            m > 0,
+            inject <= 1,
+            2 * down.len() >= rank * 4 * hidden,
+            inj.len() >= inject * 16 * hidden,
+            2 * xn.len() >= m * 4 * hidden,
+            y.len() >= m * (rank + 4 * inject)
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    pub fn hc_gated_down_fine_4(
+        down: &[u32],
+        inj: &[f32],
+        xn: &[u32],
+        hidden: u32,
+        rank: u32,
+        m: u32,
+        inject: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut STAGE: SharedArray<f32, { STAGES * STAGE_FLOATS }, 16> = SharedArray::UNINIT;
+        // SAFETY: this block's aligned shared allocation, without a reference.
+        let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) };
+        let wide = STREAMS * hidden as usize;
+        let r = rank as usize;
+        let rows = HcDownRows {
+            down,
+            inject: inj,
+            split: r * wide,
+        };
+        let n_rows = r + STREAMS * inject as usize;
+        let dims = (n_rows as u32, wide as u32, m);
+        // SAFETY: as hc_gated_down_mma_4's, over the fine tile's grid.
+        unsafe { bf16_mma_fine_body(rows, Bf16WordCols(xn), dims, &mut y, sh) };
+    }
 }
 
 /// The intermediates of a wide mix, allocated once for up to `cols` columns
@@ -3475,6 +3528,17 @@ impl HcWideKernels {
     /// without room for its form of `mixed` are refused by name before any
     /// launch. Asynchronous, allocation-free.
     pub fn enqueue_mix(&self, stream: &CudaStream, a: WideMixArgs<'_>) -> Result<(), GpuError> {
+        self.enqueue_mix_in(stream, DownTile::Whole, a)
+    }
+
+    /// [`HcWideKernels::enqueue_mix`] whose down, where it is the dense BF16
+    /// product, runs in the tile `tile`, the same bits in either.
+    pub fn enqueue_mix_in(
+        &self,
+        stream: &CudaStream,
+        tile: DownTile,
+        a: WideMixArgs<'_>,
+    ) -> Result<(), GpuError> {
         let what = "hc_gated::enqueue_mix_wide";
         let geo = a.scratch.geo;
         let m = a.m;
@@ -3596,23 +3660,35 @@ impl HcWideKernels {
             None => None,
         };
         let (packed, dots_in_g) = if let (Some((down, t)), Some(xw)) = (words, &xw) {
-            let prep = self
-                .module
-                .prepare_hc_gated_down_mma_4(LaunchConfig1D::new(t.grid, MMA_THREADS, 0))?;
             // Without an inject the launch reads no inject rows: `γ` stands in.
             let inj = a.w.inject.map_or(a.w.gamma, |inj| inj.buf());
-            self.module.hc_gated_down_mma_4(
-                stream,
-                &prep,
-                down.buf(),
-                inj,
-                xw,
-                hidden,
-                rank,
-                mu,
-                inject,
-                &mut s.down,
-            )?;
+            macro_rules! down {
+                ($grid:expr, $prepare:ident, $enqueue:ident) => {{
+                    let prep = self
+                        .module
+                        .$prepare(LaunchConfig1D::new($grid, MMA_THREADS, 0))?;
+                    self.module.$enqueue(
+                        stream,
+                        &prep,
+                        down.buf(),
+                        inj,
+                        xw,
+                        hidden,
+                        rank,
+                        mu,
+                        inject,
+                        &mut s.down,
+                    )?;
+                }};
+            }
+            match tile {
+                DownTile::Whole => down!(t.grid, prepare_hc_gated_down_mma_4, hc_gated_down_mma_4),
+                DownTile::Fine => {
+                    let grid =
+                        launch_u32(what, "the fine down's grid", fine_grid(t.rows as usize, m))?;
+                    down!(grid, prepare_hc_gated_down_fine_4, hc_gated_down_fine_4);
+                }
+            }
             (if inject != 0 { STREAMS as u32 } else { 0 }, false)
         } else {
             let mut packed_q8 = 0u32;
@@ -3838,6 +3914,97 @@ impl HcWideKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The prompt's down product is one set of values in both tiles ([`DownTile`]), bit for bit: at column counts
+    /// around the tiles' edges, with and without the inject rows, over noise and with operands the tensor cores do not
+    /// take (a subnormal, one past 2^47 and an infinity, in a weight row, an inject row and a column), whose cells are
+    /// the exact owner's. Mutants: the flags of `bf16_mma_fine_body`'s second column line left zero; its copies one
+    /// stage late past the first three.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_fine_down_is_the_whole_tiles() {
+        let gpu = crate::Gpu::with_device(0).expect("a Gpu on device 0");
+        if !crate::dense_mma(gpu.context()).expect("the card's compute capability") {
+            println!("skipped: no dense MMA tile on this card");
+            return;
+        }
+        let stream = gpu.stream();
+        let k = HcWideKernels::load(gpu.context())
+            .expect("the kernels")
+            .module;
+        let noise = |i: usize, seed: u32| {
+            let h = (i as u32 ^ seed.wrapping_mul(0x27d4_eb2f)).wrapping_mul(0x9e37_79b9);
+            (h ^ h >> 15).wrapping_mul(0x85eb_ca6b) ^ h >> 13
+        };
+        // BF16 values of both signs over five binades.
+        let half = |v: u32, e: u32| (v & 1) << 15 | (e + (v >> 1) % 5) << 7 | v >> 8 & 0x7f;
+        let words = |n: usize, seed: u32, e: u32| -> Vec<u32> {
+            (0..n)
+                .map(|i| half(noise(i, seed), e) | half(noise(i, seed ^ 0x55), e) << 16)
+                .collect()
+        };
+        for (rank, hidden) in [(320usize, 2560usize), (256, 2048), (70, 48)] {
+            let wide = STREAMS * hidden;
+            for odd in [false, true] {
+                let mut down = words(rank * wide / 2, 5, 119);
+                let mut inj: Vec<f32> = (words(STREAMS * wide, 13, 119).iter())
+                    .map(|w| f32::from_bits(w << 16))
+                    .collect();
+                if odd {
+                    down[(rank - 3) * wide / 2 + 7] = 0x0001_3c00; // a subnormal
+                    down[33 * wide / 2 + wide / 2 - 1] = 0x3c00_5780; // past 2^47
+                    inj[2 * wide + 5] = f32::INFINITY;
+                }
+                let down = DeviceBuffer::from_host(stream, &down).expect("the down");
+                let inj = DeviceBuffer::from_host(stream, &inj).expect("the inject");
+                for m in [1usize, 9, 32, 33, 41, 64, 65, 129] {
+                    let mut x = words(m * wide / 2, 23, 124);
+                    if odd {
+                        x[(m - 1) * wide / 2 + 3] = 0x8001_3f80;
+                        if m > 40 {
+                            x[40 * wide / 2 + 11] = 0x7f80_3f80;
+                        }
+                    }
+                    let x = DeviceBuffer::from_host(stream, &x).expect("the streams");
+                    for inject in [0u32, 1] {
+                        let rows = rank + STREAMS * inject as usize;
+                        let (h, r, mu) = (hidden as u32, rank as u32, m as u32);
+                        let mut y = [7.0f32, 9.0].map(|v| {
+                            DeviceBuffer::from_host(stream, &vec![v; rows * m]).expect("a product")
+                        });
+                        let [whole, fine] = &mut y;
+                        let grid = (m.div_ceil(MMA_COLS) * rows.div_ceil(MMA_ROWS)) as u32;
+                        let prep = k
+                            .prepare_hc_gated_down_mma_4(LaunchConfig1D::new(grid, MMA_THREADS, 0))
+                            .expect("the whole tile");
+                        k.hc_gated_down_mma_4(
+                            stream, &prep, &down, &inj, &x, h, r, mu, inject, whole,
+                        )
+                        .expect("its launch");
+                        let grid = fine_grid(rows, m) as u32;
+                        let prep = k
+                            .prepare_hc_gated_down_fine_4(LaunchConfig1D::new(grid, MMA_THREADS, 0))
+                            .expect("the fine tile");
+                        k.hc_gated_down_fine_4(
+                            stream, &prep, &down, &inj, &x, h, r, mu, inject, fine,
+                        )
+                        .expect("its launch");
+                        stream.synchronize().expect("their end");
+                        let [whole, fine] = y.map(|b| b.to_host_vec(stream).expect("a readback"));
+                        let case = format!("{rank}x{hidden} odd={odd} m={m} inject={inject}");
+                        if !odd {
+                            assert!(whole.iter().all(|v| v.is_finite()), "{case}");
+                        }
+                        let parts = (whole.iter().zip(&fine)).position(|(a, b)| {
+                            a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan())
+                        });
+                        let at = parts.map(|i| (i / rows, i % rows, whole[i], fine[i]));
+                        assert_eq!(at, None, "{case}: column, row and the two values");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn hc_mma_interleaved_rows_and_mix_order() {
