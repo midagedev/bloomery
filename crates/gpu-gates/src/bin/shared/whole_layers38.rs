@@ -18,13 +18,14 @@
 //! bit for bit, from the load's seats and again behind the pick the call makes. On the load that lends, the
 //! bytes of every expert in the card's slots are the same before and after; a loan refused for the widest
 //! walk runs as two and says so once; a loan that stops at a lender, a copy that fails under the walk and
-//! copies that fail behind the walk's last launch each end the call with their own error and lose nothing
-//! behind a reset, which the next call needs where a launch ran and not where none did, and no checkpoint
-//! of a call that failed is there to cut back to; and with too few experts left on the card the prompt runs
-//! as ubatches, names why once, and as walks again when they are back. There too the prompt walks on a
-//! second slot, whose neighbour's stores stand still, and last, the card with no room for a copy of the
-//! K/V and the least number of ids the load's own, as two calls, each of them under that number and sent on
-//! a walk by what its ubatches would read of the host in place.
+//! copies that fail behind the walk's last launch each end the call with their own error, a fault of the
+//! bytes that never came cleared with it, and lose nothing behind a reset, which the next call needs where a
+//! launch ran and not where none did, and no checkpoint of a call that failed is there to cut back to; and
+//! with too few experts left on the card the prompt runs as ubatches, names why once, and as walks again when
+//! they are back. There too the prompt walks on a second slot, whose neighbour's stores stand still, and
+//! last, the card with no room for a copy of the K/V and the least number of ids the load's own, as two
+//! calls, each of them under that number and sent on a walk by what its ubatches would read of the host in
+//! place.
 //!
 //! A loan of two segments takes a file of more layers: the fixture's four lend at most 256 slots each, and
 //! two segments of 512 leave nothing of them for the rows [derived].
@@ -36,7 +37,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bloomery_gpu::arch::qwen3moe::{
-    BulkArm38, CHECKPOINT_EVERY, Prompt38, Qwen38Model, SplitWalk, Store38Host,
+    BulkArm38, CHECKPOINT_EVERY, Prompt38, Qwen38Model, RouteTap, SplitWalk, Store38Host,
 };
 use bloomery_gpu::draft_taps::CardTaps;
 use bloomery_gpu::host::bulk::{HeldFailure, LoanStep};
@@ -48,6 +49,7 @@ use bloomery_gpu_gates::tier::{self, Tag, Tier};
 use bloomery_gpu_gates::{ARMS_MAX_DLOGIT, GateError, prose_ids, verdict};
 use bloomery_levers::{HostCfg, KvHost};
 use cuda_core::DeviceBuffer;
+use gguf::quant::half_to_f32;
 use model::arch::dflash2::FeatureTap;
 use model::arch::qwen35moe::place::Experts;
 use model::placement::PlanLevers;
@@ -127,45 +129,140 @@ struct Stood {
     /// The stores behind the cut to [`CHECKPOINT`].
     cut: Vec<Store38Host>,
     cut_ring: Vec<f32>,
+    /// The first position of the last ubatch and its rows' routes, a layer each ([`routed`]): the first
+    /// load's alone.
+    routes: (usize, Vec<Vec<RouteTap>>),
+}
+
+/// How far `ours` lies from `want`: the values of other bits, the largest distance and the relative one.
+fn apart(ours: &[f32], want: &[f32]) -> String {
+    if ours.len() != want.len() {
+        return format!("{} values for {}", ours.len(), want.len());
+    }
+    let pairs = || ours.iter().zip(want);
+    let bits = pairs().filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let far = pairs().map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    format!(
+        "{bits} of {} values, at most {far:.1e}, {:.1e} relative",
+        want.len(),
+        rel(ours, want)
+    )
+}
+
+/// The values of a store, by plane; a selecting store's planes are f16 ([`Load::args`]).
+fn planes(store: &Store38Host) -> Vec<(&'static str, Vec<f32>)> {
+    let half = |p: &[u16]| p.iter().map(|&b| half_to_f32(b)).collect();
+    match store {
+        Store38Host::Rec { state, ring, carry } => vec![
+            ("state", state.clone()),
+            ("ring", ring.clone()),
+            ("carry", carry.clone()),
+        ],
+        Store38Host::Qsa { k, v, ring, pooled } => vec![
+            ("k", half(k)),
+            ("v", half(v)),
+            ("ring", half(ring)),
+            ("pooled", half(pooled)),
+        ],
+    }
+}
+
+/// The layers of `ours` whose store holds other bits than `want`'s, with each such plane's distance.
+fn layers_apart(ours: &[Store38Host], want: &[Store38Host]) -> Vec<String> {
+    (0..ours.len().max(want.len()))
+        .filter_map(|l| match (ours.get(l), want.get(l)) {
+            (Some(a), Some(b)) if a.same_bits(b) => None,
+            (Some(a), Some(b)) => {
+                let far: Vec<String> = (planes(a).iter().zip(&planes(b)))
+                    .filter(|((_, x), (_, y))| !same_bits(x, y))
+                    .map(|((name, x), (_, y))| format!("{name} {}", apart(x, y)))
+                    .collect();
+                Some(format!("{l} ({})", far.join("; ")))
+            }
+            _ => Some(format!("{l} (on one side alone)")),
+        })
+        .collect()
 }
 
 impl Stood {
-    /// The parts that differ from `want`'s.
-    fn parted(&self, want: &Stood) -> Vec<String> {
-        let apart = |ours: &[Store38Host], theirs: &[Store38Host]| -> Vec<usize> {
-            (0..ours.len().max(theirs.len()))
-                .filter(|&l| match (ours.get(l), theirs.get(l)) {
-                    (Some(a), Some(b)) => !a.same_bits(b),
-                    _ => true,
-                })
+    /// What the tapped rows say of where they part from `want`'s, a tapped layer each: the rows apart at its
+    /// attention input, their distance, the first one's position, and the experts the layer before it took
+    /// for the first of them whose route `want` holds.
+    fn rows_apart(&self, want: &Stood) -> Vec<String> {
+        let rows: usize = want.calls.iter().map(|&(_, n)| n).sum();
+        let from = want.calls.first().map_or(0, |&(first, _)| first as usize);
+        let tapped = [1, want.stores.len().saturating_sub(1)];
+        let d = want.taps.len() / (rows * tapped.len()).max(1);
+        if d == 0 || self.taps.len() != want.taps.len() {
+            return vec![apart(&self.taps, &want.taps)];
+        }
+        let input = |taps: &[f32], k: usize| -> Vec<f32> {
+            (taps.chunks_exact(d).skip(k).step_by(tapped.len()))
+                .flatten()
+                .copied()
                 .collect()
         };
+        (tapped.iter().enumerate())
+            .filter_map(|(k, &l)| {
+                let (a, b) = (input(&self.taps, k), input(&want.taps, k));
+                let off: Vec<usize> = (a.chunks_exact(d).zip(b.chunks_exact(d)).enumerate())
+                    .filter(|(_, (x, y))| !same_bits(x, y))
+                    .map(|(r, _)| from + r)
+                    .collect();
+                let first = off.first()?;
+                let (start, routes) = &want.routes;
+                let took = off.iter().find_map(|&pos| {
+                    let route = routes.get(pos.checked_sub(*start)?)?.get(l - 1)?;
+                    Some(format!("position {pos} took experts {:?}", route.ids))
+                });
+                Some(format!(
+                    "layer {l}'s input: {} of {rows} rows, the first at position {first}; {}; of layer {} {}",
+                    off.len(),
+                    apart(&a, &b),
+                    l - 1,
+                    took.unwrap_or_else(|| "no route of them is held".to_owned())
+                ))
+            })
+            .collect()
+    }
+
+    /// The parts that differ from `want`'s, each with its distance.
+    fn parted(&self, want: &Stood) -> Vec<String> {
         let mut parts = Vec::new();
         if self.id != want.id {
             parts.push(format!("id {} for {}", self.id, want.id));
         }
         if !same_bits(&self.logits, &want.logits) {
-            parts.push("last logits".to_owned());
+            parts.push(format!(
+                "last logits: {}",
+                apart(&self.logits, &want.logits)
+            ));
         }
         for (what, layers) in [
-            ("stores", apart(&self.stores, &want.stores)),
-            ("stores at the checkpoint", apart(&self.cut, &want.cut)),
+            ("stores", layers_apart(&self.stores, &want.stores)),
+            (
+                "stores at the checkpoint",
+                layers_apart(&self.cut, &want.cut),
+            ),
         ] {
             if !layers.is_empty() {
-                parts.push(format!("{what} of layers {layers:?}"));
+                parts.push(format!("{what} of layers {}", layers.join(", ")));
             }
         }
-        if !same_bits(&self.ring, &want.ring) {
-            parts.push("PLE ring".to_owned());
-        }
-        if !same_bits(&self.cut_ring, &want.cut_ring) {
-            parts.push("PLE ring at the checkpoint".to_owned());
+        for (what, ours, theirs) in [
+            ("PLE ring", &self.ring, &want.ring),
+            ("PLE ring at the checkpoint", &self.cut_ring, &want.cut_ring),
+        ] {
+            if !same_bits(ours, theirs) {
+                parts.push(format!("{what}: {}", apart(ours, theirs)));
+            }
         }
         if self.calls != want.calls {
             parts.push(format!("sink calls {:?} for {:?}", self.calls, want.calls));
         }
         if !same_bits(&self.taps, &want.taps) {
-            parts.push("tapped rows".to_owned());
+            let rows = self.rows_apart(want);
+            parts.push(format!("tapped rows: {}", rows.join("; ")));
         }
         parts
     }
@@ -233,7 +330,21 @@ fn stood_from(
         taps,
         cut,
         cut_ring,
+        routes: (0, Vec::new()),
     })
+}
+
+/// [`stood`] with the routes of its last ubatch, whose rows are all tapped: on a load that walks ubatches.
+fn routed(m: &mut Qwen38Model, ids: &[u32], window: usize) -> Result<Stood, GateError> {
+    let (gpu, _, body) = m.body_parts(WHAT)?;
+    body.set_ubatch_route_taps(gpu, UB)?;
+    let mut got = stood(m, ids, window)?;
+    let &(first, n) = (got.calls.last()).ok_or_else(|| format!("{WHAT} no tapped row"))?;
+    let (gpu, _, body) = m.body_parts(WHAT)?;
+    let first = first as usize;
+    got.routes = (first, body.ubatch_route_taps(gpu, first, n)?);
+    body.set_ubatch_route_taps(gpu, 0)?;
+    Ok(got)
 }
 
 const NO_ERROR: &str = "no error, id ";
@@ -650,13 +761,7 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
             Fails::Lender => next.starts_with(NO_ERROR),
             Fails::First | Fails::Last => next.contains("reset"),
         };
-        // A copy that fails ahead of the walk's launches leaves them the bytes that lay there, whose products
-        // may be no numbers: the error then names the card's fault too, and the reset clears both.
-        let clear = match fails {
-            Fails::First => poison.is_none() || error.contains("device fault"),
-            Fails::Lender | Fails::Last => poison.is_none(),
-        };
-        let named = planted && error.contains(fails.names()) && goes_on && clear;
+        let named = planted && error.contains(fails.names()) && goes_on && poison.is_none();
         println!(
             "{WHAT} {fails:?} fails: {error}; the next call: {next}; poisoned by {poison:?} {}",
             verdict(named)
@@ -854,7 +959,7 @@ pub fn clause(path: &Path, host: HostCfg) -> Result<bool, GateError> {
         let unset = body.arm_bulk(gpu, w, (None, None))?;
         let ok = unset.starts_with("bulk_prompt=off (no residency machine");
         println!("{WHAT} every expert on the card: {unset:?} {}", verdict(ok));
-        (stood(&mut m, &ids, WINDOW)?, m.draft_tap_width(), ok)
+        (routed(&mut m, &ids, WINDOW)?, m.draft_tap_width(), ok)
     };
     let reads = width > 0 && want.taps.len() == WINDOW * width && want.calls.len() == 2;
     let moves = (want.stores.iter().zip(&want.cut)).any(|(a, b)| !a.same_bits(b));

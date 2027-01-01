@@ -6642,23 +6642,22 @@ impl GpuModel<Body38> {
             }
             let walked = self.run_rows(m, WHAT_P, |gpu, w, body, head, pos| {
                 let out = headed.then_some(head);
-                match path {
+                let ran = match path {
                     Prompt38::Gemm if whole => {
-                        body.walk_whole((gpu, w), (&units, i), (tokens, pos), out)?;
+                        body.walk_whole((gpu, w), (&units, i), (tokens, pos), out)
                     }
-                    Prompt38::Gemm => {
-                        body.walk_gemm(gpu, w, m, pos, out, u.read)?;
+                    Prompt38::Gemm => body.walk_gemm(gpu, w, m, pos, out, u.read).and_then(|()| {
                         body.stream.walk_done();
-                        body.copy_end_mark()?;
-                    }
-                    _ => body.walk_pass(gpu, w, m, pos, out, u.read > usize::from(headed))?,
-                }
-                if (point || last && !headed)
-                    && let Some(f) = gpu.fault()?
-                {
-                    return Err(GpuError::fault(WHAT_P, f));
-                }
-                Ok(headed)
+                        body.copy_end_mark()
+                    }),
+                    _ => body.walk_pass(gpu, w, m, pos, out, u.read > usize::from(headed)),
+                };
+                let reads = point || last && !headed;
+                let ran = ran.and_then(|()| match reads.then(|| gpu.fault()).transpose()? {
+                    Some(Some(f)) => Err(GpuError::fault(WHAT_P, f)),
+                    Some(None) | None => Ok(headed),
+                });
+                body.whole_ran(gpu, WHAT_P, ran)
             });
             let r = walked.and_then(|n| {
                 next = n;

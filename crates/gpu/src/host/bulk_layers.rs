@@ -799,6 +799,9 @@ impl BulkLayers {
         (l, turn): (usize, Turn),
     ) -> Result<RingLayer, GpuError> {
         let seg = call.ring.front()?;
+        // No layer is launched behind a copy known to have failed. Of the copies on their way nothing is
+        // known: the card waits for them, not this thread ([`BulkLayers::ran`]).
+        self.room.lane().check()?;
         self.room.lane().wait(seg, stream)?;
         let n = call.ahead_of(call.read, l)?.len() + call.sent;
         self.places.ring(seg, l, turn, n)
@@ -809,6 +812,20 @@ impl BulkLayers {
         call.ring.pop(self.room.lane(), stream)?;
         (call.read, call.sent) = (call.read + 1, 0);
         self.ahead(call)
+    }
+
+    /// What a part of the open call, which `what` names, that came to `ran` ends in, the fault word read
+    /// behind its launches where it succeeded, and read here where it did not. The launches behind a copy
+    /// that failed ran on what lay there: the copy is the error, and a fault those bytes raised is cleared
+    /// ([`BulkLane::end_pass`]), so it is no poison of the model's beside the call it ends.
+    pub fn ran<T>(
+        &self,
+        gpu: &Gpu,
+        what: &'static str,
+        ran: Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let ran = ran.map_err(|e| gpu.fault_behind(what, e));
+        self.room.lane().end_pass(gpu, ran)
     }
 
     /// End the call that came to `ran`, its launches enqueued and nothing waited for: a copy of it that

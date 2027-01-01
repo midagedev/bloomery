@@ -616,6 +616,21 @@ impl Body38 {
         beside(self, |body| &mut body.bulk, walk).ok_or(NONE)?
     }
 
+    /// What a unit of the prompt call `what` that came to `ran` ends in, the fault word read behind it
+    /// where it is read: as the walks' copies say while a loan is open ([`BulkLayers::ran`]), as it is
+    /// otherwise.
+    pub(super) fn whole_ran<T>(
+        &self,
+        gpu: &Gpu,
+        what: &'static str,
+        ran: Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        match self.bulk.as_deref().filter(|bulk| bulk.open.is_some()) {
+            Some(bulk) => bulk.layers.ran(gpu, what, ran),
+            None => ran,
+        }
+    }
+
     fn walk_unit(
         &mut self,
         (gpu, w): (&Gpu, &Weights),
