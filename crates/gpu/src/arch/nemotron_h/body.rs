@@ -58,14 +58,37 @@ impl GpuModel<Body> {
     /// file and closes it once the weights are resident.
     pub fn open(gpu: Gpu, file: Split, ctx: usize) -> Result<GpuModel<Body>, GpuError> {
         let n_layers = block_count(&file, "nemotron_h GpuModel::open")?;
-        GpuModel::load_blocks(gpu, &file, ctx, 0..n_layers, true, |gpu, w| {
-            Body::load(gpu, &file, w, ctx)
-        })
+        GpuModel::load_blocks(
+            gpu,
+            &file,
+            ctx,
+            0..n_layers,
+            true,
+            |stream, w| Body::derive(stream, &file, w),
+            |gpu, w, ()| Body::load(gpu, &file, w, ctx),
+        )
     }
 }
 
 impl Body {
-    fn load(gpu: &Gpu, file: &Split, w: &mut Weights, ctx: usize) -> Result<Body, GpuError> {
+    /// The weights a load derives before any name is resolved: the zero conv
+    /// bias of a file whose Mamba-2 layers hold none.
+    fn derive(stream: &CudaStream, file: &Split, w: &mut Weights) -> Result<(), GpuError> {
+        let hp = Hparams::read(file).map_err(|e| GpuError::plan(WHAT, e))?;
+        hybrid::derive_zero_conv_bias(
+            w,
+            file,
+            hp.kinds
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| **k == Kind::Mamba)
+                .map(|(l, _)| l),
+            hp.ssm.conv_dim,
+            stream,
+        )
+    }
+
+    fn load(gpu: &Gpu, file: &Split, w: &Weights, ctx: usize) -> Result<Body, GpuError> {
         let hp = Hparams::read(file).map_err(|e| GpuError::plan(WHAT, e))?;
         let ssm = hp.ssm;
         let mamba = mamba_shape(WHAT, &ssm)?;
@@ -81,17 +104,6 @@ impl Body {
         )?;
         let hidden = hp.n_embd;
         let stream = gpu.stream();
-        hybrid::derive_zero_conv_bias(
-            w,
-            file,
-            hp.kinds
-                .iter()
-                .enumerate()
-                .filter(|(_, k)| **k == Kind::Mamba)
-                .map(|(l, _)| l),
-            ssm.conv_dim,
-            stream,
-        )?;
         let names = Names {
             what: WHAT,
             file,

@@ -1481,11 +1481,11 @@ thread_local! {
 
 /// How long one wait for cuda-core's retirement thread may run before it is a hang: each marker
 /// of [`try_settle_retirements`] and the count [`settled_handles`] waits for. Tests, gate
-/// bins and a load that rewrites its weights (`Weights::owe`); a guarded call's frees gate has its own
-/// bound ([`crate::capsync`]'s `FREES_ENTRY`), which this derivation does not cover. The thread is the
-/// process's one and runs the ready cleanups in order, each a `cuMemFree` that waits for every
-/// stream of the device ([`crate::capsync`]'s module doc), so a wait is as long as the frees
-/// ahead of it times the device's queue when each starts.
+/// bins and a load that rewrites its weights (`Weights::owe`, `Weights::derived`); a guarded call's
+/// frees gate has its own bound ([`crate::capsync`]'s `FREES_ENTRY`), which this derivation does not
+/// cover. The thread is the process's one and runs the ready cleanups in order, each a `cuMemFree`
+/// that waits for every stream of the device ([`crate::capsync`]'s module doc), so a wait is as long
+/// as the frees ahead of it times the device's queue when each starts.
 ///
 /// PIN(2026-12-08): 10 s; it was 10 s for the settle and 60 s for the handles, two bounds on the
 /// one wait. Side readings on the 5090 of `gate-gpu-lib`'s two passes (`[side reading, no lease]`,
@@ -1504,12 +1504,11 @@ thread_local! {
 ///   without `checkpoint::saved`'s tests waited under 0.2 s, cold or warm.
 /// - A serving call makes no settle (a reset's give-back read the card's free bytes behind
 ///   `Gpu::settle_frees` until 2026-12-08 and measured a lag of 0 B on both resets of its gate,
-///   so the call went). The gates that do call it, and a load that rewrites more than
-///   [`crate::weights::OWED`] bytes of weights, drain an idle device, which is milliseconds a
-///   cleanup; what would outlast the bound is a frees hold of another model's guarded call in the
-///   same process (minutes of a prefill), and that is a named
-///   [`crate::GpuError::Retirement`] with the hold counted in it; a load that meets one
-///   fails by that name.
+///   so the call went). The gates that do call it, and a load that rewrites its weights
+///   (`Weights::derived`), drain an idle device, which is milliseconds a cleanup; what would
+///   outlast the bound is a frees hold of another model's guarded call in the same process
+///   (minutes of a prefill), and that is a named [`crate::GpuError::Retirement`] with the hold
+///   counted in it; a load that meets one fails by that name, with the last weight it replaced.
 ///
 /// FAIL-first: the tests that carry the bound as an argument,
 /// `hw_held_a_settle_past_its_bound_names_the_marker_the_wait_and_the_hold` (300 ms against a held
@@ -1562,7 +1561,7 @@ pub(crate) fn settled_handles(ctx: &Arc<CudaContext>, want: usize) -> usize {
 /// own, so one marker can run before a cleanup queued ahead of it in the same
 /// pass; the second marker is queued after the first ran, which puts it in a
 /// later pass than everything queued before the first. Two callers: [`crate::Gpu::settle_frees`],
-/// which only gate bins call, and a load between the weights it rewrites
+/// which only gate bins call, and a load between the weights it rewrites and after the last
 /// ([`crate::weights::OWED`]). No call of a serving engine settles (the inkling2 reset
 /// give-back did until 2026-12-08, [`RETIREMENT_BOUND`]'s third reading). Refused by
 /// name on a thread with a frees hold up ([`crate::capsync::Frees`]): the thread it
@@ -1612,6 +1611,7 @@ pub(crate) fn try_settle_retirements_within(
         }
         if !waited.ran {
             return Err(crate::GpuError::Retirement {
+                name: None,
                 marker,
                 waited: waited.elapsed,
                 bound,
@@ -1827,6 +1827,7 @@ mod tests {
         .expect_err("a held retirement thread answers no marker");
         let took = start.elapsed();
         let crate::GpuError::Retirement {
+            name: None,
             marker,
             waited,
             bound: named,

@@ -313,13 +313,19 @@ pub const LENT_SITE: &str = "lent";
 /// best-logits buffer) runs out of card memory.
 pub const CARD_ROOM_ASK: u64 = 64 << 20;
 
-/// Whether `e` is the CUDA driver's out-of-memory error (for example from
-/// `cuGraphInstantiateWithFlags`, `cuGraphUpload`, or `cuMemAlloc`).
+/// Whether `e` is the CUDA driver's out-of-memory error for want of the card's memory (for example
+/// from `cuGraphInstantiateWithFlags`, `cuGraphUpload`, or `cuMemAlloc`). A call that does not say
+/// whose memory ran out is taken for the card's, which most are. A refused buffer of the host's
+/// page-locked memory ([`Memory::Host`]) is not the card's: no card byte given back cures it, so
+/// it stays the error it is, which says whose memory it was.
 #[must_use]
 pub(crate) fn is_driver_oom(e: &GpuError) -> bool {
     match e {
         GpuError::Driver { source, .. } => is_out_of_memory(source),
-        GpuError::NoBuffer { .. } => true,
+        GpuError::NoBuffer { memory, .. } => match memory {
+            Memory::Card | Memory::Unsaid => true,
+            Memory::Host => false,
+        },
         _ => false,
     }
 }
@@ -327,7 +333,7 @@ pub(crate) fn is_driver_oom(e: &GpuError) -> bool {
 /// The driver's refusal `source` of `bytes` of the card's memory to the entry point `what`, whose
 /// context is current on the thread: out of memory is [`GpuError::NoBuffer`] with what the card
 /// and the host have left, read now; any other refusal is the driver's error as it is.
-/// [`is_card_oom`] and [`is_driver_oom`] know the first as the driver's out-of-memory.
+/// [`is_card_oom`] and [`is_driver_oom`] know the first as the card's out-of-memory.
 #[must_use]
 pub(crate) fn no_buffer(
     what: &'static str,
@@ -341,8 +347,9 @@ pub(crate) fn no_buffer(
 }
 
 /// [`no_buffer`] of the host's memory, `bytes` of it page-locked for the card: the driver refuses
-/// it with the card's own code, so the allocation says whose memory it was. Any other refusal is
-/// the driver's error with `what` as its call.
+/// it with the card's own code, so the allocation says whose memory it was, and [`is_card_oom`]
+/// and [`is_driver_oom`] do not take it for the card's. Any other refusal is the driver's error
+/// with `what` as its call.
 #[must_use]
 pub(crate) fn no_pinned(
     what: &'static str,
@@ -401,7 +408,8 @@ pub(crate) fn load_oom(what: &'static str, part: &str, e: GpuError) -> GpuError 
 }
 
 /// Whether `e` is the card's own memory running out: a room's named refusal
-/// on a card-class room, or the driver's out-of-memory on a plain allocation.
+/// on a card-class room, or the driver's out-of-memory on a plain allocation
+/// of anything but the host's page-locked memory.
 #[must_use]
 pub fn is_card_oom(e: &GpuError) -> bool {
     matches!(e, GpuError::NoRoom { spill: false, .. }) || is_driver_oom(e)
@@ -901,6 +909,33 @@ mod tests {
         assert!(b.calls.is_empty());
     }
 
+    /// The host's page-locked memory running out gives no expert back: the error stands as it is,
+    /// says it was the host's, and the machine is not asked.
+    ///
+    /// FAIL-first: an `is_driver_oom` that takes every `NoBuffer` calls `free 11` and runs the op
+    /// again, and the error says 11 B of the card's would not fit.
+    #[test]
+    fn a_host_refusal_gives_no_expert_back() {
+        let mut b = body(0, true);
+        let pinned = |b: &mut Body| {
+            b.calls.push("op".to_owned());
+            let full = cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY;
+            Err::<(), _>(no_pinned(
+                "cuMemAllocHost (the best logits)",
+                4096,
+                cuda_core::DriverError(full),
+            ))
+        };
+        let e = with_room(&mut b, "best", 11, pinned, |_| {}).expect_err("the host's refusal");
+        assert_eq!(b.calls, ["op"], "{e}");
+        assert_eq!(b.stats.give_backs, 0);
+        assert!(
+            e.to_string()
+                .starts_with("cuMemAllocHost (the best logits): no page-locked host memory"),
+            "{e}"
+        );
+    }
+
     /// A second refusal and a refusing machine are the named refusal, each noting what the
     /// machine did and the site.
     #[test]
@@ -1387,7 +1422,11 @@ mod tests {
     }
 
     /// `is_card_oom` matches card `NoRoom` and driver OOM; `is_driver_oom` matches only driver OOM,
-    /// a load's refused buffer included.
+    /// a load's refused buffer included. Neither matches a refusal of the host's page-locked memory,
+    /// and a part of a load whose refusal did not say whose memory it was stays the card's.
+    ///
+    /// FAIL-first: an `is_driver_oom` that takes every `NoBuffer` has the experts given back for
+    /// memory no card byte frees.
     #[test]
     fn oom_classifiers_separate_driver_card_and_host_spill() {
         let drv = driver_oom();
@@ -1395,8 +1434,10 @@ mod tests {
             || cuda_core::DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
         let buffer = no_buffer("test", Some(8), full());
         let pinned = no_pinned("test", 8, full());
-        assert!(is_card_oom(&pinned) && is_driver_oom(&pinned));
+        assert!(!is_card_oom(&pinned) && !is_driver_oom(&pinned), "{pinned}");
         assert!(is_card_oom(&buffer) && is_driver_oom(&buffer));
+        let unsaid = load_oom("test", "the body", GpuError::from(full()));
+        assert!(is_card_oom(&unsaid) && is_driver_oom(&unsaid), "{unsaid}");
         let card_nr = oom();
         let spill_nr = GpuError::NoRoom {
             what: "test",

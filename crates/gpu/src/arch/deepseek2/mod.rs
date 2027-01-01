@@ -329,10 +329,15 @@ impl GpuModel<Body> {
         head: bool,
     ) -> Result<GpuModel<Body>, GpuError> {
         let gpu = Gpu::new()?;
-        GpuModel::load_blocks(gpu, file, ctx_max, layers.clone(), head, |gpu, w| {
-            Body::derive(gpu.stream(), file, layers.clone(), w)?;
-            Body::load(gpu, file, w, layers, ctx_max)
-        })
+        GpuModel::load_blocks(
+            gpu,
+            file,
+            ctx_max,
+            layers.clone(),
+            head,
+            |stream, w| Body::derive(stream, file, layers.clone(), w),
+            |gpu, w, ()| Body::load(gpu, file, w, layers.clone(), ctx_max),
+        )
     }
 
     /// Every block of `file` resident, plus the output head, with each MoE
