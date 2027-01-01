@@ -8211,7 +8211,9 @@ mod tests {
     }
 
     /// The gated tests' inputs at `M` rows over a cache of `CTX` rows: the
-    /// planes' f32 values (multiples of 1/512 in [−1, 1), exact in f16), the
+    /// planes' f32 values (multiples of 1/512 in [−1, 1), exact in f16, the
+    /// rows of a plane all different ones: where rows repeat, a tile's warps share
+    /// their maxima and a key read for another's is not seen), the
     /// `[q | gate]` rows (raw queries in [−2, 2), gates in [−8, 8)), the
     /// query norm's gain and table, the counts across the cache, each row's
     /// list (every key below its count) and the positions.
@@ -8229,9 +8231,13 @@ mod tests {
     impl GatedInputs {
         fn new(s: &CudaStream, m: usize, ctx: usize) -> GatedInputs {
             let up = |v: &[f32]| DeviceBuffer::from_host(s, v).expect("an upload");
-            let plane = |mul: usize| -> Vec<f32> {
-                (0..G_KV * ctx * HEAD_256)
-                    .map(|i| ((i * mul) % 1024) as f32 / 512.0 - 1.0)
+            let plane = |seed: u32| -> Vec<f32> {
+                (0..(G_KV * ctx * HEAD_256) as u32)
+                    .map(|i| {
+                        let h = (i ^ (seed << 24)).wrapping_mul(0x9e37_79b1);
+                        let h = (h ^ (h >> 15)).wrapping_mul(0x85eb_ca77);
+                        (h >> 22) as f32 / 512.0 - 1.0
+                    })
                     .collect()
             };
             let mut rows = vec![0.0f32; m * G_ROW * 2];
