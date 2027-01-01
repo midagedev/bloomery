@@ -25,7 +25,7 @@
 //! K-quant one accumulates in another order over the same quantized input, a Q8_0 one also reads
 //! its input as signed bytes where the step's gemv keeps the f32 values.
 //!
-//! A unit's expert slots are at most [`GEMM_SLOT_CAP`], so [`Cfg::ffn_rows`] is at most 8,192 at the
+//! A unit's expert slots are at most [`GEMM_SLOT_CAP`], so [`Cfg::ffn_rows`] is at most 25,600 at the
 //! top 16. A walk over a tier's experts (the host union, the expert stream) is the tier's port on this
 //! walk's routed block, which this file does not carry.
 

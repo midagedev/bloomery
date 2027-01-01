@@ -361,8 +361,8 @@
 //!   of the ubatches of a load whose card holds every expert, bit for bit; the lent slots hold their
 //!   experts' bytes again; and a loan, a copy or a card that falls short is told by name. On a load whose
 //!   experts make way for the planes (`BLOOMERY_KV_HOST=experts`) the walk runs over the slots they left,
-//!   its id, last logits and rows the same (`shared/whole_layers38.rs`, where the clause's parts are
-//!   listed).
+//!   its id, last logits and rows the same. And 18,432 ids as one walk, whose experts take more slots a run
+//!   than 131,072, and as five (`shared/whole_layers38.rs`, where the clause's parts are listed).
 //! - (bk-mtp) the same prompt on two loads that draft by the shared MTP file, one whose card holds every
 //!   expert and one that lends its slots: behind two walks the target's final rows after every unit, the
 //!   draft's store and its first window are the whole card's ubatches', bit for bit, and the rounds behind

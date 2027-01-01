@@ -485,8 +485,9 @@
 //! ahead of a walk of several ubatches into room the card's own experts lend,
 //! and the host sums none. Unset it is on wherever the load can, for a call of
 //! the ids the `xstream=` line's `bulk_prompt=` words name (`least=`) and
-//! more; `BLOOMERY_BULK_ROUTE` is how many rows of it go through the experts
-//! at once. Why a long prompt stopped running so is said once (`bulk prompt:`),
+//! more, in walks as wide as the call's price asks (`BLOOMERY_BULK_WALK` sets
+//! the most rows); `BLOOMERY_BULK_ROUTE` is how many rows of one go through the
+//! experts at once. Why a long prompt stopped running so is said once (`bulk prompt:`),
 //! and each such call prints its `stat bulk` under `BLOOMERY_STEP_STATS`.
 //!
 //! An engine error ends the process: the request gets a 500, `/health` a 503
@@ -2949,7 +2950,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         trace,
         xstream: levers.xstream(),
         bulk: levers.bulk_prompt(),
-        bulk_route: levers.bulk_route(),
+        bulk_rows: [levers.bulk_walk(), levers.bulk_route()],
         stats: levers.step_stats(),
         width,
         cache_ram: cache.ram,
@@ -3302,8 +3303,8 @@ struct SeatArgs {
     xstream: Option<&'static str>,
     /// `BLOOMERY_BULK_PROMPT` as set (`Body38::arm_bulk`).
     bulk: Option<bool>,
-    /// `BLOOMERY_BULK_ROUTE` as set.
-    bulk_route: Option<usize>,
+    /// `BLOOMERY_BULK_WALK` and `BLOOMERY_BULK_ROUTE` as set.
+    bulk_rows: [Option<usize>; 2],
     /// `BLOOMERY_STEP_STATS`, the round records the seat prints.
     stats: bool,
     /// `BLOOMERY_MTP_WIDTH`: the width a drafted window verifies, the
@@ -3889,7 +3890,7 @@ impl Q38 {
                 return Err(STEPS_NO_BULK.into());
             }
             (Prompt38::Step, None) => "bulk_prompt=off (a prompt runs a step an id)".to_owned(),
-            (_, set) => body.arm_bulk(gpu, w, (set, a.bulk_route))?,
+            (_, set) => body.arm_bulk(gpu, w, (set, a.bulk_rows))?,
         };
         eprintln!("{line} {bulk}");
         if a.stats {

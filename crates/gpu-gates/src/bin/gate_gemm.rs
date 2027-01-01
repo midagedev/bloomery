@@ -335,7 +335,7 @@
 //!   and every card slot's rows the contract's bits; `gemm_q4k` over the same
 //!   table leaves the host slots untouched and gives every card slot the bits
 //!   it gives over `gemm_route`'s table of the mapped ids; an identity map
-//!   gives `gemm_route`'s table; an id past the map and a map value past the stack
+//!   gives `gemm_route`'s table, and the host's grouping at `GEMM_SLOT_CAP` slots; an id past the map and a map value past the stack
 //!   each raise `ExpertId`, their slots refused and NaN, the rest the clean
 //!   run's bits.
 //! - `g32_f32tile`: `enqueue_f32_tile` bit for bit `enqueue_f32_gemv` over
@@ -2424,7 +2424,7 @@ mod gate {
             ("v41", 384usize, 6usize),
             ("hy4", 512usize, 16usize),
         ] {
-            // The most slots a table takes, on the stack whose unit fills one: its tiles start past
+            // The most slots a table takes, on the stack with the most a token: its tiles start past
             // every 16-bit index.
             let full = (stack == "hy4").then_some(GEMM_SLOT_CAP / top_k);
             let max_tok = full.unwrap_or(ROUTE_TOKENS[ROUTE_TOKENS.len() - 1]);
@@ -5352,8 +5352,8 @@ mod gate {
             synthetic, wanted,
         };
         use bloomery_gpu::gemm::{
-            GEMM_BN, GateUp32Args, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32,
-            GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmWeight, SwigluSlots,
+            GEMM_BN, GEMM_SLOT_CAP, GateUp32Args, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct,
+            GemmAct32, GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmWeight, SwigluSlots,
         };
         use bloomery_gpu::hybrid::HOST;
         use bloomery_gpu::kquant::{Act, act::silu_ik};
@@ -9239,6 +9239,35 @@ mod gate {
                 }
                 ok &= pass;
                 last = Some((ids, got));
+            }
+            // The table alone at the most slots one takes, every one of them the card's: their count and the
+            // tiles' fill the word the route scans. Mutants: `gemm_route_remap`'s `s_n` held at 131,072, and
+            // a count of 18 bits in that word, each give another table.
+            {
+                let (n_exp, top_k) = (512usize, 10usize);
+                let ids = route_ids(
+                    Routing::Uniform,
+                    GEMM_SLOT_CAP / top_k,
+                    top_k,
+                    n_exp,
+                    0x8800,
+                );
+                let map: Vec<u32> = (0..n_exp as u32).collect();
+                let mut full = GemmRoute::new(stream, GEMM_SLOT_CAP, n_exp)?;
+                let (ids_f, map_f) = (
+                    DeviceBuffer::from_host(stream, &ids)?,
+                    DeviceBuffer::from_host(stream, &map)?,
+                );
+                dev.g32
+                    .enqueue_route_remap(stream, &ids_f, &map_f, ids.len(), &mut full, sink)?;
+                let same = full.read_back(stream)? == route_ref(&ids, n_exp);
+                let pass = same && gpu.take_fault()?.is_none();
+                println!(
+                    "gemm32 case=g32_remap full_table slots={} experts={n_exp} table_eq_host={same} {}",
+                    ids.len(),
+                    verdict(pass)
+                );
+                ok &= pass;
             }
             let (ids, clean) = last.ok_or("no remap run")?;
 

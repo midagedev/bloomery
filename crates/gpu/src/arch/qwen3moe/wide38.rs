@@ -1243,12 +1243,12 @@ struct RingRoute38 {
 }
 
 impl RingRoute38 {
-    /// For runs of `slots` slots over a segment of `experts`. Load-time only.
-    fn new(stream: &CudaStream, slots: usize, experts: usize) -> Result<RingRoute38, GpuError> {
+    /// For runs of `slots` slots over a segment of `experts`, from `cells`.
+    fn cut(cells: &mut Cells<'_>, slots: usize, experts: usize) -> Result<RingRoute38, GpuError> {
         Ok(RingRoute38 {
-            route: GemmRoute::new(stream, slots, experts)?,
-            sel: DeviceBuffer::zeroed(stream, slots)?,
-            union: DeviceBuffer::zeroed(stream, slots)?,
+            route: GemmRoute::cut(cells, slots, experts)?,
+            sel: cells.take(slots)?,
+            union: cells.take(slots)?,
         })
     }
 
@@ -1259,14 +1259,41 @@ impl RingRoute38 {
 
 /// The ring pass over a whole layer's segment. Every run of a GEMM leaves each
 /// expert's last tile part empty, so the walks of whole layers may take wider
-/// runs than the route's own: their tables are the load's, their rows a call's.
+/// runs than the route's own.
 struct WholeRoute38 {
+    /// The pass at the route's own run.
     ring: RingRoute38,
-    /// The tables over the card's stacks at the wider runs.
-    wide: Option<RouteSet>,
-    /// The rows of the wider runs while a call lends them room
-    /// ([`CardRoute38::open_runs`]); the route's own run without.
-    rows: Option<RunRows38>,
+    /// The wider runs while a call lends them room
+    /// ([`CardRoute38::open_runs`]); the route's own without.
+    wide: Option<WideRuns38>,
+}
+
+/// What the wider runs of a walk of whole layers write and read back: all of it
+/// a call's, so a load holds nothing for the widest walk it may take.
+struct WideRuns38 {
+    rows: RunRows38,
+    /// The tables over the card's stacks.
+    routes: RouteSet,
+    ring: RingRoute38,
+}
+
+impl WideRuns38 {
+    /// Runs of `run` tokens from `room`, over `card`'s card experts and a whole layer's segment.
+    fn lent(
+        stream: &CudaStream,
+        room: &mut Rooms,
+        (geo, run): (Geo38, usize),
+        card: &Card38,
+    ) -> Result<WideRuns38, GpuError> {
+        let slots = run * geo.n_used;
+        let rows = RunRows38::lent(stream, room, (geo, run), card)?;
+        let cells = &mut Cells::of(stream, room);
+        Ok(WideRuns38 {
+            rows,
+            routes: RouteSet::cut(cells, slots, card.card_counts())?,
+            ring: RingRoute38::cut(cells, slots, geo.experts)?,
+        })
+    }
 }
 
 /// The ring pass's gate and up GEMMs and down weight over the half `blk` of
@@ -1496,29 +1523,24 @@ impl CardRoute38 {
             ));
         }
         let slots = self.own.run * self.geo.n_used;
-        self.ring = Some(RingRoute38::new(stream, slots, half_slots)?);
+        self.ring = Some(RingRoute38::cut(
+            &mut Cells::own(stream),
+            slots,
+            half_slots,
+        )?);
         Ok(())
     }
 
     /// The ring pass's buffers for a segment of a whole layer's experts
-    /// ([`crate::host::bulk_layers`]), beside the expert stream's, for runs of
-    /// up to `run` tokens, `card`'s the load's leg. Runs wider than the
-    /// route's own take their rows from the room of a call
+    /// ([`crate::host::bulk_layers`]), beside the expert stream's, at the
+    /// route's own run. A wider one takes its buffers from the room of a call
     /// ([`CardRoute38::open_runs`]). Load-time only; a second arming takes the
     /// first's place.
-    pub(super) fn arm_whole(
-        &mut self,
-        stream: &CudaStream,
-        card: &Card38,
-        run: usize,
-    ) -> Result<(), GpuError> {
-        let slots = run.max(self.own.run) * self.geo.n_used;
+    pub(super) fn arm_whole(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        let slots = self.own.run * self.geo.n_used;
         self.whole = Some(WholeRoute38 {
-            ring: RingRoute38::new(stream, slots, self.geo.experts)?,
-            wide: (run > self.own.run)
-                .then(|| RouteSet::new(stream, slots, card.card_counts()))
-                .transpose()?,
-            rows: None,
+            ring: RingRoute38::cut(&mut Cells::own(stream), slots, self.geo.experts)?,
+            wide: None,
         });
         Ok(())
     }
@@ -1534,7 +1556,7 @@ impl CardRoute38 {
         Some(run.min(rows)).filter(|&n| n > self.own.run)
     }
 
-    /// The bytes of a room the rows of runs of `run` tokens take. Asks the card for nothing and waits for
+    /// The bytes of a room runs of `run` tokens take, their tables with them. Asks the card for nothing and waits for
     /// nothing: every long call sizes its room, on a card with none free too.
     pub(super) fn run_bytes(
         &self,
@@ -1542,17 +1564,17 @@ impl CardRoute38 {
         card: &Card38,
         run: usize,
     ) -> Result<usize, GpuError> {
-        // SAFETY: the rows are dropped with no launch enqueued over them, and [`RunRows38::clear`] not called.
+        // SAFETY: the runs are dropped with no launch enqueued over them, and [`RunRows38::clear`] not called.
         unsafe {
             Rooms::bytes_of(stream.context(), |room| {
-                RunRows38::lent(stream, room, (self.geo, run), card)
+                WideRuns38::lent(stream, room, (self.geo, run), card)
             })
         }
     }
 
     /// The walks of whole layers of a call take runs of `run` tokens from here
-    /// on, their rows cut from `room`, until [`CardRoute38::close_runs`].
-    /// Refused by name past the runs armed.
+    /// on, cut from `room`, until [`CardRoute38::close_runs`]. Refused by name
+    /// on a route armed for no such walk.
     pub(super) fn open_runs(
         &mut self,
         stream: &CudaStream,
@@ -1561,20 +1583,20 @@ impl CardRoute38 {
         run: usize,
     ) -> Result<(), GpuError> {
         let geo = self.geo;
-        let whole = (self.whole.as_mut().filter(|w| w.wide.is_some())).ok_or(GpuError::state(
+        let whole = self.whole.as_mut().ok_or(GpuError::state(
             WHAT,
-            "a card route armed for a walk's wider runs",
+            "a card route armed for the walks of whole layers",
         ))?;
-        let mut rows = RunRows38::lent(stream, room, (geo, run), card)?;
-        rows.clear(stream)?;
-        whole.rows = Some(rows);
+        let mut wide = WideRuns38::lent(stream, room, (geo, run), card)?;
+        wide.rows.clear(stream)?;
+        whole.wide = Some(wide);
         Ok(())
     }
 
     /// The route's own runs again: no view of a call's room is left.
     pub(super) fn close_runs(&mut self) {
         if let Some(whole) = self.whole.as_mut() {
-            whole.rows = None;
+            whole.wide = None;
         }
     }
 
@@ -1592,9 +1614,7 @@ impl CardRoute38 {
             + self.routes.bytes()
             + self.ids_map.num_bytes()
             + self.ring.as_ref().map_or(0, RingRoute38::bytes)
-            + (self.whole.as_ref()).map_or(0, |w| {
-                w.ring.bytes() + w.wide.as_ref().map_or(0, RouteSet::bytes)
-            })
+            + self.whole.as_ref().map_or(0, |w| w.ring.bytes())
     }
 
     /// Enqueue layer `l`'s card route over the unit's `m` tokens (module
@@ -1744,9 +1764,9 @@ impl CardRoute38 {
         // The run's rows, the tables over the stacks at its width, and the pass
         // over the layer's stream.
         let (rows, routes, mut pass) = match (whole, layer_pass) {
-            (true, Some(WholeRoute38 { ring, wide, rows })) => match (rows, wide) {
-                (Some(rows), Some(wide)) => (rows, wide, Some(ring)),
-                _ => (own, routes, Some(ring)),
+            (true, Some(WholeRoute38 { ring, wide })) => match wide {
+                Some(w) => (&mut w.rows, &mut w.routes, Some(&mut w.ring)),
+                None => (own, routes, Some(ring)),
             },
             _ => (own, routes, stream_pass.as_mut()),
         };

@@ -123,9 +123,9 @@ pub use twin::sites::Fp8Sites;
 pub use twin::{Nvfp4Twin, TWIN_ROWS, finer_than_twin, slot_bytes as twin_slot_bytes};
 pub use wide::DenseForm;
 
-/// Slots one route table and one GEMM take: an 8,192-token unit at sixteen
-/// slots a token.
-pub const GEMM_SLOT_CAP: usize = 131_072;
+/// Slots one route table and one GEMM take: 40,960 rows, a long prompt's
+/// whole walk, at ten slots a row.
+pub const GEMM_SLOT_CAP: usize = 409_600;
 /// Slots of the widest unit a family sizes its scratch by unless it names its
 /// own: a 4096-token ubatch at ten slots a token (ten routed experts, or nine
 /// and the shared one).

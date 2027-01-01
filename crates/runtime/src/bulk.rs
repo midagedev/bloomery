@@ -121,6 +121,81 @@ pub fn even_walks(units: &[usize], most: usize) -> Vec<Range<usize>> {
     pack(cap)
 }
 
+/// What the walks of a call cost past what every cut of it costs alike, in ns: what [`walk_widths`] orders
+/// the cuts by.
+#[derive(Clone, Copy, Debug)]
+pub struct WalkPrice {
+    /// The crossing of one walk's copies. They cross under its rows' work, so a walk takes the longer.
+    pub copies: u64,
+    /// The work of a row.
+    pub row: u64,
+    /// What a run of a walk's rows through the experts costs whatever it holds: every expert's last tile.
+    pub run: u64,
+    /// The most rows a run holds.
+    pub run_rows: usize,
+    /// The way back of what a walk borrows a row. The call's walks share one loan, the widest's.
+    pub back: u64,
+}
+
+impl WalkPrice {
+    /// The price of `n` rows as `walks` walks of at most `width`.
+    #[must_use]
+    pub fn of(&self, n: usize, (walks, width): (usize, usize)) -> u64 {
+        let (n, walks, width) = (n as u64, walks.max(1) as u64, width.min(n) as u64);
+        let runs = width.div_ceil(self.run_rows.max(1) as u64);
+        let work = n * self.row / walks + runs * self.run;
+        walks * self.copies.max(work) + width * self.back
+    }
+}
+
+/// The widths the walks of a call of `n` rows in units of `unit` may have, each the most rows a walk takes
+/// ([`even_walks`]) and none past `most`: the cheapest first, of two that cost the same the one of fewer
+/// walks. A wider walk saves a run through the experts for each walk it spares and borrows more, so the best
+/// width grows with the square root of the call.
+#[must_use]
+pub fn walk_widths(n: usize, (unit, most): (usize, usize), price: &WalkPrice) -> Vec<usize> {
+    let units = n.div_ceil(unit.max(1));
+    let mut cuts: Vec<(usize, usize)> = (1..=units)
+        .map(|walks| (walks, units.div_ceil(walks) * unit))
+        .filter(|&(_, width)| width <= most)
+        .collect();
+    // Of the counts that cut the units as wide, the walks are the fewest.
+    cuts.dedup_by_key(|&mut (_, width)| width);
+    cuts.sort_by_key(|&(walks, width)| (price.of(n, (walks, width)), walks));
+    cuts.into_iter().map(|(_, width)| width).collect()
+}
+
+/// The widest of the widths the calls of up to `n` rows ask first ([`walk_widths`]): what a load makes room
+/// for. `None` where no unit is within `most`.
+#[must_use]
+pub fn widest_walk(n: usize, (unit, most): (usize, usize), price: &WalkPrice) -> Option<usize> {
+    (1..=n.div_ceil(unit.max(1)))
+        .filter_map(|units| {
+            let first = walk_widths(units * unit, (unit, most), price);
+            first.first().copied()
+        })
+        .max()
+}
+
+/// The widest walk of whole units of `unit` rows, at most `most`, whose room is within the `lends` bytes a load
+/// can borrow, `room` the bytes of a walk of so many rows; `None` where not a unit's is.
+///
+/// # Errors
+/// `room`'s.
+pub fn widest_lent<E>(
+    (unit, most): (usize, usize),
+    lends: usize,
+    mut room: impl FnMut(usize) -> Result<usize, E>,
+) -> Result<Option<usize>, E> {
+    let unit = unit.max(1);
+    for units in (1..=most / unit).rev() {
+        if room(units * unit)? <= lends {
+            return Ok(Some(units * unit));
+        }
+    }
+    Ok(None)
+}
+
 /// `run` over `body` and the part of it that `at` names, out of it meanwhile and back in it whatever `run`
 /// comes to, an unwind with it: what the part records of a call, a loan above all, is there for the calls
 /// after. `None`, and `run` not called, where `body` has no such part.
@@ -189,6 +264,98 @@ mod tests {
         }
         assert!(even_walks(&[], WALK).is_empty());
         assert_eq!(even_walks(&[20_000, 1], WALK), [0..1, 1..2]);
+    }
+
+    /// An RTX 5090's walks of Flash-Next's GSQ-RCO file: 18.4 GB of copies at 21.41 GB/s, 48 layers of 512
+    /// experts at 2 us each a run, 170.2 kB borrowed a row.
+    const PRICE: WalkPrice = WalkPrice {
+        copies: 859_000_000,
+        row: 150_000,
+        run: 49_152_000,
+        run_rows: usize::MAX,
+        back: 7_950,
+    };
+    const UNIT: usize = 4_096;
+    const MOST: usize = 40_960;
+
+    /// The walks of a call of `n` rows cut at `width`.
+    fn cut(n: usize, width: usize) -> usize {
+        let units: Vec<usize> = (0..n).step_by(UNIT).map(|at| UNIT.min(n - at)).collect();
+        even_walks(&units, width).len()
+    }
+
+    /// A short call is one walk, a longer one a few wide ones: 9,535 rows one walk, 38,987 two of five units,
+    /// 129,736 four of eight. Mutants: the price without the way back makes one walk of 38,987, and without the
+    /// run's cost five.
+    #[test]
+    fn a_longer_call_takes_wider_walks_as_far_as_their_room_pays() {
+        let first = |n| walk_widths(n, (UNIT, MOST), &PRICE)[0];
+        assert_eq!((first(9_535), cut(9_535, first(9_535))), (12_288, 1));
+        assert_eq!((first(38_987), cut(38_987, first(38_987))), (20_480, 2));
+        assert_eq!((first(129_736), cut(129_736, first(129_736))), (32_768, 4));
+        assert_eq!(widest_walk(131_072, (UNIT, MOST), &PRICE), Some(32_768));
+        assert_eq!(widest_walk(131_072, (UNIT, UNIT - 1), &PRICE), None);
+    }
+
+    /// The price of 38,987 rows at three walks in runs of 8,192 rows and at two in one run each: four runs
+    /// fewer less 4,096 rows more room. Mutant: one run a walk whatever `run_rows` prices the first three.
+    #[test]
+    fn a_run_of_fewer_rows_is_paid_for_as_often_as_a_walk_needs_it() {
+        let narrow = WalkPrice {
+            run_rows: 8_192,
+            ..PRICE
+        };
+        let (was, now) = (narrow.of(38_987, (3, WALK)), PRICE.of(38_987, (2, 20_480)));
+        assert_eq!(was - now, 4 * PRICE.run - 4_096 * PRICE.back);
+    }
+
+    /// Where the copies take longer than the rows' work, a call takes fewer walks: 65,536 rows are four at
+    /// 21.41 GB/s, whose copies lie under the work, and three at 6 GB/s. Mutant: the copies beside the work and
+    /// not under it make two on the fast link.
+    #[test]
+    fn a_slow_link_asks_fewer_walks() {
+        let slow = WalkPrice {
+            copies: 3_065_000_000,
+            back: 28_400,
+            ..PRICE
+        };
+        let first = |price| walk_widths(65_536, (UNIT, MOST), price)[0];
+        assert_eq!((first(&PRICE), cut(65_536, first(&PRICE))), (WALK, 4));
+        assert_eq!((first(&slow), cut(65_536, first(&slow))), (24_576, 3));
+    }
+
+    /// A load takes the next walk down that its card lends room for: 170,216 bytes a row, 10.4 GB lend the
+    /// widest asked, 4 GB one of five units and 0.5 GB not a unit. Mutant: the widest asked whatever is lent.
+    #[test]
+    fn a_load_short_of_room_takes_the_next_walk_down() {
+        let lent = |lends| widest_lent((UNIT, 32_768), lends, |rows| Ok::<_, ()>(rows * 170_216));
+        assert_eq!(lent(10_400_000_000), Ok(Some(32_768)));
+        assert_eq!(lent(4_000_000_000), Ok(Some(20_480)));
+        assert_eq!(lent(500_000_000), Ok(None));
+        assert_eq!(
+            widest_lent((UNIT, 32_768), 1, |_| Err("no room")),
+            Err("no room")
+        );
+    }
+
+    /// Every width is whole units within the most, named once, and cuts the call into as many walks as it was
+    /// priced for; the prices ascend.
+    #[test]
+    fn the_widths_are_whole_units_in_the_order_of_their_price() {
+        for n in (1..200_000).step_by(3_001) {
+            let widths = walk_widths(n, (UNIT, MOST), &PRICE);
+            let mut seen = widths.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), widths.len(), "{n}: {widths:?}");
+            assert!(!widths.is_empty(), "{n}");
+            assert!(widths.iter().all(|w| w.is_multiple_of(UNIT) && *w <= MOST));
+            let prices: Vec<u64> = (widths.iter())
+                .map(|&w| PRICE.of(n, (cut(n, w), w)))
+                .collect();
+            assert!(prices.is_sorted(), "{n}: {widths:?} {prices:?}");
+        }
+        assert!(walk_widths(0, (UNIT, MOST), &PRICE).is_empty());
     }
 
     const L: BulkLimits = BulkLimits {

@@ -645,26 +645,30 @@ would take a 2 MiB page of its own. A layer's parts use one scratch room in turn
 memory where that seats more experts on the card (a file that uses the embedding as its head keeps it on the card). Of
 these files, only Qwen3.8-Flash-Next was measured with the rule and the three changes.
 
-**A long prompt of these files reads whole layers** (`BLOOMERY_BULK_PROMPT`; on by default where the load can). From 8,192
-ids on, or more where the host's experts take over 1.1 s to cross the link, every expert the card does not hold crosses a
-layer ahead of a walk of up to 16,384 ids into room the card's own experts lend for the call, and the host sums none.
-Without it each 4,096 ids run every layer once, and share its experts with the host. Behind a layer's last ubatch the walk
-sends 8,192 rows at a time through the experts, where a ubatch sends 2,048 and leaves half of the products' tiles empty.
-That room is lent too, about 1.0 GB and 0.3 GB for the rows that wait for it [derived]; `BLOOMERY_BULK_ROUTE=N` (2,048 to
-12,288) sets the rows, and `2048` borrows none. A shorter turn of a deep conversation does the same where part of its K/V
-lies on the host and the card has no room for a copy of it: every row would read 2,048 positions of it over the link, and a
-walk brings it over once. About 850 ids are enough at 39,000 positions [derived]. The lent experts are back before the first
-decode step, and a prompt that begins a conversation leaves the card with the experts its last 2,048 rows routed to. The
-load line says `bulk_prompt=` with the sizes, the rows a walk and a run of its experts take (`walk_rows=`, `route_rows=`,
-`own` for a ubatch's), the fewest ids (`least=`, or `none` where the link is so slow that no walk pays) and the link's rate
-they follow from (`link_gbs=`), or why it is off: all experts on the card, a second card that holds a part of them, a card
-that shares the host's memory, too few on this one to lend two layers' room and the rows' (about 2.9 GB for Flash-Next's
-GSQ-RCO IQ3_XXS file [derived]), or `BLOOMERY_PREFILL=steps`. A prompt that holds an image, and one read in parts beside a
-busy slot, run as before. When a long prompt finds too little room later, as a deep conversation takes it, the server says
-why once (`bulk prompt:`) and runs it in walks of half the rows, in walks whose ubatches send their own rows through the
-experts, or as before. Its bits are those of a card that holds every expert; the host's sums differ from them in the last
-bits. `BLOOMERY_BULK_PROMPT=off` keeps every prompt shared with the host, and a load that cannot run it refuses `on` by
-name.
+**A long prompt of these files reads whole layers** (`BLOOMERY_BULK_PROMPT`; on by default where the load can). From
+8,192 ids on, or more where the host's experts take over 1.1 s to cross the link, every expert the card does not hold
+crosses a layer ahead of a walk of up to 40,960 ids into room the card's own experts lend for the call, and the host
+sums none. Without it each 4,096 ids run every layer once, and share its experts with the host. Behind a layer's last
+ubatch the walk sends all its rows through the experts at once, where a ubatch sends 2,048 and leaves half of the
+products' tiles empty. That room is lent too, about 170 kB a row of a walk [derived]. So a call takes the width where
+the experts' runs it saves and the lent room's way back cost the least: one walk for 9,500 ids, two of up to 20,480 for
+39,000 and four of up to 32,768 for 130,000 on an RTX 5090 [derived], or the next narrower one the card's experts lend
+room for. `BLOOMERY_BULK_WALK=N` (4,096 to 40,960) sets the most rows a walk takes, and `BLOOMERY_BULK_ROUTE=N` (2,048
+to 40,960) the rows that go through the experts at once; `2048` borrows no room for them. A shorter turn of a deep
+conversation does the same where part of its K/V lies on the host and the card has no room for a copy of it: every row
+would read 2,048 positions of it over the link, and a walk brings it over once. About 850 ids are enough at 39,000
+positions [derived]. The lent experts are back before the first decode step, and a prompt that begins a conversation
+leaves the card with the experts its last 2,048 rows routed to. The load line says `bulk_prompt=` with the sizes, the
+most rows a walk and a run of its experts take (`walk_rows=`, `route_rows=`, `own` for a ubatch's) and why where the
+card lends too little for the width the load would ask, the fewest ids (`least=`, or `none` where the link is so slow
+that no walk pays) and the link's rate they follow from (`link_gbs=`), or why it is off: all experts on the card, a
+second card that holds a part of them, a card that shares the host's memory, too few on this one to lend two layers'
+room and the rows' (about 2.9 GB for Flash-Next's GSQ-RCO IQ3_XXS file [derived]), or `BLOOMERY_PREFILL=steps`. A prompt
+that holds an image, and one read in parts beside a busy slot, run as before. When a long prompt finds too little room
+later, as a deep conversation takes it, the server says why once (`bulk prompt:`) and runs it in narrower walks, in
+walks whose ubatches send their own rows through the experts, or as before. Its bits are those of a card that holds
+every expert; the host's sums differ from them in the last bits. `BLOOMERY_BULK_PROMPT=off` keeps every prompt shared
+with the host, and a load that cannot run it refuses `on` by name.
 
 Residency makes tokens depend on history: section 12 says how, and `BLOOMERY_RESIDENCY=off` gives repeatable tokens at
 its cost in speed. `POST /residency/reset` returns to the load's placement.

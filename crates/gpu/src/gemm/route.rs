@@ -5,6 +5,7 @@
 
 use super::{GEMM_BN, GEMM_SLOT_CAP, GemmKernels};
 use crate::fault::FaultSink;
+use crate::host::bulk::Cells;
 use crate::{GpuError, launch_u32};
 use cuda_core::{CudaStream, DeviceBuffer, LaunchConfig1D};
 
@@ -47,7 +48,7 @@ const _: () = assert!(GEMM_MAX_EXPERTS <= ROUTE_THREADS);
 const _: () = assert!(ROUTE_HIST >= GEMM_MAX_EXPERTS && ROUTE_WARPS * 32 == ROUTE_THREADS);
 /// Bits of the slot count in a word the route scans; its tile count takes the
 /// rest.
-const SCAN_COUNT_BITS: u32 = 18;
+const SCAN_COUNT_BITS: u32 = 19;
 /// Bits of a tile's first index in its word ([`tile_word`]); its length takes the rest.
 const TILE_START_BITS: u32 = 25;
 // Every slot listed is GEMM_SLOT_CAP of them, and the most tiles are
@@ -207,6 +208,16 @@ impl GemmRoute {
         max_slots: usize,
         n_experts: usize,
     ) -> Result<GemmRoute, GpuError> {
+        GemmRoute::cut(&mut Cells::own(stream), max_slots, n_experts)
+    }
+
+    /// [`GemmRoute::new`] with its buffers from `cells`. Every fill writes what the GEMMs read of them, so a
+    /// room's bytes do as zeroed ones but for a one-expert table's ids: refused by name over a room.
+    pub fn cut(
+        cells: &mut Cells<'_>,
+        max_slots: usize,
+        n_experts: usize,
+    ) -> Result<GemmRoute, GpuError> {
         let what = "GemmRoute::new";
         if !(1..=GEMM_SLOT_CAP).contains(&max_slots) {
             return Err(GpuError::shape(
@@ -220,15 +231,19 @@ impl GemmRoute {
                 format!("1 <= n_experts <= {GEMM_MAX_EXPERTS}, got {n_experts}"),
             ));
         }
-        let zeros = if n_experts == 1 {
-            Some(DeviceBuffer::zeroed(stream, max_slots)?)
-        } else {
-            None
-        };
+        if n_experts == 1 && cells.room().is_some() {
+            return Err(GpuError::shape(
+                what,
+                "a one-expert table over a room, whose bytes are not its zeroed ids",
+            ));
+        }
+        let zeros = (n_experts == 1)
+            .then(|| cells.take(max_slots))
+            .transpose()?;
         Ok(GemmRoute {
-            cols: DeviceBuffer::zeroed(stream, max_slots)?,
-            tiles: DeviceBuffer::zeroed(stream, 2 * gemm_max_tiles(max_slots, n_experts))?,
-            n_tiles: DeviceBuffer::zeroed(stream, 2)?,
+            cols: cells.take(max_slots)?,
+            tiles: cells.take(2 * gemm_max_tiles(max_slots, n_experts))?,
+            n_tiles: cells.take(2)?,
             zeros,
             max_slots,
             n_experts,
@@ -392,9 +407,18 @@ impl RouteSet {
         max_slots: usize,
         counts: impl IntoIterator<Item = usize>,
     ) -> Result<RouteSet, GpuError> {
+        RouteSet::cut(&mut Cells::own(stream), max_slots, counts)
+    }
+
+    /// [`RouteSet::new`] with its tables' buffers from `cells` ([`GemmRoute::cut`]).
+    pub fn cut(
+        cells: &mut Cells<'_>,
+        max_slots: usize,
+        counts: impl IntoIterator<Item = usize>,
+    ) -> Result<RouteSet, GpuError> {
         let tables = Self::distinct(counts)
             .into_iter()
-            .map(|n| GemmRoute::new(stream, max_slots, n))
+            .map(|n| GemmRoute::cut(cells, max_slots, n))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(RouteSet { tables })
     }

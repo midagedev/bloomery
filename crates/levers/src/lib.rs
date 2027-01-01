@@ -33,12 +33,12 @@ use std::sync::OnceLock;
 mod registry;
 use registry::REGISTRY;
 pub use registry::{
-    AUTOTUNE, BEHIND, BULK_PROMPT, BULK_ROUTE, BULK_SHARE, BULK_SHARE_MAX, COLS8, ELASTIC,
-    INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES, INK2_LOOPCD_REF, INK2_PASS_ACT,
-    INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, MXFP6, NL_WEIGHTS, NL_WEIGHTS_MAX, NL_WEIGHTS_MIN,
-    NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS, PASS_WEIGHTS, PREPARE_Q8,
-    PROJ_ACT, PROMPT_YIELD, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, RESEAT, RESEAT_MAX,
-    ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX,
+    AUTOTUNE, BEHIND, BULK_PROMPT, BULK_ROUTE, BULK_SHARE, BULK_SHARE_MAX, BULK_WALK,
+    BULK_WALK_MAX, COLS8, ELASTIC, INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES,
+    INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, MXFP6, NL_WEIGHTS,
+    NL_WEIGHTS_MAX, NL_WEIGHTS_MIN, NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS,
+    PASS_WEIGHTS, PREPARE_Q8, PROJ_ACT, PROMPT_YIELD, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON,
+    RESEAT, RESEAT_MAX, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX,
     ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP, SLOT_ROWS, SPLIT_WALK,
     XSTREAM,
 };
@@ -2232,6 +2232,17 @@ impl Levers {
             // At most `BULK_SHARE_MAX`.
             Some(Value::Count(n)) => Some(n as usize),
             ref v => panic!("{BULK_SHARE} holds {v:?}, not a count or a word"),
+        }
+    }
+
+    /// `BLOOMERY_BULK_WALK`: the most rows of a walk of whole layers; `None` when unset, each call's own.
+    #[must_use]
+    pub fn bulk_walk(&self) -> Option<usize> {
+        match self.entry(BULK_WALK).value {
+            None => None,
+            // At most `BULK_WALK_MAX`.
+            Some(Value::Count(n)) => Some(n as usize),
+            ref v => panic!("{BULK_WALK} holds {v:?}, not a count"),
         }
     }
 

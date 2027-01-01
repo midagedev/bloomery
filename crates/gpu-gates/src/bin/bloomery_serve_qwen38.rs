@@ -535,6 +535,7 @@ mod tests {
         ("autotune", &[bloomery_levers::AUTOTUNE]),
         ("bulk_prompt", &[bloomery_levers::BULK_PROMPT]),
         ("bulk_route", &[bloomery_levers::BULK_ROUTE]),
+        ("bulk_walk", &[bloomery_levers::BULK_WALK]),
         ("draft", &[bloomery_levers::DRAFT]),
         ("draft_word", &[bloomery_levers::DRAFT]),
         ("draft_store_cap", &[bloomery_levers::DRAFT_STORE_CAP]),

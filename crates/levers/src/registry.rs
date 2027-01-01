@@ -54,6 +54,7 @@ pub const ELASTIC: &str = "BLOOMERY_ELASTIC";
 pub const SPLIT_WALK: &str = "BLOOMERY_SPLIT_WALK";
 pub const BULK_PROMPT: &str = "BLOOMERY_BULK_PROMPT";
 pub const BULK_SHARE: &str = "BLOOMERY_BULK_SHARE";
+pub const BULK_WALK: &str = "BLOOMERY_BULK_WALK";
 pub const BULK_ROUTE: &str = "BLOOMERY_BULK_ROUTE";
 pub const RESEAT: &str = "BLOOMERY_RESEAT";
 pub const ROUTE_TRACE: &str = "BLOOMERY_ROUTE_TRACE";
@@ -164,10 +165,13 @@ pub const PREFILL_BULK_MAX: u64 = 65_536;
 
 /// The largest `BLOOMERY_BULK_SHARE`: the ids of the widest walk.
 pub const BULK_SHARE_MAX: u64 = 16_384;
-/// The smallest and the largest `BLOOMERY_BULK_ROUTE`: a run of a ubatch's card route, and the most whole
-/// ones whose slots, ten a row, one route table takes.
+/// The smallest and the largest `BLOOMERY_BULK_WALK`: the widest ubatch, and the most rows whose slots, ten a
+/// row, one route table takes.
+pub const BULK_WALK_MIN: u64 = 4_096;
+pub const BULK_WALK_MAX: u64 = 40_960;
+/// The smallest `BLOOMERY_BULK_ROUTE`, a run of a ubatch's card route; the largest is the widest walk.
 pub const BULK_ROUTE_MIN: u64 = 2_048;
-pub const BULK_ROUTE_MAX: u64 = 12_288;
+pub const BULK_ROUTE_MAX: u64 = BULK_WALK_MAX;
 /// The largest `BLOOMERY_QWEN35_TILE`: the rows of the widest pass (`gpu::model::MAX_PASS_ROWS`).
 pub const QWEN35_TILE_MAX: u64 = 8;
 /// The largest `BLOOMERY_RESEAT`: past an answer's length a move pays for itself on any difference.
@@ -1919,7 +1923,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               lie in the borrowed room too, and where the card's experts lend room for the layers alone \
               the walks are the pass's rows. Qwen3.8-Flash-Next and Qwen4 (the qwen38 seat, a `qwen4exp` \
               file with experts on the host) run it beside any `BLOOMERY_XSTREAM`, in walks of up to \
-              16,384 rows, on calls of 8,192 ids and more, or more where the host's experts take over \
+              40,960 rows (`BLOOMERY_BULK_WALK`), on calls of 8,192 ids and more, or more where the host's experts take over \
               1.1 s to cross the link (the load line's `least=`), and on shorter ones whose ubatches \
               would read K/V on the host in place: no expert off the card, a second card's experts, a \
               card that shares the host's memory, `BLOOMERY_PREFILL=steps` and too few card experts to \
@@ -1952,6 +1956,30 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         },
     },
     LeverSpec {
+        name: BULK_WALK,
+        class: Class::A,
+        kind: Kind::Count {
+            min: BULK_WALK_MIN,
+            max: BULK_WALK_MAX,
+            trim: false,
+        },
+        default: Unset::Means(
+            "the width each call's price asks; the load line's `walk_rows=` is the widest",
+        ),
+        doc: "The most rows of a walk of whole layers (`BLOOMERY_BULK_PROMPT`) on Qwen3.8-Flash-Next and Qwen4 \
+              (the qwen38 seat). Each walk runs the experts once and leaves every expert's last tile part \
+              empty, 49 ms a walk of Flash-Next on an RTX 5090, and a row of the widest borrows 170 kB of \
+              the card's experts for the call, whose way back is ahead of the second token. Unset a call \
+              takes the width where the two cost the least (`runtime::bulk::walk_widths`), or the next one \
+              down that the card's experts lend room for. A number sets the width of every call, and half \
+              of it where the room is short: `16384` beside `BLOOMERY_BULK_ROUTE=8192` is the same-binary \
+              arm. The answer's bits are the same at every number.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
         name: BULK_ROUTE,
         class: Class::A,
         kind: Kind::Count {
@@ -1959,11 +1987,11 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             max: BULK_ROUTE_MAX,
             trim: false,
         },
-        default: Unset::Means("`8192`"),
+        default: Unset::Means("a whole walk's"),
         doc: "How many rows of a walk of whole layers (`BLOOMERY_BULK_PROMPT`) go through the experts at once \
               on Qwen3.8-Flash-Next and Qwen4 (the qwen38 seat): the more, the fewer of the products' tiles \
               are part empty, and about 119 kB a row is borrowed of the card's experts for the call beside \
-              the layers, 1.0 GB at the default. `2048`, what a run of a ubatch takes, borrows none and runs \
+              the layers. `2048`, what a run of a ubatch takes, borrows none and runs \
               each ubatch's rows on their own, the same-binary arm, as a call does by itself where the \
               card's experts cannot lend the room; the server says so once. The answer's bits are the same \
               at every number.",
