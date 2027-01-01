@@ -400,7 +400,8 @@
 //! loop with the shared window `app::mtp::MtpDraft` (the shared draft file
 //! beside the target or `BLOOMERY_MTP_DRAFT`'s, its head
 //! `BLOOMERY_MTP_HEAD_ROWS`'s: unset the shipped list on a target of its
-//! tokenizer, `full` the full head) behind the shared width chooser
+//! tokenizer, led by a shorter one until the text leaves it (`mtp38`), `full`
+//! the full head) behind the shared width chooser
 //! (`BLOOMERY_MTP_WIDTH`, `runtime::width`): windows of at most four rows
 //! — `cost`, the default, verifies the width whose measured pass wall pays
 //! most and none while no width beats the plain step, `fixed` the draft's
@@ -3563,10 +3564,7 @@ impl Q38 {
         if a.mtp {
             let d = m.body(WHAT)?.mtp().ok_or("the load opened no MTP draft")?;
             let bytes = (d.resident_bytes() + d.arena_bytes()) as u64;
-            let head = match d.head_map() {
-                Some((_, n)) => format!("rows={n}"),
-                None => "full".to_string(),
-            };
+            let head = d.head_word();
             eprintln!(
                 "load draft=mtp resident={} arena={} store_rows={} head={head} \
                  card_bytes={bytes} (the plan's {}) in {:.1} s (runtime value)",
@@ -3580,6 +3578,7 @@ impl Q38 {
                 Record::new(&record::MTP_HEAD38)
                     .w("head", pick.head_word())
                     .u("rows", pick.rows_of(inputs.spec.vocab))
+                    .u("lead", pick.lead_of().unwrap_or(0))
                     .w("from", pick.why.from_word())
                     .w("why", &pick.why)
                     .eprint();

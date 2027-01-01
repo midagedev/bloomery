@@ -294,6 +294,7 @@ mod gate {
         Ok(HeadSet::List {
             ids: list_ids(draft.vocab).into(),
             digest: vocab_sha256(file)?,
+            lead: None,
         })
     }
 

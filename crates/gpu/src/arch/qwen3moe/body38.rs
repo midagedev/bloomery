@@ -2983,12 +2983,8 @@ impl Body38 {
         head: DraftHead,
         mode: WalkMode,
     ) -> Result<usize, GpuError> {
-        if mode == WalkMode::Graph && self.mtp.is_some() {
-            let (m, own) = match feed {
-                DraftFeed::Rows(f) => (f.tokens.len(), false),
-                DraftFeed::Own { .. } => (1, true),
-            };
-            self.ensure_mtp_key(gpu, w, MtpKey::of(m, own, head, RowsOut::All))?;
+        if mode == WalkMode::Graph {
+            self.ensure_mtp_walk(gpu, w, &feed, head, RowsOut::All)?;
         }
         let Body38 {
             mtp,
@@ -3016,6 +3012,40 @@ impl Body38 {
             mode,
             RowsOut::All,
         )
+    }
+
+    /// Capture the walk of `feed` into `head` on the live sequence's MTP
+    /// draft if not cached yet ([`Body38::ensure_mtp_key`]), by the list its
+    /// ids pick. The longer of two lists is worth a few ids in a hundred: a
+    /// card without the memory for its captures keeps the leading list
+    /// ([`Mtp38::stay`]) and is asked for none. Nothing on a load without a
+    /// draft, which the walk refuses by name.
+    fn ensure_mtp_walk(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        feed: &DraftFeed<'_, TargetRows>,
+        head: DraftHead,
+        out: RowsOut,
+    ) -> Result<(), GpuError> {
+        let Some(key) = self.mtp.as_mut().map(|d| d.key(feed, head, out)) else {
+            return Ok(());
+        };
+        if !key.past_lead() {
+            self.ensure_mtp_key(gpu, w, key)?;
+            return Ok(());
+        }
+        match self.mtp_with(gpu, w, |d, c| d.capture_key(c, key)) {
+            Ok(_) => Ok(()),
+            Err(e) if crate::room::elastic::is_driver_oom(&e) => {
+                let d = self.draft_mut()?;
+                d.stay(&e);
+                let key = d.key(feed, head, out);
+                self.ensure_mtp_key(gpu, w, key)?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Capture `key` on the live sequence's MTP draft if not cached yet; on
@@ -3093,13 +3123,13 @@ impl Body38 {
         head: DraftHead,
         mode: WalkMode,
     ) -> Result<Proposal, GpuError> {
-        if mode == WalkMode::Graph && self.mtp.is_some() {
-            let key = |m, own| MtpKey::of(m, own, head, RowsOut::Last);
-            if let DraftFeed::Rows(f) = refresh {
-                self.ensure_mtp_key(gpu, w, key(f.tokens.len(), false))?;
+        if mode == WalkMode::Graph {
+            if let DraftFeed::Rows(_) = refresh {
+                self.ensure_mtp_walk(gpu, w, &refresh, head, RowsOut::Last)?;
             }
             if own > 0 {
-                self.ensure_mtp_key(gpu, w, key(1, true))?;
+                let own = DraftFeed::Own { pos0: 0 };
+                self.ensure_mtp_walk(gpu, w, &own, head, RowsOut::Last)?;
             }
         }
         let Body38 {

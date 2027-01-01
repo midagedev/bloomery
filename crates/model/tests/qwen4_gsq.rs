@@ -241,6 +241,7 @@ fn the_published_q5_k_output_drafts_with_the_files_own_layer() {
         let list = |split: &Split| HeadSet::List {
             ids: vec![0u32].into(),
             digest: vocab_sha256(split).expect("the tokenizer's digest"),
+            lead: None,
         };
         let listed = MtpInputs::read(&split, &split, &inputs, list(&split))
             .unwrap_or_else(|e| panic!("{what}: a row list over a Q5_K output: {e}"));
@@ -287,6 +288,7 @@ fn the_published_q5_k_output_drafts_with_the_files_own_layer() {
     let list = HeadSet::List {
         ids: vec![0u32].into(),
         digest: [0; 32],
+        lead: None,
     };
     assert_eq!(site(&list), 8 * 6464);
 }

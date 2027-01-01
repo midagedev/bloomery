@@ -1110,7 +1110,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         default: Unset::Means(
             "the list the model crate ships (Qwen3.8's Korean, Chinese and Japanese list, 76,000 \
              rows) when the target's tokenizer is the one its first line names and a row-list \
-             launch reads its `output`'s type (Q8_0, BF16, MXFP8, Q6_K; over Q5_K, Q4_K and \
+             launch reads its `output`'s type (Q8_0, BF16, MXFP8, Q6_K, where a qwen4exp draft \
+             scores the 45,829 of them that English, code and Korean use until a text takes \
+             others; over Q5_K, Q4_K and \
              IQ4_XS that list widened to 132,956 rows by every id below 100,000); the \
              full head on any other target, the load's `mtp head` record saying why",
         ),
@@ -1120,7 +1122,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               are not the pinned ones is refused by name); `full` is every token of the \
               vocabulary; `wide` the shipped list and every id below 100,000 on any target of its \
               tokenizer; any other value is the path of a row list (`tools/ref/draft-vocab.py`; \
-              a file named `full` or `wide` is `./full`, `./wide`). A list is the vocabulary ids its head scores, \
+              a file named `full` or `wide` is `./full`, `./wide`), scored alone and as it is. A list is the vocabulary ids its head scores, \
               read in place from the target's `output` through the head's map; its first line \
               names the list's vocabulary and the target tokenizer's digest. A given list of \
               another tokenizer, unsorted, with an id repeated or past the vocabulary, or of no \

@@ -22,6 +22,9 @@ pub enum HeadSet {
         ids: Arc<[u32]>,
         /// The SHA-256 of the tokenizer the ids index.
         digest: [u8; 32],
+        /// Some of `ids`, in the same order, that a head read through a row map scores in their place while the text
+        /// keeps to them (`runtime::reach`); a head without a map scores `ids` whatever this holds.
+        lead: Option<Arc<[u32]>>,
     },
 }
 
@@ -238,6 +241,7 @@ pub fn parse_head_rows(
     Ok(HeadSet::List {
         ids: ids.into(),
         digest: *digest,
+        lead: None,
     })
 }
 
@@ -457,7 +461,8 @@ mod tests {
             got,
             Ok(HeadSet::List {
                 ids: Arc::from(vec![0, 3, 9]),
-                digest: DIGEST
+                digest: DIGEST,
+                lead: None,
             })
         );
     }

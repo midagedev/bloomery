@@ -412,10 +412,19 @@ load instead).
 head runs. On a Q8_0, BF16, MXFP8, Q6_K, Q5_K, Q4_K or IQ4_XS one it can score a list of the rows instead of all of them
 (`BLOOMERY_MTP_HEAD_ROWS`), which costs a draft less; unset, a model of Qwen3.8's tokenizer takes the list that ships with
 the engine: 76,000 rows, or that list and every id below 100,000 (132,956 rows, the word `wide`) over a Q5_K, Q4_K or
-IQ4_XS `output`. A draft ends at an id outside its list, and the shorter list leaves out about one id in ten of a technical
+IQ4_XS `output`. A draft ends at an id outside its list, and the 76,000 rows leave out about one id in ten of a technical
 English answer, so try `wide` where a file's drafts stop early. On any other type the draft scores the whole vocabulary: a
 list you name is refused by name, and unset the load's `mtp head` record says `from=whole-output`. An answer's tokens are
 the same either way.
+
+A draft in a layer of its own (Qwen3.8-Flash-Next, Qwen4) does not read all 76,000 rows for every text. It scores the 45,829
+that English, code and Korean use, and goes to the 76,000 once 8 of a conversation's last 64 ids are outside them, as
+Chinese and Japanese are after 10 to 20 ids, most often inside the prompt. It comes back the same way. Each of the two lists
+also holds the last 1,024 ids the conversations used and the list lacked, so a rare word is missed once. Each slot has its own
+list, and a round that drafts for several slots at once scores the longer one if any of them needs it. The load line says
+`head=rows=46853/77024` and the `mtp head` record `lead=45829`. A card with no memory left for the longer list's captured
+walks stays on the shorter one until a conversation starts over, and the log says so. To score one list and nothing else, give
+its path, in a checkout of this repository `BLOOMERY_MTP_HEAD_ROWS=crates/model/data/mtp-head-rows-qwen38-cjk-76000.txt`.
 
 **The draft's store grows with the sequence (Qwen3.8).** The MTP draft keeps its own K/V store, backed with card pages as a
 sequence's positions grow, past what the load backed. A request whose draft store the card cannot give pages for does

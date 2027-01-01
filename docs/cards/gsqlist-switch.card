@@ -1,0 +1,28 @@
+# gsqlist-switch: the MTP draft's head over 45,829 listed rows and a tail of 1,024, the 76,000 rows and theirs once 8 of
+# the last 64 ids leave the first list, against the 76,000 rows alone.
+# Bytes: a draft walk's head reads 1,680 B a row (Q6_K, 2,048 wide): 78.7 MB for 46,853 rows against 127.7 MB for 76,000. The
+# 76,000 took 80.4 and 85.9 us in a trace (q6k_gemv_ids, one and two rows), 1.49 to 1.59 TB/s, so 31 to 33 us less a walk and
+# 62 to 66 a round of two drafts, 1.3 to 1.5 % of 4.43 to 4.67 ms [derived]. The list alone, without the switch and the tail,
+# measured more: 0.08 to 0.12 ms a round, 496 / 700 / 393 / 658 against 485 / 682 / 384 / 647 tok/s (+2.3 / +2.6 / +2.3 / +1.7 %,
+# two alternations, the ids kept a round unchanged): the pick over the scores shrinks with the list too.
+# The tail is 1,024 rows more, 1.1 us a walk, -0.05 %, and an upload of 4 KiB when an id enters it. What it gives back is
+# acceptance: over the held-out sets the scored rows lack .010 to .017 of a code reply's ids where the 76,000 lack .033, and
+# .008 to .012 of English where they lack .018 to .019, up to +1.5 points on code and +1 on English [derived]. The prompts of
+# this A/B are short, and with the list alone their replies already kept every id the 76,000 did: 0 to +1 here.
+kind: ab
+question: does the leading list keep its measured gain with the switch and the tail beside it?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, the mean over the prose, code, Korean and 8.4k-id prompts,
+  bloomery-serve on Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS with its in-file MTP draft, BLOOMERY_MTP_WIDTH=fixed, RTX 5090; changed arm
+  BLOOMERY_MTP_HEAD_ROWS unset, base arm BLOOMERY_MTP_HEAD_ROWS=<tree>/crates/model/data/mtp-head-rows-qwen38-cjk-76000.txt,
+  one binary
+unit: %
+predict: 1.6..3.4
+rounds: 4
+condition: one lease, the 5090 alone; the changed arm's load prints `head=rows=46853/77024` and its mtp head record
+  lead=45829, the base arm's rows=76000 and lead=0; the two arms' texts are equal; no row is [cpu-busy], [other-busy]
+  or [cold]
+decide-in: the leading list stays the default
+decide-below: read `card_draft_us` of both arms: if the draft got shorter by 0.09 ms a round the host's part of the switch
+  (the tail's upload, the second argument list) ate it, and the tail is copied with the walk's other words; if it did not,
+  the walk reads the longer list and the switch is wrong
+decide-above: the tail keeps drafts the 76,000 lost: give the same tail to the widened list of the Q4_K heads

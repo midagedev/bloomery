@@ -21,6 +21,17 @@
 //!   (so a list's plan is the full head's): with a row list its first rows
 //!   are the list's ids, which the head reads in place from the target's
 //!   `output`; with the full head no walk reads it.
+//! - A list another leads ([`HeadSet::List`]'s `lead`) takes two spans of the
+//!   map, the leading list's first, each ended by a tail of the last ids the
+//!   sequences took and the list lacked ([`runtime::reach`]). A walk reads
+//!   one span: the leading one until the sequence's own last ids say the
+//!   text is the longer list's ([`Mtp38::key`]), so two sequences may score
+//!   different lists, and a round of several sequences' chains scores the
+//!   longest one any of its sequences asks for. Each list has its own
+//!   captures: the leading one's are the load's, the longer one's are made
+//!   at its first use, and where the card has no memory for them the draft
+//!   stays on the leading list ([`Mtp38::stay`]). The target verifies every
+//!   proposal, so a list moves only how many ids are kept.
 //!
 //! The program ([`Mtp38::run`]) is ik's MTP graph (`build_qwen4exp.cpp`,
 //! `is_mtp`) over `m` rows (1..=[`MTP_ROWS`]; captured at 1..=[`MTP_GRAPH_ROWS`]):
@@ -151,7 +162,7 @@ use crate::q38::{EmbedArgs, EmbedRows, OutGateArgs, SharedAddArgs};
 use crate::room::{Given, Roomed, SharedPages};
 use crate::route_softmax::{RouterDims, RouterOut};
 use crate::site::{self, ByNameKernels, SiteTy, WideIn, WideKernels};
-use crate::tensor::{Q8Act, Window, WindowMut};
+use crate::tensor::{PinnedStage, Q8Act, Window, WindowMut};
 use crate::upload::pool_map;
 use crate::weights::{DevWeight, Weights};
 use crate::{DeviceTensor, Gpu, GpuError};
@@ -164,6 +175,8 @@ use model::arch::qwen35moe::place::MtpTensor;
 use model::placement::Plan;
 use runtime::hc_gated::Geometry;
 use runtime::mtp::Backed;
+use runtime::reach::{Reach, Rows, TAIL, Text};
+use std::ops::Range;
 use std::sync::Arc;
 
 const WHAT: &str = "qwen4exp Mtp38";
@@ -228,13 +241,161 @@ pub enum HeadOut<'w> {
 }
 
 /// The head's row → vocabulary id map, one word a vocabulary id: with a row
-/// list its first `rows` words are the list's ids (each a row of the
+/// list the words of its span are the list's ids (each a row of the
 /// target's `output`) and the rest 0; with the full head every word is 0
 /// and no walk reads it.
 struct HeadMap {
     ids: DeviceBuffer<u32>,
-    /// The list's rows; `None` for the full head.
-    rows: Option<usize>,
+    /// Each list's words, in the order [`Rows::List`] counts them; none for
+    /// the full head.
+    spans: Vec<Range<usize>>,
+    /// The switch between the lists and their tails; `None` for a list
+    /// nothing leads, which is scored as it was given.
+    switch: Option<Switch>,
+}
+
+/// The switch of a head of two lists ([`runtime::reach`]): the rule over the
+/// live sequence's ids, and the tails as the host has them.
+struct Switch {
+    reach: Reach,
+    /// Every list's tail, [`TAIL`] words each, as the next copy carries them.
+    tails: PinnedStage<u32>,
+    /// The longest list a sequence of the round being staged asks for.
+    round: usize,
+    /// Whether the longer list's captures found no card memory: the leading
+    /// list stays until a sequence starts over.
+    stays: bool,
+}
+
+impl HeadMap {
+    /// The map of `vocab` words of a head of `set`'s rows.
+    fn open(stream: &CudaStream, vocab: usize, set: &HeadSet) -> Result<HeadMap, GpuError> {
+        let HeadSet::List { ids, lead, .. } = set else {
+            return Ok(HeadMap {
+                ids: DeviceBuffer::zeroed(stream, vocab)?,
+                spans: Vec::new(),
+                switch: None,
+            });
+        };
+        if let Some(&id) = ids.iter().find(|&&id| id as usize >= vocab) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("the head's list names id {id}, past the vocabulary's {vocab}"),
+            ));
+        }
+        if ids.is_empty() || ids.len() > vocab {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "the head's list holds {} rows; a list holds 1 to the vocabulary's {vocab}",
+                    ids.len()
+                ),
+            ));
+        }
+        let reach = match lead {
+            None => None,
+            Some(lead) => Some(Reach::nested(vocab, &[lead, ids]).ok_or_else(|| {
+                GpuError::shape(
+                    WHAT,
+                    format!(
+                        "a list of {} rows led by one of {}: the leading one is a part of the \
+                         other, and the vocabulary of {vocab} holds {TAIL} ids more than it",
+                        ids.len(),
+                        lead.len()
+                    ),
+                )
+            })?),
+        };
+        let lists: Vec<&[u32]> = match &reach {
+            Some(r) => r.lists().collect(),
+            None => vec![&ids[..]],
+        };
+        let rows: usize = lists.iter().map(|l| l.len()).sum();
+        if rows > vocab {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("lists of {rows} rows in all in a row map of {vocab} words"),
+            ));
+        }
+        let mut map = vec![0u32; vocab];
+        let mut spans = Vec::with_capacity(lists.len());
+        let mut at = 0;
+        for l in &lists {
+            let span = at..at + l.len();
+            map[span.clone()].copy_from_slice(l);
+            at = span.end;
+            spans.push(span);
+        }
+        let switch = match reach {
+            None => None,
+            Some(reach) => {
+                let mut tails = PinnedStage::new(stream.context(), spans.len() * TAIL)?;
+                let host = tails.host_mut()?;
+                for (tail, span) in host.as_chunks_mut::<TAIL>().0.iter_mut().zip(&spans) {
+                    tail.copy_from_slice(&map[span.end - TAIL..span.end]);
+                }
+                Some(Switch {
+                    reach,
+                    tails,
+                    round: 0,
+                    stays: false,
+                })
+            }
+        };
+        Ok(HeadMap {
+            ids: DeviceBuffer::from_host(stream, &map)?,
+            spans,
+            switch,
+        })
+    }
+
+    /// The rows a walk into `head` scores: the whole head, or the list the
+    /// live sequence's last ids pick.
+    fn rows(&self, head: DraftHead) -> Rows {
+        match (head, &self.switch) {
+            (DraftHead::Full, _) => Rows::Whole,
+            (DraftHead::Rows, Some(s)) if !s.stays => s.reach.pick(),
+            (DraftHead::Rows, _) => Rows::List(0),
+        }
+    }
+
+    /// The words of the map `rows` names, `None` for the whole head. Refused
+    /// by name on a load without that list.
+    fn span(&self, rows: Rows) -> Result<Option<Range<usize>>, GpuError> {
+        match rows {
+            Rows::Whole => Ok(None),
+            Rows::List(i) => match self.spans.get(i) {
+                Some(s) => Ok(Some(s.clone())),
+                None => Err(GpuError::state(WHAT, "a row list for the head")),
+            },
+        }
+    }
+
+    /// The tails the ids taken since the last call moved, copied to the card
+    /// ahead of a walk that reads them: one copy a list, on the walk's own
+    /// stream, behind every walk enqueued before. Never inside a capture.
+    fn copy_tails(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        let Some(s) = self.switch.as_mut() else {
+            return Ok(());
+        };
+        let moved = s.reach.writes();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let at = |list: usize| self.spans[list].len() - TAIL;
+        let host = s.tails.host_mut()?;
+        for w in &moved {
+            host[w.list * TAIL + w.row - at(w.list)] = w.id;
+        }
+        for (list, span) in self.spans.iter().enumerate() {
+            if moved.iter().any(|w| w.list == list) {
+                let to = span.end - TAIL;
+                s.tails
+                    .upload_range(stream, list * TAIL, &mut self.ids, to, TAIL)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The MTP layer on the target's card. See the module comment.
@@ -261,6 +422,9 @@ pub struct Mtp38 {
     a: Option<MtpArena>,
     /// The captured walks, by rows, feed, head and the rows computed.
     graphs: Vec<(MtpKey, Graph)>,
+    /// Positions of this sequence whose ids the head's switch took
+    /// ([`Mtp38::key`]): a row fed again is taken once.
+    taken: usize,
     /// The rows of the last walk, which the readbacks read; `None` before
     /// a walk of the sequence and after a store walk.
     last: Option<Walked>,
@@ -290,6 +454,10 @@ pub(super) struct DraftSeq38 {
     store: Roomed<KvPlanes>,
     last: Option<Walked>,
     held: usize,
+    /// What the sequence's last ids say of the head's lists, and the
+    /// positions they were taken to ([`Mtp38`]'s, parked).
+    text: Text,
+    taken: usize,
 }
 
 impl DraftSeq38 {
@@ -541,47 +709,18 @@ impl Mtp38 {
             format!("blk.{}.ffn_gate_inp_shexp.weight", d.index),
         );
         w.join_rows(stream, &[&gate, &shared], router(d.index as usize))?;
-        let head = match &d.head_rows {
-            HeadSet::Full => HeadMap {
-                ids: DeviceBuffer::zeroed(stream, vocab)?,
-                rows: None,
-            },
-            HeadSet::List { ids, .. } => {
-                if let BorrowedHead::Site { ty, name, .. } = &head_w
-                    && !model::placement::kernels::head_rows(ty.ggml())
-                {
-                    return Err(GpuError::shape(
-                        WHAT,
-                        format!(
-                            "a row list over the target's {name}, {}, which no row-list launch reads",
-                            ty.ggml()
-                        ),
-                    ));
-                }
-                if let Some(&id) = ids.iter().find(|&&id| id as usize >= vocab) {
-                    return Err(GpuError::shape(
-                        WHAT,
-                        format!("the head's list names id {id}, past the vocabulary's {vocab}"),
-                    ));
-                }
-                if ids.is_empty() || ids.len() > vocab {
-                    return Err(GpuError::shape(
-                        WHAT,
-                        format!(
-                            "the head's list holds {} rows; a list holds 1 to the vocabulary's \
-                             {vocab}",
-                            ids.len()
-                        ),
-                    ));
-                }
-                let mut map = vec![0u32; vocab];
-                map[..ids.len()].copy_from_slice(ids);
-                HeadMap {
-                    ids: DeviceBuffer::from_host(stream, &map)?,
-                    rows: Some(ids.len()),
-                }
-            }
-        };
+        if let (HeadSet::List { .. }, BorrowedHead::Site { ty, name, .. }) = (&d.head_rows, &head_w)
+            && !model::placement::kernels::head_rows(ty.ggml())
+        {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a row list over the target's {name}, {}, which no row-list launch reads",
+                    ty.ggml()
+                ),
+            ));
+        }
+        let head = HeadMap::open(stream, vocab, &d.head_rows)?;
         // The draft's store in the target's cache format (the plan's), its
         // rows backed as the walks reach them ([`Mtp38::run_walk`]).
         let kv = KvQ8::from_pair(mtp.kv_pair());
@@ -606,6 +745,7 @@ impl Mtp38 {
             ctx,
             a: None,
             graphs: Vec::new(),
+            taken: 0,
             last: None,
             own_at: None,
             store_cap: None,
@@ -750,11 +890,51 @@ impl Mtp38 {
         &self.w
     }
 
-    /// The row → vocabulary id map (one word a vocabulary id) and the list's
-    /// rows, its first words; `None` for the full head.
+    /// The row → vocabulary id map (one word a vocabulary id) and the rows
+    /// of its first list, its first words: the only list's, or the leading
+    /// one's with its tail; `None` for the full head.
     #[must_use]
     pub fn head_map(&self) -> Option<(&DeviceBuffer<u32>, usize)> {
-        self.head.rows.map(|n| (&self.head.ids, n))
+        self.head.spans.first().map(|s| (&self.head.ids, s.len()))
+    }
+
+    /// Each list's words of the map ([`Mtp38::head_map`]), the leading one
+    /// first; none for the full head.
+    #[must_use]
+    pub fn head_spans(&self) -> &[Range<usize>] {
+        &self.head.spans
+    }
+
+    /// The opened head as a load line names it: `full`, or `rows=` and each
+    /// list's rows, its tail among them, the leading one's first.
+    #[must_use]
+    pub fn head_word(&self) -> String {
+        if self.head.spans.is_empty() {
+            return "full".to_string();
+        }
+        let rows: Vec<String> = self
+            .head
+            .spans
+            .iter()
+            .map(|s| s.len().to_string())
+            .collect();
+        format!("rows={}", rows.join("/"))
+    }
+
+    /// The rows the next walk into the opened head scores: the whole head,
+    /// or the list the live sequence's last ids pick.
+    #[must_use]
+    pub fn head_now(&self) -> Rows {
+        self.head.rows(self.opened())
+    }
+
+    /// The head this load opened.
+    fn opened(&self) -> DraftHead {
+        if self.head.spans.is_empty() {
+            DraftHead::Full
+        } else {
+            DraftHead::Rows
+        }
     }
 
     /// The layer's `blk.` index in the draft file.
@@ -868,7 +1048,18 @@ impl Mtp38 {
         }
         self.held = n;
         self.own_at = None;
+        self.new_text(n);
         Ok(())
+    }
+
+    /// The sequence's ids below `taken` are none the head's switch saw: its
+    /// text starts there, on the leading list.
+    fn new_text(&mut self, taken: usize) {
+        self.taken = taken;
+        if let Some(s) = self.head.switch.as_mut() {
+            s.reach.restart();
+            s.stays = false;
+        }
     }
 
     /// A new sequence's side of the draft ([`Body38`]'s
@@ -893,6 +1084,8 @@ impl Mtp38 {
             },
             last: None,
             held: 0,
+            text: Text::default(),
+            taken: 0,
         })
     }
 
@@ -975,6 +1168,10 @@ impl Mtp38 {
         std::mem::swap(&mut self.graphs, &mut seq.graphs);
         std::mem::swap(&mut self.last, &mut seq.last);
         std::mem::swap(&mut self.held, &mut seq.held);
+        std::mem::swap(&mut self.taken, &mut seq.taken);
+        if let Some(s) = self.head.switch.as_mut() {
+            s.reach.swap(&mut seq.text);
+        }
         self.own_at = None;
     }
 
@@ -1568,22 +1765,28 @@ struct Checked<'f, 't> {
     src: Option<(&'t DeviceBuffer<f32>, usize)>,
 }
 
-/// A captured walk's key: its rows, whether it reads its own last row, its
-/// head.
+/// A captured walk's key: its rows, whether it reads its own last row, the
+/// rows its head scores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MtpKey {
     m: usize,
     own: bool,
-    head: DraftHead,
+    head: Rows,
     out: RowsOut,
 }
 
 impl MtpKey {
     /// The walk of `m` rows, `own` for the draft's own row, that computes `out` of them into `head`. At one row the
     /// last is every one: one key.
-    pub(super) fn of(m: usize, own: bool, head: DraftHead, out: RowsOut) -> MtpKey {
+    fn of(m: usize, own: bool, head: Rows, out: RowsOut) -> MtpKey {
         let out = if m > 1 { out } else { RowsOut::All };
         MtpKey { m, own, head, out }
+    }
+
+    /// Whether the walk scores a list past the leading one, whose captures no
+    /// load made.
+    pub(super) fn past_lead(self) -> bool {
+        matches!(self.head, Rows::List(i) if i > 0)
     }
 
     /// The first row the walk computes past the append.
@@ -1610,7 +1813,7 @@ pub enum RowsOut {
 struct Walked {
     from: usize,
     m: usize,
-    head: DraftHead,
+    head: Rows,
 }
 
 /// One sequence's rows of a walk ([`Mtp38::walk_in`]): arena rows `at .. at
@@ -2374,6 +2577,7 @@ impl Mtp38 {
         self.last = None;
         self.own_at = None;
         self.held = 0;
+        self.new_text(0);
     }
 
     /// A cut of the target to `pos`: the store holds no position past it —
@@ -2381,7 +2585,50 @@ impl Mtp38 {
     /// writes its own rows' keys before its attention reads them.
     pub(super) fn cut(&mut self, pos: u32) {
         self.held = self.held.min(pos as usize);
+        self.taken = self.taken.min(pos as usize);
         self.own_at = None;
+    }
+
+    /// The key of a walk of `feed`'s rows into `head` that computes `out` of
+    /// them. The call's ids, which the sequence took, count towards the list
+    /// first, each position once however often its row is fed; the draft's
+    /// own rows are no id of the text, so a chain's walks are all of one
+    /// list. Rows [`Mtp38::checked`] would refuse for the positions before
+    /// them count for nothing.
+    pub(super) fn key(
+        &mut self,
+        feed: &DraftFeed<'_, TargetRows>,
+        head: DraftHead,
+        out: RowsOut,
+    ) -> MtpKey {
+        if let DraftFeed::Rows(f) = feed {
+            self.took(f.tokens, f.pos0 as usize);
+        }
+        let own = matches!(feed, DraftFeed::Own { .. });
+        MtpKey::of(feed.count(), own, self.head.rows(head), out)
+    }
+
+    /// The sequence took `ids` at positions `pos0 ..` ([`Mtp38::key`]).
+    fn took(&mut self, ids: &[u32], pos0: usize) {
+        let Some(s) = self.head.switch.as_mut().filter(|_| pos0 <= self.held) else {
+            return;
+        };
+        let again = self.taken.saturating_sub(pos0).min(ids.len());
+        s.reach.took(&ids[again..]);
+        self.taken = self.taken.max(pos0 + ids.len());
+    }
+
+    /// The longer list's captures found no card memory: the draft stays on
+    /// the leading list, whose captures the load made, until a sequence
+    /// starts over, and says so.
+    pub(super) fn stay(&mut self, why: &GpuError) {
+        if let Some(s) = self.head.switch.as_mut() {
+            s.stays = true;
+            eprintln!(
+                "mtp head: no card memory to capture the longer list's walks ({why}); the draft \
+                 scores the leading list until a sequence starts over"
+            );
+        }
     }
 
     /// Positions of the current sequence the store holds: a walk may start
@@ -2404,16 +2651,16 @@ impl Mtp38 {
     }
 
     /// The keys captured on this sequence for a window's chain: a refresh of
-    /// 1 to [`MTP_GRAPH_ROWS`] rows and the own walk, into the opened head.
+    /// 1 to [`MTP_GRAPH_ROWS`] rows and the own walk, into the opened head,
+    /// of two lists the leading one.
     /// Refused by name with the taps armed, as a captured walk is.
     pub(super) fn walk_keys(&self) -> Result<Vec<MtpKey>, GpuError> {
         if self.arena_ref()?.taps.is_some() {
             return Err(GpuError::state(WHAT, "the taps off for a captured walk"));
         }
-        let head = if self.head.rows.is_some() {
-            DraftHead::Rows
-        } else {
-            DraftHead::Full
+        let head = match self.opened() {
+            DraftHead::Full => Rows::Whole,
+            DraftHead::Rows => Rows::List(0),
         };
         let chain = |m, own| MtpKey::of(m, own, head, RowsOut::Last);
         let refresh = (1..=MTP_GRAPH_ROWS).map(|m| chain(m, false));
@@ -2432,7 +2679,7 @@ impl Mtp38 {
         if key.m == 0 || key.m > MTP_GRAPH_ROWS || (key.own && key.m != 1) {
             return Ok(false);
         }
-        if key.head == DraftHead::Rows && self.head.rows.is_none() {
+        if self.head.span(key.head).is_err() {
             return Ok(false);
         }
         if self.graphs.iter().any(|(k, _)| *k == key) {
@@ -2448,7 +2695,13 @@ impl Mtp38 {
     pub fn graph_nodes(&self) -> Vec<(usize, bool, DraftHead, RowsOut, usize)> {
         self.graphs
             .iter()
-            .map(|(k, g)| (k.m, k.own, k.head, k.out, g.node_count()))
+            .map(|(k, g)| {
+                let head = match k.head {
+                    Rows::Whole => DraftHead::Full,
+                    Rows::List(_) => DraftHead::Rows,
+                };
+                (k.m, k.own, head, k.out, g.node_count())
+            })
             .collect()
     }
 
@@ -2501,13 +2754,16 @@ impl Mtp38 {
         out: RowsOut,
     ) -> Result<usize, GpuError> {
         let stream = c.gpu.stream();
-        head.check_opened(WHAT, self.head.rows.is_some())?;
+        head.check_opened(WHAT, !self.head.spans.is_empty())?;
         let taps_on = self.arena_ref()?.taps.is_some();
         if mode == WalkMode::Graph && taps_on {
             return Err(GpuError::state(WHAT, "the taps off for a captured walk"));
         }
         let w = self.checked(target, feed, mode)?;
         let (m, pos0) = (w.m, w.pos0);
+        if let Some(f) = w.rows {
+            self.took(f.tokens, f.pos0 as usize);
+        }
         self.own_at = None;
         grow(
             &mut self.store,
@@ -2528,7 +2784,6 @@ impl Mtp38 {
             self.append_store(c, b)?;
             return Ok(m);
         }
-        let own = w.rows.is_none();
         let wide = self.geo.wide();
         let a = self.arena()?;
         match w.rows {
@@ -2544,7 +2799,8 @@ impl Mtp38 {
             }
         }
         // The taps are of every row.
-        let key = MtpKey::of(m, own, head, if taps_on { RowsOut::All } else { out });
+        let key = self.key(&feed, head, if taps_on { RowsOut::All } else { out });
+        self.head.copy_tails(stream)?;
         if mode == WalkMode::Graph {
             let mut graphs = std::mem::take(&mut self.graphs);
             let found = graphs.iter().position(|(k, _)| *k == key);
@@ -2565,7 +2821,7 @@ impl Mtp38 {
         let walked = Walked {
             from,
             m: m - from,
-            head,
+            head: key.head,
         };
         self.last = Some(walked);
         self.held = pos0 as usize + m;
@@ -2676,8 +2932,9 @@ impl Mtp38 {
         head: DraftHead,
         at: usize,
     ) -> Result<StoreBlock<'f>, GpuError> {
-        head.check_opened(WHAT, self.head.rows.is_some())?;
+        head.check_opened(WHAT, !self.head.spans.is_empty())?;
         let w = self.checked(target, DraftFeed::Rows(feed), WalkMode::Store)?;
+        self.took(feed.tokens, feed.pos0 as usize);
         grow(
             &mut self.store,
             self.store_cap,
@@ -2889,8 +3146,13 @@ impl Mtp38 {
             mode,
             "a chain's walks with a head (WalkMode::Store writes the store alone)",
         )?;
-        head.check_opened(WHAT, self.head.rows.is_some())?;
+        head.check_opened(WHAT, !self.head.spans.is_empty())?;
         let w = self.checked(target, DraftFeed::Rows(refresh), mode)?;
+        self.took(refresh.tokens, refresh.pos0 as usize);
+        let rows = self.head.rows(head);
+        if let (Some(s), Rows::List(i)) = (self.head.switch.as_mut(), rows) {
+            s.round = if block == 0 { i } else { s.round.max(i) };
+        }
         let (m, pos0) = (w.m, w.pos0);
         let end = self.chain_end(pos0, m, own)?;
         if block >= MTP_ROWS || at + m > MTP_ROWS || pair + 1 + own > CHAIN_PAIRS {
@@ -2933,8 +3195,9 @@ impl Mtp38 {
 
     /// The round's inbox words, every block's ids and every walk's
     /// positions ([`Mtp38::stage_chain`]), copied to the card ahead of its
-    /// walks.
+    /// walks, and the lists' tails with them.
     pub(super) fn upload_chains(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        self.head.copy_tails(stream)?;
         self.arena()?
             .inbox
             .upload(stream, CHAIN_POS + MTP_GRAPH_ROWS * MTP_ROWS)
@@ -2967,7 +3230,12 @@ impl Mtp38 {
     ) -> Result<(), GpuError> {
         let rows: Vec<(ChainBlock, WalkRows)> = walk_rows(blocks, j).collect();
         let m = rows.last().map_or(0, |(_, r)| r.at + r.m);
-        self.walk_out(c, 0, m, head)?;
+        let list = self.head.switch.as_ref().map_or(0, |s| s.round);
+        let scored = match head {
+            DraftHead::Full => Rows::Whole,
+            DraftHead::Rows => Rows::List(list),
+        };
+        self.walk_out(c, 0, m, scored)?;
         let stream = c.gpu.stream();
         let wide = self.geo.wide();
         let a = self.arena()?;
@@ -3356,7 +3624,7 @@ impl Mtp38 {
         c: &MtpCtx<'_>,
         from: usize,
         m: usize,
-        head: DraftHead,
+        head: Rows,
     ) -> Result<(), GpuError> {
         let (_, head_out) = self.borrowed(c.tw)?;
         let Mtp38 {
@@ -3544,14 +3812,14 @@ impl Mtp38 {
             HeadOut::Q6K { w } | HeadOut::Bf16 { w } => w.rows(),
             HeadOut::Site { weight, .. } => weight.rows(),
         };
-        let (rows, map) = match head {
-            DraftHead::Full => (full_rows, None),
-            DraftHead::Rows => (
-                hm.rows
-                    .ok_or(GpuError::state(WHAT, "a row list for the head"))?,
-                Some(&hm.ids),
-            ),
-        };
+        let span = hm.span(head)?;
+        // SAFETY: a span lies inside the map (made with it, [`HeadMap::open`]); the map is the
+        // draft's for as long as a capture of this walk is, and the walks only read it.
+        let ids = span
+            .as_ref()
+            .map(|s| unsafe { param_view::<u32>(&hm.ids, s.start, s.len()) });
+        let map: Option<&DeviceBuffer<u32>> = ids.as_deref();
+        let rows = span.map_or(full_rows, |s| s.len());
         // SAFETY: the logits hold MTP_ROWS · vocab values and rows <= vocab
         // (the full head's, or a list no longer than the vocabulary, refused
         // at open otherwise), m <= MTP_ROWS; the window lives for the
@@ -3967,10 +4235,7 @@ impl Mtp38 {
     pub fn logits(&self, stream: &CudaStream) -> Result<(Vec<f32>, usize), GpuError> {
         let a = self.arena_ref()?;
         let Walked { m, head, .. } = self.last.ok_or(GpuError::state(WHAT, "a walk to read"))?;
-        let rows = match (head, self.head.rows) {
-            (DraftHead::Rows, Some(n)) => n,
-            _ => a.vocab,
-        };
+        let rows = self.head.span(head)?.map_or(a.vocab, |s| s.len());
         let mut v = a.logits.to_host_vec(stream)?;
         v.truncate(rows * m);
         Ok((v, rows))

@@ -1892,6 +1892,8 @@ impl Q35Mtp {
         Record::new(&record::MTP_HEAD38)
             .w("head", pick.head_word())
             .u("rows", pick.rows_of(described.vocab))
+            // This head copies its rows and reads no map: nothing leads them.
+            .u("lead", 0)
             .w("from", pick.why.from_word())
             .w("why", &pick.why)
             .eprint();

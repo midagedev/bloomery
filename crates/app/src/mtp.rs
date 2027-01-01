@@ -839,10 +839,12 @@ pub struct SlotWindow<'a, B: MtpBody> {
 ///   from the position its rows ran from ([`MtpDraft::record`]) with the
 ///   ids taken before the commit.
 ///
-/// Each slot's proposals, kept rows and ids are bit for bit its own window
-/// run alone: its verify rows are its steps, its draws the ones its pass
-/// alone draws from them, and its draft walks its own store over the
-/// hidden rows its own rows left. The session stands with
+/// Each slot's ids are bit for bit its own window run alone: its verify rows
+/// are its steps, its draws the ones its pass alone draws from them, and its
+/// draft walks its own store over the hidden rows its own rows left. Its
+/// proposals, and so the rows a pass keeps, are its own window's too, except
+/// under a head of two lists, which scores the longer one for the whole round
+/// ([`gpu::GpuModel::draft_chain_slots`]). The session stands with
 /// slot 0 selected. A draft that proposes nothing is one that skips (an
 /// [`MtpDraft`] proposes at least one id otherwise): its row is a plain step
 /// the draft is told nothing of, as its [`Draft::stepped`] would do nothing.

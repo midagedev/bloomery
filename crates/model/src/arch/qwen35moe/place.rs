@@ -6672,6 +6672,7 @@ mod tests {
             HeadSet::List {
                 ids: (0..n as u32).map(|i| i * 6).collect::<Vec<_>>().into(),
                 digest: [7; 32],
+                lead: None,
             }
         }
 

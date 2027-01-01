@@ -3571,10 +3571,7 @@ mod cli {
             t.elapsed().as_secs_f64()
         );
         let draft = body.mtp().ok_or("the load opened no MTP draft")?;
-        let head_line = match draft.head_map() {
-            Some((_, n)) => format!("rows={n}"),
-            None => "full".to_string(),
-        };
+        let head_line = draft.head_word();
         println!(
             "load draft=mtp resident={} arena={} store_rows={} head={head_line} card_bytes={} \
              in {:.1} s (runtime value)",
@@ -3587,6 +3584,7 @@ mod cli {
         Record::new(&record::MTP_HEAD38)
             .w("head", head.head_word())
             .u("rows", head.rows_of(inputs.spec.vocab))
+            .u("lead", head.lead_of().unwrap_or(0))
             .w("from", head.why.from_word())
             .w("why", &head.why)
             .print();

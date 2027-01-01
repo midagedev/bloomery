@@ -11,6 +11,9 @@
 //! not the one the list's first line names (another vocabulary size or
 //! another digest), or whose `output` is of a type no row-list launch reads
 //! ([`kernels::head_rows`]), the head is the full head, and the pick says why.
+//! Beside the shipped list the unset pick names [`LEAD`], the part of it that English, code and
+//! Korean use: a head read through a row map scores that one while the text keeps to it, and goes
+//! to the shipped list for a text that does not (`runtime::reach`).
 //! `full` is the full head; `wide` the shipped list widened ([`WIDE_BELOW`]); a path is that list,
 //! any refusal of it by name, an `output` no row-list launch reads among them.
 //!
@@ -41,6 +44,15 @@ pub const SHIPPED: ListDef = ListDef {
     sha256: "e20c786dd2c1471343273c74794d93ae000f74efb844626d9fd9dc5a566a2cea",
 };
 
+/// The list that leads [`SHIPPED`]: the 45,829 of its rows that Korean, English and code use. What
+/// it leaves out is Chinese and Japanese, and it costs 60 % of the rows a round.
+pub const LEAD: ListDef = ListDef {
+    name: "cd-45829",
+    path: "crates/model/data/mtp-head-rows-qwen38-cd-45829.txt",
+    text: include_str!("../../../data/mtp-head-rows-qwen38-cd-45829.txt"),
+    sha256: "f93f388dc0f724ed046c84864535e424b2c95cbd019bc79c37916797d37ae829",
+};
+
 /// The ids the widened list adds to [`SHIPPED`]: every one below this.
 pub const WIDE_BELOW: u32 = 100_000;
 
@@ -56,27 +68,66 @@ fn unset_wide(ty: GgmlType) -> bool {
 fn widened(pick: HeadPick, why: HeadWhy) -> HeadPick {
     match pick.rows {
         HeadSet::Full => pick,
-        HeadSet::List { ids, digest } => HeadPick {
+        HeadSet::List { ids, digest, .. } => HeadPick {
             rows: HeadSet::List {
                 ids: (0..WIDE_BELOW)
                     .chain(ids.iter().copied().filter(|&id| id >= WIDE_BELOW))
                     .collect(),
                 digest,
+                lead: None,
             },
             why,
         },
     }
 }
 
-/// Why the shipped list is not read.
+/// `pick` with the list in `text`, [`LEAD`]'s bytes, leading its own; the full head as it is. The
+/// pick's tokenizer is the shipped list's by now and [`LEAD`] is that tokenizer's too, so every
+/// refusal is of the crate's own bytes, and an error.
+fn led(pick: HeadPick, text: &str, vocab: u32) -> Result<HeadPick, ShippedError> {
+    let HeadSet::List { ids, digest, .. } = pick.rows else {
+        return Ok(pick);
+    };
+    pinned(&LEAD, text)?;
+    let what = format!("the shipped list {}", LEAD.name);
+    let rows = match parse_head_rows(&what, text, vocab, &digest)? {
+        HeadSet::Full => HeadSet::Full,
+        HeadSet::List { ids: lead, .. } => HeadSet::List {
+            ids,
+            digest,
+            lead: Some(lead),
+        },
+    };
+    Ok(HeadPick {
+        rows,
+        why: pick.why,
+    })
+}
+
+/// `text` refused by name when its SHA-256 is not `list`'s pin ([`ListDef::sha256`]).
+fn pinned(list: &ListDef, text: &str) -> Result<(), ShippedError> {
+    let got = sha256_hex(text.as_bytes());
+    if got != list.sha256 {
+        return Err(ShippedError::Pinned {
+            path: list.path,
+            want: list.sha256,
+            got,
+        });
+    }
+    Ok(())
+}
+
+/// Why a shipped list is not read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ShippedError {
     #[error(
-        "the shipped head list ({}): its bytes digest to {got}, not the {} the crate pins",
-        SHIPPED.path,
-        SHIPPED.sha256
+        "the shipped head list ({path}): its bytes digest to {got}, not the {want} the crate pins"
     )]
-    Pinned { got: String },
+    Pinned {
+        path: &'static str,
+        want: &'static str,
+        got: String,
+    },
     #[error(transparent)]
     Rows(#[from] HeadRowsError),
 }
@@ -168,6 +219,17 @@ impl HeadPick {
         }
     }
 
+    /// The rows of the list that leads the head's own ([`HeadSet::List`]'s `lead`).
+    #[must_use]
+    pub fn lead_of(&self) -> Option<usize> {
+        match &self.rows {
+            HeadSet::List {
+                lead: Some(lead), ..
+            } => Some(lead.len()),
+            _ => None,
+        }
+    }
+
     /// The rows the head scores: the list's, or `vocab` for the full head.
     #[must_use]
     pub fn rows_of(&self, vocab: u32) -> usize {
@@ -221,7 +283,7 @@ pub fn head_rows_of(
                 let pick = tokenizer_rows(target, vocab)?;
                 match target.find(HEAD) {
                     Some((_, t)) if unset_wide(t.ty) => Ok(widened(pick, HeadWhy::Wide)),
-                    _ => Ok(pick),
+                    _ => Ok(led(pick, LEAD.text, vocab)?),
                 }
             }
         },
@@ -230,7 +292,7 @@ pub fn head_rows_of(
 
 /// The shipped list where `target`'s tokenizer, of `vocab` tokens, is the list's, else the full
 /// head: the tokenizer's half of [`head_rows_of`]'s unset rule, for a draft whose head is not the
-/// target's `output`.
+/// target's `output`. No list leads it.
 pub fn tokenizer_rows(target: &Split, vocab: u32) -> Result<HeadPick, HeadListError> {
     let digest = vocab_sha256(target).map_err(PlaceError::from)?;
     Ok(shipped_rows(SHIPPED.text, vocab, &digest)?)
@@ -254,10 +316,7 @@ pub(super) fn no_row_list(ty: GgmlType) -> PlacementError {
 /// list's vocabulary or digest is not the target's, else the list; any
 /// other refusal of the reader is the error.
 pub fn shipped_rows(text: &str, vocab: u32, digest: &[u8; 32]) -> Result<HeadPick, ShippedError> {
-    let got = sha256_hex(text.as_bytes());
-    if got != SHIPPED.sha256 {
-        return Err(ShippedError::Pinned { got });
-    }
+    pinned(&SHIPPED, text)?;
     let what = format!("the shipped list {}", SHIPPED.name);
     match parse_head_rows(&what, text, vocab, digest) {
         Ok(rows) => Ok(HeadPick {
@@ -288,7 +347,9 @@ pub enum HeadListError {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeadWhy, SHIPPED, ShippedError, WIDE_BELOW, shipped_rows, unset_wide, widened};
+    use super::{
+        HeadWhy, LEAD, SHIPPED, ShippedError, WIDE_BELOW, led, shipped_rows, unset_wide, widened,
+    };
     use models::headpick::{HEAD_ROWS_FORMAT, HeadRowsError, HeadSet};
 
     /// The digest the shipped list's first line names, as bytes.
@@ -315,12 +376,67 @@ mod tests {
         let pick = shipped_rows(SHIPPED.text, 248_320, &named_digest()).expect("the shipped list");
         assert_eq!(pick.why, HeadWhy::Shipped);
         match pick.rows {
-            HeadSet::List { ids, digest } => {
+            HeadSet::List { ids, digest, lead } => {
                 assert_eq!(ids.len(), 76_000);
                 assert_eq!(digest, named_digest());
+                assert_eq!(lead, None, "a pick by the tokenizer alone");
             }
             HeadSet::Full => panic!("the full head"),
         }
+    }
+
+    /// The leading list is of the shipped one's tokenizer and a part of it, in its order: 45,829
+    /// ids. A target of another tokenizer keeps the full head, and no other list is led by it.
+    #[test]
+    fn the_leading_list_is_a_part_of_the_shipped_one() {
+        let first = |l: &super::ListDef| l.text.lines().next().expect("a first line").to_string();
+        assert_eq!(
+            first(&LEAD).replace("rows=45829", "rows=76000"),
+            first(&SHIPPED)
+        );
+        let pick = shipped_rows(SHIPPED.text, 248_320, &named_digest()).expect("the shipped list");
+        let pick = led(pick, LEAD.text, 248_320).expect("the two lists");
+        assert_eq!(
+            (pick.lead_of(), pick.rows_of(248_320)),
+            (Some(45_829), 76_000)
+        );
+        assert_eq!(pick.why, HeadWhy::Shipped);
+        let HeadSet::List {
+            ids,
+            digest,
+            lead: Some(lead),
+        } = pick.rows.clone()
+        else {
+            panic!("no leading list");
+        };
+        assert_eq!(digest, named_digest());
+        assert!(lead.iter().all(|id| ids.binary_search(id).is_ok()));
+        assert_eq!(widened(pick, HeadWhy::Wide).lead_of(), None);
+
+        let mut other = named_digest();
+        other[0] ^= 1;
+        let full = shipped_rows(SHIPPED.text, 248_320, &other).expect("a pick");
+        assert_eq!(led(full.clone(), LEAD.text, 248_320), Ok(full));
+    }
+
+    /// The leading list's bytes are pinned, and one over another tokenizer than the list it leads
+    /// is refused by name, never read as no list.
+    #[test]
+    fn a_changed_leading_list_is_refused_by_name() {
+        let pick = shipped_rows(SHIPPED.text, 248_320, &named_digest()).expect("the shipped list");
+        let id = LEAD.text.replacen("\n7\n", "\n8\n", 1);
+        let err = led(pick.clone(), &id, 248_320).expect_err("refused");
+        assert!(matches!(err, ShippedError::Pinned { .. }), "{err}");
+        assert!(err.to_string().contains(LEAD.path), "{err}");
+        let mut other = pick;
+        if let HeadSet::List { digest, .. } = &mut other.rows {
+            digest[0] ^= 1;
+        }
+        let err = led(other, LEAD.text, 248_320).expect_err("refused");
+        assert!(
+            matches!(err, ShippedError::Rows(HeadRowsError::Digest { .. })),
+            "{err}"
+        );
     }
 
     /// The widened list is ascending, holds the shipped one and every id below
@@ -333,9 +449,10 @@ mod tests {
         };
         let wide = widened(pick, HeadWhy::Wide);
         assert_eq!(wide.why, HeadWhy::Wide);
-        let HeadSet::List { ids, digest } = wide.rows else {
+        let HeadSet::List { ids, digest, lead } = wide.rows else {
             panic!("the full head");
         };
+        assert_eq!(lead, None);
         assert_eq!((ids.len(), digest), (132_956, named_digest()));
         assert!(ids.windows(2).all(|w| w[0] < w[1]), "ascending");
         assert!(shipped.iter().all(|id| ids.binary_search(id).is_ok()));

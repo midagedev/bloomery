@@ -265,6 +265,7 @@ fn hw_qwen4exp_mtp_plan() {
         HeadSet::List {
             ids: ids.into(),
             digest,
+            lead: None,
         },
     )
     .unwrap_or_else(|e| panic!("MtpInputs::read with a list: {e}"));
@@ -501,6 +502,7 @@ fn hw_qwen4exp_mtp_plan() {
         HeadSet::List {
             ids: vec![0u32, 1].into(),
             digest: [0; 32],
+            lead: None,
         },
     )
     .err()

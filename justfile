@@ -2374,11 +2374,12 @@ gate-gpu-qwen4exp-nvfp4-cut:
 # store and row map hold its plan's bytes, its token_embd and output are the target's own buffers at their addresses,
 # and Mtp38::open's refusals — then every graph of ik's MTP draft set (mtp-qwen4exp) replayed teacher-forced — eh_proj,
 # l_out and the head's logits within their derived bands, the router's flips named, the argmax ik's where its margin
-# clears the band — the row-list head against the full head, the target's streams paired with ik's hidden rows, the
-# captured walks = the eager ones, and the refusals and the NaN fault. Loads the whole host set: alone in a batch, under
-# the big-load lock. On the fixture variant q38glue (BLOOMERY_FIXTURE_VARIANT) the draft borrows a Q4_K embedding and a
-# Q5_K output, over which the unset head is the widened list of 132,956 rows. A list over a Q3_K output, which no row-list
-# launch reads, is refused by name on the target's header with its output's type changed.
+# clears the band — the row-list head against the full head, the switch and the tails of a head of two lists, the
+# target's streams paired with ik's hidden rows, the captured walks = the eager ones, and the refusals and the NaN
+# fault. Loads the whole host set: alone in a batch, under the big-load lock. On the fixture variant q38glue
+# (BLOOMERY_FIXTURE_VARIANT) the draft borrows a Q4_K embedding and a Q5_K output, over which the unset head is the
+# widened list of 132,956 rows. A list over a Q3_K output, which no row-list launch reads, is refused by name on the
+# target's header with its output's type changed.
 # solo-real, reason r1 (the whole host set under the big-load lock; not both cards, no host-memory pin): the fixture tier balances it.
 [group('solo-real')]
 [group('v41-load')]
@@ -2866,11 +2867,13 @@ gate-runtime:
 
 # The model description crate (crates/models, host only): the shape selector's rows — every model
 # the tree runs selects its router and flash instance, a shape between or outside the rows is
-# refused by name, no two rows overlap — and the shipped MTP head list's miss rate on each held-out
-# language set (tests/head_coverage.rs: under the break-even, held-out text no input of the build).
+# refused by name, no two rows overlap — and the two shipped MTP head lists' miss rate on the held-out
+# language sets each scores (tests/head_coverage.rs: under the break-even, held-out text no input of
+# the build); then which of the two scores each language, and when a text changes it (the model crate's
+# tests/head_switch.rs).
 [group('canary')]
 gate-models:
-    ./tools/box.sh 'bash tools/gate.sh -p bloomery-models --lib --test head_coverage -- --nocapture'
+    ./tools/box.sh 'bash tools/gate.sh -p bloomery-models --lib --test head_coverage -- --nocapture && bash tools/gate.sh -p bloomery-model --test head_switch -- --nocapture'
 
 # The session crate's host tests (crates/app, a device-linked crate, so cargo oxide test): a fault
 # read at a step, a group end or a call end is one SessionError::Fault; with the `dspark` feature, the draft's
