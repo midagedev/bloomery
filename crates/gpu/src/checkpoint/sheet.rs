@@ -10,6 +10,10 @@
 //! planes the stream is about to write again. Every way the planes come back as [`HostPlane`]s of
 //! the same values, so what puts a state back does not ask how it was saved: a read of a plane waits
 //! for the copy that fills it ([`HostPlane::values`]).
+//!
+//! The stream a save is given is its caller's: what it runs next waits for the copy by the caller's own
+//! rule. A plane another stream writes names it ([`Sheet::written_on`]), and the copy keeps the order
+//! with that one itself: it reads the plane after what the stream holds and before what it is given next.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -17,7 +21,7 @@ use std::sync::Arc;
 use cuda_core::{CudaStream, DeviceBuffer};
 
 use super::saved::{LaneCopy, SaveLane};
-use super::staging::{NoRoom, Staged};
+use super::staging::{NoRoom, Staged, Staging};
 use crate::GpuError;
 use crate::tensor::{HostFill, Pitched, dtoh_2d, host_filled_beside};
 
@@ -150,6 +154,7 @@ pub enum Part {
     Rest,
 }
 
+#[derive(Clone)]
 struct Slot {
     /// The plane's first byte in an extent that holds the whole sheet.
     at: usize,
@@ -181,9 +186,16 @@ pub struct Sheet<'a> {
     extent: usize,
     front: Vec<Read<'a>>,
     rest: Vec<Read<'a>>,
+    /// The streams beside the caller's that write planes of the front.
+    writers: Vec<&'a CudaStream>,
 }
 
 impl<'a> Sheet<'a> {
+    /// `stream`, beside the one a save is given, writes planes of the front.
+    pub fn written_on(&mut self, stream: &'a CudaStream) {
+        self.writers.push(stream);
+    }
+
     /// A host plane of `len` values.
     pub fn plane<T: PlaneValue>(&mut self, len: usize) -> Result<Place<T>, GpuError> {
         let over = || shape(format!("a plane of {len} values passes usize"));
@@ -263,6 +275,11 @@ impl<'a> Sheet<'a> {
         self.planes.iter().map(|p| p.bytes).sum()
     }
 
+    /// The pinned bytes the planes take of a save lane's staging ([`Sheet::send`]).
+    pub fn staged_bytes(&self) -> Result<u64, GpuError> {
+        Staging::takes(self.extent / size_of::<u16>(), 0)
+    }
+
     /// The planes filled on `stream`, waited for here, in pageable memory: that of `pages`, plane by
     /// plane in the order they were given out, where it is as large and of the kind.
     pub fn take(&self, stream: &CudaStream, pages: Vec<Pages>) -> Result<Planes, GpuError> {
@@ -275,6 +292,9 @@ impl<'a> Sheet<'a> {
                 None => (slot.filled)(stream, slot.len)?,
             });
         }
+        for writer in &self.writers {
+            stream.wait(&writer.record_event(None)?)?;
+        }
         let at: Vec<*mut u8> = filled.iter_mut().map(Pages::start).collect();
         // SAFETY: each pointer is its plane's memory of the slot's bytes, in `filled`, which is
         // neither read nor freed before the synchronize below, that every path takes.
@@ -285,17 +305,26 @@ impl<'a> Sheet<'a> {
         let waited = stream.synchronize();
         sent?;
         waited?;
-        Ok(Planes::Owned(filled.into_iter().map(Some).collect()))
+        Ok(self.hand_out(Held::Owned(filled.into_iter().map(Some).collect())))
     }
 
-    /// The planes filled on `lane` after everything the streams `after` hold so far, in one extent of
-    /// its staging, and the copy, still running. With `keeps`, a call that keeps the sequence's first
-    /// `keeps` positions waits for the front of it, and any other for all of it. [`NoRoom`], nothing
-    /// enqueued, when the staging has no free extent for the planes.
+    /// The planes in `held`, for the places given out.
+    fn hand_out(&self, held: Held) -> Planes {
+        Planes {
+            slots: self.planes.clone(),
+            held,
+        }
+    }
+
+    /// The planes filled on `lane` after everything `stream` and the planes' other writers hold so far,
+    /// in one extent of its staging, and the copy, still running. With `keeps`, a call that keeps the
+    /// sequence's first `keeps` positions waits for the front of it, and any other for all of it; the
+    /// other writers are held back on the card until their planes are read. [`NoRoom`], nothing enqueued,
+    /// when the staging has no free extent for the planes.
     pub fn send(
         &self,
         lane: &SaveLane,
-        after: &[&CudaStream],
+        stream: &CudaStream,
         keeps: Option<u32>,
     ) -> Result<Result<(Planes, LaneCopy), NoRoom>, GpuError> {
         if keeps == Some(0) && !self.rest.is_empty() {
@@ -312,8 +341,12 @@ impl<'a> Sheet<'a> {
         // and neither read nor returned before the copy lands: the end event is held with it below,
         // and a failure in `run` waits for the lane's stream first.
         let at = |p: usize| unsafe { base.add(self.planes[p].at) };
+        let after: Vec<&CudaStream> = [stream]
+            .into_iter()
+            .chain(self.writers.iter().copied())
+            .collect();
         let copy = lane.run(
-            after,
+            &after,
             keeps.map(|n| (n, self.front.iter().map(Read::bytes).sum())),
             self.bytes() as u64,
             // SAFETY: `at`'s reasons, for the plane it points into.
@@ -323,9 +356,13 @@ impl<'a> Sheet<'a> {
             None,
         )?;
         staged.hold(Arc::clone(copy.end()));
-        let mem = Arc::new(staged);
-        let at = self.planes.iter().map(|s| s.at).collect();
-        Ok(Ok((Planes::Staged { mem, at }, copy)))
+        for writer in &self.writers {
+            match copy.front() {
+                Some(front) => front.hold_back(writer)?,
+                None => writer.wait(copy.end())?,
+            }
+        }
+        Ok(Ok((self.hand_out(Held::Staged(Arc::new(staged))), copy)))
     }
 
     /// The planes as `stream` has written them so far, for a caller about to write them again there: on
@@ -339,7 +376,7 @@ impl<'a> Sheet<'a> {
         pages: Vec<Pages>,
     ) -> Result<Planes, GpuError> {
         if let Some(lane) = lane
-            && let Ok((planes, copy)) = self.send(lane, &[stream], None)?
+            && let Ok((planes, copy)) = self.send(lane, stream, None)?
         {
             stream.wait(copy.end())?;
             return Ok(planes);
@@ -382,29 +419,42 @@ unsafe fn enqueue(
 }
 
 /// The planes a sheet filled, or whose copy still runs, taken one by one by the places it gave out.
-pub enum Planes {
+pub struct Planes {
+    /// The sheet's planes, in the order of its places.
+    slots: Vec<Slot>,
+    held: Held,
+}
+
+/// The memory of a sheet's planes.
+enum Held {
     Owned(Vec<Option<Pages>>),
-    Staged {
-        mem: Arc<Staged>,
-        /// Each plane's first byte in the extent.
-        at: Vec<usize>,
-    },
+    /// One extent, each plane at its slot's byte.
+    Staged(Arc<Staged>),
 }
 
 impl Planes {
-    /// The plane at `place`. Refused by name for a place of another sheet, and for a plane of pageable
-    /// memory taken before.
+    /// The plane at `place`. Refused by name where the sheet gave out no such place (past its planes, or
+    /// of values another in number or kind than the plane's there), and for a plane of pageable memory
+    /// taken before.
     pub fn get<T: PlaneValue>(&mut self, place: Place<T>) -> Result<HostPlane<T>, GpuError> {
-        let other = || shape(format!("no plane {} to take", place.index));
-        let mem = match self {
-            Planes::Owned(pages) => {
-                let pages = pages.get_mut(place.index).and_then(Option::take);
-                Mem::Owned(pages.and_then(T::own).ok_or_else(other)?)
+        let Place { index, len, .. } = place;
+        let slot = self.slots.get(index);
+        let slot = slot
+            .filter(|s| s.len == len && s.bytes == len * size_of::<T>())
+            .ok_or_else(|| {
+                let z = size_of::<T>();
+                shape(format!("no plane {index} of {len} values of {z} bytes"))
+            })?;
+        let mem = match &mut self.held {
+            Held::Owned(pages) => {
+                let pages = pages.get_mut(index).and_then(Option::take);
+                let taken = || shape(format!("plane {index} is taken already"));
+                Mem::Owned(pages.and_then(T::own).ok_or_else(taken)?)
             }
-            Planes::Staged { mem, at } => Mem::Staged {
+            Held::Staged(mem) => Mem::Staged {
                 mem: Arc::clone(mem),
-                at: *at.get(place.index).ok_or_else(other)?,
-                len: place.len,
+                at: slot.at,
+                len,
             },
         };
         Ok(HostPlane { mem })
@@ -468,5 +518,78 @@ impl<T: PlaneValue> HostPlane<T> {
             Mem::Owned(v) => Some(T::pages(v)),
             Mem::Staged { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DeviceBufferRaw;
+    use crate::checkpoint::hold::Hold;
+
+    const ROOM: u64 = 2 << 20;
+
+    /// A plane is taken once, and only by a place that is its own in number and
+    /// kind: a place of another sheet whose plane there is longer, shorter or of
+    /// other values is refused, and the plane stays to be taken.
+    #[test]
+    fn a_place_of_another_sheet_takes_no_plane() {
+        let mut sheet = Sheet::default();
+        let place = sheet.plane::<u16>(4).expect("a plane");
+        let pages = vec![Some(Pages::U16(vec![7; 4]))];
+        let mut planes = sheet.hand_out(Held::Owned(pages));
+        let mut other = Sheet::default();
+        let longer = other.plane::<u16>(8).expect("a plane");
+        let second = other.plane::<u16>(4).expect("a plane");
+        let mut wide = Sheet::default();
+        let words = wide.plane::<u32>(4).expect("a plane");
+        let halves = wide.plane::<u32>(2).expect("a plane");
+        assert!(planes.get(longer).is_err(), "8 values of a plane of 4");
+        assert!(planes.get(second).is_err(), "a second plane of one");
+        assert!(planes.get(words).is_err(), "4 words of a plane of 4 halves");
+        assert!(
+            planes.get(Place { index: 0, ..halves }).is_err(),
+            "2 words of a plane of as many bytes"
+        );
+        let plane = planes.get(place).expect("its own place");
+        assert_eq!(plane.values().expect("owned values"), [7; 4]);
+        assert!(planes.get(place).is_err(), "a plane taken twice");
+    }
+
+    /// The planes [`Sheet::keep`] makes on a lane are those the stream held at
+    /// the call, whatever it is given next: with the lane shut, the plane is
+    /// zeroed on the stream right after the call, and the copy still reads what
+    /// stood before. Mutant: the stream not held back until the copy has read
+    /// (`keep` without its `stream.wait`): the plane comes back as zeros.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_kept_plane_is_read_before_the_streams_next_write() {
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let stood: Vec<u16> = (1..=4096).collect();
+        let mut buf = DeviceBuffer::from_host(&stream, &stood).expect("a plane");
+        let lane = SaveLane::new(&ctx, ROOM).expect("a lane");
+        stream.synchronize().expect("the plane is in");
+        let hold = Hold::on(lane.stream()).expect("a held lane");
+        let (place, mut planes) = {
+            let mut sheet = Sheet::default();
+            let place = sheet.whole(&buf).expect("a place");
+            let planes = sheet.keep(Some(&lane), &stream, Vec::new());
+            (place, planes.expect("a copy behind the hold"))
+        };
+        assert!(
+            matches!(planes.held, Held::Staged(_)),
+            "the lane had room: the plane is on it"
+        );
+        buf.zero_raw(&stream).expect("the next write");
+        // Time for a write nothing holds back to reach the card.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        hold.open();
+        let plane = planes.get(place).expect("the plane");
+        assert_eq!(plane.values().expect("a landed copy"), stood);
+        stream.synchronize().expect("the next write ran");
+        assert_eq!(
+            buf.to_host_vec(&stream).expect("the plane now"),
+            vec![0; stood.len()]
+        );
     }
 }

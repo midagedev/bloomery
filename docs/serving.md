@@ -727,7 +727,9 @@ llama-server's `-1` (no limit) is refused: the cache is host memory beside the l
   a shared system prompt stays in the live slot for another question.
 - Saving runs off the request path on the seats with a copy stream of their own (Qwen3.8, GLM-5.3, MiniMax-M3, Muse Spark,
   Muse Glimmer, Mistral Large 4, Mistral 5): a finished request's state is copied as the server goes on, into host memory the
-  load pins for it, all of `--cache-ram` at once. A request that starts another conversation waits for what is left of that
+  load pins for it, all of `--cache-ram` at once. Muse Glimmer pins more beside it, which the budget does not count: a copy
+  of the window rings a slot, and one of a DFlash2 draft's context, as the last prompt left them, which the next turn goes
+  back to. A request that starts another conversation waits for what is left of the state's
   copy on the card; the state's checkpoints, which are in host memory already, are copied beside it and not waited for. One
   that goes on with the same conversation on Muse Glimmer and Mistral 5 waits at most for the copy's front, the parts the
   conversation writes again (Muse Glimmer's window rings, 102 MB, and the rows of the last reply; Mistral 5's convolution
@@ -745,10 +747,11 @@ llama-server's `-1` (no limit) is refused: the cache is host memory beside the l
   does not restore, and
   `avoided > 1.1 × reread`, where `reread` is those rows times the cost of a prompt row (the time over the rows of the
   slot's last eight prompts of 32 rows or more) and `avoided` is the wait the skipped copy would have cost the next
-  request: the copy's time (the snapshot's bytes at the rate of the last copy) less the gap to that request where the
-  copy runs on the card's copy stream, the whole copy's time where the request would wait for it on its own path. The
-  gap is the median of the slot's last three gaps from a request's end to the next arrival, 0 with a request already
-  queued. The read is priced as certain, as if the state were asked for again, and the cost of a row carries a call's
+  request: where the copy runs on the card's copy stream, the time it keeps that request waiting (until the slot is read,
+  at the rate of the last copy; the last copy's front where the slot's last request went on with its conversation and the
+  seat's copies have one) less the gap to that request; the whole copy's time where the request would wait for it on its
+  own path. The gap is the median of the slot's last three gaps from a request's end to the next arrival, 0 with a request
+  already queued. The read is priced as certain, as if the state were asked for again, and the cost of a row carries a call's
   fixed cost, so the rule errs toward saving. A term not known yet (no gap, no copy timed, no prompt timed) saves
   the state as before, and so does a copy rate more than 128 skips old: one copy then reads it again.
   Which seats ask which question: the seats that copy on a stream of their own (the list above) ask at the end of each

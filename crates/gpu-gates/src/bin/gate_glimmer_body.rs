@@ -168,6 +168,9 @@
 //!   (`seq_save`), taken before it; the front fills the bytes of every ring and of the full-attention rows a call that goes on
 //!   from the prompt's end may write; and the state put back on another slot steps as the first did, bit for bit. Mutant: the
 //!   rings laid in the rest of the copy (`gpu-glimmer/src/seq.rs`, `LayerCopy::rows`, the two parts swapped).
+//! - `slots_marked_beside_a_state_<load>`: a save lane (`seq_lane`) has room for every slot's mark of its prompt's end
+//!   (`seq_mark`) beside the bytes it was asked for: with all the marks on it, what is left is those bytes, and a slot's state
+//!   fits them. Mutant: the lane sized to the asked bytes alone: the marks take the state's room, and the save finds none.
 //! - `slots_host_refused`: a load whose first layer the host runs refuses a pass of several slots by name.
 //! - `finite_and_fault_clean`: every row read (taps and logits, both models) is finite and the fault words clean; the slot clauses
 //!   read their own loads' fault words.
@@ -252,7 +255,7 @@ mod gate {
         attention_take_arm_sites, draft_tap_width, pass_graphs, pass_take_arm_sites,
         pass_take_ffn_fused, pass_take_ffn_w4a16, pass_take_joins, prefill_inputs_shaped,
         price_slots, prompt, prompt_on_card, prompt_steps, prompt_tapped, rows_wide, seq_bytes,
-        seq_lane, seq_prompt_end, seq_resume, seq_save, seq_save_async, seq_save_bytes,
+        seq_lane, seq_mark, seq_prompt_end, seq_resume, seq_save, seq_save_async, seq_save_bytes,
         set_attention_fp4, set_attention_narrow, set_attention_tiles, set_draft_taps,
         set_pass_dense, set_pass_join, set_prompt_arms, set_rows_exact, set_slots_exact, set_taps,
         take_taps,
@@ -3062,7 +3065,7 @@ mod gate {
         let pos = m.pos();
         let bytes = seq_save_bytes(m, None)?;
         let (want, _) = seq_save(m, None)?;
-        let lane = seq_lane(m, 2 * bytes)?;
+        let lane = seq_lane(m, 2 * bytes, None)?;
         let ((got, _), copy) = seq_save_async(m, &lane, None)?.map_err(GateError::from)?;
         let front = copy.front().ok_or("a copy with no front")?.clone();
         front.wait()?;
@@ -3093,6 +3096,54 @@ mod gate {
                 && front.keeps() < pos
                 && front.bytes() == written
                 && same == fed.len(),
+        );
+        Ok(())
+    }
+
+    /// Clause `slots_marked_beside_a_state_<load>` (the module doc).
+    fn slots_marked_beside_a_state(
+        ok: &mut bool,
+        m: &mut GlimmerModel,
+        name: &str,
+        seqs: &[SlotSeq],
+    ) -> Result<(), GateError> {
+        /// What a pool's extents are whole numbers of.
+        const GRAIN: u64 = 2 << 20;
+        let past = 1;
+        m.select_slot(past)?;
+        m.reset()?;
+        prompt(m, &seqs[past].0)?;
+        // One grain for the last in part, one for the planes' cache lines.
+        let asked = (seq_save_bytes(m, None)? / GRAIN + 2) * GRAIN;
+        let lane = seq_lane(m, asked, None)?;
+        for (slot, (ids, _)) in seqs.iter().enumerate() {
+            m.select_slot(slot)?;
+            m.reset()?;
+            prompt(m, ids)?;
+            seq_prompt_end(m)?;
+            seq_mark(m, Some(&lane))?;
+        }
+        let pool = lane.staging().stats();
+        let left = pool.held - pool.lent;
+        m.select_slot(past)?;
+        let short = match seq_save_async(m, &lane, None)? {
+            Ok((_, copy)) => {
+                copy.land()?;
+                None
+            }
+            Err(short) => Some(short.to_string()),
+        };
+        check(
+            ok,
+            &format!("slots_marked_beside_a_state_{name}"),
+            &format!(
+                "{} slots' marks hold {} bytes of a lane of {}, {left} left of the {asked} asked for; the state's save: {}",
+                seqs.len(),
+                pool.lent,
+                pool.held,
+                short.as_deref().unwrap_or("on the lane")
+            ),
+            seqs.len() == m.slots() && pool.lent > 0 && left == asked && short.is_none(),
         );
         Ok(())
     }
@@ -3156,6 +3207,7 @@ mod gate {
                 dims,
             )?;
             slots_saved_on_a_lane(ok, (&mut m, &mut *health), name, &seqs[1], (&inputs, vocab))?;
+            slots_marked_beside_a_state(ok, &mut m, name, &seqs)?;
             let poisoned = m.poisoned();
             let fault = m.body_parts(NAME)?.0.fault()?;
             check(

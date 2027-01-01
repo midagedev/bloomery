@@ -1299,23 +1299,34 @@ impl Checkpoints {
             });
         };
         self.took(at, slot, evicted);
-        self.unread(slot)?;
-        let Some(dst) = self.slots.get_mut(slot) else {
-            self.clear();
-            return Err(GpuError::State {
-                what: WHAT,
-                missing: "the adopted point's slot",
-            });
-        };
-        dst.wait_done()?;
-        let mut off = 0;
-        for b in &mut dst.bufs {
-            let n = b.len();
-            b.as_mut_slice().copy_from_slice(&src[off..off + n]);
-            off += n;
+        match self.adopted_slot(slot) {
+            Ok(dst) => {
+                let mut off = 0;
+                for b in &mut dst.bufs {
+                    let n = b.len();
+                    b.as_mut_slice().copy_from_slice(&src[off..off + n]);
+                    off += n;
+                }
+                dst.holds = whole.then_some(at);
+                Ok(())
+            }
+            Err(e) => {
+                // The slot holds another point's bytes: none may name it.
+                self.clear();
+                Err(e)
+            }
         }
-        dst.holds = whole.then_some(at);
-        Ok(())
+    }
+
+    /// Slot `slot` for the host to write, once no copy reads or fills it.
+    fn adopted_slot(&mut self, slot: usize) -> Result<&mut Slot, GpuError> {
+        self.unread(slot)?;
+        let dst = self.slots.get_mut(slot).ok_or(GpuError::State {
+            what: WHAT,
+            missing: "the adopted point's slot",
+        })?;
+        dst.wait_done()?;
+        Ok(dst)
     }
 
     /// The window rows `src` of the point [`Checkpoints::adopt_stores`] put at `at`, every plane's one after

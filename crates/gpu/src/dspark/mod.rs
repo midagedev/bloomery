@@ -12,7 +12,7 @@
 
 use crate::DeviceBufferRaw;
 use crate::checkpoint::saved::SaveLane;
-use crate::checkpoint::sheet::{HostPlane, Place, Planes, Sheet};
+use crate::checkpoint::sheet::{HostPlane, Pages, Place, Planes, Sheet};
 use crate::draft_taps::CardTaps;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
@@ -337,20 +337,15 @@ pub struct DraftContext<'a> {
 }
 
 impl<'a> DraftContext<'a> {
-    /// The stream the draft writes its context on: a copy reads the context after it, and what it is
-    /// given next waits for the copy.
-    #[must_use]
-    pub fn stream(&self) -> &'a CudaStream {
-        self.stream
-    }
-
-    /// The context in the front of `sheet`'s copy. [`DraftPlaces::mark`] makes the mark of the planes.
+    /// The context in the front of `sheet`'s copy, which keeps the order with the draft's own stream
+    /// ([`Sheet::written_on`]). [`DraftPlaces::mark`] makes the mark of the planes.
     pub fn lay(self, sheet: &mut Sheet<'a>) -> Result<DraftPlaces, GpuError> {
         let LayersContext {
             base,
             count,
             planes,
         } = self.layers;
+        sheet.written_on(self.stream);
         Ok(DraftPlaces {
             positions: self.positions,
             base,
@@ -361,13 +356,11 @@ impl<'a> DraftContext<'a> {
         })
     }
 
-    /// The context on the host ([`Sheet::keep`]), in the pages of `last` where it is not on `lane`.
-    fn mark(self, lane: Option<&SaveLane>, last: Option<DraftMark>) -> Result<DraftMark, GpuError> {
+    /// The context on the host ([`Sheet::keep`]), in `pages` where it is not on `lane`.
+    fn mark(self, lane: Option<&SaveLane>, pages: Vec<Pages>) -> Result<DraftMark, GpuError> {
         let stream = self.stream;
         let mut sheet = Sheet::default();
         let places = self.lay(&mut sheet)?;
-        let last = last.map_or_else(Vec::new, |m| m.layers.planes);
-        let pages = last.into_iter().filter_map(HostPlane::into_pages).collect();
         places.mark(&mut sheet.keep(lane, stream, pages)?)
     }
 }
@@ -413,6 +406,14 @@ impl DraftMark {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.layers.planes.iter().map(HostPlane::bytes).sum()
+    }
+
+    /// The mark's pageable memory, for the next to fill ([`DsparkBody::mark`]); none of a mark on a save
+    /// lane, whose staging goes back to the lane here.
+    #[must_use]
+    pub fn into_pages(self) -> Vec<Pages> {
+        let planes = self.layers.planes.into_iter();
+        planes.filter_map(HostPlane::into_pages).collect()
     }
 
     /// Whether a draft put back here can stand at `to` ([`DsparkBody::go_back`]).
@@ -1576,14 +1577,15 @@ impl<L: DraftLayers> DsparkBody<L> {
 
     /// The draft's context on the host, for [`DsparkBody::go_back`]; `None` where the layers take none
     /// back. On `lane` where it has room for it, the draft's next work held back on the card until it is
-    /// read; else waited for here, in the pages of `last`, a mark of this draft no longer wanted.
+    /// read; else waited for here, in `pages`, those of a mark of this draft no longer wanted
+    /// ([`DraftMark::into_pages`]).
     pub fn mark(
         &self,
         gpu: &Gpu,
         lane: Option<&SaveLane>,
-        last: Option<DraftMark>,
+        pages: Vec<Pages>,
     ) -> Result<Option<DraftMark>, GpuError> {
-        self.context(gpu).map(|c| c.mark(lane, last)).transpose()
+        self.context(gpu).map(|c| c.mark(lane, pages)).transpose()
     }
 
     /// Whether the layers can take rows back ([`DraftLayers::cuts`]).
@@ -1903,6 +1905,98 @@ fn put_embedded(host: &mut [u32], table: &HostEmbed, last: u32, mask: u32) {
         let src = row(if i == 0 { last } else { mask });
         for (w, &b) in out.iter_mut().zip(src) {
             *w = u32::from(b) << 16;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoint::hold::Hold;
+    use crate::checkpoint::saved::SaveLane;
+
+    const STOOD: [u16; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    fn context<'a>(plane: &'a DeviceBuffer<u16>, stream: &'a CudaStream) -> DraftContext<'a> {
+        DraftContext {
+            positions: Positions::new(None).expect("positions"),
+            layers: LayersContext {
+                base: Some(0),
+                count: 1,
+                planes: vec![plane],
+            },
+            stream,
+        }
+    }
+
+    /// The context copied beside a sequence's rows, in a save given the
+    /// sequence's stream alone: as it is saved on `lane`, or waited for.
+    fn saved(context: DraftContext<'_>, engine: &CudaStream, lane: Option<&SaveLane>) -> DraftMark {
+        let mut sheet = Sheet::default();
+        let places = context.lay(&mut sheet).expect("places");
+        let mut planes = match lane {
+            Some(lane) => {
+                let sent = sheet.send(lane, engine, Some(1)).expect("a copy");
+                sent.expect("room for the plane").0
+            }
+            None => sheet.take(engine, Vec::new()).expect("a copy"),
+        };
+        places.mark(&mut planes).expect("the mark")
+    }
+
+    /// A draft writes its context on a stream of its own, which a save beside
+    /// the sequence is not given: what the draft is given after the save waits
+    /// until the copy has read the context. With the lane shut, the plane is
+    /// zeroed on the draft's stream right after the save, and the mark still
+    /// holds what stood. Mutants, each giving zeros: the writers not held back
+    /// (`Sheet::send` without its `hold_back`), the draft's stream not named
+    /// (`DraftContext::lay` without its `written_on`).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_saved_context_is_read_before_the_drafts_next_write() {
+        let (ctx, engine) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let draft = ctx.new_stream().expect("the draft's stream");
+        let mut plane = DeviceBuffer::from_host(&draft, &STOOD).expect("a plane");
+        let lane = SaveLane::new(&ctx, 2 << 20).expect("a lane");
+        draft.synchronize().expect("the plane is in");
+        let hold = Hold::on(lane.stream()).expect("a held lane");
+        let mark = saved(context(&plane, &draft), &engine, Some(&lane));
+        plane.zero_raw(&draft).expect("the draft's next write");
+        // Time for a write nothing holds back to reach the card.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        hold.open();
+        let held = mark.layers.planes[0].values().expect("a landed copy");
+        assert_eq!(held, STOOD, "the copy read the draft's later write");
+        draft.synchronize().expect("the next write ran");
+    }
+
+    /// The context is copied as the draft's stream leaves it, whichever way the
+    /// save is made: with that stream shut before a write of the plane, a save
+    /// on the lane and one the caller waits for both read the written values.
+    /// Mutants, each giving the values before the write: `SaveLane::run` after
+    /// the engine's stream alone (`Sheet::send`), `Sheet::take` without its
+    /// wait for the writers.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_saved_context_follows_the_drafts_pending_writes() {
+        use std::time::Duration;
+        let (ctx, engine) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let draft = ctx.new_stream().expect("the draft's stream");
+        let lane = SaveLane::new(&ctx, 2 << 20).expect("a lane");
+        for lane in [Some(&lane), None] {
+            let mut plane = DeviceBuffer::from_host(&draft, &STOOD).expect("a plane");
+            draft.synchronize().expect("the plane is in");
+            let hold = Hold::on(&draft).expect("the draft's stream shut");
+            plane.zero_raw(&draft).expect("a pending write");
+            let mark = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(200));
+                    hold.open();
+                });
+                saved(context(&plane, &draft), &engine, lane)
+            });
+            let held = mark.layers.planes[0].values().expect("a landed copy");
+            assert_eq!(held, [0; 8], "on a lane: {}", lane.is_some());
         }
     }
 }

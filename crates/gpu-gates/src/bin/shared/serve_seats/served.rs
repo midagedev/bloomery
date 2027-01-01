@@ -31,6 +31,7 @@ use app::dspark::CardDspark;
 use app::{Keep, Prompt, RowsLog, Session, SessionError};
 use bloomery_gpu::GpuError;
 use bloomery_gpu::checkpoint::saved::SaveLane;
+use bloomery_gpu::checkpoint::sheet::Pages;
 use bloomery_gpu::dspark::{DraftContext, DraftLayers, DraftMark};
 use bloomery_gpu::model::{ChainBody, Rollback, Rows, Slots};
 use bloomery_gpu_gates::GateError;
@@ -75,11 +76,11 @@ where
     fn restart(&mut self) -> Result<(), GpuError>;
 
     /// The draft's context on the host, to go back to; `None` where it keeps none. On `lane` where it
-    /// has room for it, else in the pages of `last`.
+    /// has room for it, else in `pages`.
     fn mark(
         &mut self,
         lane: Option<&SaveLane>,
-        last: Option<DraftMark>,
+        pages: Vec<Pages>,
     ) -> Result<Option<DraftMark>, GpuError>;
 
     /// The context [`Spark::mark`] copies, where it stands.
@@ -152,9 +153,9 @@ where
     fn mark(
         &mut self,
         lane: Option<&SaveLane>,
-        last: Option<DraftMark>,
+        pages: Vec<Pages>,
     ) -> Result<Option<DraftMark>, GpuError> {
-        CardDspark::<L>::mark(self, lane, last)
+        CardDspark::<L>::mark(self, lane, pages)
     }
 
     fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError> {
@@ -227,7 +228,7 @@ trait Driven<B: ChainBody + 'static> {
     fn mark(
         &mut self,
         lane: Option<&SaveLane>,
-        last: Option<DraftMark>,
+        pages: Vec<Pages>,
     ) -> Result<Option<DraftMark>, GpuError>;
     fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError>;
     fn takes_back(&self, to: u32) -> bool;
@@ -297,9 +298,9 @@ where
     fn mark(
         &mut self,
         lane: Option<&SaveLane>,
-        last: Option<DraftMark>,
+        pages: Vec<Pages>,
     ) -> Result<Option<DraftMark>, GpuError> {
-        self.draft_mut().draft_mut().mark(lane, last)
+        self.draft_mut().draft_mut().mark(lane, pages)
     }
 
     fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError> {
@@ -803,10 +804,10 @@ where
     pub fn mark(
         &mut self,
         lane: Option<&SaveLane>,
-        last: Option<DraftMark>,
+        pages: Vec<Pages>,
     ) -> Result<Option<DraftMark>, GateError> {
         match &mut self.dspark {
-            Some(d) => Ok(d.window.mark(lane, last)?),
+            Some(d) => Ok(d.window.mark(lane, pages)?),
             None => Ok(None),
         }
     }

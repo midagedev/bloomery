@@ -32,6 +32,7 @@ pub mod cache;
 pub mod combine;
 pub mod costs;
 pub mod dspark;
+pub mod endmark;
 pub mod hc_gated;
 mod history;
 pub mod hostread;

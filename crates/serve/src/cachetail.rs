@@ -23,8 +23,13 @@
 //!                                (`Slot::save_held`): the request is here and
 //!                                waits for all of it
 //! copy_est = bytes ÷ rate        the bytes the snapshot would hold, at the rate
-//!                                of the last copy that landed (over the time it
-//!                                read the slot) or was taken
+//!                                the last copy took them whole (on the request
+//!                                path), or the last one on the copy stream as far
+//!                                as the next request waits for it
+//!                                (`Pending::with_front`): until it had read the
+//!                                slot, or, where the slot's last request went on
+//!                                with its conversation and so the next is expected
+//!                                to, at most the last copy's front
 //! reread   = rows × per_row      `rows` the cache cannot restore of the state;
 //!                                `per_row` the slot's own prompt rate, ms a row
 //!                                over its last prompts
@@ -64,6 +69,8 @@
 //! [`Ask`], not around [`skips`].
 
 use std::time::{Duration, Instant};
+
+use crate::engine::Landed;
 
 /// The lever that sets the bound: rows, `0` is off (a state is copied whenever
 /// the cache does not keep all of it). Registered in `bloomery-levers`.
@@ -181,36 +188,79 @@ impl Gap {
     }
 }
 
-/// The copy rate, the last copy that landed or was taken: bytes a ms, and the
-/// skips since it was read.
+/// What a copy costs who waits for it, by the last copies. A request that takes
+/// one on its own path waits for all of it, one that finds it on the copy stream
+/// for a part: two rates, each read off the copies it is asked about.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Rate {
-    bytes_per_ms: Option<f64>,
+    /// Of the whole copy, wherever the last one ran.
+    copy: Option<Reading>,
+    /// Of a copy off the request path, until it had read the slot.
+    slot: Option<Reading>,
+    /// How long the last copy with a front kept a call that goes on with the
+    /// conversation waiting. A front is what such a call writes again, so a
+    /// longer state has no longer one.
+    front_ms: Option<f64>,
+}
+
+/// A rate as one copy gave it, and the skips since.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    bytes_per_ms: f64,
     skips: u32,
 }
 
+impl Reading {
+    /// Of `bytes` in `ms`; `None` for a copy the engine did not time (0 ms).
+    fn of(bytes: u64, ms: f64) -> Option<Reading> {
+        (ms > 0.0 && bytes > 0).then(|| Reading {
+            bytes_per_ms: bytes as f64 / ms,
+            skips: 0,
+        })
+    }
+
+    /// `bytes` at this rate, in ms; `None` once it is [`STALE`] skips old.
+    fn ms(self, bytes: u64) -> Option<f64> {
+        (self.skips < STALE).then(|| bytes as f64 / self.bytes_per_ms)
+    }
+}
+
 impl Rate {
-    /// A copy of `bytes` kept its slot for `slot_ms`, which is what a request
-    /// waits for. A copy the engine did not time (0 ms) says nothing.
-    pub(crate) fn landed(&mut self, bytes: u64, slot_ms: f64) {
-        if slot_ms > 0.0 && bytes > 0 {
-            self.bytes_per_ms = Some(bytes as f64 / slot_ms);
-            self.skips = 0;
-        }
+    /// A copy of `bytes` took `ms` of a request's path: nothing about one beside
+    /// it. A copy the engine did not time says nothing at all.
+    pub(crate) fn landed(&mut self, bytes: u64, ms: f64) {
+        self.copy = Reading::of(bytes, ms).or(self.copy);
     }
 
-    /// A state was not copied: the rate is a skip older.
+    /// A copy of `bytes` landed off the request path.
+    pub(crate) fn landed_beside(&mut self, bytes: u64, landed: &Landed) {
+        self.landed(bytes, landed.copy_ms);
+        self.slot = Reading::of(bytes, landed.slot_ms).or(self.slot);
+        self.front_ms = landed.front_ms.or(self.front_ms);
+    }
+
+    /// A state was not copied: the rates are a skip older.
     pub(crate) fn skipped(&mut self) {
-        self.skips = self.skips.saturating_add(1);
+        for r in [&mut self.copy, &mut self.slot].into_iter().flatten() {
+            r.skips = r.skips.saturating_add(1);
+        }
     }
 
-    /// How long a copy of `bytes` takes at the last rate, in ms; `None` before
-    /// any copy was timed, and once the rate is [`STALE`] skips old.
+    /// How long a copy of `bytes` takes at the last rate, in ms: what a request
+    /// that takes it on its own path waits for. `None` before any copy was
+    /// timed, and once the rate is [`STALE`] skips old.
     pub(crate) fn estimate_ms(&self, bytes: u64) -> Option<f64> {
-        if self.skips >= STALE {
-            return None;
-        }
-        self.bytes_per_ms.map(|r| bytes as f64 / r)
+        self.copy?.ms(bytes)
+    }
+
+    /// How long a copy of `bytes` off the request path keeps the slot's next
+    /// request waiting: until the slot is read (all of the copy, before one ran
+    /// there), or for a request that `goes_on` with the conversation at most the
+    /// copy's front.
+    pub(crate) fn wait_ms(&self, bytes: u64, goes_on: bool) -> Option<f64> {
+        let slot = self.slot.or(self.copy)?.ms(bytes)?;
+        let front = self.front_ms.filter(|_| goes_on);
+        Some(front.map_or(slot, |front| front.min(slot)))
     }
 }
 

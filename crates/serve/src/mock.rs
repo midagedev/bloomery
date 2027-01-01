@@ -450,6 +450,8 @@ struct MockFlight {
     copy: Duration,
     /// Of `copy`, how long it reads the slot.
     slot: Duration,
+    /// Of `slot`, how long it reads its front.
+    front: Option<Duration>,
 }
 
 impl MockFlight {
@@ -457,6 +459,7 @@ impl MockFlight {
         Landed {
             copy_ms: self.copy.as_secs_f64() * 1e3,
             slot_ms: self.slot.as_secs_f64() * 1e3,
+            front_ms: self.front.map(|front| front.as_secs_f64() * 1e3),
             calls: 1,
             alloc_ms: 0.0,
         }
@@ -1460,6 +1463,7 @@ impl Engine for MockEngine {
                 done: AtomicBool::new(copy.is_zero()),
                 copy,
                 slot: saves.rows.map_or(copy, |rows| rows.min(copy)),
+                front: saves.front.map(|(took, _)| took.min(copy)),
             })
         };
         let flight = running(saves.copy);

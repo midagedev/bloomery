@@ -32,6 +32,18 @@ const GRAIN: usize = 2 << 20;
 
 const WHAT: &str = "staging";
 
+fn layout(rows: usize, recurrent: usize) -> Result<Layout, GpuError> {
+    Layout::of(rows, recurrent).ok_or_else(|| GpuError::Shape {
+        what: WHAT,
+        detail: format!("{rows} u16 and {recurrent} f32 values pass usize"),
+    })
+}
+
+/// What an extent of `bytes` takes of a slab.
+fn grains(bytes: usize) -> usize {
+    bytes.next_multiple_of(GRAIN)
+}
+
 struct Slab {
     mem: PinnedHostBuffer<u8>,
     extents: Extents,
@@ -137,15 +149,18 @@ impl Staging {
         }
     }
 
+    /// The pinned bytes an extent for `rows` `u16` and `recurrent` `f32` values
+    /// takes of a pool: whole grains.
+    pub fn takes(rows: usize, recurrent: usize) -> Result<u64, GpuError> {
+        Ok(grains(layout(rows, recurrent)?.total) as u64)
+    }
+
     /// An extent for `rows` `u16` and `recurrent` `f32` values, zeroed the
     /// first time its memory was lent; [`NoRoom`], nothing changed, when no
     /// free extent of that size is left (the pool is full of lent extents, or
     /// what is free is in pieces — [`NoRoom::fragmented`] tells which).
     pub fn lend(&self, rows: usize, recurrent: usize) -> Result<Result<Staged, NoRoom>, GpuError> {
-        let layout = Layout::of(rows, recurrent).ok_or_else(|| GpuError::Shape {
-            what: WHAT,
-            detail: format!("{rows} u16 and {recurrent} f32 values pass usize"),
-        })?;
+        let layout = layout(rows, recurrent)?;
         let mut pool = self.shared.pool();
         let Some((slab, off)) = pool
             .slabs
@@ -154,13 +169,13 @@ impl Staging {
             .find_map(|(i, s)| s.extents.take(layout.total).map(|off| (i, off)))
         else {
             return Ok(Err(NoRoom {
-                need: layout.total.next_multiple_of(GRAIN) as u64,
+                need: grains(layout.total) as u64,
                 held: pool.held as u64,
                 lent: pool.lent as u64,
             }));
         };
         let len = layout.total;
-        pool.lent += len.next_multiple_of(GRAIN);
+        pool.lent += grains(len);
         // SAFETY: `off` lies inside the slab (an extent it lent), whose memory
         // lives as long as the pool, which `Staged` keeps alive.
         let base = unsafe { pool.slabs[slab].mem.as_mut_ptr().add(off) };

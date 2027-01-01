@@ -9,7 +9,7 @@
 //! read while the conversation goes on is read first and is the copy's front, by who writes it again:
 //!
 //! - the draft's context, which any later prompt call or window writes: the draft's own stream is held
-//!   back on the card until the front has landed;
+//!   back on the card until the front has landed ([`Sheet::written_on`]);
 //! - the window rings and the full layers' rows from [`MARK_ROOM`] below the last prompt's end on, which
 //!   the conversation's next call writes: that call waits for the front (the server's rule,
 //!   `serve::Pending::with_front`).
@@ -386,20 +386,13 @@ pub fn seq_save_async(
     draft: Option<DraftContext<'_>>,
 ) -> Result<SavedAsync, GpuError> {
     let (gpu, body, pos) = standing(m)?;
-    let drafted = draft.as_ref().map(DraftContext::stream);
     let mut sheet = Sheet::default();
     let laid = body.lay(&mut sheet, pos, draft)?;
-    let after: Vec<&CudaStream> = [Some(gpu.stream()), drafted]
-        .into_iter()
-        .flatten()
-        .collect();
-    let (mut planes, copy) = match sheet.send(lane, &after, Some(body.goes_on_from(pos)))? {
+    let keeps = Some(body.goes_on_from(pos));
+    let (mut planes, copy) = match sheet.send(lane, gpu.stream(), keeps)? {
         Ok(sent) => sent,
         Err(short) => return Ok(Err(short)),
     };
-    if let (Some(stream), Some(front)) = (drafted, copy.front()) {
-        front.hold_back(stream)?;
-    }
     Ok(Ok((body.saved(laid, &mut planes, pos)?, copy)))
 }
 
@@ -416,10 +409,23 @@ pub fn seq_save_bytes(
     Ok(sheet.bytes() as u64 + mark as u64)
 }
 
-/// A save lane on `m`'s card sized to `limit` pinned bytes of states ([`SaveLane::new`]): load-time only.
-pub fn seq_lane(m: &mut GpuModel<GlimmerBody>, limit: u64) -> Result<SaveLane, GpuError> {
-    let (gpu, _, _) = m.body_parts(WHAT)?;
-    SaveLane::new(gpu.context(), limit)
+/// A save lane on `m`'s card ([`SaveLane::new`]): `limit` pinned bytes of states, and beside them the marks
+/// no saved state holds, which a cache that keeps to `limit` does not count: the rings of every slot
+/// ([`seq_mark`]) and `draft`'s context. Load-time only, the slots added.
+pub fn seq_lane(
+    m: &mut GpuModel<GlimmerBody>,
+    limit: u64,
+    draft: Option<DraftContext<'_>>,
+) -> Result<SaveLane, GpuError> {
+    let slots = m.slots() as u64;
+    let (gpu, _, body) = m.body_parts(WHAT)?;
+    let mut rings = Sheet::default();
+    body.lay_layers(&mut rings, Take::Rings)?;
+    let mut context = Sheet::default();
+    draft.map(|d| d.lay(&mut context)).transpose()?;
+    let marks = rings.staged_bytes()?.saturating_mul(slots);
+    let marks = marks.saturating_add(context.staged_bytes()?);
+    SaveLane::new(gpu.context(), limit.saturating_add(marks))
 }
 
 /// `m`'s body and position for a save. Refused by name on a poisoned model.

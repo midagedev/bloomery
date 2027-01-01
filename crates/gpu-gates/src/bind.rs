@@ -4126,6 +4126,7 @@ fn landed_of(c: SaveCost) -> Landed {
     Landed {
         copy_ms: c.copy_ms,
         slot_ms: c.slot_ms,
+        front_ms: c.front_ms,
         calls: c.calls,
         alloc_ms: c.alloc_ms,
     }
@@ -7849,6 +7850,7 @@ mod tests {
         const COST: Landed = Landed {
             copy_ms: 1.5,
             slot_ms: 1.5,
+            front_ms: None,
             calls: 6,
             alloc_ms: 0.0,
         };

@@ -1223,6 +1223,9 @@ pub struct Landed {
     /// nothing waits for ([`Pending::with_front`]): `copy_ms` for a copy that
     /// reads nothing else.
     pub slot_ms: f64,
+    /// Of that, until a call that goes on with the conversation could run: the
+    /// copy's front, `None` for a copy every call waits for alike.
+    pub front_ms: Option<f64>,
     /// The copy calls the state took.
     pub calls: u64,
     /// The pinned staging this save allocated for itself, in ms: 0 when the

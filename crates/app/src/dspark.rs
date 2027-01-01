@@ -34,6 +34,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bloomery_gpu::checkpoint::saved::SaveLane;
+use bloomery_gpu::checkpoint::sheet::Pages;
 use bloomery_gpu::draft_taps::CardTapsSink;
 use bloomery_gpu::dspark::ring::CUT_REACH;
 use bloomery_gpu::dspark::{DraftContext, DraftLayers, DraftMark, DsparkBody};
@@ -353,18 +354,18 @@ impl<L: DraftLayers> CardDspark<L> {
     }
 
     /// The draft's context on the host where the draft follows its target, to go back to
-    /// ([`CardDspark::go_back`]), by [`DsparkBody::mark`]'s rule of `lane` and `last`; `None` for layers
+    /// ([`CardDspark::go_back`]), by [`DsparkBody::mark`]'s rule of `lane` and `pages`; `None` for layers
     /// that take none back.
     pub fn mark(
         &mut self,
         lane: Option<&SaveLane>,
-        last: Option<DraftMark>,
+        pages: Vec<Pages>,
     ) -> Result<Option<DraftMark>, GpuError> {
         if !self.follows {
             return Ok(None);
         }
         self.flush()?;
-        self.on_card(|gpu, body| body.mark(gpu, lane, last))
+        self.on_card(|gpu, body| body.mark(gpu, lane, pages))
     }
 
     /// The context [`CardDspark::mark`] copies, for a save that copies it beside the target's rows.

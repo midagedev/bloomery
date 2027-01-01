@@ -92,8 +92,11 @@ where
         _end: CallEnd,
     ) -> Result<u32, GateError> {
         let next = self.block.prompt_by(|d| d.feed_call(s, ids))?;
-        let last = self.mark.take();
-        self.mark = self.block.draft_mut().mark(None, last)?;
+        let pages = self
+            .mark
+            .take()
+            .map_or_else(Vec::new, DraftMark::into_pages);
+        self.mark = self.block.draft_mut().mark(None, pages)?;
         Record::new(&record::DRAFT_CONTEXT)
             .u("pos", u64::from(s.pos()))
             .u("rows", self.block.draft().context_rows() as u64)
