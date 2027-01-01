@@ -284,10 +284,12 @@ impl Stood {
     }
 }
 
-/// A reset model, every selecting store's planes at [`PLANE_FILL`].
+/// A reset model, every selecting store's planes at [`PLANE_FILL`]. The reset makes the pick a prompt before
+/// it owed, whose record is no later call's.
 fn fresh(m: &mut Qwen38Model) -> Result<(), GateError> {
     m.reset()?;
     let (gpu, _, body) = m.body_parts(WHAT)?;
+    body.take_bulk_reseat();
     body.fill_planes(gpu, PLANE_FILL)?;
     Ok(())
 }
