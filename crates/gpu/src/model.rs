@@ -1051,10 +1051,10 @@ impl<B: ChainBody> GpuModel<B> {
 
     /// The load of a whole model on one card after the upload of its `weights`, by whatever reader:
     /// the weights `derive` makes of them, with the wait for those it replaced
-    /// ([`Weights::derived`]), so the body's free-room readings count none of them; the body `body`
-    /// builds over the set and what `derive` handed on — its caches, its m = 1 arena and its step
-    /// module; and, when `head`, the output head over the same weights, normalizing as the body
-    /// says. A refusal of card memory that no site named is named by its part, as a placed load's is
+    /// ([`Weights::derived`]), so the body's free-room readings count none of them unless that wait
+    /// runs out of its bound; the body `body` builds over the set and what `derive` handed on — its
+    /// caches, its m = 1 arena and its step module; and, when `head`, the output head over the same
+    /// weights, normalizing as the body says. A refusal of card memory that no site named is named by its part, as a placed load's is
     /// ([`GpuModel::load_placed`]).
     pub fn load_over<D>(
         (gpu, mut weights): (Gpu, Weights),

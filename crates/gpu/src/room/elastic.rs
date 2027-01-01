@@ -1,8 +1,8 @@
 //! The elastic expert tenant's common owner: experts are what the card gives
 //! up when a later allocation does not fit and takes back when it has room.
 //! A body with a residency machine offers the two moves through
-//! [`ElasticBody`]; [`with_room`] runs an allocating operation, asks the
-//! machine for the shortfall on a refusal and runs it once more; and
+//! [`ElasticBody`]; [`free_for_card`] makes the first for an allocation the
+//! card refused, which the model then runs once more; and
 //! [`settle_to_margin`] is the move a load makes after its warm-up, once
 //! every buffer serving uses exists: give back what the card holds past its
 //! margin, or fill what it has free. [`super::kv::fit_rooms`] is the K/V
@@ -316,8 +316,8 @@ pub const CARD_ROOM_ASK: u64 = 64 << 20;
 /// Whether `e` is the CUDA driver's out-of-memory error for want of the card's memory (for example
 /// from `cuGraphInstantiateWithFlags`, `cuGraphUpload`, or `cuMemAlloc`). A call that does not say
 /// whose memory ran out is taken for the card's, which most are. A refused buffer of the host's
-/// page-locked memory ([`Memory::Host`]) is not the card's: no card byte given back cures it, so
-/// it stays the error it is, which says whose memory it was.
+/// page-locked memory ([`Memory::Host`]) is not the card's: on a card with memory of its own no card
+/// byte given back cures it, so it stays the error it is, which says whose memory it was.
 #[must_use]
 pub(crate) fn is_driver_oom(e: &GpuError) -> bool {
     match e {
@@ -446,60 +446,6 @@ pub fn free_for_card<B: ElasticBody>(
         },
     );
     Ok(true)
-}
-
-/// `op` on `body`, once more after the machine gave `ask` bytes back when
-/// the first run ran out of card memory ([`is_card_oom`]); `site`
-/// names the allocation for the record and the refusal. A second refusal, a
-/// refusing machine or none is the first refusal, noting what was freed.
-/// Never inside a capture or an open prompt call (the machine refuses the
-/// give-back by name there and names the next boundary). `report` receives
-/// the give-back, when one ran, for the caller's record line.
-///
-/// # Errors
-///
-/// As above; an error of `op` that is not the card's memory is returned as it
-/// is.
-pub fn with_room<B: ElasticBody, T>(
-    body: &mut B,
-    site: &'static str,
-    ask: u64,
-    mut op: impl FnMut(&mut B) -> Result<T, GpuError>,
-    mut report: impl FnMut(Elastic),
-) -> Result<T, GpuError> {
-    let first = match op(body) {
-        Ok(t) => return Ok(t),
-        Err(e) if is_card_oom(&e) => e,
-        Err(e) => return Err(e),
-    };
-    let freed = match body.free_expert_bytes(ask) {
-        Ok(f) => f,
-        Err(e) => {
-            return Err(GpuError::shape(
-                B::WHAT,
-                format!(
-                    "{site}: {ask} B would not fit ({first}) and the residency machine freed 0 B \
-                     of it: {e}"
-                ),
-            ));
-        }
-    };
-    body.elastic_stats().gave_back(freed.bytes);
-    report(Elastic::GiveBack {
-        site,
-        asked: ask,
-        freed,
-    });
-    op(body).map_err(|e| {
-        GpuError::shape(
-            B::WHAT,
-            format!(
-                "{site}: {ask} B would not fit after the residency machine freed {} B of expert \
-                 stacks ({} slots a layer over {} layers): {e}",
-                freed.bytes, freed.slots, freed.layers
-            ),
-        )
-    })
 }
 
 /// The card settled to its margin once every buffer serving uses exists
@@ -733,7 +679,6 @@ mod tests {
 
     struct Body {
         calls: Vec<String>,
-        refuse: usize,
         machine: bool,
         stats: ElasticStats,
         quantum: Option<(u64, u64)>,
@@ -844,10 +789,9 @@ mod tests {
         }
     }
 
-    fn body(refuse: usize, machine: bool) -> Body {
+    fn body(machine: bool) -> Body {
         Body {
             calls: Vec::new(),
-            refuse,
             machine,
             stats: ElasticStats::default(),
             quantum: Some((3, 100)),
@@ -861,98 +805,6 @@ mod tests {
         }
     }
 
-    fn op(b: &mut Body) -> Result<(), GpuError> {
-        b.calls.push("op".to_owned());
-        if b.refuse > 0 {
-            b.refuse -= 1;
-            return Err(oom());
-        }
-        Ok(())
-    }
-
-    /// The retry order: op, the machine asked for the bytes, op once more; the give-back counted
-    /// and reported with its site.
-    ///
-    /// FAIL-first: a loop that skips the second `op` ends with two calls and the first assertion
-    /// goes red; one that forgets the counter leaves `give_backs` at 0.
-    #[test]
-    fn a_refused_op_asks_the_machine_once_and_runs_again() {
-        let mut b = body(1, true);
-        let mut seen = Vec::new();
-        with_room(&mut b, "slot", 11, op, |e| seen.push(e)).expect("the second op holds");
-        assert_eq!(b.calls, ["op", "free 11", "op"]);
-        assert_eq!(b.stats.give_backs, 1);
-        assert_eq!(b.stats.give_back_bytes, 11);
-        assert!(matches!(
-            seen.as_slice(),
-            [Elastic::GiveBack {
-                site: "slot",
-                asked: 11,
-                ..
-            }]
-        ));
-    }
-
-    /// An error that is not the card's memory is returned as it is, the machine not asked.
-    #[test]
-    fn another_error_is_not_retried() {
-        let mut b = body(0, true);
-        let e = with_room(
-            &mut b,
-            "slot",
-            11,
-            |_| Err::<(), _>(GpuError::state("test", "a shape")),
-            |_| {},
-        )
-        .expect_err("the error stands");
-        assert!(e.to_string().contains("a shape"), "{e}");
-        assert!(b.calls.is_empty());
-    }
-
-    /// The host's page-locked memory running out gives no expert back: the error stands as it is,
-    /// says it was the host's, and the machine is not asked.
-    ///
-    /// FAIL-first: an `is_driver_oom` that takes every `NoBuffer` calls `free 11` and runs the op
-    /// again, and the error says 11 B of the card's would not fit.
-    #[test]
-    fn a_host_refusal_gives_no_expert_back() {
-        let mut b = body(0, true);
-        let pinned = |b: &mut Body| {
-            b.calls.push("op".to_owned());
-            let full = cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY;
-            Err::<(), _>(no_pinned(
-                "cuMemAllocHost (the best logits)",
-                4096,
-                cuda_core::DriverError(full),
-            ))
-        };
-        let e = with_room(&mut b, "best", 11, pinned, |_| {}).expect_err("the host's refusal");
-        assert_eq!(b.calls, ["op"], "{e}");
-        assert_eq!(b.stats.give_backs, 0);
-        assert!(
-            e.to_string()
-                .starts_with("cuMemAllocHost (the best logits): no page-locked host memory"),
-            "{e}"
-        );
-    }
-
-    /// A second refusal and a refusing machine are the named refusal, each noting what the
-    /// machine did and the site.
-    #[test]
-    fn a_second_refusal_and_a_refusing_machine_are_named() {
-        let mut twice = body(2, true);
-        let e = with_room(&mut twice, "batch", 11, op, |_| {}).expect_err("two refusals");
-        assert!(
-            e.to_string().contains("batch: 11 B would not fit after"),
-            "{e}"
-        );
-        assert!(e.to_string().contains("freed 11 B"), "{e}");
-        let mut none = body(1, false);
-        let e = with_room(&mut none, "batch", 11, op, |_| {}).expect_err("no machine");
-        assert!(e.to_string().contains("freed 0 B"), "{e}");
-        assert_eq!(none.stats.give_backs, 0);
-    }
-
     /// A settle below the margin gives the shortfall back and marks the boundary; one above it
     /// fills what the room past the margin and the keep allows, in whole quanta; one within the
     /// hold after a give-back holds.
@@ -961,16 +813,16 @@ mod tests {
     /// that ignores the keep fills 12 quanta, not 10.
     #[test]
     fn a_settle_gives_back_below_the_margin_and_fills_above_it() {
-        let mut b = body(0, true);
+        let mut b = body(true);
         let mut seen = Vec::new();
         settle_to_margin(&mut b, "warm", 90, 100, |e| seen.push(e)).expect("the give-back");
         assert_eq!(b.calls, ["free 10"]);
         assert_eq!(b.stats.last_give_back, Some(0));
-        let mut b = body(0, true);
+        let mut b = body(true);
         settle_to_margin(&mut b, "warm", 100 + 12 * 300, 100, |e| seen.push(e)).expect("the fill");
         assert_eq!(b.calls, [format!("fill {}", 10 * 300)]);
         assert_eq!(b.stats.fills, 1);
-        let mut held = body(0, true);
+        let mut held = body(true);
         held.stats.boundary = 6;
         held.stats.last_give_back = Some(5);
         settle_to_margin(&mut held, "warm", 100 + 12 * 300, 100, |e| seen.push(e))
@@ -987,7 +839,7 @@ mod tests {
     /// nothing on the first assertion; one that skips `seed_filled` shows no `seed` call.
     #[test]
     fn a_reset_give_back_fills_at_once_and_seeds_the_slots() {
-        let mut b = body(0, true);
+        let mut b = body(true);
         b.fills = 4;
         b.stats.tick();
         b.stats.gave_back(1_000);
@@ -1021,7 +873,7 @@ mod tests {
             hold: FILL_HOLD,
             ..GiveBackRule::RESET
         };
-        let mut c = body(0, true);
+        let mut c = body(true);
         c.stats.tick();
         c.stats.gave_back(1_000);
         c.stats.tick();
@@ -1039,7 +891,7 @@ mod tests {
     /// that does not report the slots left withdrawn leaves the last report out.
     #[test]
     fn a_reset_give_back_that_cannot_restore_says_why_and_keeps_the_plan() {
-        let mut none = body(0, true);
+        let mut none = body(true);
         let mut seen = Vec::new();
         give_back(&mut none, "reset", (700, 800), GiveBackRule::RESET, |e| {
             seen.push(e)
@@ -1051,7 +903,7 @@ mod tests {
             seen.as_slice(),
             [Elastic::Held { why, .. }] if why.contains("keep 800 B")
         ));
-        let mut refused = body(0, true);
+        let mut refused = body(true);
         refused.fill_refused = true;
         seen.clear();
         give_back(
@@ -1071,7 +923,7 @@ mod tests {
             seen.as_slice(),
             [Elastic::Held { why, .. }] if why.contains("a prompt call is open")
         ));
-        let mut some = body(0, true);
+        let mut some = body(true);
         some.fills = 3;
         seen.clear();
         give_back(&mut some, "reset", (5_000, 800), GiveBackRule::RESET, |e| {
@@ -1091,7 +943,7 @@ mod tests {
             seen.as_slice(),
             [Elastic::Fill { .. }, Elastic::Held { why, .. }] if why.contains("1 stay withdrawn")
         ));
-        let mut empty = body(0, true);
+        let mut empty = body(true);
         empty.fills = 0;
         seen.clear();
         give_back(
@@ -1120,7 +972,7 @@ mod tests {
             (2, 5_000, &["fill 4200", "fill 3900"][..], 0, 1),
             (1, 1_100, &["fill 300"][..], 0, 1),
         ] {
-            let mut b = body(0, true);
+            let mut b = body(true);
             b.fill_ooms = ooms;
             b.fills = 3;
             let mut seen = Vec::new();
@@ -1158,7 +1010,7 @@ mod tests {
     /// in the reset twice; a seed that is skipped on the second cycle leaves `seed` out.
     #[test]
     fn every_long_request_is_restored_by_its_reset_and_a_second_reset_restores_nothing() {
-        let mut b = body(0, true);
+        let mut b = body(true);
         b.fills = 4;
         b.withdrawn = 0;
         for cycle in 1..=2u64 {
@@ -1201,7 +1053,7 @@ mod tests {
     /// second half.
     #[test]
     fn a_held_restore_is_tried_again_at_the_next_reset() {
-        let mut b = body(0, true);
+        let mut b = body(true);
         b.fills = 4;
         b.stats.gave_back(1_000);
         b.fill_refused = true;
@@ -1218,7 +1070,7 @@ mod tests {
             (b.withdrawn, b.stats.held, b.stats.fills, b.seeded),
             (0, 1, 1, 1)
         );
-        let mut c = body(0, true);
+        let mut c = body(true);
         c.fills = 4;
         c.stats.gave_back(1_000);
         c.blocked = Some("the host tier is poisoned".to_owned());
@@ -1250,7 +1102,7 @@ mod tests {
     /// that stay.
     #[test]
     fn a_layer_that_still_holds_a_withdrawn_slot_keeps_the_give_back_due_and_is_reported() {
-        let mut b = body(0, true);
+        let mut b = body(true);
         b.withdrawn = 0;
         b.extra = 2;
         b.stats.tick();
@@ -1268,7 +1120,7 @@ mod tests {
             [Elastic::Held { why, .. }] if why.contains("no whole slot") && why.contains("2 withdrawn")
         ));
         assert_eq!((b.seeded, b.stats.held, b.stats.fills), (0, 1, 0));
-        let mut c = body(0, true);
+        let mut c = body(true);
         c.withdrawn = 3;
         c.extra = 2;
         c.fills = 3;
@@ -1286,7 +1138,7 @@ mod tests {
     /// A body with no machine settles to a held report, never an error.
     #[test]
     fn a_body_without_a_machine_holds() {
-        let mut b = body(0, false);
+        let mut b = body(false);
         b.quantum = None;
         let mut seen = Vec::new();
         settle_to_margin(&mut b, "warm", 1_000, 100, |e| seen.push(e)).expect("held");
@@ -1300,7 +1152,7 @@ mod tests {
     /// and otherwise frees expert bytes, tallies the give-back, and emits the record.
     #[test]
     fn free_for_card_skips_without_machine_and_records_with_one() {
-        let mut bare = body(0, false);
+        let mut bare = body(false);
         bare.quantum = None;
         let mut seen = Vec::new();
         let freed = free_for_card(&mut bare, "capture", 64, |_, e| seen.push(e))
@@ -1309,7 +1161,7 @@ mod tests {
         assert!(seen.is_empty());
         assert!(bare.calls.is_empty());
 
-        let mut b = body(0, true);
+        let mut b = body(true);
         let freed =
             free_for_card(&mut b, "capture", 64, |_, e| seen.push(e)).expect("machine frees");
         assert!(freed);
@@ -1426,7 +1278,7 @@ mod tests {
     /// and a part of a load whose refusal did not say whose memory it was stays the card's.
     ///
     /// FAIL-first: an `is_driver_oom` that takes every `NoBuffer` has the experts given back for
-    /// memory no card byte frees.
+    /// the host's memory.
     #[test]
     fn oom_classifiers_separate_driver_card_and_host_spill() {
         let drv = driver_oom();

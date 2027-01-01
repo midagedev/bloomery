@@ -157,7 +157,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use vision::mrope::MropeSeq;
 
-const WHAT: &str = "qwen35moe::Body35::load";
+const WHAT: &str = "qwen35moe::Body35::build";
 
 // The family's no-probe floor ([`Body35::STREAM_FLOOR`]) is past every
 // unit the gemv arm walks — a pass's [`MAX_PASS_ROWS`] and the step's one

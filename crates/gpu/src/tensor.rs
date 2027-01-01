@@ -1495,7 +1495,8 @@ thread_local! {
 ///   warm and with the driver's JIT cache off (two full passes, 23 tests), but the 3.0 s of
 ///   `hw_held_settled_handles_outwaits_a_held_retirement_thread`, which holds the thread for
 ///   exactly that long. 10 s is 3.3 times the one and 100 times the other.
-/// - The parallel pass is why no waiter runs there: the thread works through the whole pass's
+/// - The parallel pass is why no waiter runs there, nor a test that opens a model whose load
+///   rewrites weights (`Weights::derived` waits): the thread works through the whole pass's
 ///   frees, each a drain of the device while `checkpoint::saved`'s tests keep copies queued, and
 ///   no bound covers it. Its handle waits read 8.0 s, 10.3 s, 14.2 s and, in a first run after a
 ///   build (a 74 s pass), the 30 s of a bound that ran out
@@ -1508,7 +1509,8 @@ thread_local! {
 ///   (`Weights::derived`), drain an idle device, which is milliseconds a cleanup; what would
 ///   outlast the bound is a frees hold of another model's guarded call in the same process
 ///   (minutes of a prefill), and that is a named [`crate::GpuError::Retirement`] with the hold
-///   counted in it; a load that meets one fails by that name, with the last weight it replaced.
+///   counted in it. A load that meets one between two rewrites fails by that name, with the last
+///   weight it replaced; after the last rewrite it says so on stderr and goes on.
 ///
 /// FAIL-first: the tests that carry the bound as an argument,
 /// `hw_held_a_settle_past_its_bound_names_the_marker_the_wait_and_the_hold` (300 ms against a held

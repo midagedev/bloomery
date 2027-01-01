@@ -472,7 +472,8 @@ pub struct Weights {
 /// them: what the plan keeps for the caches, the scratch and its margin, which a load allocates
 /// after its rewrites or not at all, has room for it. Under it the rewrites go on, and the load waits
 /// once, after the last of them ([`Weights::derived`]): what it makes next, and the free bytes it
-/// reads to size that, have the card without them.
+/// reads to size that, have the card without them, or beside at most this much where that wait runs
+/// out of its bound.
 pub(crate) const OWED: usize = 64 << 20;
 
 /// The weights a set dropped and has not waited for: their device bytes, the most the card may still
@@ -511,6 +512,16 @@ impl Owed {
         wait().map_err(|e| e.for_buffer(&self.last))?;
         self.bytes = 0;
         Ok(())
+    }
+
+    /// What a load says that goes on with these bytes owed, its last wait ended by `late`, which
+    /// names the last weight dropped.
+    fn goes_on(&self, late: &GpuError) -> String {
+        format!(
+            "weights: the load goes on with up to {} B of the weights it replaced still on the card, \
+             and free room is used as read: {late}",
+            self.bytes
+        )
     }
 }
 
@@ -1120,9 +1131,14 @@ impl Weights {
     /// next, and the card's free bytes it reads to size that, have the card without them. A rewrite
     /// made outside it leaves the card up to [`OWED`] bytes behind for a moment.
     ///
+    /// A last wait that runs out of its bound ends no load: no more than [`OWED`] bytes are owed
+    /// then, so the load goes on, the free bytes used as they read. It says so in one line on stderr,
+    /// with the last weight's name and the bytes, which stay owed.
+    ///
     /// # Errors
     ///
-    /// `derive`'s, and [`Weights::owe`]'s of the last wait.
+    /// `derive`'s, a wait between two of its rewrites among them ([`Weights::owe`]), and any of the
+    /// last wait but [`GpuError::Retirement`].
     pub fn derived<D>(
         &mut self,
         stream: &CudaStream,
@@ -1131,18 +1147,30 @@ impl Weights {
         self.derived_then(
             |w| derive(stream, w),
             || crate::tensor::try_settle_retirements(stream),
+            |line| eprintln!("{line}"),
         )
     }
 
-    /// [`Weights::derived`] with the wait an argument.
+    /// [`Weights::derived`] with the wait, and what takes its line, arguments.
     fn derived_then<D>(
         &mut self,
         derive: impl FnOnce(&mut Weights) -> Result<D, GpuError>,
         wait: impl FnOnce() -> Result<(), GpuError>,
+        say: impl FnOnce(String),
     ) -> Result<D, GpuError> {
         let made = derive(self)?;
-        self.owed.settle(wait)?;
+        match self.owed.settle(wait) {
+            Err(late @ GpuError::Retirement { .. }) => say(self.owed.goes_on(&late)),
+            settled => settled?,
+        }
         Ok(made)
+    }
+
+    /// The device bytes of replaced weights this set has not waited for: 0 once a load has handed
+    /// it on ([`Weights::derived`]).
+    #[cfg(test)]
+    pub(crate) fn owed_bytes(&self) -> usize {
+        self.owed.bytes
     }
 
     /// Upload `parts` in the place of the weights held under their names: a load that reads a
@@ -3710,6 +3738,7 @@ mod tests {
             waits.set(waits.get() + 1);
             Ok(())
         };
+        let quiet = |line: String| panic!("a wait that ran says nothing: {line}");
         let mut w = Weights::empty();
         let rewrites = |w: &mut Weights| {
             w.owed.add("blk.0.attn_q.weight", 4096, wait)?;
@@ -3717,23 +3746,86 @@ mod tests {
             assert_eq!((waits.get(), w.owed.bytes), (0, 8192), "under the bound");
             Ok("the joints")
         };
-        assert_eq!(w.derived_then(rewrites, wait).expect("made"), "the joints");
+        let made = w.derived_then(rewrites, wait, quiet).expect("made");
+        assert_eq!(made, "the joints");
         assert_eq!((waits.get(), w.owed.bytes), (1, 0), "the last settle");
 
-        w.derived_then(|_| Ok(()), wait).expect("no rewrite");
+        w.derived_then(|_| Ok(()), wait, quiet).expect("no rewrite");
         assert_eq!(waits.get(), 1, "nothing owed, nothing waited for");
 
         let past = |w: &mut Weights| w.owed.add("blk.1.ffn_down.weight", OWED + 1, wait);
-        w.derived_then(past, wait).expect("one large rewrite");
+        w.derived_then(past, wait, quiet)
+            .expect("one large rewrite");
         assert_eq!((waits.get(), w.owed.bytes), (2, 0), "waited for once");
 
         let fails = |w: &mut Weights| {
             w.owed.add("blk.2.attn_q.weight", 4096, wait)?;
             Err::<(), _>(crate::GpuError::state("test", "a shape"))
         };
-        let e = w.derived_then(fails, wait).expect_err("the derive's");
+        let e = (w.derived_then(fails, wait, quiet)).expect_err("the derive's");
         assert!(e.to_string().contains("a shape"), "{e}");
         assert_eq!(waits.get(), 2, "no wait after a failed derive");
+    }
+
+    /// A wait for the retirement thread that ran out of its bound.
+    fn late() -> crate::GpuError {
+        use std::time::Duration;
+        crate::GpuError::Retirement {
+            name: None,
+            marker: 1,
+            waited: Duration::from_millis(10_010),
+            bound: Duration::from_secs(10),
+            polls: 1_000,
+            held_polls: 0,
+            held_now: 0,
+        }
+    }
+
+    /// A load's last wait that runs out of its bound ends no load: what was made is handed on, one
+    /// line says the last weight's name, the bytes and that free room is used as read, and the bytes
+    /// stay owed, for the set's next wait. Any other error of that wait ends the load, and so does
+    /// every error of a wait past [`OWED`] between two rewrites.
+    ///
+    /// FAIL-first: a `derived_then` that returns every error of the last wait ends the first load
+    /// with a `Retirement`; one that takes every error for a late thread goes on with the second;
+    /// one that forgets the bytes reads 0 owed after the first.
+    #[test]
+    fn a_last_wait_past_its_bound_ends_no_load_and_says_what_is_owed() {
+        let mut w = Weights::empty();
+        let mut said = Vec::new();
+        let rewrite = |w: &mut Weights| {
+            w.owed.add("blk.3.gdp_q.weight", 4096, || Ok(()))?;
+            Ok("the joint")
+        };
+        let made = w.derived_then(rewrite, || Err(late()), |line| said.push(line));
+        assert_eq!(made.expect("the load goes on"), "the joint");
+        assert_eq!(w.owed_bytes(), 4096, "the bytes stay owed");
+        let [line] = &said[..] else {
+            panic!("one line: {said:?}");
+        };
+        for part in [
+            "the load goes on with up to 4096 B of the weights it replaced still on the card",
+            "free room is used as read",
+            "the last blk.3.gdp_q.weight: cuda-core's retirement thread had not run marker 1 of 2",
+        ] {
+            assert!(line.contains(part), "{line}, without {part:?}");
+        }
+        assert!(!line.contains('\n'), "{line}");
+
+        let quiet = |line: String| panic!("no load goes on: {line}");
+        let refused = || Err(crate::GpuError::state("test", "a frees hold"));
+        let e = (w.derived_then(|_| Ok(()), refused, quiet)).expect_err("another error");
+        assert!(matches!(e, crate::GpuError::State { .. }), "{e}");
+        assert_eq!(w.owed_bytes(), 4096, "and they are still owed");
+
+        let past = |w: &mut Weights| w.owed.add("blk.4.gdp_q.weight", OWED, || Err(late()));
+        let last = || panic!("no last wait after a failed derive");
+        let e = (w.derived_then(past, last, quiet)).expect_err("past the bound of the owed");
+        assert!(matches!(e, crate::GpuError::Retirement { .. }), "{e}");
+        assert!(
+            e.to_string().contains("the last blk.4.gdp_q.weight: "),
+            "{e}"
+        );
     }
 
     /// A wait for dropped weights that runs out of its bound names the last one that was dropped,
@@ -3744,16 +3836,6 @@ mod tests {
     /// `Retirement` arm the same.
     #[test]
     fn a_wait_past_its_bound_names_the_last_weight_dropped() {
-        use std::time::Duration;
-        let late = || crate::GpuError::Retirement {
-            name: None,
-            marker: 1,
-            waited: Duration::from_millis(10_010),
-            bound: Duration::from_secs(10),
-            polls: 1_000,
-            held_polls: 0,
-            held_now: 0,
-        };
         let says = |e: crate::GpuError, name: &str| {
             let (text, want) = (e.to_string(), format!("the last {name}: cuda-core's"));
             assert!(text.contains(&want), "{text}");

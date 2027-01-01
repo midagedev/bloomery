@@ -200,7 +200,7 @@ pub use replay_scratch::{POISON, ReplayLeft, ReplayScratch, ReplaySpan, ReplaySt
 pub use room::elastic::{
     CARD_ROOM_ASK, Elastic, ElasticBody, ElasticStats, FilledBytes, GiveBackState, GivePhases,
     HELD_NO_QUANTUM, KvGiveback, LENT_SITE, LentRoom, free_for_card, give_back, give_back_at_reset,
-    is_card_oom, settle_to_margin, with_room,
+    is_card_oom, settle_to_margin,
 };
 pub use room::host::host_backed;
 pub use room::host_grow::{
