@@ -18,7 +18,7 @@
 //! and its launchers at one expert and slot count.
 //!
 //! The bodies are `#[inline(always)]`. The score and the tie rule come from
-//! [`crate::route_core`], a round of the selection from
+//! [`crate::route_core`], the selection from
 //! [`crate::route_pick`]. Every shape an instance asserts
 //! holds when `E` is a multiple of [`ROWS_PER_BLOCK`] and `⌈E / 32⌉ <= 32`. Where
 //! `E` is not a multiple of 32 the selecting lanes own `⌈E / 32⌉` or one fewer
@@ -27,8 +27,8 @@
 //! ones.
 
 use crate::q8f32::f32_lane_partial_1col_w32;
-use crate::route_core::{Score, Sigmoid, floor_divisor, renorm_divisor, router_score, take};
-use crate::route_pick::{best_entry, order_key};
+use crate::route_core::{Score, Sigmoid, router_score, take};
+use crate::route_pick::select_ord_n;
 use crate::{FaultSink, FaultSite};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
 use cuda_device::{DisjointSlice, thread, threadfence, warp};
@@ -114,24 +114,12 @@ pub unsafe fn publish_n<const E: usize>(
     unsafe { publish_n_stride::<E, ROUTER_THREADS>(probs, bias, at, score, sel_v, tid, fault) }
 }
 
-/// V4.1's `select` over `E` experts and `U` slots: `U` rounds of an argmax
-/// under [`take`]`::<true>` ([`best_entry`]), lane `L` holding the selection
-/// values of experts `L + 32 j < E` (`j < ⌈E / 32⌉`) in registers, as keys. A
-/// round that finds every expert taken or a NaN gives expert 0. Lane 0 writes
-/// each round's id to `ids[at + s]`, then sums the `U` scores in f64 in slot
-/// order. The divisor
-/// is [`floor_divisor`] with `FLOOR`, [`renorm_divisor`] otherwise, of the
-/// sum narrowed to f32. Each weight is `score / divisor · scale`, raising
-/// [`FaultSite::Router`] on one that is not finite. With `REFUSE_NAN`, any
-/// nonfinite selection value writes NaN weights instead, so the ids are
-/// not a defined pick.
+/// [`select_ord_n`] under V4.1's tie rule: of equal selection values the larger
+/// expert id comes first.
 ///
 /// # Safety
 ///
-/// all 32 lanes of warp 0 call it; `⌈E / 32⌉ <= 32`; `score` and
-/// `sel_v` are shared arrays of `E` values published by a barrier, `slot_p`
-/// one of `U` that lane 0 alone uses; `ids` and `weights` hold `at + U`
-/// values, of which the calling block is the only writer of `at ..`.
+/// [`select_ord_n`]'s contract.
 #[allow(
     clippy::too_many_arguments,
     reason = "the selecting block's shared arrays, its lane and scale, the fault and the outputs"
@@ -158,113 +146,6 @@ pub unsafe fn select_n<
         select_ord_n::<E, U, REFUSE_NAN, FLOOR, true>(
             score, sel_v, slot_p, lane, scale, fault, ids, weights, at,
         )
-    }
-}
-
-/// [`select_n`] under the tie rule `LARGER_ID`: equal selection values go to
-/// the larger expert id with it ([`select_n`]'s rule, V4.1's), to the smaller
-/// without it (the rule of a reference whose top-k packs the reversed index
-/// into its key, Mistral 5's `moe.py`). Everything else is [`select_n`]'s.
-///
-/// # Safety
-///
-/// [`select_n`]'s contract.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the selecting block's shared arrays, its lane and scale, the fault and the outputs"
-)]
-#[inline(always)]
-pub unsafe fn select_ord_n<
-    const E: usize,
-    const U: usize,
-    const REFUSE_NAN: bool,
-    const FLOOR: bool,
-    const LARGER_ID: bool,
->(
-    score: *const f32,
-    sel_v: *const f32,
-    slot_p: *mut f32,
-    lane: usize,
-    scale: f32,
-    fault: FaultSink,
-    ids: &mut DisjointSlice<u32>,
-    weights: &mut DisjointSlice<f32>,
-    at: usize,
-) {
-    const { assert!(E.div_ceil(32) <= 32) };
-    let mut v = [0u32; 32];
-    let mut finite = true;
-    #[allow(
-        clippy::needless_range_loop,
-        reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
-    )]
-    for j in 0..32 {
-        thread::__unroll_config::<0>();
-        let e = lane + 32 * j;
-        // At a multiple of 32 every `e` of a live `j` is below `E`: the guard
-        // is a compile-time `true` and leaves no instruction.
-        if j < const { E.div_ceil(32) } && (const { E.is_multiple_of(32) } || e < E) {
-            // SAFETY: e < E (lane < 32 and j < E / 32 at a multiple of 32, the
-            // guard otherwise), published by the caller's barrier.
-            let x = unsafe { *sel_v.add(e) };
-            finite &= x.is_finite();
-            v[j] = order_key::<LARGER_ID>(x);
-        }
-    }
-    // A non-finite lane is not a winner. Refuse it by NaN weights so the
-    // finite rank order in `ids` is not a defined pick.
-    let poisoned = const { REFUSE_NAN } && warp::any(!finite);
-    let mut s = 0usize;
-    while s < U {
-        let (top, e) = best_entry::<32, LARGER_ID>(&mut v, const { E.div_ceil(32) });
-        if lane == 0 {
-            let e = if top != 0 { e } else { 0 };
-            // SAFETY: e < E (a key that is not 0 is one of a lane's own
-            // experts'); s < U; lane 0 alone writes and reads slot_p; at + s <
-            // at + U is inside ids by this fn's contract.
-            unsafe {
-                *slot_p.add(s) = *score.add(e as usize);
-                *ids.get_unchecked_mut(at + s) = e;
-            }
-        }
-        s += 1;
-    }
-    if lane != 0 {
-        return;
-    }
-    if poisoned {
-        let mut s = 0usize;
-        while s < U {
-            fault.raise(FaultSite::Router);
-            // SAFETY: at + s < at + U; lane 0 is the only writer.
-            unsafe { *weights.get_unchecked_mut(at + s) = f32::NAN };
-            s += 1;
-        }
-    } else {
-        let mut sum = 0.0f64;
-        let mut s = 0usize;
-        while s < U {
-            // SAFETY: s < U, this lane's own write.
-            sum += f64::from(unsafe { *slot_p.add(s) });
-            s += 1;
-        }
-        let sum = if const { FLOOR } {
-            floor_divisor(sum as f32)
-        } else {
-            renorm_divisor(sum as f32)
-        };
-        let mut s = 0usize;
-        while s < U {
-            // SAFETY: s < U, this lane's own write.
-            let wt = unsafe { *slot_p.add(s) } / sum * scale;
-            if !wt.is_finite() {
-                fault.raise(FaultSite::Router);
-            }
-            // SAFETY: at + s < at + U is inside weights by this fn's contract;
-            // lane 0 is the only writer.
-            unsafe { *weights.get_unchecked_mut(at + s) = wt };
-            s += 1;
-        }
     }
 }
 
@@ -4040,6 +3921,7 @@ pub mod sigmoid_keyed_512_10 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::route_core::{floor_divisor, renorm_divisor};
     use crate::{DeviceTensor, Gpu};
     use cuda_core::DeviceBuffer;
 

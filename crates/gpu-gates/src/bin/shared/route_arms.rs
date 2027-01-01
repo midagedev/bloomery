@@ -16,6 +16,10 @@
 //!   `qwen4`'s is set up while the launch before it runs, `bloomery_gpu::overlap`, and the probe's is not, so there only its
 //!   bits say something).
 //!
+//! - `ahead`, `fnext`'s `fused` alone: the engine's entry that is set up while the launch before it runs
+//!   (`BLOOMERY_ROUTER_AHEAD`). In a graph that launch is one of its own kind, which lets it start, so the engine's form less
+//!   this one is the set-up and the first weights' way that the overlap hides.
+//!
 //! Every arm but the split ones leaves the contract's bits ([`Arm::Contract`], which is not timed), its logits' among them,
 //! over the first [`CHECKED`] launches, or the run ends. The split arms leave one another's, and stand within the rounding
 //! of two sums of the same products from the chain's ([`Kernels::distance`]), or the run ends.
@@ -84,6 +88,7 @@ impl Served {
             Way::Probe(arm, Block::Chain) => format!("{}_chain", arm.name()),
             Way::Again => "aa".to_owned(),
             Way::Engine => "engine".to_owned(),
+            Way::Ahead => "ahead".to_owned(),
         }
     }
 
@@ -122,6 +127,8 @@ enum Way {
     /// The engine's form, captured a second time.
     Again,
     Engine,
+    /// The engine's entry that is set up while the launch before it runs.
+    Ahead,
 }
 
 /// A router weight as the card holds it.
@@ -224,6 +231,9 @@ impl Case<'_> {
         ways.push(Way::Again);
         if self.fused {
             ways.push(Way::Engine);
+            if self.of.bf16 {
+                ways.push(Way::Ahead);
+            }
             ways.extend(self.of.spread());
         }
         ways
@@ -307,6 +317,9 @@ impl Kernels<'_> {
                     .enqueue_fused(s, form, w.of(), x, case.m, sink, out)
             }
             (Inputs::Fused { all, .. }, Out::Fused(out), None) => match &all[n] {
+                (w @ Weight::Bf16(_), x) if way == Way::Ahead => {
+                    (self.engine).enqueue_fused_ahead(s, w.of(), x, case.m, sink, out)
+                }
                 (w @ Weight::Bf16(_), x) => {
                     self.engine.enqueue_fused(s, w.of(), x, case.m, sink, out)
                 }

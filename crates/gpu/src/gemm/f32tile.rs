@@ -1773,6 +1773,12 @@ impl NarrowTile {
 /// every thread, the rows and columns that held an operand [`mma_fits`]
 /// refuses.
 ///
+/// `EARLY` is the form of an entry that is launched while the one before it
+/// runs (`crate::overlap`): the rows of the stages ahead of the first product
+/// are asked for, then the block waits for that launch (`cores::wait_for_last`),
+/// and its columns behind the wait. The entry hands `x` to
+/// `cores::still_written`.
+///
 /// # Safety
 ///
 /// All 256 threads call converged. `rows >= 1`, `row0 < rows`, `1 <= n <=
@@ -1780,7 +1786,7 @@ impl NarrowTile {
 /// words and `x` `n · k` values, both 16-byte aligned; `sh` is the block's
 /// own [`NARROW_WORDS`] shared words, 16-byte aligned.
 #[inline(always)]
-pub(crate) unsafe fn bf16_mma_narrow(
+pub(crate) unsafe fn bf16_mma_narrow<const EARLY: bool>(
     w: &[u32],
     x: &[f32],
     (rows, k, n): (usize, usize, usize),
@@ -1804,9 +1810,10 @@ pub(crate) unsafe fn bf16_mma_narrow(
     let (xc, xv) = (tid / (NARROW_CHUNKS * 8), 4 * (tid % (NARROW_CHUNKS * 8)));
     let x_src = xc * k + xv;
     let x_dst = NARROW_ROW_WORDS + xc * NARROW_COL_PITCH + xv;
-    let copy = |s: usize| {
+    // Stage `s`'s pieces: of its rows, its columns or both.
+    let copy = |s: usize, row: bool, column: bool| {
         let stage = sh.wrapping_add((s % NARROW_STAGES) * NARROW_STAGE_WORDS);
-        if s * NARROW_CHUNKS + rc < chunks {
+        if row && s * NARROW_CHUNKS + rc < chunks {
             // SAFETY: the row's chunk lies inside w (a live chunk of a row
             // below rows), 16-byte aligned (k / 2 a multiple of 16 words, w
             // aligned); the destination is this thread's own aligned piece of
@@ -1819,7 +1826,7 @@ pub(crate) unsafe fn bf16_mma_narrow(
                 )
             };
         }
-        if xc < n && s * NARROW_CHUNKS + xv / 32 < chunks {
+        if column && xc < n && s * NARROW_CHUNKS + xv / 32 < chunks {
             // SAFETY: the four values lie in live column xc inside x, 16-byte
             // aligned (k a multiple of 32, x aligned); the destination is this
             // thread's own 16-byte aligned piece of the stage, which no warp
@@ -1832,12 +1839,21 @@ pub(crate) unsafe fn bf16_mma_narrow(
             };
         }
     };
+    if EARLY {
+        for s in 0..NARROW_STAGES - 1 {
+            if s < stages {
+                copy(s, true, false);
+            }
+        }
+        crate::cores::wait_for_last();
+    }
     for s in 0..NARROW_STAGES - 1 {
         if s < stages {
-            copy(s);
+            copy(s, !EARLY, true);
         }
         // SAFETY: commits this thread's copies of stage s as one group,
-        // empty past the last stage.
+        // empty past the last stage; under EARLY the first takes the rows of
+        // all of them, so each stage's are complete where its own group is.
         unsafe { cp_async_commit_group() };
     }
 
@@ -1860,7 +1876,7 @@ pub(crate) unsafe fn bf16_mma_narrow(
         unsafe { cp_async_wait_group(2) };
         thread::sync_threads();
         if s + NARROW_STAGES - 1 < stages {
-            copy(s + NARROW_STAGES - 1);
+            copy(s + NARROW_STAGES - 1, true, true);
         }
         // SAFETY: one group per pass, empty near the end.
         unsafe { cp_async_commit_group() };

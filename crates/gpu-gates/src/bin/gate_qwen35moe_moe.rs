@@ -3416,7 +3416,7 @@ mod gate {
         ok &= tier::witness("LAYERS", c.layers, REAL_LAYERS);
         ok &= tier::witness("FAULT_LAYER", c.fault_layer(), REAL_FAULT_LAYER);
         if c.want("shape") {
-            tier::sc("shape: the eleven entries compile with no local depot")?;
+            tier::sc("shape: the entries compile with no local depot")?;
             ok &= no_local_depot(&[
                 "qwen35moe_router_fused",
                 "qwen35moe_router_norm",
@@ -3428,6 +3428,7 @@ mod gate {
                 "qwen35moe_router_fused_512_bf16",
                 "qwen35moe_router_logits_512_bf16",
                 "qwen35moe_router_fused_512_bf16_mma",
+                "qwen35moe_router_fused_512_bf16_mma_ahead",
                 "qwen35moe_router_logits_512_bf16_mma",
                 "qwen35moe_router_pairs",
                 "qwen35moe_router_pairs_bf16",

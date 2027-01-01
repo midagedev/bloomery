@@ -86,6 +86,7 @@ fn pool(r: &LeverSpec) -> bool {
         || r.name == BEHIND
         || r.name == COLS8
         || r.name == HC_AHEAD
+        || r.name == ROUTER_AHEAD
         || r.name == KV_BESIDE
         || r.name == PROMPT_ATTENTION
         || r.name == PROMPT_LAST
@@ -817,6 +818,7 @@ fn accessors_read_their_rows() {
             WORD_OPS,
             OVERLAP,
             HC_AHEAD,
+            ROUTER_AHEAD,
             BEHIND,
             COLS8,
             KV_BESIDE,
@@ -3563,6 +3565,22 @@ fn the_mixes_go_ahead_as_the_device_says_unless_told() {
         .find(|r| r.name == HC_AHEAD)
         .expect("its row");
     assert!(matches!(row.default, Unset::Means(_)));
+}
+
+/// The fused router's reading ([`Scope::HcAhead`]'s other row): off unless asked for, a third value refused by name, and
+/// neither row moves the other's. Mutant: the row out of `mixes`.
+#[test]
+fn the_router_goes_ahead_only_when_told() {
+    let of = |pairs: &[(&str, &str)]| {
+        read(&env(pairs), Scope::HcAhead).map(|l| (router_ahead_of(&l), hc_ahead_of(&l)))
+    };
+    assert_eq!(of(&[]).unwrap(), (false, None));
+    assert_eq!(of(&[(ROUTER_AHEAD, "on")]).unwrap(), (true, None));
+    assert_eq!(of(&[(ROUTER_AHEAD, "off")]).unwrap(), (false, None));
+    assert_eq!(of(&[(HC_AHEAD, "on")]).unwrap(), (false, Some(true)));
+    let e = of(&[(ROUTER_AHEAD, "512")]).expect_err("a word the row does not take");
+    assert!(e.to_string().contains(ROUTER_AHEAD), "{e}");
+    assert!(read(&env(&[(ROUTER_AHEAD, "on")]), NO_LEVER).is_ok());
 }
 
 /// K and V beside q ([`Scope::Overlap`]'s other row): off unless asked for, a third value refused by name, and neither row

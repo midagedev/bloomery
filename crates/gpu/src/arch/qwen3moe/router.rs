@@ -314,7 +314,9 @@ fn block_rows(n: usize) -> usize {
 /// ([`fused_row_sums`], `f32_gemv`'s bits over the widened weight), the
 /// exact tile's bits that the ubatch launch's replay leaves: warp `w` sums
 /// the block's rows `2w` and `2w + 1` when one of their cells replays. Then
-/// [`publish_route_gated`], over the stages' memory.
+/// [`publish_route_gated`], over the stages' memory. `EARLY` is an entry of
+/// `crate::overlap`'s table: it lets the launch behind it start, and its first
+/// rows are on their way before it waits for the one that writes `x`.
 ///
 /// # Safety
 ///
@@ -335,7 +337,7 @@ fn block_rows(n: usize) -> usize {
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
 #[inline(always)]
-pub(super) unsafe fn gated_mma_fused_body<const PER_LANE: usize>(
+pub(super) unsafe fn gated_mma_fused_body<const PER_LANE: usize, const EARLY: bool>(
     form: impl RouteForm,
     w: &[u32],
     x: &[f32],
@@ -351,6 +353,10 @@ pub(super) unsafe fn gated_mma_fused_body<const PER_LANE: usize>(
     done: &mut DisjointSlice<u32>,
     fault: FaultSink,
 ) {
+    if EARLY {
+        crate::cores::next_may_start();
+        crate::cores::still_written(x);
+    }
     let rows = 32 * PER_LANE + 1;
     let m = m_cols as usize;
     let row0 = thread::blockIdx_x() as usize * NARROW_ROWS;
@@ -360,7 +366,7 @@ pub(super) unsafe fn gated_mma_fused_body<const PER_LANE: usize>(
     // block starts below rows), n = m_cols <= MAX_TOKENS = NARROW_COLS, k a positive multiple of
     // 32, w holds rows·k/2 words and x m_cols·k values, both 16-byte aligned, and sh is the
     // block's NARROW_WORDS aligned shared words, by this fn's contract.
-    let tile = unsafe { bf16_mma_narrow(w, x, (rows, k as usize, m), row0, sh) };
+    let tile = unsafe { bf16_mma_narrow::<EARLY>(w, x, (rows, k as usize, m), row0, sh) };
     if wi == 0 {
         // SAFETY: warp 0; logits holds rows·m_cols outputs and this block
         // alone writes its rows.
@@ -1837,7 +1843,7 @@ pub mod gated {
             // SAFETY: STAGE and LAST are this block's own shared allocations;
             // every thread arrives converged on ⌈ROWS / 16⌉ blocks of 256.
             unsafe {
-                gated_mma_fused_body::<PER_LANE>(
+                gated_mma_fused_body::<PER_LANE, false>(
                     Shipped,
                     w,
                     x,
@@ -2122,7 +2128,77 @@ pub mod gated {
             // launch contract bounds m_cols, used and every slice, and
             // `done[0]` is zero before the launch.
             unsafe {
-                gated_mma_fused_body::<PER_LANE_WIDE>(
+                gated_mma_fused_body::<PER_LANE_WIDE, false>(
+                    Shipped,
+                    w,
+                    x,
+                    k,
+                    m_cols,
+                    used,
+                    SharedArray::as_raw_mut_ptr(&raw mut LAST),
+                    SharedArray::as_raw_mut_ptr(&raw mut STAGE),
+                    &mut logits,
+                    &mut probs,
+                    &mut ids,
+                    &mut weights,
+                    &mut done,
+                    fault,
+                );
+            }
+        }
+
+        /// [`qwen35moe_router_fused_512_bf16_mma`], its bits and its
+        /// contract, set up while the launch before it runs
+        /// (`crate::overlap`): a block's first rows of `w`, which no launch
+        /// writes, are on their way before it waits for the one that writes
+        /// `x`.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+        )]
+        #[kernel]
+        #[launch_bounds(256)]
+        #[launch_contract(
+            domain = 1,
+            block = (256, 1, 1),
+            requires = (
+                m_cols >= 1,
+                m_cols <= 8,
+                used >= 1,
+                used <= 32,
+                2 * w.len() >= 513 * k,
+                x.len() >= m_cols * k,
+                logits.len() >= 513 * m_cols,
+                probs.len() >= 512 * m_cols,
+                ids.len() >= (used + 1) * m_cols,
+                weights.len() >= (used + 1) * m_cols,
+                done.len() >= 1
+            )
+        )]
+        pub fn qwen35moe_router_fused_512_bf16_mma_ahead(
+            w: &[u32],
+            x: &[f32],
+            k: u32,
+            m_cols: u32,
+            used: u32,
+            mut logits: DisjointSlice<f32>,
+            mut probs: DisjointSlice<f32>,
+            mut ids: DisjointSlice<u32>,
+            mut weights: DisjointSlice<f32>,
+            mut done: DisjointSlice<u32>,
+            fault: FaultSink,
+        ) {
+            static mut STAGE: SharedArray<u32, NARROW_WORDS, 16> = SharedArray::UNINIT;
+            static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
+            // SAFETY: STAGE and LAST are this block's own shared allocations
+            // (the raw form reaches each `static mut` without a reference),
+            // STAGE 16-byte aligned; every thread arrives converged on the
+            // launcher's grid of ⌈ROWS_WIDE / 16⌉ blocks of 256; the launcher
+            // checks k a positive multiple of 32 and both alignments, the
+            // launch contract bounds m_cols, used and every slice, and
+            // `done[0]` is zero before the launch.
+            unsafe {
+                gated_mma_fused_body::<PER_LANE_WIDE, true>(
                     Shipped,
                     w,
                     x,
@@ -2530,6 +2606,23 @@ pub mod gated {
         /// [`crate::dense_mma`] of the context's device: a BF16 weight runs the
         /// `_bf16_mma` entries, every other weight runs the F32/BF16 entries.
         mma: bool,
+        /// [`goes_ahead`] of the load.
+        ahead: bool,
+    }
+
+    /// Whether the fused launch of a BF16 weight at the wide instance is set up while the launch before it runs
+    /// (`BLOOMERY_ROUTER_AHEAD`); a build whose launches cannot start so refuses to be asked. Load-time only.
+    fn goes_ahead() -> Result<bool, GpuError> {
+        let what = "qwen3moe::router::gated::goes_ahead";
+        let asked = bloomery_levers::router_ahead().map_err(|e| GpuError::plan(what, e))?;
+        if asked && !cfg!(bloomery_grid_wait) {
+            return Err(GpuError::plan(
+                what,
+                "BLOOMERY_ROUTER_AHEAD=on: this build is for an arch below sm_90, whose launches cannot start before \
+                 the one ahead of them has ended; unset or `off` runs the router that waits",
+            ));
+        }
+        Ok(asked)
     }
 
     impl RouterKernels {
@@ -2543,7 +2636,100 @@ pub mod gated {
                 sms: ctx.multiprocessor_count()? as usize,
                 row_prefetch: crate::row_prefetch(ctx)?,
                 mma: crate::dense_mma(ctx)?,
+                ahead: goes_ahead()?,
             })
+        }
+
+        /// [`RouterKernels::enqueue_fused`] of a BF16 weight at the wide
+        /// instance, set up while the launch before it runs, whatever the load
+        /// picked: the same bits. Refused by name for another weight or
+        /// instance, and on a device without [`crate::dense_mma`].
+        pub fn enqueue_fused_ahead<'w>(
+            &self,
+            stream: &CudaStream,
+            w: impl Into<RouterWeight<'w>>,
+            x: &DeviceBuffer<f32>,
+            m: usize,
+            fault: FaultSink,
+            out: &mut RouterOut,
+        ) -> Result<(), GpuError> {
+            let what = "qwen3moe::router::gated::enqueue_fused_ahead";
+            let (width, used) = width(what, out)?;
+            let w = w.into();
+            let (k, m, _) = fused_dims(what, w, x, m, out)?;
+            match (width, w) {
+                (Width::Wide, RouterWeight::Bf16 { w }) if self.mma => {
+                    self.enqueue_wide_mma(stream, true, w, x, (k, m, used), fault, out)
+                }
+                _ => Err(GpuError::state(
+                    what,
+                    "a BF16 weight of 513 rows on a device that runs the dense MMA tile",
+                )),
+            }
+        }
+
+        /// The fused launch of a BF16 weight at the wide instance on the tensor
+        /// cores, `ahead` set up while the launch before it runs; `k`, `m` and
+        /// `used` are [`fused_dims`]' and [`width`]'s.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "a launch's operands, one each (rust-quality R8)"
+        )]
+        fn enqueue_wide_mma(
+            &self,
+            stream: &CudaStream,
+            ahead: bool,
+            w: &DeviceTensor<u32>,
+            x: &DeviceBuffer<f32>,
+            (k, m, used): (u32, u32, u32),
+            fault: FaultSink,
+            out: &mut RouterOut,
+        ) -> Result<(), GpuError> {
+            let what = "qwen3moe::router::gated::enqueue_wide_mma";
+            check_alignment::<U32x4, _>(what, "router weight", w.buf())?;
+            check_alignment::<U32x4, _>(what, "x", x)?;
+            let grid = launch_u32(what, "grid", out.dims().logits().div_ceil(NARROW_ROWS))?;
+            let cfg = LaunchConfig1D::new(grid, FUSED_THREADS_U32, 0);
+            if ahead {
+                let prep = self
+                    .module
+                    .prepare_qwen35moe_router_fused_512_bf16_mma_ahead(cfg)?;
+                self.module.qwen35moe_router_fused_512_bf16_mma_ahead(
+                    stream,
+                    &prep,
+                    w.buf(),
+                    x,
+                    k,
+                    m,
+                    used,
+                    &mut out.logits,
+                    &mut out.probs,
+                    &mut out.ids,
+                    &mut out.weights,
+                    &mut out.done,
+                    fault,
+                )?;
+            } else {
+                let prep = self
+                    .module
+                    .prepare_qwen35moe_router_fused_512_bf16_mma(cfg)?;
+                self.module.qwen35moe_router_fused_512_bf16_mma(
+                    stream,
+                    &prep,
+                    w.buf(),
+                    x,
+                    k,
+                    m,
+                    used,
+                    &mut out.logits,
+                    &mut out.probs,
+                    &mut out.ids,
+                    &mut out.weights,
+                    &mut out.done,
+                    fault,
+                )?;
+            }
+            Ok(())
         }
 
         /// [`RouterKernels::enqueue_fused`] over the tokens' activations as
@@ -2760,29 +2946,8 @@ pub mod gated {
                         fault,
                     )?;
                 }
-                (Width::Wide, RouterWeight::Bf16 { w, .. }) if self.mma => {
-                    check_alignment::<U32x4, _>(what, "router weight", w.buf())?;
-                    check_alignment::<U32x4, _>(what, "x", x)?;
-                    let grid = launch_u32(what, "grid", out.dims().logits().div_ceil(NARROW_ROWS))?;
-                    let cfg = LaunchConfig1D::new(grid, FUSED_THREADS_U32, 0);
-                    let prep = self
-                        .module
-                        .prepare_qwen35moe_router_fused_512_bf16_mma(cfg)?;
-                    self.module.qwen35moe_router_fused_512_bf16_mma(
-                        stream,
-                        &prep,
-                        w.buf(),
-                        x,
-                        k,
-                        m,
-                        used,
-                        &mut out.logits,
-                        &mut out.probs,
-                        &mut out.ids,
-                        &mut out.weights,
-                        &mut out.done,
-                        fault,
-                    )?;
+                (Width::Wide, RouterWeight::Bf16 { w }) if self.mma => {
+                    self.enqueue_wide_mma(stream, self.ahead, w, x, (k, m, used), fault, out)?;
                 }
                 (Width::Wide, RouterWeight::Bf16 { w, .. }) => {
                     let prep = self.module.prepare_qwen35moe_router_fused_512_bf16(cfg)?;

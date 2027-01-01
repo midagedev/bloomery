@@ -441,7 +441,7 @@ mod probe_kernels {
         // launcher checks k and both alignments, the launch contract bounds m_cols, used and every
         // slice, and `done[0]` is zero before the launch.
         unsafe {
-            gated_mma_fused_body::<16>(
+            gated_mma_fused_body::<16, false>(
                 Form(arm),
                 w,
                 x,

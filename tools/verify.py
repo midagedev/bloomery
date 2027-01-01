@@ -74,6 +74,9 @@ FILE_TO_PKG = {
     "docs/models.md": ("bloomery-placement",),
     "crates/metal/src/agent/rows.rs": ("bloomery-placement",),
     "tools/catalog.tsv": ("bloomery-placement", "bloomery-hf"),
+    # tests/route_pick.rs compiles the kernels' pick from its own file and runs it on a host warp
+    "crates/gpu/src/route_pick.rs": ("bloomery-warp-sim",),
+    "crates/gpu/src/route_core.rs": ("bloomery-warp-sim",),
 }
 
 GLOBAL_CARGO_FILES = {
