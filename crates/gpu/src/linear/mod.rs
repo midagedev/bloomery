@@ -65,6 +65,7 @@ mod conv_rows;
 pub mod conv_step;
 pub mod conv_tail;
 pub mod delta;
+mod delta_digits;
 mod delta_verify;
 pub mod kda_book;
 pub mod kda_records;

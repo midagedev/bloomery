@@ -40,7 +40,7 @@
 //!    names that layer and the kernel's site, the values the planted input
 //!    reaches are not finite, every other value is the clean launch's bit
 //!    for bit, and the word is clean before and after.
-//! 8. `shape`: the fourteen entries compile with no local depot.
+//! 8. `shape`: the eighteen entries compile with no local depot.
 //! 9. `kda` (Kimi Delta Attention at GLM-5.3-Flash's shape: 64 query/key and
 //!    64 value heads, ε 1e-5, bound −5): `kda_conv_prep` at 512 and 1 tokens
 //!    over a random ring against its host rule; its `y`, β and ring against
@@ -91,7 +91,7 @@
 //!     projection in `kda_conv_prep_sp2`, a NaN gate and an infinite gate in the out gate,
 //!     judged as clause 7.
 //! 16. `prompt` (`enqueue_delta_prompt` at K1's shape over clause 12's lanes,
-//!     the lane word on lane 2): in place over 16, 1,000 and 4,096 tokens
+//!     the lane word on lane 2), every line once by each [`PromptWalk`]: in place over 16, 1,000 and 4,096 tokens
 //!     (the chunked form), and over 4,096 whose keys of a head lie near one
 //!     direction with β and the decays near 1 (where the chunk's inverse
 //!     cancels hardest), `o` within [`PROMPT_BAND`] of the one-lane rule and
@@ -125,6 +125,11 @@
 //!     a short record and overflowing sizes are refused before launch. `--case recovery` runs this clause alone
 //!     with a development kernel bench over 32 stores.
 //!
+//! `--bench-walks` runs alone: the prompt form's two walks over 4,096, 2,048
+//! and 60 rows at K1's shape, timed in turn, then each one's distance from an
+//! f64 scan of 4,096 rows — the conv's own, keys near one direction, and keys
+//! five times nearer (reported, in no band).
+//!
 //! The `--case kda_ik` case runs alone: per KDA layer of
 //! the `ref_glm5next` set, the KDA conv and prep on ik's own inputs against
 //! ik's convolved, normed q·k·v, β and decay, the KDA delta on ik's own
@@ -146,8 +151,9 @@ mod gate {
         kda_conv_prep_host,
     };
     use bloomery_gpu::linear::delta::{
-        DeltaArgs, DeltaLanesArgs, DeltaOut, KdaLanesArgs, NEVER, RecoveryStore, RecoveryTable,
-        delta_host, kda_delta_host, prompt_work_len, recovery_record_len,
+        DeltaArgs, DeltaLanesArgs, DeltaOut, KdaLanesArgs, NEVER, PROMPT_WALK, PromptWalk,
+        RecoveryStore, RecoveryTable, delta_host, kda_delta_host, prompt_work_len,
+        recovery_record_len,
     };
     use bloomery_gpu::linear::norm_gate::{GdnGate, NormGateArgs, norm_gate_host};
     use bloomery_gpu::linear::out_gate::{OutGateArgs, out_gate_host};
@@ -380,6 +386,8 @@ mod gate {
     struct Ctx<'a> {
         gpu: &'a Gpu,
         k: &'a LinearKernels,
+        /// The walk the prompt form's launches take.
+        walk: PromptWalk,
     }
 
     impl Ctx<'_> {
@@ -614,7 +622,7 @@ mod gate {
                     let keep = form == Form::Keep;
                     self.k
                         .delta
-                        .enqueue_delta_prompt(s, args, cd, &mut w, keep)?;
+                        .enqueue_delta_prompt_by(self.walk, s, args, (cd, &mut w), keep)?;
                 }
                 (_, _, cd) => self.k.delta.enqueue_delta_lanes(s, args, cd.map(|c| &*c))?,
             }
@@ -747,15 +755,25 @@ mod gate {
     pub fn run() -> Result<(), GateError> {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let recovery_only = args == ["--case", "recovery"];
+        let bench_walks = args == ["--bench-walks"];
         let ik_only = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             [] => false,
             ["--case", "kda_ik"] => true,
-            ["--case", "recovery"] => false,
-            _ => return Err("usage: gate_linear [--case kda_ik|recovery]".into()),
+            ["--case", "recovery"] | ["--bench-walks"] => false,
+            _ => return Err("usage: gate_linear [--case kda_ik|recovery] [--bench-walks]".into()),
         };
         let gpu = Gpu::new()?;
         let k = LinearKernels::load(gpu.context())?;
-        let cx = Ctx { gpu: &gpu, k: &k };
+        let cx = Ctx {
+            gpu: &gpu,
+            k: &k,
+            walk: PROMPT_WALK,
+        };
+        if bench_walks {
+            let pass = walk_bench(&cx)?;
+            println!("gate_linear --bench-walks: {}", verdict(pass));
+            return if pass { Ok(()) } else { Err(checks_failed()) };
+        }
         if recovery_only {
             let pass = recovery_clauses(&cx, true)?
                 .into_iter()
@@ -813,6 +831,7 @@ mod gate {
             "gdn_delta_verify",
             "gdn_chunk_prepare",
             "gdn_delta_prepared",
+            "gdn_delta_digits",
             "gdn_carry_keep",
             "kda_delta_lanes",
             "kda_conv_prep_sp2",
@@ -845,8 +864,11 @@ mod gate {
         for pass in sp2_fault_clauses(&cx)? {
             tally(pass);
         }
-        for pass in prompt_clauses(&cx)? {
-            tally(pass);
+        for walk in [PromptWalk::Parts, PromptWalk::Digits] {
+            println!("prompt clauses, walk {walk:?} (the engine's: {PROMPT_WALK:?})");
+            for pass in prompt_clauses(&Ctx { walk, ..cx })? {
+                tally(pass);
+            }
         }
         let pass = failed == 0;
         println!(
@@ -3557,9 +3579,12 @@ mod gate {
     }
 
     /// The prompt clause's band on `‖ours − rule‖ / ‖rule‖` for `o` and the
-    /// state: each operand the tensor cores take is three BF16 parts holding
-    /// all of its f32 bits, so what is left is the f32 sum order of the
-    /// chunked form and the tensor cores' truncating accumulator.
+    /// state. By [`PromptWalk::Parts`] each operand the tensor cores take is
+    /// three BF16 parts holding all of its f32 bits, so what is left is the
+    /// f32 sum order of the chunked form and the tensor cores' truncating
+    /// accumulator. By [`PromptWalk::Digits`] the state's sums are exact and
+    /// what is left is their operands' rounding to three 8-bit digits; the
+    /// readings below are the parts'.
     // PIN(2026-11-03): measured on the RTX 5090 at 7.2e-7 (16 rows), 5.7e-7
     // (1,000 and 4,096) and 1.1e-6 (4,096, keys near one direction) for `o`
     // and 1.7e-7 to 6.9e-7 for the lane; an RTX 3090 read 1.3× the RTX 5090
@@ -3571,7 +3596,242 @@ mod gate {
     // 2× the worst measured, keeps every term under test.
     const PROMPT_BAND: f64 = 2e-6;
 
-    /// Clause 16: `enqueue_delta_prompt` against the one-lane rule.
+    /// `st` with each key head's keys near one direction — `shared` of each key
+    /// the head's, `own` its own — and β and the decays from `least` to 1.
+    fn near_one_direction(st: &Step, (shared, own): (f32, f32), least: (f32, f32)) -> Step {
+        let (n_k, ch) = (K1_SHAPE.n_k, K1_SHAPE.channels());
+        let mut near = st.slice(0, st.beta.len() / K1_SHAPE.n_v);
+        let mut r = Lcg(0x7072_6f6b);
+        let dir = r.fill(n_k * HEAD, -1.0, 1.0);
+        for row in near.qkv.chunks_mut(ch) {
+            for (kh, key) in row[n_k * HEAD..2 * n_k * HEAD].chunks_mut(HEAD).enumerate() {
+                for (x, &d) in key.iter_mut().zip(&dir[kh * HEAD..(kh + 1) * HEAD]) {
+                    *x = shared * d + own * r.uniform(-1.0, 1.0);
+                }
+                let n = key.iter().map(|x| x * x).sum::<f32>().sqrt();
+                for x in key.iter_mut() {
+                    *x /= n;
+                }
+            }
+        }
+        near.beta = r.fill(near.beta.len(), least.0, 1.0);
+        near.decay = r.fill(near.decay.len(), least.1, 1.0);
+        near
+    }
+
+    /// The recurrence in f64 over every row of `st` from `state`, one thread
+    /// a value head: `o` and the state after it.
+    fn f64_scan(st: &Step, state: &[f32], shape: LinearShape) -> (Vec<f64>, Vec<f64>) {
+        let (n_k, n_v, ch) = (shape.n_k, shape.n_v, shape.channels());
+        let m = st.beta.len() / n_v;
+        let heads: Vec<(Vec<f64>, Vec<f64>)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..n_v)
+                .map(|h| {
+                    sc.spawn(move || {
+                        let kh = shape.map.k_head(h, n_k, n_v);
+                        let mut s: Vec<f64> = state[h * HEAD * HEAD..(h + 1) * HEAD * HEAD]
+                            .iter()
+                            .map(|&x| f64::from(x))
+                            .collect();
+                        let mut o = Vec::with_capacity(m * HEAD);
+                        for t in 0..m {
+                            let row = &st.qkv[t * ch..(t + 1) * ch];
+                            let head = |at: usize| &row[at * HEAD..(at + 1) * HEAD];
+                            let (qr, k, v) = (head(kh), head(n_k + kh), head(2 * n_k + h));
+                            let dc = f64::from(st.decay[t * n_v + h]);
+                            let bt = f64::from(st.beta[t * n_v + h]);
+                            for (col, &v) in s.chunks_mut(HEAD).zip(v) {
+                                let dot = |a: &[f64], b: &[f32]| -> f64 {
+                                    a.iter().zip(b).map(|(x, &y)| x * f64::from(y)).sum()
+                                };
+                                for x in col.iter_mut() {
+                                    *x *= dc;
+                                }
+                                let u = (f64::from(v) - dot(col, k)) * bt;
+                                for (x, &y) in col.iter_mut().zip(k) {
+                                    *x += f64::from(y) * u;
+                                }
+                                o.push(dot(col, qr));
+                            }
+                        }
+                        (o, s)
+                    })
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| h.join().expect("an f64 head thread panicked"))
+                .collect()
+        });
+        let o = (0..m)
+            .flat_map(|t| {
+                heads
+                    .iter()
+                    .flat_map(move |(o, _)| &o[t * HEAD..(t + 1) * HEAD])
+            })
+            .copied()
+            .collect();
+        let state = heads.iter().flat_map(|(_, s)| s).copied().collect();
+        (o, state)
+    }
+
+    /// `‖ours − want‖ / ‖want‖`.
+    fn rel_f64(ours: &[f32], want: &[f64]) -> f64 {
+        let (mut e, mut n) = (0.0f64, 0.0f64);
+        for (&a, &b) in ours.iter().zip(want) {
+            e += (f64::from(a) - b).powi(2);
+            n += b * b;
+        }
+        (e / n).sqrt()
+    }
+
+    /// `--bench-walks`: both walks' time a call at a long prompt's row counts,
+    /// then both walks' distance from the f64 scan. A call is the prompt
+    /// form's three launches, the first and the last the same for both walks,
+    /// so the two times differ by the walk alone.
+    fn walk_bench(cx: &Ctx<'_>) -> Result<bool, GateError> {
+        const MOST: usize = 4096;
+        const CALLS: usize = 8;
+        const ROUNDS: usize = 8;
+        const WALKS: [PromptWalk; 2] = [PromptWalk::Parts, PromptWalk::Digits];
+        let s = cx.stream();
+        let unl = cx.gpu.unlabelled_sink();
+        println!(
+            "walk bench: device {}, n_k={} n_v={}",
+            cx.gpu.device_name()?,
+            K1_SHAPE.n_k,
+            K1_SHAPE.n_v
+        );
+        let l = Layer::with(0x7072_6f6d, K1_SHAPE);
+        let tk = Tokens::with(MOST, 0x7072_6f74, K1_SHAPE);
+        let zero_ring = vec![0.0f32; K1_SHAPE.ring_len()];
+        let st = Step::of(
+            &conv_host(&l, &tk, &zero_ring, &positions(0, MOST), MOST),
+            K1_SHAPE,
+        );
+        let len = K1_SHAPE.state_len();
+        let first = Lcg(0x7072_6f6c).fill(len, -0.1, 0.1);
+        let timed = Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
+        let start = cx.gpu.context().new_event_with_flags(timed)?;
+        let end = cx.gpu.context().new_event_with_flags(timed)?;
+        for m in [MOST, 2048, 60] {
+            let rows = st.slice(0, m);
+            let qkv = DeviceBuffer::from_host(s, &rows.qkv)?;
+            let beta = DeviceBuffer::from_host(s, &rows.beta)?;
+            let decay = DeviceBuffer::from_host(s, &rows.decay)?;
+            let lane = DeviceBuffer::from_host(s, &[0u32])?;
+            let pos = (0..CALLS)
+                .map(|i| DeviceBuffer::from_host(s, &[u32::try_from(i * m)?]).map_err(Into::into))
+                .collect::<Result<Vec<_>, GateError>>()?;
+            let mut o = DeviceBuffer::zeroed(s, m * K1_SHAPE.n_v * HEAD)?;
+            let mut work = DeviceBuffer::zeroed(s, prompt_work_len(K1_SHAPE, m))?;
+            let mut us = [Vec::new(), Vec::new()];
+            // Round 0 warms up; the order turns round every round.
+            for round in 0..=ROUNDS {
+                for i in [round % 2, 1 - round % 2] {
+                    let mut state = DeviceBuffer::from_host(s, &first)?;
+                    let mut stamp = DeviceBuffer::from_host(s, &[0u32])?;
+                    let mut carry = DeviceBuffer::zeroed(s, K1_SHAPE.carry_len())?;
+                    s.synchronize()?;
+                    start.record(s)?;
+                    for pos in &pos {
+                        let args = DeltaLanesArgs {
+                            delta: DeltaArgs {
+                                qkv: &qkv,
+                                beta: &beta,
+                                decay: &decay,
+                                lane: &lane,
+                                lane_at: 0,
+                                lanes: 1,
+                                shape: K1_SHAPE,
+                                m,
+                                fault: unl,
+                                o: &mut o,
+                                state: &mut state,
+                            },
+                            each: false,
+                            pos,
+                            stamp: &mut stamp,
+                        };
+                        cx.k.delta.enqueue_delta_prompt_by(
+                            WALKS[i],
+                            s,
+                            args,
+                            (&mut carry, &mut work),
+                            false,
+                        )?;
+                    }
+                    end.record(s)?;
+                    end.synchronize()?;
+                    if round > 0 {
+                        us[i].push(1e3 * f64::from(start.elapsed_ms(&end)?) / CALLS as f64);
+                    }
+                }
+            }
+            if let Some(word) = cx.gpu.take_fault()? {
+                return Err(format!("walk bench m={m}: fault {word:?}").into());
+            }
+            let mean = us
+                .each_ref()
+                .map(|v| v.iter().sum::<f64>() / v.len() as f64);
+            for (walk, v) in WALKS.iter().zip(&us) {
+                let (lo, hi) = v
+                    .iter()
+                    .fold((f64::MAX, 0.0f64), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+                println!(
+                    "walk bench m={m} walk={walk:?}: us a call mean {:.1} (least {lo:.1}, most \
+                     {hi:.1}, {ROUNDS} rounds of {CALLS})",
+                    v.iter().sum::<f64>() / v.len() as f64
+                );
+            }
+            println!(
+                "walk bench m={m}: parts - digits {:.1} us a call, x_call {:.3}",
+                mean[0] - mean[1],
+                mean[0] / mean[1]
+            );
+        }
+        let lanes = first.repeat(ROW_LANES);
+        let call = LaneCall {
+            lane: 2,
+            p0: 40,
+            each: false,
+        };
+        let work = Some(prompt_work_len(K1_SHAPE, MOST));
+        let near = near_one_direction(&st, (0.85, 0.15), (0.9, 0.995));
+        let nearer = near_one_direction(&st, (0.97, 0.03), (0.99, 0.9999));
+        let mut all = true;
+        for (what, rows, judged) in [
+            ("the conv's rows", &st, true),
+            ("keys near one direction", &near, true),
+            ("keys five times nearer", &nearer, false),
+        ] {
+            let (o, state) = f64_scan(rows, &first, K1_SHAPE);
+            for walk in WALKS {
+                let cx = Ctx { walk, ..*cx };
+                let (d, _) =
+                    cx.delta_lanes(unl, rows, (&lanes, &[7, 9, 40, 11]), (call, work), MOST)?;
+                let (ro, rs) = (
+                    rel_f64(&d.o, &o),
+                    rel_f64(&d.state[2 * len..3 * len], &state),
+                );
+                let pass = !judged || ro <= PROMPT_BAND && rs <= PROMPT_BAND;
+                println!(
+                    "walk error m={MOST} {what} walk={walk:?}: o {ro:.3e}, state {rs:.3e} from the \
+                     f64 scan ({}) {}",
+                    if judged {
+                        format!("band {PROMPT_BAND:.0e}")
+                    } else {
+                        "in no band".to_owned()
+                    },
+                    verdict(pass)
+                );
+                all &= pass;
+            }
+        }
+        Ok(all)
+    }
+
+    /// Clause 16: `enqueue_delta_prompt` against the one-lane rule, by the
+    /// walk `cx` names.
     fn prompt_clauses(cx: &Ctx<'_>) -> Result<Vec<bool>, GateError> {
         const MOST: usize = 4096;
         let unl = cx.gpu.unlabelled_sink();
@@ -3594,27 +3854,8 @@ mod gate {
         };
         // The least work a call of `m` tokens takes.
         let prompt = |m: usize| (call, Some(prompt_work_len(K1_SHAPE, m)));
-        // Each key head's keys near one direction, β and the decays near 1:
-        // the chunk's inverse cancels hard.
-        let mut near = st.slice(0, MOST);
-        let mut r = Lcg(0x7072_6f6b);
-        let dir = r.fill(K1_SHAPE.n_k * HEAD, -1.0, 1.0);
-        for row in near.qkv.chunks_mut(ch) {
-            for (kh, key) in row[K1_SHAPE.n_k * HEAD..2 * K1_SHAPE.n_k * HEAD]
-                .chunks_mut(HEAD)
-                .enumerate()
-            {
-                for (x, &d) in key.iter_mut().zip(&dir[kh * HEAD..(kh + 1) * HEAD]) {
-                    *x = 0.85 * d + 0.15 * r.uniform(-1.0, 1.0);
-                }
-                let n = key.iter().map(|x| x * x).sum::<f32>().sqrt();
-                for x in key.iter_mut() {
-                    *x /= n;
-                }
-            }
-        }
-        near.beta = r.fill(MOST * nv, 0.9, 1.0);
-        near.decay = r.fill(MOST * nv, 0.995, 1.0);
+        // The chunk's inverse cancels hard.
+        let near = near_one_direction(&st, (0.85, 0.15), (0.9, 0.995));
         let mut out = Vec::new();
 
         for (what, t) in [

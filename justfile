@@ -1001,6 +1001,12 @@ prof-gpu-p8:
 bench-gpu-kernels *ARGS:
     ./tools/box.sh '{{precheck}} && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_p8 --bin gate_gemm && bash tools/ref/time-gate.sh gate_p8 --bench-kernels && bash tools/ref/time-gate.sh gate_gemm --bench-kernels {{ARGS}}'
 
+# The two walks of a Gated DeltaNet prompt (`gate_linear --bench-walks`): the BF16 parts' and the 8-bit digits' time a call over 4,096,
+# 2,048 and 60 rows at Qwen3.8-Flash-Next's shape, in turn, then each one's distance from an f64 scan, under the lease and the card
+# BLOOMERY_LEASE_CARD names (docs/cards/delta-digits.card). Lead-only on the box.
+bench-gpu-delta-walks:
+    ./tools/box.sh '{{precheck}} && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_linear && bash tools/ref/time-gate.sh gate_linear --bench-walks'
+
 # The Glimmer-sized dense NVFP4 arms (`gate_nvfp4 --bench-kernels --bench-arm nvfp4_glim`, shared/bench_glimmer.rs): an MLP unit, the
 # attention projections and the single gate, down and head products at one, eight and sixteen columns through the gemv, the native
 # FP4 MMA and the dp4a wide path, under the lease and the card BLOOMERY_LEASE_CARD names (docs/cards/glimmer-nvfp4-m16.card).

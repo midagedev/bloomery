@@ -221,6 +221,8 @@ generate_ds41   gdn_delta_recovery                       0           0
 generate_ds41   gdn_delta_recovery_layers                0           0
 generate_ds41   gdn_delta_recovery_seqs                  0           0
 generate_ds41   gdn_delta_prepared                       0           0
+# PIN(2027-01-02): gdn_delta_digits (crates/gpu/src/linear/delta_digits.rs), the prompt form's walk in 8-bit digits: unmeasured on this arch/capability; strict 0/0 pins until a scan reads it, not a measured no-spill claim.
+generate_ds41   gdn_delta_digits                         0           0
 # PIN(2026-11-02): gdn_delta_seqs removed; every sequence caller uses a stamped store.
 generate_ds41   gdn_norm_gate                            0           0
 generate_ds41   gdn_norm_gate_sigmoid                    0           0

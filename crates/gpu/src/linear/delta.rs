@@ -117,6 +117,10 @@
 //! non-finite `v` reaches its column of `o` from its chunk's first row on
 //! (the tensor cores' `0·∞`) and that column of the state.
 //!
+//! The second launch has a twin, `gdn_delta_digits` ([`super::delta_digits`]):
+//! the same walk over the same records with the state's products in 8-bit
+//! digits. [`PROMPT_WALK`] picks one; both are held to the same clauses.
+//!
 //! Carry. A token's bits do not depend on the calls a prompt is cut into: a
 //! prompt's chunks start at the multiples of
 //! [`CHUNK_ROWS`](super::CHUNK_ROWS) from the position its rows began at,
@@ -140,6 +144,7 @@
 //! call after any other writer of the lane starts a chunk of its own. The
 //! carry moves with the lane wherever a state is copied.
 
+use super::delta_digits::digit_kernels;
 use super::delta_verify::{DeltaVerifyArgs, DeltaVerifyKernels};
 use super::{
     BLOCK, CARRY_HEAD, CARRY_ROWS, CHUNK_ROWS as CHUNK, DECAY_HEAD, DECAY_KEY, HEAD, KHeadMap,
@@ -233,6 +238,22 @@ pub(super) unsafe fn ld4<const NC: bool>(g: u64) -> [f32; 4] {
         }
     }
     [a, b, c, d]
+}
+
+/// One f32 at global address `g`, through the read-only data path.
+///
+/// # Safety
+///
+/// `g` is 4-byte aligned and addresses an f32 of global memory no thread
+/// writes while the kernel runs.
+#[inline(always)]
+pub(super) unsafe fn ld1(g: u64) -> f32 {
+    let v: f32;
+    // SAFETY: the caller's contract.
+    unsafe {
+        ptx_asm!("ld.global.nc.f32 %0, [%1];", out("=f") v, in("l") g);
+    }
+    v
 }
 
 /// Lane `j`'s sixteen keys of the `HEAD`-value vector at global address
@@ -470,11 +491,11 @@ unsafe fn delta_body<const DECAY: u32>(
 /// cumulative decays
 /// `Dₜ`, the β values and the factors `D/Dₜ` (`D` the chunk's last row's),
 /// sixteen f32 bits each.
-const CHUNK_WORDS: usize = 4 * CHUNK * CHUNK / 2 + 3 * CHUNK;
+pub(super) const CHUNK_WORDS: usize = 4 * CHUNK * CHUNK / 2 + 3 * CHUNK;
 
 /// Value columns of one `gdn_delta_prepared` block: four warps of two
 /// eight-column tiles.
-const PREPARED_COLUMNS: usize = 64;
+pub(super) const PREPARED_COLUMNS: usize = 64;
 
 /// Row stride, in BF16 pairs, of a packed tile of [`HEAD`]-wide rows; the
 /// four spare words keep a warp's fragment loads off one bank.
@@ -529,13 +550,13 @@ unsafe fn carried_rows(carry: &[f32], p0: u32) -> Option<usize> {
 /// any other row `r − lead` of `qkv` (`ch` words a row: the query, key and
 /// value heads).
 #[derive(Clone, Copy)]
-struct CallRows {
-    qkv: u64,
-    old: u64,
-    lead: usize,
-    ch: usize,
-    kv: usize,
-    nk: usize,
+pub(super) struct CallRows {
+    pub(super) qkv: u64,
+    pub(super) old: u64,
+    pub(super) lead: usize,
+    pub(super) ch: usize,
+    pub(super) kv: usize,
+    pub(super) nk: usize,
 }
 
 impl CallRows {
@@ -557,7 +578,7 @@ impl CallRows {
 
     /// Value word `at` (`h·HEAD` plus a column) of row `r`.
     #[inline(always)]
-    fn value(self, r: usize, at: usize) -> u64 {
+    pub(super) fn value(self, r: usize, at: usize) -> u64 {
         self.kv_row(r) + 4 * (self.nk * HEAD + at) as u64
     }
 
@@ -610,7 +631,7 @@ unsafe fn chunk_mma(a: *const u32, b: *const u32, mut c: [f32; 4]) -> [f32; 4] {
 }
 
 /// BF16 parts of an F32 operand in the prompt form's products (module doc).
-const PLANES: usize = 3;
+pub(super) const PLANES: usize = 3;
 
 /// The products' terms `(A's part, B's part)` of three-part operands, the
 /// smallest first: the four of order `2⁻¹⁶`, the two cross terms, then the
@@ -621,7 +642,7 @@ const SPLIT_TERMS: [(usize, usize); 6] = [(1, 1), (2, 0), (0, 2), (1, 0), (0, 1)
 /// BF16, each later part the remainder the parts before it leave (each
 /// remainder is exact in f32).
 #[inline(always)]
-fn chunk_plane(mut a: f32, mut b: f32, plane: usize) -> u32 {
+pub(super) fn chunk_plane(mut a: f32, mut b: f32, plane: usize) -> u32 {
     let mut pair = chunk_pair(a, b);
     for _ in 0usize..plane {
         cuda_device::thread::__unroll_config::<0>();
@@ -673,7 +694,7 @@ fn frag_a(lo: [f32; 4], hi: [f32; 4], plane: usize) -> [u32; 4] {
 
 /// [`frag_a`]'s three parts.
 #[inline(always)]
-fn frag_parts(lo: [f32; 4], hi: [f32; 4]) -> [[u32; 4]; PLANES] {
+pub(super) fn frag_parts(lo: [f32; 4], hi: [f32; 4]) -> [[u32; 4]; PLANES] {
     [frag_a(lo, hi, 0), frag_a(lo, hi, 1), frag_a(lo, hi, 2)]
 }
 
@@ -706,7 +727,11 @@ unsafe fn frag_mma(a: [u32; 4], b: *const u32, c: [f32; 4]) -> [f32; 4] {
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-unsafe fn split_mma(a: [[u32; 4]; PLANES], b: [*const u32; PLANES], c: [f32; 4]) -> [f32; 4] {
+pub(super) unsafe fn split_mma(
+    a: [[u32; 4]; PLANES],
+    b: [*const u32; PLANES],
+    c: [f32; 4],
+) -> [f32; 4] {
     let mut low = [0.0; 4];
     for i in 0usize..SPLIT_TERMS.len() - 1 {
         cuda_device::thread::__unroll_config::<0>();
@@ -738,7 +763,7 @@ unsafe fn split_mma(a: [[u32; 4]; PLANES], b: [*const u32; PLANES], c: [f32; 4])
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-unsafe fn chunk_qk_regs(
+pub(super) unsafe fn chunk_qk_regs(
     rows: CallRows,
     (start, count): (usize, usize),
     kh: usize,
@@ -2317,9 +2342,25 @@ pub(crate) struct DeltaSeqsArgs<'a, 's> {
     pub(crate) seqs: &'s [DeltaSeq<'a>],
 }
 
+/// The walk of the prompt form's second launch: two kernels of one rule,
+/// each held to `gate_linear`'s `prompt` clauses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptWalk {
+    /// `gdn_delta_prepared`: every product in BF16 parts.
+    Parts,
+    /// `gdn_delta_digits` ([`super::delta_digits`]): the state's products in
+    /// 8-bit digits.
+    Digits,
+}
+
+/// The walk [`DeltaKernels::enqueue_delta_prompt`] takes. A lane and a carry
+/// either walk leaves are the other's to go on from; their low bits differ.
+pub const PROMPT_WALK: PromptWalk = PromptWalk::Parts;
+
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.
 pub struct DeltaKernels {
     module: delta_kernels::LoadedModule,
+    digits: digit_kernels::LoadedModule,
     verify: DeltaVerifyKernels,
 }
 
@@ -2329,8 +2370,14 @@ impl DeltaKernels {
         // SAFETY: this package owns the embedded device bundle produced for
         // the module above; the launcher checks its launch contract.
         let module = unsafe { crate::shared_module!(delta_kernels, ctx)? };
+        // SAFETY: as above, for `delta_digits`' module.
+        let digits = unsafe { crate::shared_module!(digit_kernels, ctx)? };
         let verify = DeltaVerifyKernels::load(ctx)?;
-        Ok(DeltaKernels { module, verify })
+        Ok(DeltaKernels {
+            module,
+            digits,
+            verify,
+        })
     }
 
     /// Enqueue the delta step of `args.m` tokens with one decay per value
@@ -3355,7 +3402,7 @@ pub struct KdaLanesArgs<'a> {
 impl DeltaKernels {
     /// Enqueue the in-place call `args` in the prompt form (module doc):
     /// `gdn_chunk_prepare` over `⌈(m + 16) / 16⌉·n_v` blocks writing their
-    /// records and the lead word into `work`, `gdn_delta_prepared` over
+    /// records and the lead word into `work`, [`PROMPT_WALK`]'s kernel over
     /// `2·n_v` blocks, which takes the rows `carry` holds for `pos[0]` first,
     /// then `gdn_carry_keep` over `n_k + n_v + 1` blocks, which leaves in
     /// `carry` the rows of a chunk the call does not complete, or of its
@@ -3368,6 +3415,19 @@ impl DeltaKernels {
         args: DeltaLanesArgs<'_>,
         carry: &mut DeviceBuffer<f32>,
         work: &mut DeviceBuffer<u32>,
+        keep: bool,
+    ) -> Result<(), GpuError> {
+        self.enqueue_delta_prompt_by(PROMPT_WALK, stream, args, (carry, work), keep)
+    }
+
+    /// [`enqueue_delta_prompt`](Self::enqueue_delta_prompt) by the walk
+    /// `walk`, over `(carry, work)`.
+    pub fn enqueue_delta_prompt_by(
+        &self,
+        walk: PromptWalk,
+        stream: &CudaStream,
+        args: DeltaLanesArgs<'_>,
+        (carry, work): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<u32>),
         keep: bool,
     ) -> Result<(), GpuError> {
         const WHAT: &str = "enqueue_delta_prompt";
@@ -3418,48 +3478,32 @@ impl DeltaKernels {
             stream, &prep, qkv, beta, decay, carry, pos, nk, nv, map, rows, count, fault, work,
         )?;
         let grid = launch_u32(WHAT, "walk grid", shape.n_v * (HEAD / PREPARED_COLUMNS))?;
-        let prep = self
-            .module
-            .prepare_gdn_delta_prepared(LaunchConfig1D::new(grid, BLOCK, 0))?;
-        self.module.gdn_delta_prepared(
-            stream,
-            &prep,
-            qkv,
-            carry,
-            work,
-            lane,
-            launch_u32(WHAT, "lane_at", lane_at)?,
-            launch_u32(WHAT, "lanes", lanes)?,
-            nk,
-            nv,
-            map,
-            rows,
-            count,
-            u32::from(keep),
-            pos,
-            fault,
-            o,
-            state,
-            stamp,
-        )?;
+        let cfg = LaunchConfig1D::new(grid, BLOCK, 0);
+        let lane_at = launch_u32(WHAT, "lane_at", lane_at)?;
+        let lanes = launch_u32(WHAT, "lanes", lanes)?;
+        let keep = u32::from(keep);
+        match walk {
+            PromptWalk::Parts => {
+                let prep = self.module.prepare_gdn_delta_prepared(cfg)?;
+                self.module.gdn_delta_prepared(
+                    stream, &prep, qkv, carry, work, lane, lane_at, lanes, nk, nv, map, rows,
+                    count, keep, pos, fault, o, state, stamp,
+                )?;
+            }
+            PromptWalk::Digits => {
+                let prep = self.digits.prepare_gdn_delta_digits(cfg)?;
+                self.digits.gdn_delta_digits(
+                    stream, &prep, qkv, carry, work, lane, lane_at, lanes, nk, nv, map, rows,
+                    count, keep, pos, fault, o, state, stamp,
+                )?;
+            }
+        }
         let grid = launch_u32(WHAT, "carry grid", shape.n_k + shape.n_v + 1)?;
         let prep = self
             .module
             .prepare_gdn_carry_keep(LaunchConfig1D::new(grid, BLOCK, 0))?;
         self.module.gdn_carry_keep(
-            stream,
-            &prep,
-            qkv,
-            beta,
-            decay,
-            work,
-            pos,
-            nk,
-            nv,
-            rows,
-            count,
-            u32::from(keep),
-            carry,
+            stream, &prep, qkv, beta, decay, work, pos, nk, nv, rows, count, keep, carry,
         )?;
         Ok(())
     }
