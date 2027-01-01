@@ -862,7 +862,7 @@ pub enum PassWeights {
 impl PassWeights {
     /// What an unset `BLOOMERY_PASS_WEIGHTS` runs on a Flash-Next load that can run it: [`PassWeights::File`],
     /// [`PassWeights::Fp8Shared`] or [`PassWeights::Fp8`]. The row's default and the plan read it.
-    pub const UNSET_QWEN38: PassWeights = PassWeights::Fp8Shared;
+    pub const UNSET_QWEN38: PassWeights = PassWeights::File;
 
     /// The word as the row spells it.
     #[must_use]

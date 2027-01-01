@@ -2591,13 +2591,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               than the file's, and closer to it. A Flash-Next load takes the two and refuses the `fp4` words, which move its \
               answers too far (a mean KL divergence of 0.052 over the mixers alone). `fp8-shared` reads the shared expert's gate \
               and up so, `fp8` the mixers' projections too, each in every unit of 128 rows or more at any prompt length; the \
-              other sites read the file. Against `file`: `fp8-shared` KLD <lead fills>, `fp8` KLD <lead fills>. At units of \
+              other sites read the file. Against `file`, over GSQ-RCO IQ3_XXS: `fp8-shared` 0.0081 nat, `fp8` 0.0169. At units of \
               4,096 rows the first takes about 14 MB of the card and the second 107 MB, which the plan takes from the card's \
-              experts. Unset, such a load runs the row's default on a card with memory of its own and a build with the native \
-              FP8 product, in units of 128 rows or more, and `file` elsewhere or where the card lacks the room; Qwen4-35B-A3B, \
-              which runs the same layers and was not scored, keeps `file` unless a word is named. On a dense \
+              experts. Unset, such a load runs `file`; Qwen4-35B-A3B, \
+              which runs the same layers, was not scored under either word. On a dense \
               Qwen3.5 to Qwen3.8 load `fp8` is `fp4`, and the matrices a prompt past 16,384 ids leaves at the file's values are \
-              read as MXFP8: KLD <lead fills>. A Glimmer load leaves none and refuses both words. \
+              read as MXFP8, a form not scored. A Glimmer load leaves none and refuses both words. \
               Unset, a Glimmer load runs `fp4` where it can and `file` elsewhere: a build with no native FP4 \
               product, dense blocks that are NVFP4 as they are or of a type with no twin, a projection or a dense block of a \
               type finer than Q4_K (Q5_K, Q6_K; k and v at Q8_0 aside), an integrated card (GB10), a named \
