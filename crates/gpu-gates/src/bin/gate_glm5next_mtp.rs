@@ -1931,6 +1931,7 @@ mod gate {
     pub(super) fn run() -> Result<(), GateError> {
         let levers = bloomery_levers::at_main(&tier::acts_on(&[])?)?;
         crate::gate_card::init()?;
+        bloomery_gpu_gates::pin_step_thread("gate_glm5next_mtp")?;
         glm5next_tier::init_file()?;
         // The prompt is the prose corpus's first ids in both tiers (the set's own, held equal to
         // them, in the real tier); the set itself is read by the Oracle clauses alone.
@@ -2050,6 +2051,7 @@ mod gate {
             without.bytes(),
             verdict(without_bytes == without.bytes() as u64)
         );
+        ok &= bloomery_gpu_gates::launches_as_served(m.gpu());
         drop(m);
 
         // The NextN load.
@@ -2168,6 +2170,7 @@ mod gate {
             verdict(state_ok)
         );
         m.reset()?;
+        ok &= bloomery_gpu_gates::launches_as_served(m.gpu());
         // (z) on a load of its own: this one's plan counts one sequence, and
         // the card holds one load.
         drop(m);

@@ -7,6 +7,7 @@
 //! [`HostServed`]'s defaults.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use cuda_core::CudaStream;
 use runtime::swaprule::{KeptRows, SwapRule};
@@ -88,6 +89,18 @@ impl<B: TierBody> HostServed for B {
     /// ([`TierBody::serve_chain`]).
     fn serve_captured(&mut self, chain: Chain) -> Result<(), GpuError> {
         self.serve_chain(chain)
+    }
+
+    /// Whether the tier has a service in a replay of `chain` ([`Hybrid::serves`]).
+    fn serves(&self, chain: Chain) -> bool {
+        self.host_tier().is_some_and(|t| t.serves(chain))
+    }
+
+    /// The tier's word of a failed launch ([`Hybrid::watch_launch`]).
+    fn watch_launch(&mut self, failed: &Arc<AtomicBool>) {
+        if self.host_tier().is_some() {
+            self.hybrid_mut().watch_launch(failed);
+        }
     }
 
     /// The tier's note on `e` ([`Hybrid::noted`]).

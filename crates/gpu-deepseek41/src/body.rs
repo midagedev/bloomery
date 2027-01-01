@@ -1310,10 +1310,7 @@ impl PinnedShadows {
                 detail: format!("{layers} ring shadows of {rows} rows of {width} pass usize"),
             })?;
         let host =
-            PinnedHostBuffer::<u16>::zeroed(ctx, len).map_err(|source| GpuError::Driver {
-                op: Some("cuMemAllocHost (the ring shadows)"),
-                source,
-            })?;
+            bloomery_gpu::pinned_zeroed::<u16>(ctx, len, "cuMemAllocHost (the ring shadows)")?;
         let base = if host.is_empty() {
             0
         } else {

@@ -39,7 +39,9 @@
 //!   (`ds41_ffn_card_acc_8`). A load with no host share has no host node.
 //!   The span, the most nodes on one dependency path, is the node count less
 //!   four a layer: the gate's gemv, its copy and its sigmoid run beside the
-//!   attention chain, and the router beside the latent down and its norm.
+//!   attention chain, and the router beside the latent down and its norm;
+//!   and less the go and the wait of a hosted layer with card experts where
+//!   the load runs them beside those (`HostTier::goes_beside`).
 //! - `eager_equals_replay`, `reset_rewinds`, `state_carries`
 //!   (self-consistency): as `gate_nemotron_h_moe_e2e`'s, over a 16-token
 //!   walk; the carried state is the K/V rows (the model holds no scan state).
@@ -150,6 +152,7 @@ mod gate {
     };
     use crate::gate_card;
     use bloomery_gpu::arch::musespark::{Body, LayerNodes};
+    use bloomery_gpu::host::served::TierBody;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu::{Gpu, GpuModel};
     use bloomery_gpu_gates::nodes::count_kinds;
@@ -608,7 +611,8 @@ mod gate {
     /// that keeps card experts adds their gate·up, down, post-expert norm and
     /// sum (`ds41_ffn_card_acc_8`).
     /// The span (the most nodes on one dependency path) is the node count
-    /// less the four nodes a layer's two forks run beside the rest.
+    /// less the four nodes a layer's two forks run beside the rest, and the
+    /// go and the wait beside a hosted layer's card experts.
     /// The pass, the captured node count, the host nodes, the listed
     /// got/want entries and every kernel entry with its count.
     fn graph_entries(
@@ -679,12 +683,21 @@ mod gate {
         // gate's gemv, its copy and its sigmoid beside the attention chain,
         // and the router beside the latent down and its norm. Each fork's
         // shorter side is off the one path the rest of the step runs on.
-        let span_want = nodes.checked_sub(4 * l);
+        // PIN(2027-01-01): was those four alone; a go and its wait beside the
+        // card experts' five launches are two nodes more off the path.
+        let placed = m.body("structure")?.placed();
+        let aside = match placed.is_some_and(|p| p.hybrid().goes_beside()) {
+            true => 2 * hosted_card,
+            false => 0,
+        };
+        let span_want = nodes.checked_sub(4 * l + aside);
         pass &= span_want == Some(span);
         let listed = want
             .iter()
             .map(|(name, n)| format!("{name}={}/{n}", got(name)))
-            .chain(std::iter::once(format!("span={span}/{nodes}-4*{l}")))
+            .chain(std::iter::once(format!(
+                "span={span}/{nodes}-4*{l}-{aside}"
+            )))
             .collect::<Vec<_>>()
             .join(" ");
         let kernels = hist

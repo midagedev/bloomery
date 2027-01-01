@@ -22,10 +22,12 @@ pub enum Mark {
     Drafted,
     /// The verify's graph is about to be launched.
     Launch,
-    /// The launch call returned.
+    /// The launch call returned, or was handed to a thread of its own.
     Launched,
     /// The host's share of the verify is delivered: the rows its card waits for, the host legs it serves.
     Served,
+    /// A launch call on a thread of its own has answered; at [`Mark::Served`] where the engine thread made the call.
+    Answered,
     /// The verify's ids are on the host.
     Read,
 }
@@ -57,10 +59,13 @@ pub struct HostTimes {
     pub draft_wait: u64,
     /// The ids to the verify's launch call; from the begin where no draft is marked.
     pub plan: u64,
-    /// The launch call.
+    /// The launch call, or its hand-over to a thread of its own.
     pub launch: u64,
     /// The host's share after it.
     pub serve: u64,
+    /// The wait, that share delivered, for the launch call on a thread of its own to answer; about 0 where it answered
+    /// before, and where the engine thread made the call.
+    pub answer: u64,
     /// The wait for the verify's ids.
     pub read_wait: u64,
     /// The ids to the round's end: the rows kept, the rest taken back.
@@ -78,6 +83,7 @@ impl HostTimes {
             + self.plan
             + self.launch
             + self.serve
+            + self.answer
             + self.read_wait
             + self.keep
     }
@@ -100,6 +106,7 @@ pub fn split(
         (_, launch),
         (Mark::Launched, launched),
         (Mark::Served, served),
+        (Mark::Answered, answered),
         (Mark::Read, read),
     ] = verify
     else {
@@ -133,7 +140,8 @@ pub fn split(
             plan: launch - drafted,
             launch: launched - launch,
             serve: served - launched,
-            read_wait: read - served,
+            answer: answered - served,
+            read_wait: read - answered,
             keep: end - read,
         },
     ))
@@ -180,11 +188,13 @@ impl CardTimes {
 
 #[cfg(test)]
 mod tests {
-    use super::Mark::{Block, Drafted, Launch, Launched, Queued, Read, Served, Walk, Walks};
+    use super::Mark::{
+        Answered, Block, Drafted, Launch, Launched, Queued, Read, Served, Walk, Walks,
+    };
     use super::{CARD_MARKS, CardTimes, HostTimes, Mark, split};
 
     /// A round of two walks, its marks at distinct distances.
-    const ROUND: [(Mark, u64); 8] = [
+    const ROUND: [(Mark, u64); 9] = [
         (Walks, 1_001),
         (Walk, 1_003),
         (Walk, 1_008),
@@ -192,7 +202,8 @@ mod tests {
         (Launch, 1_044),
         (Launched, 1_092),
         (Served, 1_188),
-        (Read, 1_380),
+        (Answered, 1_380),
+        (Read, 1_764),
     ];
 
     /// Every part is its own two marks' distance, and the parts sum to the time from the last round's end to this
@@ -200,7 +211,7 @@ mod tests {
     /// 12 over.
     #[test]
     fn a_rounds_parts_are_its_marks_distances_and_sum_to_its_wall() {
-        let (walks, t) = split(Some(900), 1_000, &ROUND, 1_764).expect("a round");
+        let (walks, t) = split(Some(900), 1_000, &ROUND, 2_532).expect("a round");
         assert_eq!(walks, 2);
         assert_eq!(
             t,
@@ -212,22 +223,23 @@ mod tests {
                 plan: 24,
                 launch: 48,
                 serve: 96,
-                read_wait: 192,
-                keep: 384,
+                answer: 192,
+                read_wait: 384,
+                keep: 768,
             }
         );
-        assert_eq!(t.wall(), 1_764 - 900);
+        assert_eq!(t.wall(), 2_532 - 900);
     }
 
     /// With no round just before it a round has no `turn` and its parts sum to its own begin and end; with no chain
     /// marked the time before the launch is `plan` whole.
     #[test]
     fn a_first_round_has_no_turn_and_an_unmarked_draft_is_in_plan() {
-        let (_, t) = split(None, 1_000, &ROUND, 1_764).expect("a round");
-        assert_eq!((t.turn, t.wall()), (None, 764));
-        let (walks, t) = split(Some(900), 1_000, &ROUND[4..], 1_764).expect("a round");
+        let (_, t) = split(None, 1_000, &ROUND, 2_532).expect("a round");
+        assert_eq!((t.turn, t.wall()), (None, 1_532));
+        let (walks, t) = split(Some(900), 1_000, &ROUND[4..], 2_532).expect("a round");
         assert_eq!((walks, t.plan, t.propose, t.draft_wait), (0, 44, 0, 0));
-        assert_eq!(t.wall(), 864);
+        assert_eq!(t.wall(), 1_632);
     }
 
     /// A block draft's time is its own and not the plan's: its launches in `queue`, the wait for its ids in
@@ -238,21 +250,21 @@ mod tests {
     fn a_block_drafts_time_is_not_the_plans() {
         let block = [(Block, 1_001), (Queued, 1_008), (Drafted, 1_020)];
         let marks = [&block[..], &ROUND[4..]].concat();
-        let (walks, t) = split(Some(900), 1_000, &marks, 1_764).expect("a round");
+        let (walks, t) = split(Some(900), 1_000, &marks, 2_532).expect("a round");
         assert_eq!(walks, 0);
         assert_eq!(
             (t.propose, t.queue, t.draft_wait, t.plan),
             (1, 7, 12, 24),
             "{t:?}"
         );
-        assert_eq!(t.wall(), 864);
+        assert_eq!(t.wall(), 1_632);
         assert_eq!(marks.iter().filter(|m| m.0.on_card()).count(), 2);
         assert!(CardTimes::of(walks, Some(1.0), &[5.0]).is_some());
     }
 
     /// Marks that are not one chain and one verify are no round: a plain step's (nothing read as a verify), a chain
     /// with no verify, two verifies, a chain that read nothing back, no mark at all. Mutant: a `split` that takes the
-    /// first four marks from the launch on (`verify.get(..4)`) answers for two verifies.
+    /// first five marks from the launch on (`verify.get(..5)`) answers for two verifies.
     #[test]
     fn marks_of_another_shape_are_no_round() {
         let no = |m: &[(Mark, u64)]| assert_eq!(split(None, 0, m, 9_999), None, "{m:?}");

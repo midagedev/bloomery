@@ -2220,9 +2220,13 @@ fn pinned_stage<T: cuda_core::DeviceCopy>(
     if cap == 0 {
         return Ok(None);
     }
-    PinnedHostBuffer::<T>::zeroed(stream.context(), cap)
-        .map(Some)
-        .map_err(|e| Fail::card(GpuError::from(e)))
+    crate::tensor::pinned_zeroed(
+        stream.context(),
+        cap,
+        "cuMemAllocHost (a saved state's stage)",
+    )
+    .map(Some)
+    .map_err(Fail::card)
 }
 
 /// The rows of `runs` from `r`, which stands at them, put on `positional`'s

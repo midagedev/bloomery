@@ -51,7 +51,11 @@ pub const STEP_HINT_DEFAULT: bool = cfg!(target_os = "linux");
 /// A flag lever's reading of `value`, the process's environment entry for
 /// `name`: `1` on, `0` off, unset `default`; any other value is a named panic
 /// (a lever set to a word no reading takes never runs as either).
-fn parse_flag(name: &str, value: Result<String, std::env::VarError>, default: bool) -> bool {
+pub(crate) fn parse_flag(
+    name: &str,
+    value: Result<String, std::env::VarError>,
+    default: bool,
+) -> bool {
     match value {
         Err(std::env::VarError::NotPresent) => default,
         Ok(v) if v == "1" => true,

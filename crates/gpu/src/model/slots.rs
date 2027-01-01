@@ -28,7 +28,7 @@
 
 use super::{
     ChainBody, GpuModel, Graphs, MAX_PASS_ROWS, PassRead, RowHeads, StepMode, Unmade,
-    launch_served, no_head, pass_slice, try_card_room,
+    launch_beside, launch_served, no_head, pass_slice, try_card_room,
 };
 use crate::fault::Fault;
 use crate::head::Head;
@@ -1465,7 +1465,7 @@ where
         } = self;
         let heads = pass_slice(heads, pass_heads, rows_of(ranges), B::HEADS, what)?;
         slot_graphs.make_room(key_of(ranges), B::HELD_PASSES);
-        slot_graphs.captured(B::HELD_PASSES, what, || {
+        let graph = slot_graphs.captured(B::HELD_PASSES, what, || {
             try_card_room(
                 body.as_mut(),
                 what,
@@ -1475,7 +1475,9 @@ where
                     gpu.capture(|_| enqueue_ranges(gpu, weights, body, heads, parked, ranges, what))
                 },
             )
-        })
+        })?;
+        launch_beside(gpu, body.as_mut(), B::chain_of(ranges))?;
+        Ok(graph)
     }
 
     /// A pass of several slots once planned, in the step's order

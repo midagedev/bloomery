@@ -17,7 +17,7 @@
 
 use std::time::Instant;
 
-use cuda_core::{DeviceBuffer, PinnedHostBuffer, sys};
+use cuda_core::{DeviceBuffer, sys};
 
 use crate::{Gpu, GpuError, graph};
 
@@ -63,7 +63,7 @@ pub fn lane_rate(gpu: &Gpu, bytes: usize) -> Result<LaneRate, GpuError> {
     }
     let ctx = gpu.context();
     let stream = gpu.stream();
-    let host = PinnedHostBuffer::<u8>::zeroed(ctx, bytes)?;
+    let host = crate::tensor::pinned_zeroed::<u8>(ctx, bytes, "cuMemAllocHost (the lane probe)")?;
     let dst = DeviceBuffer::<u8>::zeroed(stream, bytes)?;
     // The allocations' zeroing drains before the first timed copy, so no
     // copy's window carries another's memset.
