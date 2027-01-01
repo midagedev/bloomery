@@ -6,7 +6,9 @@
 //! launches the served files run, 512 experts over a BF16 weight
 //! (`qwen35moe_router_fused_512_bf16_mma`, Qwen3.8-Flash-Next) and 256 over an F32 weight and BF16
 //! pairs (`qwen35moe_router_pairs`, Qwen4-35B-A3B). [`Arm::Unrouted`] leaves the routing out, so a
-//! fused launch less it is the routing's share of that launch.
+//! fused launch less it is the routing's share of that launch. A fused launch takes the weight rows a
+//! block computes too, which its grid carries (the engine's launcher picks them by the card's
+//! multiprocessors).
 
 use super::router::gated::RouterWeight;
 use super::router::{
@@ -480,19 +482,20 @@ impl RouteProbe {
         Ok(())
     }
 
-    /// Enqueue the fused router of `m` tokens in the form `arm`: a BF16 weight's at 512 experts,
+    /// Enqueue the fused router of `m` tokens in the form `arm`, `per` weight rows a block (a power
+    /// of two up to 16): a BF16 weight's at 512 experts,
     /// `x` the activations, or an F32 weight's at 256, `x` their BF16 pairs, as
     /// [`RouterKernels::enqueue_fused`](super::router::gated::RouterKernels::enqueue_fused) and
     /// [`RouterKernels::enqueue_pairs`](super::router::gated::RouterKernels::enqueue_pairs) take
     /// them.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the engine launcher's arguments and the arm"
+        reason = "the engine launcher's arguments and the form"
     )]
     pub fn enqueue_fused(
         &self,
         stream: &CudaStream,
-        arm: Arm,
+        (arm, per): (Arm, usize),
         w: RouterWeight<'_>,
         x: &DeviceBuffer<f32>,
         m: usize,
@@ -529,9 +532,15 @@ impl RouteProbe {
                 ),
             ));
         }
+        if !per.is_power_of_two() || per > NARROW_ROWS {
+            return Err(GpuError::shape(
+                what,
+                format!("{per} rows a block, want a power of two up to {NARROW_ROWS}"),
+            ));
+        }
         check_alignment::<U32x4, _>(what, "x", x)?;
         let used = launch_u32(what, "used", dims.used())?;
-        let grid = launch_u32(what, "grid", rows.div_ceil(NARROW_ROWS))?;
+        let grid = launch_u32(what, "grid", experts / per + 1)?;
         let (k, m) = (launch_u32(what, "k", k)?, launch_u32(what, "m", m)?);
         let cfg = LaunchConfig1D::new(grid, FUSED_THREADS_U32, 0);
         macro_rules! launch {

@@ -11,7 +11,7 @@
 # The same warp in the fused launch saves the same 4.9 to 5.1 us there if its share is the routing launch's: `routing_us` of the
 # fused rows says whether it is. Over 48 layers 243 us of Flash-Next's 8.5 ms pass; Qwen4 has 176 of its router's 507 us on the
 # path, so about 35 of the 97 it saves.
-# The run: 32 rows, 8 or 9 graphs of 64 launches, 126 replays a graph: 20 s of launches, under 90 s with the uploads.
+# The run is router-rows.card's, which decides the smaller change first: this card's term is read off the same rows.
 kind: profile
 question: does the routing warp cost a third of its time when no pick waits for the one before it?
 term: list_at_once_saved_us in `kcal routed label=router_fnext_fused_u10_m3`, RTX 5090 (just bench-picks --arm router_)

@@ -8,13 +8,18 @@
 //! [`Arm::ROUTING`]'s, `unrouted` (the same launch without the routing, so an arm less it is the routing's time), the scan's
 //! graph captured again (`aa`, the instrument's own spread) and, in `fused`, the engine's entry (`engine`: the shipped form
 //! without the probe's switch; `qwen4`'s is set up while the launch before it runs, `bloomery_gpu::overlap`, and the
-//! probe's is not, so there only its bits say something). Every arm leaves the scan's bits over the first [`CHECKED`]
-//! launches, or the run ends.
+//! probe's is not, so there only its bits say something). A `fused` row also runs the scan, `list_at_once` and `unrouted`
+//! with the weight's rows over more blocks: `<arm>_r<rows>` has [`SPREAD`]'s `rows` a block, every arm without the suffix
+//! [`WHOLE`]; the engine's takes the fewest its card has multiprocessors for. Every arm leaves the scan's bits, its logits'
+//! among them, over the first [`CHECKED`] launches, or the run ends.
 //!
 //! Rows, µs a launch over [`ROUNDS`] rounds of [`GREPS`] replays, the arms taking turns in rotating order:
 //! - `kcal router`: each arm's median and tenth percentile.
 //! - `kcal routed`: the scan's time less the arm's, round by round, its median; `routing_us` is the scan less `unrouted`,
 //!   and `best_saved_pass_us` the better `_at_once` arm's saving over the model's layers, a launch each.
+//! - `kcal spread` (`fused`): `logits_r<rows>_us`, the median without the routing at each row count; `rows`, the count
+//!   the scan saves most at; and the saving, a launch and over the layers, of those rows alone (`rows_`), of `list_at_once`
+//!   alone (`pick_`) and of both (`both_`).
 
 use crate::bench_arm::{GREPS, N};
 use bloomery_gpu::arch::qwen3moe::route_probe::{Arm, RouteProbe, Routed};
@@ -31,6 +36,10 @@ use std::time::Instant;
 const ROUNDS: usize = 31;
 const CHECKED: usize = 4;
 const ROWS: [usize; 4] = [1, 3, 4, 8];
+
+/// Weight rows a block of a fused launch: what a fragment holds, and the spread arms'.
+const WHOLE: usize = 16;
+const SPREAD: [usize; 4] = [8, 4, 2, 1];
 
 /// A served model's router.
 struct Served {
@@ -65,18 +74,20 @@ const SERVED: [Served; 2] = [
 /// What runs an arm's launch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Way {
-    Probe(Arm),
+    /// The probe's launch in a form, so many weight rows a block (a fused launch's).
+    Probe(Arm, usize),
     /// The scan, captured a second time.
     Again,
     Engine,
 }
 
 impl Way {
-    fn name(self) -> &'static str {
+    fn name(self) -> String {
         match self {
-            Way::Probe(arm) => arm.name(),
-            Way::Again => "aa",
-            Way::Engine => "engine",
+            Way::Probe(arm, WHOLE) => arm.name().to_owned(),
+            Way::Probe(arm, per) => format!("{}_r{per}", arm.name()),
+            Way::Again => "aa".to_owned(),
+            Way::Engine => "engine".to_owned(),
         }
     }
 }
@@ -109,17 +120,21 @@ enum Out {
 }
 
 impl Out {
-    /// The bits of `m` rows of probabilities, ids and weights.
-    fn bits(&self, s: &CudaStream) -> Result<Vec<u32>, GpuError> {
+    /// The bits of the logits the launch wrote, and of its ids, probabilities and weights.
+    fn bits(&self, s: &CudaStream) -> Result<[Vec<u32>; 2], GpuError> {
         let (probs, ids, weights) = match self {
             Out::Route(r) => (&r.probs, &r.ids, &r.weights),
             Out::Fused(r) => (&r.probs, &r.ids, &r.weights),
         };
-        let mut out: Vec<u32> = ids.to_host_vec(s)?;
-        for v in [probs, weights] {
-            out.extend(v.to_host_vec(s)?.iter().map(|v| v.to_bits()));
-        }
-        Ok(out)
+        let bits = |v: &DeviceBuffer<f32>| -> Result<Vec<u32>, GpuError> {
+            Ok(v.to_host_vec(s)?.iter().map(|v| v.to_bits()).collect())
+        };
+        let logits = match self {
+            Out::Route(_) => Vec::new(),
+            Out::Fused(r) => bits(&r.logits)?,
+        };
+        let routed = [ids.to_host_vec(s)?, bits(probs)?, bits(weights)?].concat();
+        Ok([logits, routed])
     }
 }
 
@@ -218,12 +233,12 @@ impl Kernels<'_> {
     ) -> Result<(), GpuError> {
         let sink = self.gpu.unlabelled_sink();
         let arm = match way {
-            Way::Probe(arm) => Some(arm),
-            Way::Again => Some(Arm::Scan),
+            Way::Probe(arm, per) => Some((arm, per)),
+            Way::Again => Some((Arm::Scan, WHOLE)),
             Way::Engine => None,
         };
         match (inputs, out, arm) {
-            (Inputs::Route(logits), Out::Route(out), Some(arm)) => {
+            (Inputs::Route(logits), Out::Route(out), Some((arm, _))) => {
                 self.probe.enqueue_route(s, arm, &logits[n], out, sink)
             }
             (Inputs::Fused(all), Out::Fused(out), Some(arm)) => {
@@ -255,16 +270,13 @@ impl Kernels<'_> {
     ) -> Result<(), GateError> {
         let (s, case) = (self.gpu.stream(), at.0);
         for n in 0..CHECKED {
-            let mut want: Option<Vec<u32>> = None;
+            let mut want: Option<[Vec<u32>; 2]> = None;
             for (&way, out) in ways.iter().zip(outs.iter_mut()) {
                 self.launch(s, at, way, n, out)?;
                 s.synchronize()?;
-                if way == Way::Probe(Arm::Unrouted) {
-                    continue;
-                }
                 let got = out.bits(s)?;
-                let Some(want) = &want else {
-                    let weights = &got[got.len() - case.m * (case.used + 1)..];
+                let Some([logits, routed]) = &want else {
+                    let weights = &got[1][got[1].len() - case.m * (case.used + 1)..];
                     for (row, w) in weights.chunks_exact(case.used + 1).enumerate() {
                         let sum: f32 = w[..case.used].iter().map(|&b| f32::from_bits(b)).sum();
                         // A NaN is off too, so the test is what lies within.
@@ -280,16 +292,25 @@ impl Kernels<'_> {
                     want = Some(got);
                     continue;
                 };
-                if let Some(i) = (0..want.len()).find(|&i| want[i] != got[i]) {
-                    return Err(format!(
-                        "bench_picks: {}: launch {n}: the scan and {} differ at word {i} of ids, probabilities, weights: \
-                         {:#010x} against {:#010x}",
-                        case.label(),
-                        way.name(),
-                        want[i],
-                        got[i]
-                    )
-                    .into());
+                let unrouted = matches!(way, Way::Probe(Arm::Unrouted, _));
+                for (part, want, got) in [
+                    ("logits", logits, &got[0]),
+                    ("ids, probabilities, weights", routed, &got[1]),
+                ] {
+                    if unrouted && part != "logits" {
+                        continue;
+                    }
+                    if let Some(i) = (0..want.len()).find(|&i| want[i] != got[i]) {
+                        return Err(format!(
+                            "bench_picks: {}: launch {n}: the scan and {} differ at word {i} of {part}: {:#010x} against \
+                             {:#010x}",
+                            case.label(),
+                            way.name(),
+                            want[i],
+                            got[i]
+                        )
+                        .into());
+                    }
                 }
             }
         }
@@ -360,10 +381,13 @@ pub fn run(gpu: &Gpu, time: bool, keeps: &dyn Fn(&str) -> bool) -> Result<(), Ga
     for case in &cases {
         let s = gpu.stream();
         let label = case.label();
-        let mut ways: Vec<Way> = Arm::ROUTING.map(Way::Probe).to_vec();
-        ways.extend([Way::Probe(Arm::Unrouted), Way::Again]);
+        let mut ways: Vec<Way> = Arm::ROUTING.map(|arm| Way::Probe(arm, WHOLE)).to_vec();
+        ways.extend([Way::Probe(Arm::Unrouted, WHOLE), Way::Again]);
         if case.fused {
             ways.push(Way::Engine);
+            for arm in [Arm::Scan, Arm::ListAtOnce, Arm::Unrouted] {
+                ways.extend(SPREAD.map(|per| Way::Probe(arm, per)));
+            }
         }
         let inputs = case.inputs(s, &mut GateRng(0x9E37_79B9 + case.m as u64))?;
         let mut outs = (ways.iter().map(|_| case.out(s))).collect::<Result<Vec<_>, _>>()?;
@@ -374,41 +398,75 @@ pub fn run(gpu: &Gpu, time: bool, keeps: &dyn Fn(&str) -> bool) -> Result<(), Ga
             case.of.name, case.of.experts, case.used, case.m
         );
         if !time {
-            let names: Vec<&str> = ways.iter().map(|w| w.name()).collect();
+            let names: Vec<String> = ways.iter().map(|w| w.name()).collect();
             println!("kcal check {head} cands={} bits=equal", names.join(","));
             continue;
         }
         let us = kernels.time(at, &ways, &mut outs)?;
+        // The scan's time less a way's, round by round: its median.
+        let less = |v: &[f64]| {
+            let less: Vec<f64> = us[0].iter().zip(v).map(|(scan, x)| scan - x).collect();
+            part(&less, 0.5)
+        };
+        let of = |way: Way| {
+            let at = ways.iter().position(|&w| w == way);
+            at.map_or(f64::NAN, |i| less(&us[i]))
+        };
         let (mut times, mut saved) = (String::new(), String::new());
-        let mut best = f64::NEG_INFINITY;
-        for (way, v) in ways.iter().zip(&us) {
-            let name = way.name();
+        for (&way, v) in ways.iter().zip(&us) {
+            let (name, less) = (way.name(), less(v));
             let _ = write!(
                 times,
                 " {name}_us_p50={:.3} {name}_us_p10={:.3}",
                 part(v, 0.5),
                 part(v, 0.1)
             );
-            let less: Vec<f64> = us[0].iter().zip(v).map(|(scan, x)| scan - x).collect();
-            let less = part(&less, 0.5);
-            match way {
-                Way::Probe(Arm::Scan) => {}
-                Way::Probe(Arm::Unrouted) => {
-                    let _ = write!(saved, " routing_us={less:.3}");
-                }
-                _ => {
-                    let _ = write!(saved, " {name}_saved_us={less:.3}");
-                }
-            }
-            if matches!(way, Way::Probe(Arm::RoundsAtOnce | Arm::ListAtOnce)) {
-                best = best.max(less);
-            }
+            let _ = match way {
+                Way::Probe(Arm::Scan, WHOLE) | Way::Probe(Arm::Unrouted, 1..WHOLE) => Ok(()),
+                Way::Probe(Arm::Unrouted, _) => write!(saved, " routing_us={less:.3}"),
+                _ => write!(saved, " {name}_saved_us={less:.3}"),
+            };
         }
+        let best = [Arm::RoundsAtOnce, Arm::ListAtOnce]
+            .map(|arm| of(Way::Probe(arm, WHOLE)))
+            .into_iter()
+            .fold(f64::NEG_INFINITY, f64::max);
         println!("kcal router {head} launches={N} rounds={ROUNDS} reps={GREPS}{times}");
         println!(
             "kcal routed {head}{saved} best_saved_pass_us={:.0}",
             best * case.of.layers
         );
+        if !case.fused {
+            continue;
+        }
+        let mut row = String::new();
+        for per in [WHOLE].into_iter().chain(SPREAD) {
+            let at = ways
+                .iter()
+                .position(|&w| w == Way::Probe(Arm::Unrouted, per));
+            let logits = at.map_or(f64::NAN, |i| part(&us[i], 0.5));
+            let _ = write!(row, " logits_r{per}_us={logits:.3}");
+        }
+        let (mut rows, mut most) = (WHOLE, 0.0);
+        for per in SPREAD {
+            let less = of(Way::Probe(Arm::Scan, per));
+            if less > most {
+                (rows, most) = (per, less);
+            }
+        }
+        let _ = write!(row, " rows={rows}");
+        for (what, less) in [
+            ("rows", most),
+            ("pick", of(Way::Probe(Arm::ListAtOnce, WHOLE))),
+            ("both", of(Way::Probe(Arm::ListAtOnce, rows))),
+        ] {
+            let pass = less * case.of.layers;
+            let _ = write!(
+                row,
+                " {what}_saved_us={less:.3} {what}_saved_pass_us={pass:.0}"
+            );
+        }
+        println!("kcal spread {head}{row}");
     }
     Ok(())
 }

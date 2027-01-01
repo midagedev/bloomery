@@ -1,0 +1,30 @@
+# The gated router's fused launch computes sixteen weight rows a block: 33 blocks for Flash-Next's 513 rows and 17 for Qwen4's 257,
+# on a card of 170 multiprocessors, and the routing waits for the last of them. The grid now says how many rows a block takes, a
+# power of two up to 16: 65, 129, 257 and 513 blocks at 8, 4, 2 and 1 rows (33, 65, 129, 257 for Qwen4). Every logit's bits stay:
+# a row's sum of products takes nothing from the other rows of its block. The engine's launcher takes the fewest rows whose blocks
+# have a multiprocessor each: 4 for Flash-Next and 2 for Qwen4 on the 5090.
+# [measured, traces fnext-u21, qwen4-mtp-u15, RTX 5090] least us a launch: Flash-Next 13.38 fused and 6.72 routing alone, Qwen4 10.30
+# and 3.97. So the logits are about 7.2 and 6.8 us, a 0.5 us launch among them.
+# [derived] bytes a block at three rows of activations: 80 KiB of BF16 weight and 30 of activations, 128 of F32 weight and 12. Less the
+# launch and 0.5 us to the first byte, both come at 7 to 9 B a cycle an SM, though Flash-Next's block runs a chain of 160 products and
+# Qwen4's warps one of 16: bytes an SM are the bound, not the chain. At that rate the logits are 5.0, 3.9, 2.9 to 4.6 and 5 to 7 us for
+# Flash-Next at 8, 4, 2 and 1 rows (at 2 some SMs hold two blocks, at 1 three or four of which two are resident), and 4.1, 2.8, 2.2
+# and 3.1 us for Qwen4 (its block's registers fill an SM, so 257 blocks are two waves). The chain's own floor is 2.1 us.
+# So the rows alone save 3.3 us a layer of Flash-Next, 158 us of its 8.5 ms pass (48 layers, all on the path), and 4.6 of Qwen4, 64 us
+# of a pass with 35 % of its router on the path. The new pick alone saves 4.9 to 5.1 and 2.4 (router-pick.card). The routing starts
+# after the last logits, so both together are the sum: 8.3 us, 400 us a pass, and 7.0.
+# The run: 16 routing rows of 7 graphs and 16 fused rows of 20, 64 launches a graph, 126 replays: 35 s of launches, under 150 s with the
+# uploads. `--arm router_fnext_fused_u10_m3` runs the deciding row alone.
+kind: profile
+question: does a fused router launch cost less when its weight rows spread over as many blocks as the card has multiprocessors?
+term: scan_r4_saved_us in `kcal routed label=router_fnext_fused_u10_m3`, RTX 5090 (just bench-picks --arm router_)
+unit: us
+predict: 1.5..4.0
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, every arm holds the
+  scan's bits, its logits' too (a mismatch ends the run), and aa_saved_us of the row stays within 0.2
+decide-in: the rows land first as their own patch, with the row count `kcal spread` names best if it is not the launcher's rule, and
+  the pick lands after it on router-pick.card's term; both_saved_us against the sum of the two says whether they add
+decide-below: Flash-Next's block waits for its chain of products and not for bytes, so the rows land for Qwen4's pairs alone if
+  scan_r2_saved_us of router_qwen4_fused_u8_m3 is over 1.5, the pick lands first, and the chain split over warps is the next paper
+decide-above: as inside the band, and the launch and first-byte terms of this card are read again from logits_r4_us, since less than
+  3.2 us of logits would be left

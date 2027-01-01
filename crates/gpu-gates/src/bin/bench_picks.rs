@@ -48,8 +48,8 @@
 //!   without the way from memory. A `kcal hcmix` row gives the µs a mix and a pass that `ahead` saves.
 //! - `router_<model>_<part>_u<used>_m<m>`: the gated router's routing warp, its top-k pick and its softmax in every form, as
 //!   the routing launch alone (`route`) and inside the launch that computes the logits (`fused`), with inputs of its own a
-//!   launch. Its instrument and its rows (`kcal router`, `kcal routed`: median and tenth percentile a launch) are
-//!   `shared/route_arms.rs`'s.
+//!   launch; `fused` with its weight's rows spread over more blocks too. Its instrument and its rows (`kcal router`, `kcal
+//!   routed`, `kcal spread`: median and tenth percentile a launch) are `shared/route_arms.rs`'s.
 //!
 //! Every candidate of a configuration gives the same bits (checked on their first launch, a mismatch is a named error, an
 //! all-zero result too; a `fewrow` group's arms of unequal widths are held to the one-column oracle, non-finite bits and
