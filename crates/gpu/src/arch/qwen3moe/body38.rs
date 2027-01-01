@@ -127,7 +127,7 @@ use super::plan::beta_alpha;
 use super::plan38::{self, GDN, Geo38, Kind38, Layer38, Shape38, geo, router};
 use super::program38::{
     Ctx38, HeadSide, Kernels38, PLE_ARRIVAL_NODES, Parts38, Pass38, RowsCopy, STEP_MEMOPS, Seqs38,
-    SlotSeq38, Step38, Verify38, next_fronts, seq_launches, step_launches, verify_launches,
+    SlotSeq38, Step38, Verify38, seq_launches, step_launches, verify_launches,
 };
 use super::scratch::{Io, KvPlanes, LANE, LaneWord, PassRecord, RecStore, RopeRows, StepParams};
 use super::scratch38::{
@@ -169,7 +169,6 @@ use crate::host::xstream::{Costs, XCfg, XLayer, XMode, XReport};
 use crate::host::{BatchLeg, PassKind, StepLeg, refuse_tier_count};
 use crate::hybrid::{Boundary, BoundaryShape, Chain, HostResidency, Hybrid, SlotMap};
 use crate::kv_format::KvQ8;
-use crate::l2_ask::L2Asks;
 use crate::linear;
 use crate::linear::delta::{RecoveryTable, carry_fold_host};
 use crate::media::{
@@ -2640,11 +2639,6 @@ impl Body38 {
         // for the `output` it reads.
         let head = HeadSide::of(w, &plans)?;
         let recovery = recovery_table(stream, g, &stores, verify_rows)?;
-        let asks = match bloomery_levers::l2_ahead().map_err(|e| GpuError::plan(WHAT, e))? {
-            // SAFETY: the dense weights stay where the load put them, in the model that holds this body beside them.
-            true => Some(unsafe { L2Asks::load(gpu, &next_fronts(w, &plans)?)? }),
-            false => None,
-        };
         let mut body = Body38 {
             hybrid,
             geo: g,
@@ -2663,7 +2657,7 @@ impl Body38 {
             a,
             rp,
             pass_hsum,
-            k: Kernels38::load(gpu, by_any, asks)?,
+            k: Kernels38::load(gpu, by_any)?,
             branch: Branch::new(gpu.stream_handle())?,
             slots,
             card,
@@ -2803,8 +2797,7 @@ impl Body38 {
                 (self.s.packed.on, self.taps.is_some()),
             ) + sites * PLE_ARRIVAL_NODES
                 + dt
-                + self.steered()
-                + self.asked(),
+                + self.steered(),
             STEP_MEMOPS * served + sites,
             sites + dt_copies,
         )
@@ -3709,21 +3702,12 @@ impl Body38 {
         ) + sites * PLE_ARRIVAL_NODES
             + dt
             + self.steered()
-            + self.asked()
     }
 
     /// The layers whose picks a step and a verify make again under the
     /// resident bonus, a launch each; 0 without one.
     fn steered(&self) -> usize {
         self.steer.as_ref().map_or(0, Steer::layers)
-    }
-
-    /// The launches a step and a verify ask L2 for the next layer's front by
-    /// ([`super::program38::next_fronts`]): one a layer with a host leg on a
-    /// load that asks.
-    fn asked(&self) -> usize {
-        let served = (0..self.plans.len()).filter(|&l| !self.card.hostless(l));
-        self.k.asks.as_ref().map_or(0, |_| served.count())
     }
 
     /// Refused by name unless the stores hold `pos` positions: a call from
@@ -9356,7 +9340,6 @@ impl Body38 {
         ) + key.len().saturating_sub(1) * seq_launches(&self.plans, self.kv_format())
             + key.iter().filter(|&&(slot, _)| slot != 0).count()
             + self.steered()
-            + self.asked()
             - usize::from(stand_in)
     }
 }

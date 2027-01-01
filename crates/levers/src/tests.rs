@@ -86,7 +86,6 @@ fn pool(r: &LeverSpec) -> bool {
         || r.name == BEHIND
         || r.name == COLS8
         || r.name == HC_AHEAD
-        || r.name == L2_AHEAD
         || r.name == KV_BESIDE
         || r.name == PROMPT_ATTENTION
         || r.name == PROMPT_LAST
@@ -818,7 +817,6 @@ fn accessors_read_their_rows() {
             WORD_OPS,
             OVERLAP,
             HC_AHEAD,
-            L2_AHEAD,
             BEHIND,
             COLS8,
             KV_BESIDE,
@@ -3565,21 +3563,6 @@ fn the_mixes_go_ahead_as_the_device_says_unless_told() {
         .find(|r| r.name == HC_AHEAD)
         .expect("its row");
     assert!(matches!(row.default, Unset::Means(_)));
-}
-
-/// The next front's ask ([`Scope::HcAhead`]'s other row): off unless asked for, a third value refused by name, and neither
-/// row moves the other's.
-#[test]
-fn the_next_front_is_asked_for_only_when_told() {
-    let of = |pairs: &[(&str, &str)]| {
-        read(&env(pairs), Scope::HcAhead).map(|l| (l2_ahead_of(&l), hc_ahead_of(&l)))
-    };
-    assert_eq!(of(&[]).unwrap(), (false, None));
-    assert_eq!(of(&[(L2_AHEAD, "on")]).unwrap(), (true, None));
-    assert_eq!(of(&[(HC_AHEAD, "on")]).unwrap(), (false, Some(true)));
-    let e = of(&[(L2_AHEAD, "all")]).expect_err("a word the row does not take");
-    assert!(e.to_string().contains(L2_AHEAD), "{e}");
-    assert!(read(&env(&[(L2_AHEAD, "on")]), NO_LEVER).is_ok());
 }
 
 /// K and V beside q ([`Scope::Overlap`]'s other row): off unless asked for, a third value refused by name, and neither row

@@ -713,16 +713,6 @@ mod gate {
         shape().memops()
     }
 
-    /// The launches a walk asks L2 for the next layer's front by, over layers whose goes and waits are `memops`: one a layer
-    /// with a host leg where `BLOOMERY_L2_AHEAD` is on, none unset.
-    fn front_asks(memops: usize) -> Result<usize, GateError> {
-        Ok(if bloomery_levers::l2_ahead()? {
-            memops / 2
-        } else {
-            0
-        })
-    }
-
     /// The layers `plan` puts every routed expert of on the card: the
     /// gate's load (no residency machine, no route trace) runs them without
     /// the host leg ([`Shape::memops_card`]).
@@ -1084,7 +1074,6 @@ mod gate {
     // ------------------------------------------------------ (s) structure
 
     fn structure(m: &mut Qwen38Model, want_nodes: usize) -> Result<bool, GateError> {
-        let want_nodes = want_nodes + front_asks(memops())?;
         let nodes = m.capture_step()?;
         let body = m.body("structure")?;
         let kinds = body.kinds();
@@ -3310,7 +3299,6 @@ mod gate {
         (want, want_memops): (usize, usize),
         fused: usize,
     ) -> Result<bool, GateError> {
-        let want = want + front_asks(want_memops)?;
         let nodes = m.capture_rows::<T>()?;
         let counted = m.body("verify_structure")?.verify_launches(T);
         let list = m.rows_graph_nodes::<T>()?;
@@ -5303,8 +5291,7 @@ mod gate {
         let want_nodes = shape().nodes_decode_card(plan.card_layers)
             - (memops() - layer_memops)
             - hostless_saves(plan)
-            - shape().folded_routes(&hostless_layers(plan))
-            + front_asks(layer_memops)?;
+            - shape().folded_routes(&hostless_layers(plan));
         let ok = layers == plan.card_layers
             && nodes == want_nodes
             && counted == want_nodes

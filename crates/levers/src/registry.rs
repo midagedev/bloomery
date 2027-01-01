@@ -81,8 +81,6 @@ pub const WORD_OPS: &str = "BLOOMERY_WORD_OPS";
 pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
 /// Whether the gated hyper-connection mixes have their weights on their way before they wait.
 pub const HC_AHEAD: &str = "BLOOMERY_HC_AHEAD";
-/// Whether the card asks its L2 for the next layer's front while it waits for the host.
-pub const L2_AHEAD: &str = "BLOOMERY_L2_AHEAD";
 /// Whether the experts' large products run behind the path beside them ([`crate::behind`]).
 pub const BEHIND: &str = "BLOOMERY_BEHIND";
 pub const KV_BESIDE: &str = "BLOOMERY_KV_BESIDE";
@@ -872,20 +870,6 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               mix's kernels are loaded, where this is read. BLOOMERY_OVERLAP=off leaves the launches of `on` in place and \
               takes the overlap away: each starts once the one ahead of it has ended. A mix of one row, one of F32-read \
               Q8_0 matrices and a prompt's ubatches run the same launches either way.",
-        site: Site::Parsed {
-            left: &[],
-            phase: Phase::Load,
-        },
-    },
-    LeverSpec {
-        name: L2_AHEAD,
-        class: Class::A,
-        kind: Kind::OnOff,
-        default: Unset::Is("off"),
-        doc: "Whether a Qwen3.8 or Qwen4 step or verify asks the card's L2 for the weights of the next layer's mixes, mixer \
-              and router before it waits for a layer's host experts (`crates/gpu/src/l2_ask.rs`): `on` is one launch of \
-              prefetch hints a layer with a host leg, `off` none. Both write the same bits. It pays where the card waits \
-              for the host and its L2 holds a front, about 37 MB on Qwen3.8-Flash-Next. Read where the model is opened.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
