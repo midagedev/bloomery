@@ -5,7 +5,7 @@
 # The one term the derivation leaves open: the card route's time a row with every expert on the card, 160 to 205 us over 48 layers. 160 is Qwen4's measured
 #   83 to 92 us a row by the two files' kernels at 41 to 184 rows; 205 counts that this load's expert pass takes 2,048 rows, 40 an expert, which half fill a tile of 64.
 #   Today's ubatch bounds it from above: 930 ms less 72 of trips is 209 us a row [measured walls].
-# The seat must arm it first: the load line says `bulk_prompt=on (default) lent_bytes=... least=8192`; without that word the arms are one path.
+# The seat must arm it first: the load line says `bulk_prompt=on (default) lent_bytes=... least=8192 link_gbs=...`; without that word the arms are one path.
 #   BLOOMERY_STEP_STATS=1 on both arms: `stat bulk` (ids, experts, bytes, and the host's open, walk and way back) is the record the outcomes below read.
 # Beside it, not judged: 9,535 ids (predicted -22 to -4 %), 129,736 ids, and the decode rate behind each, since the pick behind a walk moves the card's experts to the prompt's.
 kind: ab

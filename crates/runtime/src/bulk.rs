@@ -8,6 +8,7 @@
 //! of it (the scratch of one layer), so both have a limit.
 
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 /// The limits of a family's bulk passes on one load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +119,24 @@ pub fn even_walks(units: &[usize], most: usize) -> Vec<Range<usize>> {
         }
     }
     pack(cap)
+}
+
+/// `run` over `body` and the part of it that `at` names, out of it meanwhile and back in it whatever `run`
+/// comes to, an unwind with it: what the part records of a call, a loan above all, is there for the calls
+/// after. `None`, and `run` not called, where `body` has no such part.
+pub fn beside<B, T, R>(
+    body: &mut B,
+    at: impl Fn(&mut B) -> &mut Option<T>,
+    run: impl FnOnce(&mut B, &mut T) -> R,
+) -> Option<R> {
+    let mut part = at(body).take()?;
+    // Nobody reads on past the unwind here: the part goes back as it stands and the unwind goes on.
+    let ran = catch_unwind(AssertUnwindSafe(|| run(body, &mut part)));
+    *at(body) = Some(part);
+    match ran {
+        Ok(r) => Some(r),
+        Err(unwind) => resume_unwind(unwind),
+    }
 }
 
 #[cfg(test)]
@@ -231,5 +250,46 @@ mod tests {
         let p = passes(20_160 + 4_000, &L);
         assert_eq!(p.len(), 2);
         assert!(p[0].rows.abs_diff(p[1].rows) <= 192);
+    }
+
+    /// A loan two owners deep is still on the record behind a walk that unwinds, and behind one that ends.
+    /// Mutant: `run` outside `catch_unwind` loses the record, so a later call finds nothing owed.
+    #[test]
+    fn a_walk_that_unwinds_leaves_its_loan_on_the_record() {
+        #[derive(Default)]
+        struct Body {
+            bulk: Option<Owner>,
+            walked: usize,
+        }
+        #[derive(Default)]
+        struct Owner {
+            loan: Option<u32>,
+        }
+        let walk = |body: &mut Body, unwinds: bool| {
+            beside(
+                body,
+                |b| &mut b.bulk,
+                |body, bulk| {
+                    beside(
+                        bulk,
+                        |b| &mut b.loan,
+                        |_, lent| {
+                            (*lent, body.walked) = (*lent + 1, body.walked + 1);
+                            assert!(!unwinds, "planted");
+                            *lent
+                        },
+                    )
+                },
+            )
+        };
+        let mut body = Body::default();
+        assert_eq!(walk(&mut body, true), None);
+        body.bulk = Some(Owner { loan: Some(7) });
+        assert_eq!(walk(&mut body, false), Some(Some(8)));
+        let unwound = catch_unwind(AssertUnwindSafe(|| walk(&mut body, true)));
+        let said = unwound.expect_err("the walk unwinds");
+        assert_eq!(said.downcast_ref::<&str>(), Some(&"planted"));
+        assert_eq!(body.walked, 2);
+        assert_eq!(body.bulk.and_then(|b| b.loan), Some(9));
     }
 }

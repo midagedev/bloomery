@@ -213,7 +213,7 @@ use model::placement::{Device, Plan};
 use runtime::hostread::{CardCopy, PromptRead};
 use runtime::mtp::Backed;
 use runtime::prompt::{CallEnd, call_units, chunks, fold_units, heat_call};
-use runtime::seqstate::{Kept, Price, Take};
+use runtime::seqstate::{Kept, Price, Take, Why};
 use runtime::swaprule::KeptRows;
 use std::cell::RefCell;
 use std::ops::Range;
@@ -222,6 +222,10 @@ use std::time::Instant;
 use vision::mrope::MropeSeq;
 
 const WHAT: &str = "qwen4exp Body38";
+
+/// [`Body38::held`] of stores that stand nowhere ([`Body38::lose`]), past every
+/// position a context holds.
+const LOST: u32 = u32::MAX;
 /// The label of a share's refusals ([`GpuModel::seq_share_prefix`]).
 pub(super) const WHAT_SHARE: &str = "qwen4exp share";
 
@@ -1632,6 +1636,7 @@ pub struct Body38 {
     /// ([`Body38::launch`]). The next position is the model's
     /// (`GpuModel::pos`); the two differ only after a call failed past its
     /// launch, and a call at the model's position is then refused.
+    /// [`LOST`] where no position of them is known.
     held: u32,
     /// The call planned and not yet launched.
     staged: Option<Staged38>,
@@ -3345,6 +3350,13 @@ impl Body38 {
         })
     }
 
+    /// A gate's: from now on no prompt call finds card memory for a copy of the
+    /// host's K/V ([`Body38::open_kv_stage`]), as on a card whose experts took
+    /// it all.
+    pub fn shut_kv_stage(&mut self) {
+        self.kv_levers.keep.margin = u64::MAX;
+    }
+
     /// The card bytes the planned slots' stores by position may still ask
     /// of the card as their sequences grow: every slot's pages at the load's
     /// context in the rooms only the card may back, less the pages of those
@@ -3799,6 +3811,17 @@ impl Body38 {
         self.steer.as_ref().map_or(0, Steer::layers)
     }
 
+    /// The stores stand nowhere: a call from `from` that failed part-way wrote
+    /// them from wrong bytes, or not to its end. Every call and every cut is
+    /// refused until a reset ([`Body38::stores_at`], [`Body38::cut`]), and no
+    /// point the call took past `from` is left to restore or to share.
+    fn lose(&mut self, from: u32) -> Result<(), GpuError> {
+        self.held = LOST;
+        self.ple_points.retain(|&(p, _)| p <= from);
+        self.point_rows.retain(|&(p, _)| p <= from);
+        self.ckpt.by_position(from, LOST)
+    }
+
     /// Refused by name unless the stores hold `pos` positions: a call from
     /// `pos` that failed after its launch has already run the delta layers'
     /// recurrence and the conv ring over its rows, and running them again
@@ -3806,6 +3829,7 @@ impl Body38 {
     fn stores_at(&self, pos: u32) -> Result<(), GpuError> {
         match self.held {
             h if h == pos => Ok(()),
+            LOST => Err(lost(WHAT, pos)),
             h if h > pos => Err(GpuError::shape(
                 WHAT,
                 format!(
@@ -3832,10 +3856,18 @@ impl Body38 {
     /// but a copy. After a call failed past its launch the stores hold more
     /// than `pos`, which is no longer kept. On a media load a point inside an
     /// image grants nothing: the cut is asked again at the image's start.
-    /// Never past `pos`. The rule
-    /// [`Body38::commit`] takes.
+    /// Never past `pos`. Nothing where the stores stand nowhere ([`LOST`]).
+    /// The rule [`Body38::commit`] takes.
     #[must_use]
     pub fn kept(&self, n: u32, pos: u32) -> Kept {
+        if self.held == LOST {
+            return Kept {
+                asked: n,
+                held: pos,
+                at: 0,
+                why: Why::Missed { lost: None },
+            };
+        }
         let verify = self.pending.as_ref().map(|p| p.pos0);
         kept_rule(self.seq_rope.as_ref(), verify, self.held, n, |n| {
             if self.held == pos {
@@ -4296,10 +4328,13 @@ impl Body38 {
     /// cut there, the point's hidden row in the step arena,
     /// [`Body38::rejoin_draft`]) and its store forgotten where it cannot (its
     /// rows past `pos` belong to the branch the cut dropped), and a verify
-    /// waiting dropped. Refused by name, nothing moved, at 0 (a reset) and
-    /// where no point stands.
+    /// waiting dropped. Refused by name, nothing moved, at 0 (a reset),
+    /// where no point stands and where the stores stand nowhere ([`LOST`]).
     fn cut(&mut self, stream: &CudaStream, pos: u32) -> Result<(), GpuError> {
         const WHAT_C: &str = "qwen4exp cut";
+        if self.held == LOST {
+            return Err(lost(WHAT_C, pos));
+        }
         if pos == 0 {
             return Err(GpuError::shape(
                 WHAT_C,
@@ -9010,6 +9045,16 @@ impl Body38 {
         }
         Ok(())
     }
+}
+
+/// The refusal of stores that stand nowhere ([`LOST`]), asked for position `pos`.
+fn lost(what: &'static str, pos: u32) -> GpuError {
+    GpuError::shape(
+        what,
+        format!(
+            "position {pos}: a prompt call failed part-way and the stores stand nowhere; reset"
+        ),
+    )
 }
 
 /// Where an end mark's copies run ([`Body38::copy_end_mark`]): a stream of

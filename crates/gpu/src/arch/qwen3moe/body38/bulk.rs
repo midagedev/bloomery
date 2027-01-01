@@ -38,13 +38,14 @@ use engram::hash::History;
 use model::arch::names::routed_stacks;
 use model::arch::qwen35moe::bulk::{
     BULK_SEGMENTS, BULK_STAGE_GROUP, BULK_STAGE_GROUPS, BULK_WALK_ROWS, bulk_asks, bulk_least,
+    bulk_least_in_place,
 };
-use runtime::bulk::even_walks;
+use runtime::bulk::{beside, even_walks};
 use runtime::reseat::{Policy, TOKENS};
 
 use super::{
-    Body38, CHECKPOINT_EVERY, EndMark, Plant, TargetRows, Unit38, WHAT, WalkRows38, dense_rows,
-    planted,
+    Body38, CHECKPOINT_EVERY, EndMark, LOST, Plant, TargetRows, Unit38, WHAT, WalkRows38,
+    dense_rows, geo, planted,
 };
 use crate::arch::qwen3moe::card38::Walk38;
 use crate::arch::qwen3moe::scratch38::final_res;
@@ -74,8 +75,8 @@ const NONE: GpuError = GpuError::State {
 pub struct BulkArm38 {
     pub seats: Seats,
     pub segments: usize,
-    /// The ids a walk of a call holds at the least, on the average; `None` for what the bytes the load's
-    /// walks copy ask ([`bulk_least`]).
+    /// The ids a walk of a call holds at the least, on the average, whatever its ubatches would read;
+    /// `None` for what the bytes the load's walks copy and its link's rate ask ([`bulk_least`]).
     pub least: Option<usize>,
     pub most: usize,
     pub lane: BulkCfg,
@@ -99,10 +100,29 @@ impl BulkArm38 {
     }
 }
 
+/// From how many ids a walk of a call pays.
+#[derive(Clone, Copy, Debug)]
+struct Least {
+    ids: usize,
+    /// The bytes of the experts a walk copies and the rate of the link they cross, in bytes a ms; `None`
+    /// where a gate set `ids`.
+    copies: Option<(u64, u64)>,
+}
+
+impl Least {
+    /// The least of a call whose ubatches each row reads `row_bytes` of the `hosted` bytes of its K/V on the
+    /// host in place, which a walk brings over once ([`bulk_least_in_place`]).
+    fn of(self, (row_bytes, hosted): (u64, u64)) -> usize {
+        self.copies.map_or(self.ids, |(bytes, rate)| {
+            (self.ids).min(bulk_least_in_place(bytes + hosted, row_bytes, rate))
+        })
+    }
+}
+
 /// The owner of a load's walks of whole layers. Held for the load's life.
 pub(super) struct Bulk38 {
     layers: BulkLayers,
-    least: usize,
+    least: Least,
     most: usize,
     /// The picks of a call's last rows, a plane a layer.
     tail: RowTail,
@@ -120,6 +140,8 @@ pub(super) struct Bulk38 {
 /// What a call was found to run as before its first unit.
 #[derive(Clone, Copy, Debug)]
 struct Asked {
+    /// The position it starts at.
+    from: u32,
     /// The rows a walk holds at most.
     most: usize,
     beside: Beside,
@@ -231,6 +253,9 @@ impl Body38 {
         arm: BulkArm38,
     ) -> Result<Result<String, String>, GpuError> {
         let no = |why: &str| Ok(Err(why.to_owned()));
+        if crate::device_integrated(gpu.context().ordinal())? {
+            return no("the card shares the host's memory, where no walk has been measured");
+        }
         let (layers, experts) = (self.plans.len(), self.geo.experts);
         if self.tier.is_some() {
             return no("another card holds a part of the experts");
@@ -249,7 +274,6 @@ impl Body38 {
         if host_bytes == 0 {
             return no("every routed expert is on the card");
         }
-        let least = arm.least.unwrap_or_else(|| bulk_least(host_bytes));
         let beside = Beside {
             carry: self.carry_bytes(arm.most),
             stage: self.kv_stage.as_ref().map_or(0, RoomStage::whole),
@@ -272,6 +296,23 @@ impl Body38 {
             Ok(owner) => owner,
             Err(why) => return Ok(Err(why)),
         };
+        let least = match arm.least {
+            Some(ids) => Least { ids, copies: None },
+            None => {
+                let rate = self.link_rate(gpu)?;
+                Least {
+                    ids: bulk_least(host_bytes, rate),
+                    copies: Some((host_bytes, rate)),
+                }
+            }
+        };
+        let said = match least.copies {
+            Some((_, rate)) if least.ids > arm.most => {
+                format!("least=none link_gbs={:.2}", rate as f64 / 1e6)
+            }
+            Some((_, rate)) => format!("least={} link_gbs={:.2}", least.ids, rate as f64 / 1e6),
+            None => format!("least={} (set)", least.ids),
+        };
         let Some(route) = self.wide.card.as_mut() else {
             return no("the ubatches' walk has no card route");
         };
@@ -290,9 +331,32 @@ impl Body38 {
             did: None,
         }));
         Ok(Ok(format!(
-            "lent_bytes={need} wide_bytes={} kv_bytes={} walk_rows={} least={least}",
+            "lent_bytes={need} wide_bytes={} kv_bytes={} walk_rows={} {said}",
             beside.carry, beside.stage, arm.most
         )))
+    }
+
+    /// The rate the experts cross the link at, in bytes a ms: what the expert stream prices its copies at,
+    /// else a probe of the card's own ([`crate::lane::lane_rate`]).
+    fn link_rate(&self, gpu: &Gpu) -> Result<u64, GpuError> {
+        let bytes_a_us = match self.hybrid.xstream() {
+            Some(x) => x.lane_b_per_us(),
+            None => crate::lane::lane_rate(gpu, crate::lane::PROBE_BYTES)?.gbs_median * 1e3,
+        };
+        Ok((bytes_a_us * 1e3) as u64)
+    }
+
+    /// The bytes a row of a ubatch call that ends at `through` reads of the live sequence's K/V in place,
+    /// over the link, and those of the pages it reads them from: 0 where none lies on the host, and where
+    /// the stage holds a card copy of its own.
+    fn reads_in_place(&self, through: usize) -> (u64, u64) {
+        let in_place = self.on_host && self.kv_stage.as_ref().is_some_and(|s| !s.is_open());
+        if !in_place || through == 0 {
+            return (0, 0);
+        }
+        let hosted = self.host_rows(through);
+        let row = hosted * through.min(geo::TOP_K) as u64 / through as u64;
+        (row, hosted)
     }
 
     /// The bytes of the carried buffers of a walk of `rows` rows.
@@ -300,10 +364,11 @@ impl Body38 {
         Carry38::bytes(self.geo, rows, most_units(rows, self.wide.rows))
     }
 
-    /// The fewest ids a walk of a call that streams whole layers; `None` where none is armed.
+    /// The fewest ids a walk of a call that streams whole layers, its K/V on the card; `None` where none is
+    /// armed.
     #[must_use]
     pub fn bulk_least(&self) -> Option<usize> {
-        Some(self.bulk.as_deref()?.least)
+        Some(self.bulk.as_deref()?.least.ids)
     }
 
     /// What the walks of whole layers since the last reading took; `None` where none ran.
@@ -362,18 +427,23 @@ impl Body38 {
     }
 
     /// Wait until the slots the last long prompt lent hold their experts again ([`BulkLayers::settle`]):
-    /// before anything reads or moves the card's experts.
+    /// before anything reads or moves the card's experts. Refused by name while a call holds them, and for
+    /// good behind one that unwound.
     pub(super) fn settle_bulk(&mut self) -> Result<(), GpuError> {
         match self.bulk.as_deref_mut() {
+            Some(b) if b.open.is_some() => Err(GpuError::state(
+                WHAT,
+                "the end of the prompt call that borrows the card's experts",
+            )),
             Some(b) => b.layers.settle(),
             None => Ok(()),
         }
     }
 
-    /// Whether a ubatch call of `n` ids asks for walks of whole layers, before the card's room is read.
+    /// Whether a ubatch call of `n` ids asks for walks of whole layers wherever its K/V lies.
     pub(super) fn asks_whole(&self, n: usize) -> bool {
         let bulk = self.bulk.as_deref();
-        bulk.is_some_and(|b| bulk_asks(n, b.least, b.most))
+        bulk.is_some_and(|b| bulk_asks(n, b.least.ids, b.most))
     }
 
     /// Whether the call being fed runs as walks of whole layers ([`Body38::begin_whole`]).
@@ -382,7 +452,8 @@ impl Body38 {
     }
 
     /// Whether the ubatch call of `n` ids from `start`, its stores grown, runs as walks of whole layers, which
-    /// its units then find ([`Body38::runs_whole`]): one that asks for them ([`bulk_asks`]), that nothing
+    /// its units then find ([`Body38::runs_whole`]): one that asks for them ([`bulk_asks`]), a shorter one
+    /// too where its ubatches would read the host's K/V in place ([`Least::of`]), that nothing
     /// reads by another rule, and whose room the card's experts lend, for the widest walks or for half as
     /// wide ones. Why one that asks does not is said once ([`Body38::bulk_went`]). `begins`: it begins a
     /// sequence; `tapped`: a sink reads its units.
@@ -392,13 +463,16 @@ impl Body38 {
         (start, n): (u32, usize),
         (begins, tapped): (bool, bool),
     ) -> Result<bool, GpuError> {
-        if let Some(b) = self.bulk.as_deref_mut() {
-            (b.asked, b.picks) = (None, false);
-        }
-        if !self.asks_whole(n) {
+        let end = start + launch_u32(WHAT, "positions", n)?;
+        let reads = self.reads_in_place(end as usize);
+        let Some(bulk) = self.bulk.as_deref_mut() else {
+            return Ok(false);
+        };
+        (bulk.asked, bulk.picks) = (None, false);
+        let (least, widths) = (bulk.least.of(reads), [bulk.most, bulk.most / 2]);
+        if !bulk_asks(n, least, bulk.most) {
             return Ok(false);
         }
-        let end = start + launch_u32(WHAT, "positions", n)?;
         let refused = self.no_whole(start..end, tapped);
         if refused.is_none() {
             // The pages the call writes are its own before an expert is lent: a fit may ask the machine for
@@ -409,10 +483,6 @@ impl Body38 {
             Some(stage) if self.on_host && !stage.is_open() => stage.whole(),
             _ => 0,
         };
-        let widths = self
-            .bulk
-            .as_deref()
-            .map_or([0; 2], |b| [b.most, b.most / 2]);
         let besides = widths.map(|most| Beside {
             carry: self.carry_bytes(n.min(most)),
             stage,
@@ -423,7 +493,7 @@ impl Body38 {
         if went.is_none() {
             let machine = self.hybrid.swap().ok_or(NONE)?;
             for (most, beside) in widths.into_iter().zip(besides) {
-                if !bulk_asks(n, bulk.least, most) {
+                if !bulk_asks(n, least, most) {
                     continue;
                 }
                 let short = bulk.layers.short_beside(machine, stream, beside.bytes())?;
@@ -434,6 +504,7 @@ impl Body38 {
                         bulk.tail.open(start..end)?;
                     }
                     bulk.asked = Some(Asked {
+                        from: start,
                         most,
                         beside,
                         begins,
@@ -486,10 +557,10 @@ impl Body38 {
         (tokens, pos): (&[u32], u32),
         head: Option<&mut Head>,
     ) -> Result<(), GpuError> {
-        let mut bulk = self.bulk.take().ok_or(NONE)?;
-        let ran = self.walk_unit((gpu, w), &mut bulk, (units, i), (tokens, pos), head);
-        self.bulk = Some(bulk);
-        ran
+        let walk = |body: &mut Body38, bulk: &mut Box<Bulk38>| {
+            body.walk_unit((gpu, w), bulk, (units, i), (tokens, pos), head)
+        };
+        beside(self, |body| &mut body.bulk, walk).ok_or(NONE)?
     }
 
     fn walk_unit(
@@ -506,11 +577,10 @@ impl Body38 {
             bulk.took.open += t0.elapsed();
         }
         let t1 = Instant::now();
-        let Some(mut open) = bulk.open.take() else {
-            return Err(NONE);
+        let launch = |bulk: &mut Bulk38, open: &mut Open38| {
+            self.launch_unit((gpu, w), bulk, open, (units, i), (tokens, pos), head)
         };
-        let ran = self.launch_unit((gpu, w), bulk, &mut open, (units, i), (tokens, pos), head);
-        bulk.open = Some(open);
+        let ran = beside(bulk, |b| &mut b.open, launch).ok_or(NONE)?;
         bulk.took.walk += t1.elapsed();
         ran?;
         bulk.took.ids += units[i].m;
@@ -767,7 +837,8 @@ impl Body38 {
 
     /// End the open call that came to `ran`, its launches enqueued: no view of the borrowed room outlives it,
     /// its open checkpoints are given back, and the lent slots' experts are on their way back whatever it
-    /// came to. One that failed leaves the stores part-way, and the model refuses every call until its reset.
+    /// came to. One that failed leaves the stores nowhere ([`Body38::lose`]): a copy's failure can show here
+    /// first, behind checkpoints sealed over what its bytes reached.
     fn give_back(
         &mut self,
         gpu: &Gpu,
@@ -781,7 +852,7 @@ impl Body38 {
             return ran;
         };
         let t0 = Instant::now();
-        bulk.asked = None;
+        let from = bulk.asked.take().map_or(0, |a| a.from);
         self.wide.forget_units();
         if let Some(stage) = self.kv_stage.as_mut() {
             stage.take_back();
@@ -794,27 +865,26 @@ impl Body38 {
         drop(carry);
         let ran = bulk.layers.close(gpu, call, ran).and(dropped);
         bulk.took.back += t0.elapsed();
-        if ran.is_err() {
+        if let Err(e) = ran {
             bulk.picks = false;
-            self.held = u32::MAX;
+            self.lose(from)?;
+            return Err(e);
         }
-        ran
+        Ok(())
     }
 
     /// The prompt call's end, whatever it came to: a loan its units left open is one of a call that failed
     /// ([`Body38::give_back`]). Nothing of it is the next call's.
     pub(super) fn end_whole(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
-        let Some(mut bulk) = self.bulk.take() else {
-            return Ok(());
+        let end = |body: &mut Body38, bulk: &mut Box<Bulk38>| {
+            if bulk.open.is_none() {
+                bulk.asked = None;
+                return Ok(());
+            }
+            let cut = GpuError::state(WHAT, "the rest of a long prompt's units");
+            body.give_back(gpu, bulk, Err(cut))
         };
-        bulk.asked = None;
-        let cut = || GpuError::state(WHAT, "the rest of a long prompt's units");
-        let ended = match bulk.open.is_some() {
-            true => self.give_back(gpu, &mut bulk, Err(cut())),
-            false => Ok(()),
-        };
-        self.bulk = Some(bulk);
-        ended
+        beside(self, |body| &mut body.bulk, end).unwrap_or(Ok(()))
     }
 
     /// Behind a call that began a sequence as walks of whole layers: the card's experts by the rows it just
@@ -850,7 +920,7 @@ impl Body38 {
                 self.residency_moved()
             }
             Err(e) => {
-                self.held = u32::MAX;
+                self.held = LOST;
                 Err(e)
             }
         }

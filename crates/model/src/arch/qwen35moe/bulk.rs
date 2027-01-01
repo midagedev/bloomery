@@ -30,24 +30,38 @@ pub const BULK_STAGE_GROUPS: usize = 6;
 /// RTX 5090 whose card holds 14,000 of Flash-Next's 24,576 experts.
 const UNIT_MS: u64 = 930;
 
-/// The copies' rate in bytes a ms: under the lane's 27.9 GB/s on PCIe 5, for a host that gives less.
-const COPY_BYTES_A_MS: u64 = 25_000_000;
-
 /// What a walk takes beside its copies, in ms: the lent slots' way back and the pick behind the call
-/// [derived: 1,700 experts of 1.75 MB at the copies' rate].
+/// [derived: 1,700 experts of 1.75 MB at 25 GB/s].
 const BESIDE_MS: u64 = 125;
 
 /// The fewest ids of a walk of whole layers that copies `host_bytes`, the bytes of the experts the card
-/// does not hold: twice the rows where its time and the ubatches' are the same, in whole ubatches and two
-/// of them at the least. Twice, because both lines come of one file on one card.
+/// does not hold, at `b_per_ms` bytes a ms, the rate of the load's own link: half more than the rows where
+/// its time and the ubatches' are the same, in whole ubatches and two of them at the least. Half more,
+/// because the ubatches' line is one machine's: a host that sums its experts in no time at all takes a
+/// fifth off it [derived].
 #[must_use]
-pub fn bulk_least(host_bytes: u64) -> usize {
-    let whole_ms = host_bytes / COPY_BYTES_A_MS + BESIDE_MS;
-    let rows = (2 * whole_ms)
+pub fn bulk_least(host_bytes: u64, b_per_ms: u64) -> usize {
+    let whole_ms = host_bytes / b_per_ms.max(1) + BESIDE_MS;
+    let rows = (3 * whole_ms)
         .saturating_mul(UBATCH_PLANNED)
-        .div_ceil(UNIT_MS)
+        .div_ceil(2 * UNIT_MS)
         .max(2 * UBATCH_PLANNED)
         .next_multiple_of(UBATCH_PLANNED);
+    usize::try_from(rows).unwrap_or(usize::MAX)
+}
+
+/// The fewest ids of a walk where each row of a ubatch reads `row_bytes` of the host's K/V in place, over
+/// the same link: half more than the rows whose reads alone take as long as the walk, which copies
+/// `walk_bytes`, the experts and that K/V once. No walk pays for itself so where no row reads any.
+#[must_use]
+pub fn bulk_least_in_place(walk_bytes: u64, row_bytes: u64, b_per_ms: u64) -> usize {
+    if row_bytes == 0 {
+        return usize::MAX;
+    }
+    let bytes = walk_bytes.saturating_add(BESIDE_MS.saturating_mul(b_per_ms));
+    let rows = bytes
+        .saturating_mul(3)
+        .div_ceil(row_bytes.saturating_mul(2));
     usize::try_from(rows).unwrap_or(usize::MAX)
 }
 
@@ -62,13 +76,35 @@ pub const fn bulk_asks(n: usize, least: usize, most: usize) -> bool {
 mod tests {
     use super::*;
 
-    /// 10,510 experts of 1.75 MB cross in 735 ms: the lines meet at 3,788 ids, so from 8,192. Mutant: the
-    /// crossing itself as the least gives two ubatches whatever the bytes, and the heavier file's 12,288.
+    /// What the 5090's load of Flash-Next copies, 10,510 experts of 1.75 MB, and its link's stored rate.
+    const FLASH: u64 = 10_510 * 1_750_000;
+    const PCIE5: u64 = 21_410_000;
+
+    /// They cross in 859 ms: the lines meet at 4,334 ids, so from 8,192. On a link of 6 GB/s they meet at
+    /// 14,050, and no walk holds half more. Mutant: the crossing itself as the least sends 16,384 ids there
+    /// on a walk, and a rate of 25 GB/s whatever the link's sends 8,192.
     #[test]
-    fn the_least_call_follows_the_bytes_a_walk_copies() {
-        assert_eq!(bulk_least(10_510 * 1_750_000), 8_192);
-        assert_eq!(bulk_least(0), 8_192);
-        assert_eq!(bulk_least(60_000_000_000), 24_576);
+    fn the_least_call_follows_the_bytes_a_walk_copies_and_the_link_they_cross() {
+        assert_eq!(bulk_least(FLASH, PCIE5), 8_192);
+        assert_eq!(bulk_least(FLASH, 12_000_000), 12_288);
+        let slow = bulk_least(FLASH, 6_000_000);
+        assert_eq!(slow, 24_576);
+        assert!((1..200_000).all(|n| !bulk_asks(n, slow, BULK_WALK_ROWS)));
+        assert_eq!(bulk_least(0, PCIE5), 8_192);
+        assert_eq!(bulk_least(3 * FLASH, PCIE5), 20_480);
+    }
+
+    /// 39,000 positions deep with 738 MB of the K/V on the host, a row reads 2,048 positions of it, 39 MB: a
+    /// turn of 1,000 ids walks there, and one of 800 does not. The link's rate hardly counts, both sides
+    /// cross it. Mutant: what the walk takes beside its copies left out gives 741.
+    #[test]
+    fn a_deep_turn_walks_sooner_where_its_ubatches_read_the_hosts_rows_in_place() {
+        let hosted = 738_000_000;
+        let row = hosted * 2_048 / 39_000;
+        let least = |rate| bulk_least_in_place(FLASH + hosted, row, rate);
+        assert_eq!(least(PCIE5), 845);
+        assert_eq!(least(6_000_000), 770);
+        assert_eq!(bulk_least_in_place(FLASH, 0, PCIE5), usize::MAX);
     }
 
     /// A call past one walk asks the least of each. Mutant: `n >= least` sends 20,000 ids of a file whose

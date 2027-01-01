@@ -1912,10 +1912,11 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               lie in the borrowed room too, and where the card's experts lend room for the layers alone \
               the walks are the pass's rows. Qwen3.8-Flash-Next and Qwen4 (the qwen38 seat, a `qwen4exp` \
               file with experts on the host) run it beside any `BLOOMERY_XSTREAM`, in walks of up to \
-              16,384 rows, on calls of 8,192 ids and more, or more where the host holds over 20 GB of \
-              experts (the load line's `least=`): no expert off the card, a second card's experts, \
-              `BLOOMERY_PREFILL=steps` and too few card experts to lend leave it off there, and a call \
-              that holds an image runs as ubatches.",
+              16,384 rows, on calls of 8,192 ids and more, or more where the host's experts take over \
+              1.1 s to cross the link (the load line's `least=`), and on shorter ones whose ubatches \
+              would read K/V on the host in place: no expert off the card, a second card's experts, a \
+              card that shares the host's memory, `BLOOMERY_PREFILL=steps` and too few card experts to \
+              lend leave it off there, and a call that holds an image runs as ubatches.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

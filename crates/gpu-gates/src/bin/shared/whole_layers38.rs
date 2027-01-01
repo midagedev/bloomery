@@ -18,9 +18,17 @@
 //! bytes of every expert in the card's slots are the same before and after; a loan refused for the widest
 //! walk runs as two and says so once; a loan that stops at a lender, a copy that fails under the walk and
 //! copies that fail behind the walk's last launch each end the call with their own error and lose nothing
-//! behind a reset, which the next call needs where a launch ran and not where none did; and with too few
-//! experts left on the card the prompt runs as ubatches, names why once, and as walks again when they are
-//! back.
+//! behind a reset, which the next call needs where a launch ran and not where none did, and no checkpoint
+//! of a call that failed is there to cut back to; and with too few experts left on the card the prompt runs
+//! as ubatches, names why once, and as walks again when they are back. There too the prompt walks on a
+//! second slot, whose neighbour's stores stand still, and last, the card with no room for a copy of the
+//! K/V and the least number of ids the load's own, as two calls, each of them under that number and sent on
+//! a walk by what its ubatches would read of the host in place.
+//!
+//! A loan of two segments takes a file of more layers: the fixture's four lend at most 256 slots each, and
+//! two segments of 512 leave nothing of them for the rows [derived].
+//!
+//! A card that shares the host's memory arms no walk, by name, and nothing else runs there.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -59,6 +67,9 @@ const _: () = assert!(CHECKPOINT == 4 * UB && IDS > CHECKPOINT + UB && IDS < CTX
 /// The ids the prose gives; the prompt says them again from there.
 const PROSE: usize = 3_072;
 
+/// The sequences a load holds: the prompt's, and a neighbour's.
+const SLOTS: usize = 2;
+
 /// The most rows of a walk: the prompt as one, and as two.
 const WIDE: usize = 8_192;
 const NARROW: usize = 4_096;
@@ -66,6 +77,13 @@ const NARROW: usize = 4_096;
 const LEAST: usize = 2_500;
 const SHORT: usize = 2_400;
 const _: () = assert!(IDS >= 2 * LEAST && IDS > NARROW && SHORT < LEAST);
+
+/// Where the second of two calls starts, at a unit's start ahead of the checkpoint. Each call is under the
+/// least of the load's own rule with its K/V on the card, two ubatches of 4,096 rows, and over the least
+/// where its ubatches read the planes in place: about 1,300 ids at 28 GB/s, a row reading 4.3 MB of one
+/// selecting layer's [derived].
+const START: usize = 3 * UB;
+const _: () = assert!(START < CHECKPOINT && IDS - START < 8_192 && IDS - START >= 2 * UB);
 
 /// The last positions whose tapped rows are asked for: from inside the unit before the last.
 const WINDOW: usize = 1_000;
@@ -160,17 +178,29 @@ fn stores(m: &mut Qwen38Model) -> Result<(Vec<Store38Host>, Vec<f32>), GateError
     Ok(body.stores_host(gpu)?)
 }
 
-/// `ids` from [`fresh`] as one call of ubatches, the last `window` positions' tapped rows copied on the
-/// card; then the cut back to the checkpoint inside it, carried out: a cut waits for the next call, and
-/// saving the state is one that runs no row.
+/// [`stood_from`] of one call.
 fn stood(m: &mut Qwen38Model, ids: &[u32], window: usize) -> Result<Stood, GateError> {
+    stood_from(m, ids, (0, window))
+}
+
+/// `ids` from [`fresh`], those from `from` on as one call of ubatches and the others as one before it, the
+/// last `window` positions' tapped rows copied on the card; then the cut back to the checkpoint inside the
+/// last call, carried out: a cut waits for the next call, and saving the state is one that runs no row.
+fn stood_from(
+    m: &mut Qwen38Model,
+    ids: &[u32],
+    (from, window): (usize, usize),
+) -> Result<Stood, GateError> {
     fresh(m)?;
+    if from > 0 {
+        m.prompt38(&ids[..from], Prompt38::Gemm)?;
+    }
     let width = m.draft_tap_width();
     let to = m.body_parts(WHAT)?.0.context().new_stream()?;
     let mut laid = DeviceBuffer::<u32>::zeroed(&to, UB * width)?;
     let (mut calls, mut taps) = (Vec::new(), Vec::new());
     let id = m.prefill_tapped_on_card(
-        ids,
+        &ids[from..],
         Prompt38::Gemm,
         window,
         &mut |first: u32, rows: CardTaps<'_>| {
@@ -221,7 +251,7 @@ impl Load<'_> {
             ctx: CTX,
             ub: UB,
             experts,
-            slots: 1,
+            slots: SLOTS,
             plan_levers: &self.levers,
             host: self.host,
             room: None,
@@ -247,6 +277,7 @@ impl Load<'_> {
             .plan(open_split(self.path)?)?;
         let plan = planned.facts().clone();
         let mut m = planned.open()?.model;
+        m.add_slots(SLOTS)?;
         let body = m.body_parts(WHAT)?.2;
         body.set_split_walk(SplitWalk::Off)?;
         body.set_checkpoints(true);
@@ -303,12 +334,13 @@ fn budget_for(
     .into())
 }
 
-/// One way a load walks the prompt: where the copies land, in how many segments, the most rows of a walk,
-/// and the walks the prompt takes then.
+/// One way a load walks the prompt: where the copies land, in how many segments, the fewest ids and the most
+/// rows of a walk, and the walks the prompt takes then.
 struct Case {
     name: &'static str,
     seats: Seats,
     segments: usize,
+    least: Option<usize>,
     most: usize,
     walks: usize,
 }
@@ -318,7 +350,7 @@ impl Case {
         let mut arm = BulkArm38 {
             seats: self.seats,
             segments: self.segments,
-            least: Some(LEAST),
+            least: self.least,
             most: self.most,
             ..BulkArm38::lent()
         };
@@ -329,15 +361,26 @@ impl Case {
         Ok(())
     }
 
-    /// The prompt from a reset model: what parts it from `want` and from `walks` walks, each of which copies
-    /// `off_card` experts at the least.
+    /// [`Case::holds_from`] of one call.
     fn holds(
+        m: &mut Qwen38Model,
+        what: &str,
+        held: (&[u32], &Stood),
+        counts: (usize, u64),
+    ) -> Result<bool, GateError> {
+        Self::holds_from(m, what, held, counts, 0)
+    }
+
+    /// The prompt from a reset model, its last call from `from` on: what parts it from `want` and from
+    /// `walks` walks, each of which copies `off_card` experts at the least.
+    fn holds_from(
         m: &mut Qwen38Model,
         what: &str,
         (ids, want): (&[u32], &Stood),
         (walks, off_card): (usize, u64),
+        from: usize,
     ) -> Result<bool, GateError> {
-        let got = stood(m, ids, WINDOW).map_err(|e| format!("{WHAT} {what}: {e}"))?;
+        let got = stood_from(m, ids, (from, WINDOW)).map_err(|e| format!("{WHAT} {what}: {e}"))?;
         let parts = got.parted(want);
         let body = m.body_parts(WHAT)?.2;
         let (took, went) = (body.take_bulk().unwrap_or_default(), body.bulk_went());
@@ -431,6 +474,7 @@ fn halves(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<
             name,
             seats: Seats::Own { past: PAST },
             segments: 2,
+            least: Some(LEAST),
             most,
             walks,
         };
@@ -497,6 +541,15 @@ impl Fails {
         }
     }
 
+    /// What the cut back to the checkpoint inside the failed call says: where the call ran to it, that the
+    /// stores stand nowhere.
+    fn back(self) -> &'static str {
+        match self {
+            Fails::Lender | Fails::First => "from 0",
+            Fails::Last => "the stores stand nowhere",
+        }
+    }
+
     /// The prompt failing so: its error, and whether the failure was planted.
     fn prompt(self, m: &mut Qwen38Model, ids: &[u32]) -> Result<(String, bool), GateError> {
         fresh(m)?;
@@ -526,6 +579,7 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
         name,
         seats: Seats::Lent,
         segments: 1,
+        least: Some(LEAST),
         most,
         walks,
     };
@@ -574,6 +628,14 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
 
     for fails in [Fails::Lender, Fails::First, Fails::Last] {
         let (error, planted) = fails.prompt(m, ids)?;
+        let back = said(m.rollback(u32::try_from(CHECKPOINT)?).map(|()| 0));
+        let points = m.body(WHAT)?.checkpoints().positions();
+        let gone = back.contains(fails.back()) && points.is_empty();
+        println!(
+            "{WHAT} {fails:?} fails: a cut back to {CHECKPOINT}: {back}; checkpoints left {points:?} {}",
+            verdict(gone)
+        );
+        ok &= gone;
         let next = said(m.prompt38(&ids[..SHORT], Prompt38::Gemm));
         let poison = m.poisoned();
         m.body_parts(WHAT)?.2.take_bulk();
@@ -636,6 +698,75 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
     ok &= whole;
     ok &= Case::holds(m, "the slots back", held, (1, off_card))?;
     ok &= returned(m, &before, "behind the slots' way back")?;
+
+    ok &= neighbour(m, held, off_card)?;
+
+    // The load's own least, two calls of fewer ids, and no room for a copy of the K/V past the loan's.
+    let own = Case {
+        name: "lent room, the load's own least",
+        seats: Seats::Lent,
+        segments: 1,
+        least: None,
+        most: WIDE,
+        walks: 2,
+    };
+    own.arm(m)?;
+    m.reset()?;
+    m.body_parts(WHAT)?.2.shut_kv_stage();
+    let what = format!("two calls, the second from {START}");
+    ok &= Case::holds_from(m, &what, held, (own.walks, off_card), START)?;
+    ok &= returned(m, &before, "behind the two calls")?;
+    Ok(ok)
+}
+
+/// The walk of the prompt on a second slot while the first holds another: the first load's bits there, and
+/// the first slot's stores as they were.
+fn neighbour(
+    m: &mut Qwen38Model,
+    held: (&[u32], &Stood),
+    off_card: u64,
+) -> Result<bool, GateError> {
+    fresh(m)?;
+    let mut other = held.0.to_vec();
+    other.rotate_left(WINDOW);
+    m.prompt38(&other, Prompt38::Gemm)?;
+    let (stood, ring) = stores(m)?;
+    let body = m.body_parts(WHAT)?.2;
+    let walked = body.take_bulk().is_some() && body.take_bulk_reseat().is_some();
+    m.select_slot(1)?;
+    let mut ok = Case::holds(m, "a second slot", held, (1, off_card))?;
+    m.reset()?;
+    m.select_slot(0)?;
+    let (now, now_ring) = stores(m)?;
+    let still = now.len() == stood.len()
+        && (now.iter().zip(&stood)).all(|(a, b)| a.same_bits(b))
+        && same_bits(&now_ring, &ring);
+    println!(
+        "{WHAT} the first slot behind the second's walk: its own walked: {walked}, its stores stand still: \
+         {still} {}",
+        verdict(walked && still)
+    );
+    ok &= walked && still;
+    Ok(ok)
+}
+
+/// A load on a card that shares the host's memory: an unset lever says why no walk is armed, and a set one is
+/// refused by it.
+fn refused(all: &Load<'_>) -> Result<bool, GateError> {
+    let mut m = all.open(Residency::Off)?;
+    let (gpu, w, body) = m.body_parts(WHAT)?;
+    let unset = body.arm_bulk(gpu, w, None)?;
+    let on = (body.arm_bulk(gpu, w, Some(true)).err())
+        .map_or_else(|| "accepted".to_owned(), |e| e.to_string());
+    let why = "the card shares the host's memory";
+    let ok = unset.starts_with("bulk_prompt=off (")
+        && unset.contains(why)
+        && on.contains("BLOOMERY_BULK_PROMPT=on: ")
+        && on.contains(why);
+    println!(
+        "{WHAT} a card that shares the host's memory says {unset:?}, and refuses `on`: {on} {}",
+        verdict(ok)
+    );
     Ok(ok)
 }
 
@@ -649,12 +780,7 @@ pub fn clause(path: &Path, host: HostCfg) -> Result<bool, GateError> {
     if !tier::run_clause(CLAUSE, tag)? {
         return Ok(true);
     }
-    if tier::card(crate::gate_card::card)?.integrated {
-        println!(
-            "{WHAT} not run on a card that shares the host's memory: no load copies experts there"
-        );
-        return Ok(true);
-    }
+    let integrated = tier::card(crate::gate_card::card)?.integrated;
     let prose = prose_ids("qwen4exp", PROSE)?;
     let ids: Vec<u32> = (0..IDS).map(|i| prose[i % PROSE]).collect();
     let all = Load {
@@ -663,6 +789,9 @@ pub fn clause(path: &Path, host: HostCfg) -> Result<bool, GateError> {
         levers: PlanLevers::default(),
         kv_host: KvHost::Off,
     };
+    if integrated {
+        return refused(&all);
+    }
     let whole = all.facts(Experts::Card)?;
     let (half, few) = (whole.card_experts / 2, FEW);
     if !whole.host_only.is_empty() {
