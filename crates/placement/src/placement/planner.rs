@@ -425,7 +425,7 @@ pub fn plan_host_routed_reserving<'a>(
 /// ([`ExpertRank::split`]), refused by name when the rank disagrees with the
 /// model's routed layers or the plan places no routed expert on a card.
 /// A load whose cache declares no rooms refuses a K/V lever set to something it would have to
-/// read: a floor count, or `BLOOMERY_KV_HOST` `spill` or `all`. Unset and `off` pass.
+/// read: a floor count, or a `BLOOMERY_KV_HOST` other than `off`. Unset and `off` pass.
 fn refuse_unroomed(kv: &dyn KvBytes, levers: &PlanLevers) -> Result<(), PlacementError> {
     if kv.rooms().is_some() {
         return Ok(());
@@ -438,13 +438,21 @@ fn refuse_unroomed(kv: &dyn KvBytes, levers: &PlanLevers) -> Result<(), Placemen
     }
     let host = match levers.kv_host {
         KvHost::Off => return Ok(()),
-        KvHost::Spill => "spill",
-        KvHost::All => "all",
+        host => host.name(),
     };
     Err(PlacementError::KvUnroomed {
         lever: bloomery_levers::KV_HOST,
         value: host.to_owned(),
     })
+}
+
+/// `BLOOMERY_KV_HOST=experts` refused on a family whose loads have no card experts that make room
+/// for the planes.
+fn refuse_unyielding(kv: &dyn KvBytes, levers: &PlanLevers) -> Result<(), PlacementError> {
+    if levers.kv_host == KvHost::Experts && !kv.experts_give() {
+        return Err(PlacementError::KvHostExperts);
+    }
+    Ok(())
 }
 
 /// The planners' one body, with the token embedding where the plan's experts want it: on its
@@ -525,6 +533,7 @@ fn plan_seated<'a>(
     };
     let kv_at = floor_in_force.unwrap_or(ctx_max);
     refuse_unroomed(kv, levers)?;
+    refuse_unyielding(kv, levers)?;
     // `all` is a floor-0 plan for the planes and nothing may say another
     // floor: the two levers name where the spread runs.
     if levers.kv_host == KvHost::All

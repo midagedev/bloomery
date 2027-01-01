@@ -482,7 +482,7 @@ impl PlanInputs {
         }
         let host_page = match kv {
             KvHost::Off => None,
-            KvHost::Spill | KvHost::All => Some(self.kv_host_page_of()?),
+            KvHost::Spill | KvHost::Experts | KvHost::All => Some(self.kv_host_page_of()?),
         };
         let rooms = self.rooms_declared()?;
         let past = || PlacementError::CardBytesPastU64 {
@@ -563,7 +563,7 @@ impl PlanInputs {
                 };
                 Ok(Some((bytes, at_floor)))
             }
-            KvHost::Spill => {
+            KvHost::Spill | KvHost::Experts => {
                 let Some(rooms) = self.kv.rooms() else {
                     return Ok(None);
                 };
@@ -599,7 +599,7 @@ impl PlanInputs {
         };
         if !plan.machine.tiers.is_empty()
             || plan.machine.unified().is_some()
-            || plan.kv_host != KvHost::Spill
+            || !plan.kv_host.spills()
             || plan.kv_floor.is_none()
         {
             return Ok(None);
@@ -2230,19 +2230,21 @@ pub const WALK_ROOM_FIXED_BYTES: u64 = 180 << 10;
 pub const UBATCH_TOKEN_BYTES: u64 = UBATCH_ARENA_TOKEN_BYTES + WALK_ROOM_TOKEN_BYTES + 10_869;
 
 /// Card bytes a qwen4exp ubatch walk's selection holds for one run of its
-/// selecting rows: the walk takes as many rows a run as these bytes hold at
-/// the selection's bytes a row (its query heads, scores, list and length:
-/// 4 B each of 512, `⌈ctx / 4⌉`, 2,051 and 1), in whole groups of eight
-/// rows and at least one group (`crates/gpu/src/arch/qwen3moe/scratch38.rs`'s
-/// `select_run`).
-pub const SELECT_RUN_BYTES: u64 = 22_000_000;
+/// selecting rows, at the most: the walk takes up to as many rows a run as
+/// these bytes hold at the selection's bytes a row (its query heads, scores,
+/// list and length: 4 B each of 512, `⌈ctx / 4⌉`, 2,051 and 1), in whole
+/// groups of eight rows and at least one group
+/// (`crates/gpu/src/arch/qwen3moe/scratch38.rs`'s `select_run`).
+// PIN(2027-01-01): 24,000,000 (was 22,000,000, 152 rows at 131,072 positions): 168 rows of 141,328 B,
+// 23,743,104 B, whose 336 attention blocks fill two waves of a 170-SM card that 304 left 36 SMs short of.
+pub const SELECT_RUN_BYTES: u64 = 24_000_000;
 
 /// Card bytes a qwen4exp ubatch walk holds whatever its size, at a cache of
 /// up to 2,000,000 positions [derived, an upper bound: the router's buffers
 /// for 2,048 tokens, 8,577,028 B; the eight-column mix scratch, 379,520 B;
 /// the selection's run, at most [`SELECT_RUN_BYTES`] (the least run, eight
 /// rows, holds 16,082,048 B at 2,000,000); the walk's room past its
-/// positions', [`WALK_ROOM_FIXED_BYTES`]; 31,140,868 B, rounded up to 32 MiB]. A load whose ubatch arena passes it refuses the arena by name.
+/// positions', [`WALK_ROOM_FIXED_BYTES`]; 33,140,868 B, rounded up to 32 MiB]. A load whose ubatch arena passes it refuses the arena by name.
 pub const UBATCH_FIXED_BYTES: u64 = 32 << 20;
 
 /// The card bytes a position of a qwen4exp ubatch walk holds in the q8
@@ -3451,6 +3453,12 @@ impl KvBytes for KvLayout {
     /// their growth (`Body38`'s `KvRoomBody::host_grow`); a layout with no such buffer has
     /// none to grow.
     fn host_yields(&self) -> bool {
+        self.rooms.as_ref().is_some_and(PosLayout::host_capable)
+    }
+
+    /// The same planes' room is made by the card experts of the body's residency machine
+    /// (`Body38`'s `KvRoomBody::fit_yield`).
+    fn experts_give(&self) -> bool {
         self.rooms.as_ref().is_some_and(PosLayout::host_capable)
     }
 }
@@ -5449,6 +5457,18 @@ mod tests {
             (4_096, 0, past_floor)
         );
         assert!(grow.yields.is_empty(), "the room pages no expert");
+        // The card's experts making room for the pages is the load's: it plans as `spill`, the host
+        // room for the pages past the floor what an expert that made way for one takes there.
+        let experts = plan(
+            &inputs,
+            &machine,
+            &levers(KvHost::Experts, Some(4_096)),
+            card,
+        );
+        assert_eq!(
+            (experts.host.kv_host_bytes, &experts.n_l),
+            (past_floor, &spill.n_l)
+        );
         for (host, floor, why) in [
             (KvHost::Off, Some(4_096), "no host backing"),
             (KvHost::Spill, None, "no floor in force"),

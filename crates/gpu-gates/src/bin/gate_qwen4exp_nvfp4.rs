@@ -34,6 +34,7 @@
 //!   to its highest ids: the machine stages those host experts onto the card, an NVFP4 stack's
 //!   codes, block scales and tensor scale each through its own transform, and every part of each
 //!   is the bytes a static load uploads; the batch set's eager steps after it hold (c)'s band.
+//!   The load arms no walk of whole layers for its long prompts and says why ([`no_walks`]).
 //!   Mutant: the codes of a folder's rows staged as stored, not in the card's block order.
 //! - (rt) the load made for a route trace (`HostCfg::route_trace`): it opens, every layer keeps its
 //!   host leg, which writes the trace, and the host run holds no view (no layer holds a host
@@ -344,6 +345,7 @@ mod gate {
             residency: Residency::Off,
             kv: KvQ8::F16,
             kv_host: bloomery_levers::KvHost::Off,
+            mtp: None,
         }
         .plan(file)?;
         let p = planned.facts();
@@ -846,6 +848,7 @@ mod gate {
             residency: Residency::Off,
             kv: KvQ8::F16,
             kv_host: bloomery_levers::KvHost::Off,
+            mtp: None,
         };
         let card_bytes = open.plan(model_of(path)?)?.facts().card_bytes;
         let short = match Tier::from_env()? {
@@ -955,6 +958,7 @@ mod gate {
             residency_clauses::transform_check(m.gpu(), machine, source, &start)?
         };
         let staged = residency_clauses::transform_verdict(checked, &bad);
+        let walks = no_walks(&mut m, open.card.integrated)?;
         m.reset()?;
         let r = run_steps(&mut m, toks)?;
         let held = free(batch, &r, d, vocab, true)?;
@@ -962,6 +966,31 @@ mod gate {
         println!(
             "(rs) mid-p{pinned}-s1, each layer reseeded to its highest ids: {checked} host experts \
              staged onto the card, the oracle's band held {held} {}",
+            verdict(ok)
+        );
+        Ok(ok && walks)
+    }
+
+    /// A load that shares its NVFP4 experts with the host runs no prompt as walks of whole layers: the card
+    /// holds an expert as nine planes, and a walk lands three whole matrices an expert. An unset lever says so on
+    /// the load line, and a set one is refused by it.
+    fn no_walks(m: &mut Qwen38Model, integrated: bool) -> Result<bool, GateError> {
+        let why = if integrated {
+            "the card shares the host's memory"
+        } else {
+            "experts not held as three whole matrices"
+        };
+        let (gpu, w, body) = m.body_parts("(rs)")?;
+        let unset = body.arm_bulk(gpu, w, (None, None))?;
+        let on = (body.arm_bulk(gpu, w, (Some(true), None)).err())
+            .map_or_else(|| "accepted".to_owned(), |e| e.to_string());
+        let ok = unset.starts_with("bulk_prompt=off (")
+            && unset.contains(why)
+            && body.bulk_least().is_none()
+            && on.contains("BLOOMERY_BULK_PROMPT=on: ")
+            && on.contains(why);
+        println!(
+            "(rs) long prompts over NVFP4 experts shared with the host: {unset:?}, and `on` is refused: {on} {}",
             verdict(ok)
         );
         Ok(ok)
@@ -1071,6 +1100,7 @@ mod gate {
             residency: Residency::Off,
             kv,
             kv_host: bloomery_levers::KvHost::Off,
+            mtp: None,
         }
         .plan(file)?;
         let page = os::page_bytes()?;

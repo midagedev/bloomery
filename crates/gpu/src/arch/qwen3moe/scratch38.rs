@@ -45,19 +45,30 @@ use std::sync::Arc;
 /// The most tokens an eager pass walks: the m-column kernels' width.
 pub(super) const PASS_ROWS: usize = 8;
 
+/// The query heads a block of the selecting rows' prefill flash packs
+/// (`gqa_prefill_flash_256_p12_sel_gated`). Its shared memory, 72 KiB, lets
+/// an SM hold one block.
+const FLASH_HEADS: usize = 12;
+
 /// The rows one selecting run of a ubatch walk of up to `rows` tokens takes
-/// over caches of `ctx` positions: as many as the plan's selection bytes
-/// (`place::SELECT_RUN_BYTES`) hold at the selection's bytes a row
-/// ([`QsaScratch::row_bytes`]), in whole groups of the score pass's
-/// [`qsa::MAX_ROWS`], at least one group and at most `rows`. Each run uses
-/// two selection launches and one attention launch, which needs no
-/// partials.
-pub(super) fn select_run(rows: usize, ctx: usize) -> usize {
+/// over caches of `ctx` positions, `heads` query heads a row on a card of
+/// `sms` SMs. The plan's selection bytes (`place::SELECT_RUN_BYTES`) bound
+/// them at the selection's bytes a row ([`QsaScratch::row_bytes`]), in whole
+/// groups of the score pass's [`qsa::MAX_ROWS`]: at least one group, at most
+/// `rows`. A run's attention launch takes its blocks a wave of `sms` at a
+/// time, so of the counts that fit, the run is the one with the most rows a
+/// wave, and the larger of two alike. Each run uses the selection's launches
+/// and one attention launch, which needs no partials.
+pub(super) fn select_run(rows: usize, ctx: usize, (heads, sms): (usize, usize)) -> usize {
     let row = QsaScratch::row_bytes(ctx, geo::KEPT) as u64;
     let fit = usize::try_from(model::arch::qwen35moe::place::SELECT_RUN_BYTES / row)
         .expect("a quotient of the plan's selection bytes fits a 64-bit usize");
-    (fit / qsa::MAX_ROWS * qsa::MAX_ROWS)
-        .max(qsa::MAX_ROWS)
+    let waves = |run: usize| (run * heads.div_ceil(FLASH_HEADS)).div_ceil(sms.max(1));
+    let most = (fit / qsa::MAX_ROWS).max(1);
+    (1..=most)
+        .map(|groups| groups * qsa::MAX_ROWS)
+        .max_by_key(|&run| (run * 1_000_000 / waves(run), run))
+        .unwrap_or(qsa::MAX_ROWS)
         .min(rows)
 }
 
@@ -772,13 +783,14 @@ impl Arena38 {
             ));
         }
         let route = RouterOut::for_ubatch(stream, router, rows.min(ROUTE_ROWS))?;
+        let sms = stream.context().multiprocessor_count()? as usize;
         // SAFETY: this fn's contract.
         let sets = unsafe { Sets38::cut(stream, room, g, rows)? };
         Arena38::alloc(
             stream,
             g,
             (rows, Some(1 - fin)),
-            (select_run(rows, ctx), 0),
+            (select_run(rows, ctx, (g.n_head, sms)), 0),
             sets,
             route,
             ctx,
@@ -1071,7 +1083,7 @@ impl WideRecord {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arena38, Geo38, Geometry, ROUTE_ROWS, RouterDims, WalkRoom38, geo};
+    use super::{Arena38, Geo38, Geometry, ROUTE_ROWS, RouterDims, WalkRoom38, geo, select_run};
     use crate::hc_gated::HcWideScratch;
     use crate::site::ByName;
     use crate::weights::Weights;
@@ -1086,6 +1098,20 @@ mod tests {
         experts: 512,
         n_used: 10,
     };
+
+    /// A selecting run fills the attention launch's waves on the card it runs on, 24 heads in two blocks a
+    /// row: on 170 SMs at 131,072 positions, whose bytes hold 168 rows, all of them, 336 blocks in two waves;
+    /// at 262,144, where 88 fit, the 80 of one wave, as 88 take a second; on 82 SMs the 160 of four waves
+    /// before the 168 of five. A call of fewer rows takes what it has. Mutant: the most rows that fit,
+    /// whatever their waves.
+    #[test]
+    fn a_selecting_run_fills_the_cards_waves() {
+        let run = |ctx: usize, sms: usize| select_run(4_096, ctx, (Q38_GEO.n_head, sms));
+        assert_eq!([run(131_072, 170), run(262_144, 170)], [168, 80]);
+        assert_eq!([run(131_072, 82), run(131_072, 84)], [160, 168]);
+        assert_eq!(run(2_000_000, 170), 8);
+        assert_eq!(select_run(100, 131_072, (24, 170)), 100);
+    }
 
     /// Admission counts the actual rooms' whole capacities at a small,
     /// non-pool-aligned context on every slot, and one shared spare page.

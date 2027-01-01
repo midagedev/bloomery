@@ -9,8 +9,8 @@
 //!
 //! Every parameter is a value ([`Open38`]), so a gate that loads another way changes a value, not
 //! this code: the card a plan is made on, the cache rows, the ubatch, where the experts sit, the
-//! slots, the plan's levers, the host config, the host's room, the residency and the KV cache's
-//! format.
+//! slots, the plan's levers, the host config, the host's room, the residency, the KV cache's
+//! format and the MTP draft beside the target.
 
 use std::path::Path;
 
@@ -22,8 +22,10 @@ use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::generate::{stage_host_page, stage_page};
 use bloomery_levers::{HostCfg, KvHost};
 use gguf::Split;
+use model::arch::models::headpick::HeadSet;
 use model::arch::qwen35moe::place::{
-    Experts, PlaceError, PlanInputs, card_route_run, machine_for_route, widen_card_route,
+    Experts, MtpInputs, PlaceError, PlanInputs, StoreRows, card_route_run, machine_for_route,
+    widen_card_route,
 };
 use model::placement::workstation::{CardSpec, HostNeed, HostRead};
 use model::placement::{Device, Machine, Plan, PlanLevers};
@@ -69,6 +71,10 @@ pub struct Open38<'a> {
     /// Where the K/V planes back their pages (`BLOOMERY_KV_HOST`): the plan's
     /// terms and the load's stores take it.
     pub kv_host: KvHost,
+    /// The MTP draft's file, for a load that drafts by it: its head scores the whole vocabulary,
+    /// and its store walk runs the least rows at a time ([`StoreRows::Least`]) whatever the card's
+    /// room, so that loads of other budgets walk the draft alike. `None` loads the target alone.
+    pub mtp: Option<&'a Split>,
 }
 
 /// What the plan the load was made by holds, as a gate prints it.
@@ -78,7 +84,8 @@ pub struct PlanFacts {
     /// Routed experts on the host and on the card.
     pub host_experts: u64,
     pub card_experts: u64,
-    /// The bytes the plan puts on the card ([`CardTotals::bytes`](model::placement::CardTotals::bytes)).
+    /// The bytes the plan puts on the card ([`CardTotals::bytes`](model::placement::CardTotals::bytes)),
+    /// an MTP draft's with them.
     pub card_bytes: u64,
     /// The layers holding routed experts on the card, and each layer's count.
     pub card_layers: usize,
@@ -111,6 +118,7 @@ pub struct Opened38 {
 pub struct Planned38<'a> {
     file: Model38,
     inputs: PlanInputs,
+    mtp: Option<MtpInputs>,
     machine: Machine,
     args: Open38<'a>,
     facts: PlanFacts,
@@ -131,13 +139,17 @@ impl<'a> Open38<'a> {
         if self.kv_host != KvHost::Off {
             inputs.kv_host_page = Some(stage_host_page(self.card)?);
         }
+        let mtp = (self.mtp)
+            .map(|draft| MtpInputs::read(draft, file.header(), &inputs, HeadSet::Full))
+            .transpose()?
+            .map(|m| m.asking(StoreRows::Least));
         let ub = u64::try_from(self.ub)?;
         let form = inputs.route_form(bloomery_gpu::NATIVE_FP4);
         let mut machine = machine_for_route(self.card, inputs.stack(), ub, self.experts, form);
-        let drafts = false;
+        let ctx = u64::try_from(self.ctx)?;
         inputs.reserve_room(
             &mut machine,
-            (u64::try_from(self.ctx)?, u64::try_from(self.slots)?, drafts),
+            (ctx, u64::try_from(self.slots)?, mtp.is_some()),
             page,
             self.kv_host,
         )?;
@@ -145,15 +157,16 @@ impl<'a> Open38<'a> {
             machine,
             ub,
             form,
-            |m, on| self.plan_of(&inputs, m).map(|p| on(&p)),
+            |m, on| self.plan_of(&inputs, mtp.as_ref(), m).map(|p| on(&p)),
             |_| (),
         )?;
-        let plan = self.plan_of(&inputs, &machine)?;
+        let plan = self.plan_of(&inputs, mtp.as_ref(), &machine)?;
+        let draft_bytes = (mtp.as_ref()).map_or(Ok(0), |m| m.card_bytes_of(ctx, self.slots))?;
         let facts = PlanFacts {
             ctx_max: plan.ctx_max,
             host_experts: plan.host.experts,
             card_experts: plan.cards[0].experts,
-            card_bytes: plan.cards[0].bytes(),
+            card_bytes: plan.cards[0].bytes() + draft_bytes,
             card_layers: plan.n_l.iter().filter(|&&n| n > 0).count(),
             n_l: plan.n_l.clone(),
             host_only: {
@@ -177,23 +190,26 @@ impl<'a> Open38<'a> {
         Ok(Planned38 {
             file,
             inputs,
+            mtp,
             machine,
             args: *self,
             facts,
         })
     }
 
-    /// The plan of `inputs` on `machine` under these values.
+    /// The target's plan of `inputs` on `machine` under these values, with the draft `mtp` beside it.
     fn plan_of<'p>(
         &self,
         inputs: &'p PlanInputs,
+        mtp: Option<&'p MtpInputs>,
         machine: &'p Machine,
     ) -> Result<Plan<'p>, PlaceError> {
-        inputs.plan_with_slots(
+        inputs.plan_target(
             machine,
             (self.ctx as u64, self.ub as u64),
             self.plan_levers,
             self.experts,
+            mtp,
             self.slots,
         )
     }
@@ -220,8 +236,40 @@ impl Planned38<'_> {
 
     fn load(self, dflash2: bool) -> Result<Opened38, GateError> {
         let a = self.args;
-        let plan = a.plan_of(&self.inputs, &self.machine)?;
         let hosted = bloomery_levers::ChurnHosting::Hosted;
+        if let (Some(draft), Some(mtp)) = (a.mtp, &self.mtp) {
+            if dflash2 {
+                return Err("a load that drafts by its MTP layer opens no DFlash 2 draft".into());
+            }
+            let plan = self.inputs.plan_mtp_with_slots(
+                &self.machine,
+                (a.ctx as u64, a.ub as u64),
+                a.plan_levers,
+                mtp,
+                a.experts,
+                a.slots,
+            )?;
+            let mut model = Body38::open_placed_mtp_elastic(
+                self.file,
+                &plan,
+                &self.inputs,
+                0,
+                a.host,
+                a.ub,
+                draft,
+                mtp,
+                a.residency,
+                hosted,
+                a.slots,
+                false,
+            )?;
+            model.set_mode(StepMode::Graph);
+            return Ok(Opened38 {
+                model,
+                plan: self.facts,
+            });
+        }
+        let plan = a.plan_of(&self.inputs, None, &self.machine)?;
         let open = if dflash2 {
             Body38::open_placed_dspark
         } else {

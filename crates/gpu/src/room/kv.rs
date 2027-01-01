@@ -2,7 +2,7 @@
 //! buffer's pages may live ([`kv_backing`]) and the backing a load's plan gives each buffer
 //! ([`KvBackings`]), the constructor of a room-backed `[rows][width]`
 //! tensor ([`RoomTensor`]), the free bytes a card keeps against its budget ([`CardKeep`]) and
-//! the fill first → fit → free expert bytes → fit once more loop a body runs before it stages
+//! the experts' bytes first → fit → free expert bytes → fit once more loop a body runs before it stages
 //! rows ([`fit_rooms`]). A family declares its buffers as data
 //! (`runtime::stores::PosLayout`, which the plan reads too) and attaches through these; nothing
 //! here names a model.
@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use ::model::placement::Plan;
 use ::model::placement::card_budget;
-use ::model::placement::elastic::fill_first;
+use ::model::placement::elastic::yield_first;
 use bloomery_levers::KvHost;
 use cuda_core::{CudaContext, CudaStream, DeviceCopy};
 use runtime::stores::{Access, Class, PosBuf};
@@ -153,7 +153,7 @@ impl CardKeep {
 pub fn kv_backing(word: KvHost, access: Access, keep: CardKeep) -> KvBacking {
     match (access.class(), word) {
         (Class::Card, _) | (Class::Host, KvHost::Off) => KvBacking::Card,
-        (Class::Host, KvHost::Spill) => KvBacking::Spill { keep },
+        (Class::Host, KvHost::Spill | KvHost::Experts) => KvBacking::Spill { keep },
         (Class::Host, KvHost::All) => KvBacking::Host,
     }
 }
@@ -443,12 +443,14 @@ pub struct FreedBytes {
     pub layers: usize,
 }
 
-/// What an elastic load's fill holds of the stage card for [`fit_rooms`]'s fill-first step:
-/// the `held` bytes the fill backed above the plan and not yet given back, what the card keeps
-/// ([`CardKeep`]) and the `page` the take-back adds past the shortfall.
+/// What the experts on the stage card give a fit before it backs its pages ([`fit_rooms`]): at
+/// most `gives` bytes, what an elastic load's fill backed above the plan and holds yet, and on a
+/// load whose planes would lie on the host otherwise also what the residency machine gives up for
+/// them ([`crate::host::swap::SwapMachine::planes_bytes`]); what the card keeps ([`CardKeep`]) and
+/// the `page` the ask adds past the shortfall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FillHeld {
-    pub held: u64,
+pub struct FitYield {
+    pub gives: u64,
     pub keep: CardKeep,
     pub page: u64,
 }
@@ -488,14 +490,19 @@ pub trait KvRoomBody {
     /// default, for a body that tallies no moves.
     fn gave_back(&mut self, _asked: u64, _freed: &FreedBytes) {}
 
-    /// The fill this load holds above its plan ([`FillHeld`]); `None` by default, for a load
-    /// that is not elastic.
-    fn fill_held(&self) -> Option<FillHeld> {
-        None
+    /// What the experts give a fit before its pages are backed ([`FitYield`]), asked only for a fit
+    /// that asks new pages; `None` by default, for a load that is not elastic and whose planes go
+    /// past the margin as its rooms say.
+    ///
+    /// # Errors
+    ///
+    /// The machine's refusal to count what it holds.
+    fn fit_yield(&self) -> Result<Option<FitYield>, GpuError> {
+        Ok(None)
     }
 
     /// The stage card's free bytes under `keep` ([`CardKeep::free`]), read only for a fit that
-    /// asks new pages on a load whose [`KvRoomBody::fill_held`] holds bytes.
+    /// asks new pages on a load whose [`KvRoomBody::fit_yield`] gives bytes.
     ///
     /// # Errors
     ///
@@ -507,10 +514,10 @@ pub trait KvRoomBody {
         ))
     }
 
-    /// The fill-first take-back of `asked` bytes that the machine refused (`why`): the fit runs
+    /// The `asked` bytes of [`KvRoomBody::fit_yield`] that the machine refused (`why`): the fit runs
     /// as it would have without one, and the body keeps the refusal for its caller's record.
     /// Nothing by default.
-    fn fill_refused(&mut self, _asked: u64, _why: &GpuError) {}
+    fn yield_refused(&mut self, _asked: u64, _why: &GpuError) {}
 
     /// The bytes of new host pages a fit through `through` positions may back, every host
     /// room's and every spill room's (a spill page may land on either side): what
@@ -532,12 +539,13 @@ pub trait KvRoomBody {
 /// its yields done hold has the host residency machine give up the next host experts in the
 /// plan's yield order ([`take_host_yield`]), or is refused by name when none is left.
 ///
-/// Fill first: on a load whose fill holds card bytes above the plan ([`KvRoomBody::fill_held`]),
-/// a fit whose new pages would leave the card under its margin first takes back the shortfall
-/// plus a page, at most what the fill holds (`placement::elastic::fill_first`), through the
-/// machine ([`KvRoomBody::free_expert_bytes`], recorded by [`KvRoomBody::gave_back`]); a planned
-/// expert is never asked for here. A refused take-back is kept by the body
-/// ([`KvRoomBody::fill_refused`]) and the fit runs on. A fit that asks no new page reads nothing.
+/// Experts first: on a load whose experts give card bytes to a fit ([`KvRoomBody::fit_yield`]),
+/// one whose new pages would leave the card under its margin first takes the shortfall plus a
+/// page, at most what they give (`placement::elastic::yield_first`), through the machine
+/// ([`KvRoomBody::free_expert_bytes`], recorded by [`KvRoomBody::gave_back`]), so that a spill
+/// room's pages stay on the card as far as those bytes reach and go to the host past them. A
+/// refusal is kept by the body ([`KvRoomBody::yield_refused`]) and the fit runs on. A fit that
+/// asks no new page reads nothing.
 ///
 /// Then the fit: one that runs out of card bytes asks the body's residency machine for the
 /// shortfall plus a page and fits once more; a room that ran out on host pages (a spill room's)
@@ -551,7 +559,7 @@ pub trait KvRoomBody {
 pub fn fit_rooms<B: KvRoomBody>(body: &mut B, pos: usize, rows: usize) -> Result<(), GpuError> {
     let through = pos + rows;
     take_host_yield(body, through)?;
-    take_fill_first(body, through)?;
+    take_yield_first(body, through)?;
     let first = match body.fit_each(pos, through) {
         Ok(()) => return Ok(()),
         Err(e) => e,
@@ -593,32 +601,36 @@ pub fn fit_rooms<B: KvRoomBody>(body: &mut B, pos: usize, rows: usize) -> Result
     })
 }
 
-/// [`fit_rooms`]'s fill-first step for a fit through `through` positions: nothing on a load with
-/// no fill held, or for a fit that asks no new page; else the card read under its keep and the
-/// take-back `fill_first` names asked of the machine. A body that opens a span in which the
+/// [`fit_rooms`]'s experts-first step for a fit through `through` positions: nothing for a fit
+/// that asks no new page, or on a load whose experts give none; else the card read under its keep
+/// and the bytes `yield_first` names asked of the machine. A body that opens a span in which the
 /// machine refuses give-backs (a prompt call) runs this for the span's last position before it
-/// opens, so the span's fits find the fill already taken back.
+/// opens, so the span's fits find the bytes already given.
 ///
 /// # Errors
 ///
-/// The card's free bytes unreadable.
-pub fn take_fill_first<B: KvRoomBody>(body: &mut B, through: usize) -> Result<(), GpuError> {
-    let ask = match body.fill_held() {
-        Some(h) if h.held > 0 => {
-            let asks = body.asks(through) as u64;
-            if asks == 0 {
-                return Ok(());
-            }
-            fill_first(asks, body.card_free(h.keep)?, h.keep.margin, h.page, h.held)
-        }
-        _ => return Ok(()),
+/// The card's free bytes unreadable, and the machine's refusal to count what it holds.
+pub fn take_yield_first<B: KvRoomBody>(body: &mut B, through: usize) -> Result<(), GpuError> {
+    let asks = body.asks(through) as u64;
+    if asks == 0 {
+        return Ok(());
+    }
+    let Some(y) = body.fit_yield()?.filter(|y| y.gives > 0) else {
+        return Ok(());
     };
+    let ask = yield_first(
+        asks,
+        body.card_free(y.keep)?,
+        y.keep.margin,
+        y.page,
+        y.gives,
+    );
     if ask == 0 {
         return Ok(());
     }
     match body.free_expert_bytes(ask) {
         Ok(freed) => body.gave_back(ask, &freed),
-        Err(e) => body.fill_refused(ask, &e),
+        Err(e) => body.yield_refused(ask, &e),
     }
     Ok(())
 }
@@ -640,7 +652,7 @@ impl<V: Views> Views for Option<V> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CardKeep, FillHeld, FreedBytes, GpuError, KvBacking, KvBackings, KvRoomBody, PosBuf,
+        CardKeep, FitYield, FreedBytes, GpuError, KvBacking, KvBackings, KvRoomBody, PosBuf,
         RoomTensor, fit_rooms, kv_backing,
     };
     use crate::room::kv_stage::{KvStage, stage_pays};
@@ -663,7 +675,7 @@ mod tests {
             opened: Some(9),
             hold_growth: false,
         };
-        for word in [KvHost::Off, KvHost::Spill, KvHost::All] {
+        for word in [KvHost::Off, KvHost::Spill, KvHost::Experts, KvHost::All] {
             assert_eq!(
                 kv_backing(word, Access::Scan, keep),
                 KvBacking::Card,
@@ -671,10 +683,13 @@ mod tests {
             );
         }
         assert_eq!(kv_backing(KvHost::Off, SELECT, keep), KvBacking::Card);
-        assert_eq!(
-            kv_backing(KvHost::Spill, SELECT, keep),
-            KvBacking::Spill { keep }
-        );
+        for word in [KvHost::Spill, KvHost::Experts] {
+            assert_eq!(
+                kv_backing(word, SELECT, keep),
+                KvBacking::Spill { keep },
+                "{word:?}"
+            );
+        }
         assert_eq!(kv_backing(KvHost::All, SELECT, keep), KvBacking::Host);
     }
 
@@ -757,8 +772,8 @@ mod tests {
         refuse: usize,
         spill: bool,
         machine: bool,
-        /// What an elastic load's fill holds, and the card's free bytes a read returns.
-        fill: Option<FillHeld>,
+        /// What the experts give a fit, and the card's free bytes a read returns.
+        gives: Option<FitYield>,
         free: u64,
         asks: usize,
         reads: std::cell::Cell<usize>,
@@ -808,17 +823,17 @@ mod tests {
             self.calls.push(format!("gave {asked}"));
         }
 
-        fn fill_held(&self) -> Option<FillHeld> {
-            self.fill
+        fn fit_yield(&self) -> Result<Option<FitYield>, GpuError> {
+            Ok(self.gives)
         }
 
         fn card_free(&self, keep: CardKeep) -> Result<u64, GpuError> {
-            assert_eq!(keep.margin, 50, "the fill's own keep is read");
+            assert_eq!(keep.margin, 50, "the yield's own keep is read");
             self.reads.set(self.reads.get() + 1);
             Ok(self.free)
         }
 
-        fn fill_refused(&mut self, asked: u64, _why: &GpuError) {
+        fn yield_refused(&mut self, asked: u64, _why: &GpuError) {
             self.calls.push(format!("refused {asked}"));
         }
     }
@@ -829,19 +844,19 @@ mod tests {
             refuse,
             spill,
             machine,
-            fill: None,
+            gives: None,
             free: 0,
             asks: 10,
             reads: std::cell::Cell::new(0),
         }
     }
 
-    /// A body of an elastic load whose fill holds `held` bytes over a margin of 50, a 4-byte
-    /// page, with `free` card bytes and every fit holding.
-    fn filled(held: u64, free: u64, machine: bool) -> Body {
+    /// A body whose experts give `gives` bytes over a margin of 50, a 4-byte page, with `free` card
+    /// bytes and every fit holding.
+    fn giving(gives: u64, free: u64, machine: bool) -> Body {
         Body {
-            fill: Some(FillHeld {
-                held,
+            gives: Some(FitYield {
+                gives,
                 keep: CardKeep {
                     margin: 50,
                     ..CardKeep::default()
@@ -853,38 +868,42 @@ mod tests {
         }
     }
 
-    /// Fill first: a fit of 10 new bytes on 55 free over a margin of 50 takes back the 5 it
-    /// falls short plus a page from the fill, recorded, before it fits; one within the slack
-    /// reads the card and takes nothing; a refused take-back is kept and the fit runs on.
+    /// Experts first: a fit of 10 new bytes on 55 free over a margin of 50 takes the 5 it falls
+    /// short plus a page from them, recorded, before it fits; one within the slack reads the card
+    /// and takes nothing; experts that give less than the shortfall give that, and the fit runs on
+    /// for its rooms to spill the rest; a refusal is kept and the fit runs on.
     ///
     /// FAIL-first: a `fit_rooms` without the step ends with `["fit 5..7"]` on the first case; one
-    /// that fails the fit on a refused take-back reds the last.
+    /// that fails the fit on a refusal reds the last.
     #[test]
-    fn a_fit_past_the_margin_takes_back_the_fill_before_it_fits() {
-        let mut b = filled(100, 55, true);
+    fn a_fit_past_the_margin_takes_the_experts_bytes_before_it_fits() {
+        let mut b = giving(100, 55, true);
         fit_rooms(&mut b, 5, 2).expect("the fit holds");
         assert_eq!(b.calls, ["free 9", "gave 9", "fit 5..7"]);
-        let mut b = filled(100, 60, true);
+        let mut b = giving(100, 60, true);
         fit_rooms(&mut b, 0, 1).expect("the fit holds");
         assert_eq!(
             (b.calls.as_slice(), b.reads.get()),
             (&["fit 0..1".to_owned()][..], 1)
         );
-        let mut b = filled(100, 55, false);
-        fit_rooms(&mut b, 0, 1).expect("a refused take-back still fits");
+        let mut b = giving(7, 55, true);
+        fit_rooms(&mut b, 0, 1).expect("the fit holds");
+        assert_eq!(b.calls, ["free 7", "gave 7", "fit 0..1"]);
+        let mut b = giving(100, 55, false);
+        fit_rooms(&mut b, 0, 1).expect("a refused ask still fits");
         assert_eq!(b.calls, ["free 9", "refused 9", "fit 0..1"]);
     }
 
-    /// A load with no fill, a fill that holds nothing and a fit that asks no page (a decode
+    /// A load whose experts give nothing, by either word, and a fit that asks no page (a decode
     /// step within its backed pages) never read the card and never ask the machine.
     ///
     /// FAIL-first: a step that reads the card before it checks the asks reds the third case
     /// (one read).
     #[test]
-    fn a_fit_with_nothing_held_or_asked_reads_nothing() {
-        let mut unasked = filled(100, 0, true);
+    fn a_fit_with_nothing_given_or_asked_reads_nothing() {
+        let mut unasked = giving(100, 0, true);
         unasked.asks = 0;
-        for mut b in [body(0, true, true), filled(0, 0, true), unasked] {
+        for mut b in [body(0, true, true), giving(0, 0, true), unasked] {
             fit_rooms(&mut b, 0, 1).expect("the fit holds");
             assert_eq!(
                 (b.calls.as_slice(), b.reads.get()),

@@ -27,6 +27,8 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::MTP_WIDTH,
     bloomery_levers::RESIDENCY,
     bloomery_levers::XSTREAM,
+    bloomery_levers::BULK_PROMPT,
+    bloomery_levers::BULK_ROUTE,
     bloomery_levers::ELASTIC,
     bloomery_levers::PREFILL,
     bloomery_levers::ROUTE_RESIDENT_BONUS,
@@ -40,7 +42,10 @@ pub const ACTS_ON: &[&str] = &[
 ];
 
 /// What the server takes for the K/V levers it leaves unset: the common server default
-/// ([`model::placement::KvDefault::SERVER`]).
+/// ([`model::placement::KvDefault::SERVER`]). `experts` as its `host` is a word every load of the
+/// server opens under: one whose experts cannot make room for the planes takes `spill` for it
+/// ([`bloomery_levers::KvHost::on`]: in [`kv_default_at`] for a card that shares the host's memory, in
+/// the seat once the residency is known), where a set `experts` is refused there.
 pub const KV_DEFAULT: model::placement::KvDefault = model::placement::KvDefault::SERVER;
 
 /// The K/V levers `levers` leaves unset resolved for a plan on the stage card `stage`
@@ -62,6 +67,7 @@ pub fn kv_default_at(
     use bloomery_levers::KvHost;
 
     let mut default = KV_DEFAULT;
+    default.host = default.host.on(false, !stage.integrated);
     let set = levers.kv_host_set().and_then(KvHost::parse);
     if set.unwrap_or(default.host) != KvHost::Off {
         match bloomery_gpu_gates::generate::stage_host_page(stage) {

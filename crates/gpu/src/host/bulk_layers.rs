@@ -38,13 +38,13 @@ use super::bulk::{
     Segment, tail_room,
 };
 use super::bulk_share::{BulkShare, Copier};
+use super::place_rows::PlaceRows;
 use super::slots::{HOST, Slot, SlotMap};
 use super::swap::{SwapMachine, SwapSource};
 use super::swap_source::FileSwap;
 use super::xstream::{self, LandBatch, MAX_PARTS, PARTS, RingLayer};
 use super::{HostExperts, HostTier};
 use crate::card_leg::{self, LegStacks, RouteBlock};
-use crate::graph::MappedHost;
 use crate::weights::Weights;
 use crate::{Gpu, GpuError};
 
@@ -55,6 +55,7 @@ const WHAT: &str = "bulk layers";
 const PASS: usize = 3;
 
 /// The rows of a layer's places: a whole visit's pass or a shared one's first, then a shared one's second.
+/// The card holds one layer's.
 const ROWS: usize = 2 * PASS;
 
 /// Where the segments lie.
@@ -190,12 +191,13 @@ pub struct BulkLayers {
     begin_lands: bool,
 }
 
-/// The rows of places the launches read, host memory the card sees.
+/// The rows of places the launches read: each routed layer's on the host, and on the card those of the one
+/// layer the walk reads, the oldest segment's ([`PlaceRows`]).
 struct Places {
     /// The routed layers, in order, and each one's place among them.
     at: BTreeMap<usize, usize>,
-    /// [`ROWS`] rows a routed layer.
-    maps: MappedHost,
+    /// [`ROWS`] rows a routed layer on the host, and as many on the card.
+    rows: PlaceRows,
     /// Words a row.
     experts: usize,
 }
@@ -210,17 +212,19 @@ enum Turn {
 }
 
 impl Places {
-    fn row(&self, l: usize, turn: Turn, row: usize) -> Result<usize, GpuError> {
+    /// The host rows of layer `l`'s pass `turn`.
+    fn of(&self, l: usize, turn: Turn) -> Result<std::ops::Range<usize>, GpuError> {
         let at = self.at.get(&l).ok_or_else(|| unrouted(l))?;
-        Ok((at * ROWS + turn as usize * PASS + row) * self.experts * size_of::<u32>())
+        let first = at * ROWS + turn as usize * PASS;
+        Ok(first..first + PASS)
     }
 
-    /// Layer `l`'s rows of `turn` as its launches read them. Refused by name: rows of another length.
+    /// Layer `l`'s rows of `turn` for its next pass. Refused by name: rows of another length.
     ///
     /// # Safety
-    /// Every launch over the rows there is done.
-    unsafe fn write(&self, l: usize, turn: Turn, rows: &[u32]) -> Result<(), GpuError> {
-        let at = self.row(l, turn, 0)?;
+    /// Every copy of the rows there is done ([`Places::ring`]).
+    unsafe fn write(&mut self, l: usize, turn: Turn, rows: &[u32]) -> Result<(), GpuError> {
+        let to = self.of(l, turn)?;
         if rows.len() != PASS * self.experts {
             return Err(GpuError::shape(
                 WHAT,
@@ -231,39 +235,41 @@ impl Places {
                 ),
             ));
         }
-        // SAFETY: the rows lie in the page (`row`), `rows` as long as they are (checked above), and nothing
-        // reads them now (this fn's contract).
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                rows.as_ptr().cast::<u8>(),
-                self.maps.host_at(at),
-                size_of_val(rows),
-            );
-        }
+        // SAFETY: this fn's contract.
+        unsafe { self.rows.rows_mut(to)? }.copy_from_slice(rows);
         Ok(())
     }
 
     /// The pass `turn` of layer `l` over the first `n` places of `seg`, for a card route that finds their
-    /// copies landed.
-    fn ring(&self, seg: &Segment, l: usize, turn: Turn, n: usize) -> Result<RingLayer, GpuError> {
-        let dev = |row: usize| Ok::<_, GpuError>(self.maps.dev_at(self.row(l, turn, row)?));
+    /// copies landed. Its rows take the card's on `stream`: behind the launches over the layer before, all
+    /// enqueued when the walk left it ([`BulkLayers::read`]), and ahead of the launches over these, which the
+    /// caller enqueues next.
+    fn ring(
+        &self,
+        stream: &CudaStream,
+        seg: &Segment,
+        (l, turn, n): (usize, Turn, usize),
+    ) -> Result<RingLayer, GpuError> {
+        let to = turn as usize * PASS;
+        self.rows.publish(stream, self.of(l, turn)?, to)?;
+        let dev = |row: usize| self.rows.card_at(to + row);
         // A layer whose every expert keeps its slot copies none: no batch, and no launch reads a part.
-        let mut parts: [sys::CUdeviceptr; MAX_PARTS] = [dev(1)?; MAX_PARTS];
+        let mut parts: [sys::CUdeviceptr; MAX_PARTS] = [dev(1); MAX_PARTS];
         if n > 0 {
             for (p, at) in parts.iter_mut().enumerate().take(PARTS) {
                 *at = seg.stack(l, p)?.cu_deviceptr();
             }
         }
         let batch = LandBatch {
-            map: dev(1)?,
+            map: dev(1),
             event: None,
         };
         Ok(RingLayer {
             n,
             half_slots: self.experts,
-            ring_map: dev(1)?,
-            union_map: dev(2)?,
-            card_map: Some(dev(0)?),
+            ring_map: dev(1),
+            union_map: dev(2),
+            card_map: Some(dev(0)),
             parts,
             planes: 1,
             batches: if n > 0 { vec![batch] } else { Vec::new() },
@@ -421,11 +427,7 @@ impl BulkLayers {
             cfg.layers,
             cfg.lane,
         )?;
-        let maps = MappedHost::new(
-            gpu.context(),
-            routed.len() * ROWS * cfg.experts * size_of::<u32>(),
-            "cuMemHostAlloc (bulk layers' places)",
-        )?;
+        let rows = PlaceRows::new(gpu.stream(), cfg.experts, (routed.len() * ROWS, ROWS))?;
         let room = match (loan, cfg.seats) {
             (Some(loan), _) => Room::Lent(BulkHost::new(gpu.context(), lane, loan)?),
             (None, Seats::Own { past }) => Room::Own {
@@ -439,7 +441,7 @@ impl BulkLayers {
             room,
             places: Places {
                 at: routed.into_iter().zip(0..).collect(),
-                maps,
+                rows,
                 experts: cfg.experts,
             },
             segment,
@@ -642,10 +644,12 @@ impl BulkLayers {
         let ring = Ring::new(self.room.lane(), stream, segs)?;
         let mut ids = BTreeMap::new();
         let mut opened = BTreeMap::new();
-        for &l in self.places.at.keys() {
+        let routed: Vec<usize> = self.places.at.keys().copied().collect();
+        for l in routed {
             let slots = n_card(l);
             let (rows, sent) = self.laid(map, (l, slots), |_| true);
-            // SAFETY: the call before has ended with its launches, and this one's come after.
+            // SAFETY: the call before has ended with its launches, each behind its rows' copy, and this one's
+            // come after.
             unsafe { self.places.write(l, Turn::First, &rows)? };
             ids.insert(l, sent);
             if shared < visits.len() {
@@ -733,7 +737,7 @@ impl BulkLayers {
             return Err(GpuError::state(WHAT, "a visit shared with the host"));
         }
         let Opened { lent, rows, slots } = call.opened.get(&l).ok_or_else(|| unrouted(l))?;
-        let (places, n, slots) = (&self.places, self.cfg.experts, *slots);
+        let (places, n, slots) = (&mut self.places, self.cfg.experts, *slots);
         let mut to = Sending {
             lane: self.room.lane_mut(),
             ring: &mut call.ring,
@@ -754,11 +758,11 @@ impl BulkLayers {
             let mut rows = rows.clone();
             place(&mut rows, &to.sent, 0);
             // SAFETY: the split has read picks of this visit, which came down behind an earlier visit's
-            // launches on the one stream.
+            // launches, and so behind its rows' copies, on the one stream.
             unsafe { places.write(l, Turn::First, &rows)? };
             let seg = to.ring.front()?;
             to.lane.wait(seg, stream)?;
-            early(&places.ring(seg, l, Turn::First, lent.len() + hot)?)
+            early(&places.ring(stream, seg, (l, Turn::First, lent.len() + hot))?)
         })?;
         let rest = to.sent.len() > hot;
         if rest {
@@ -799,9 +803,12 @@ impl BulkLayers {
         (l, turn): (usize, Turn),
     ) -> Result<RingLayer, GpuError> {
         let seg = call.ring.front()?;
+        // No layer is launched behind a copy known to have failed. Of the copies on their way nothing is
+        // known: the card waits for them, not this thread ([`BulkLayers::ran`]).
+        self.room.lane().check()?;
         self.room.lane().wait(seg, stream)?;
         let n = call.ahead_of(call.read, l)?.len() + call.sent;
-        self.places.ring(seg, l, turn, n)
+        self.places.ring(stream, seg, (l, turn, n))
     }
 
     /// Every launch that reads the oldest layer's experts is enqueued: its segment takes the next.
@@ -809,6 +816,20 @@ impl BulkLayers {
         call.ring.pop(self.room.lane(), stream)?;
         (call.read, call.sent) = (call.read + 1, 0);
         self.ahead(call)
+    }
+
+    /// What a part of the open call, which `what` names, that came to `ran` ends in, the fault word read
+    /// behind its launches where it succeeded, and read here where it did not. The launches behind a copy
+    /// that failed ran on what lay there: the copy is the error, and a fault those bytes raised is cleared
+    /// ([`BulkLane::end_pass`]), so it is no poison of the model's beside the call it ends.
+    pub fn ran<T>(
+        &self,
+        gpu: &Gpu,
+        what: &'static str,
+        ran: Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let ran = ran.map_err(|e| gpu.fault_behind(what, e));
+        self.room.lane().end_pass(gpu, ran)
     }
 
     /// End the call that came to `ran`, its launches enqueued and nothing waited for: a copy of it that
@@ -840,8 +861,8 @@ impl RingLayer {
         let row = self
             .card_map
             .ok_or_else(|| GpuError::state(WHAT, "the call's own places of the card's slots"))?;
-        // The row is `experts` words of the call's mapped host rows ([`Places`]), written before the
-        // launches that read it and again only once they have run.
+        // The row is `experts` words of the call's card rows ([`Places`]), copied there on the stream of the
+        // launches that read it: ahead of them, and the next layer's behind them.
         xstream::with_row(row, ctx, experts, f)
     }
 

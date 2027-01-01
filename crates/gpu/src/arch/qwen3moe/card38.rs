@@ -732,6 +732,17 @@ impl Card38 {
         self.down
     }
 
+    /// The form a walk of whole layers stores its down rows in
+    /// (`Gemm38::whole_layer`): the one of the same file's load whose every
+    /// expert is on the card, since no host's sum joins its rows, so the two
+    /// hold the same bits.
+    pub(super) fn whole_down_store(&self) -> DownStore {
+        match self.has_grouped_down() {
+            true => DownStore::F32,
+            false => DownStore::Bf16,
+        }
+    }
+
     /// Whether any card layer's down stack reads the 128-value `Q8Act` form
     /// (K-quant / IQ grouped GEMM downs such as Q4_K, Q5_K, Q6_K).
     pub(super) fn has_grouped_down(&self) -> bool {

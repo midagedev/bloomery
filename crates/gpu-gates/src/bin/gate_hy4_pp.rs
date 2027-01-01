@@ -1482,14 +1482,19 @@ mod gate {
                 ));
             }
             let before = census_of(m)?.0.batch_host_slots;
+            // A pick owed from before is made here, so that the record read below is this call's.
+            let body = m.body_parts(NAME)?.2;
+            body.residency_ready()?;
+            body.take_bulk_reseat();
             let got = held.seeded(m, held.ids)?;
             let host = census_of(m)?.0.batch_host_slots - before;
-            let (took, picked) = {
+            // The pick is not the call's to make: it waits for what comes for the card's experts next.
+            let (took, early, picked) = {
                 let body = m.body_parts(NAME)?.2;
-                (
-                    body.take_bulk().unwrap_or_default(),
-                    body.take_bulk_reseat(),
-                )
+                let took = body.take_bulk().unwrap_or_default();
+                let early = body.take_bulk_reseat().is_some();
+                body.residency_ready()?;
+                (took, early, body.take_bulk_reseat())
             };
             let parts = got.parted(&held.want);
             let least = off_card * self.walks as u64;
@@ -1497,11 +1502,13 @@ mod gate {
                 || host != 0
                 || (took.ids, took.walks) != (BULK_IDS, self.walks)
                 || took.lane.experts < least
+                || early
                 || picked.is_none()
             {
                 bad.push(format!(
                     "the call: other {parts:?}, {host} slots on the host, {} ids in {} walks (want \
-                     {BULK_IDS} in {}), {} experts copied (at least {least}), the pick behind it {picked:?}",
+                     {BULK_IDS} in {}), {} experts copied (at least {least}), the pick behind it {picked:?}, \
+                     made by the call's end: {early}",
                     took.ids, took.walks, self.walks, took.lane.experts
                 ));
             }

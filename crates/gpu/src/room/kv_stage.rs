@@ -10,13 +10,14 @@
 //! store of several buffers, on pages it takes only when a pass is about to read rows on the host
 //! ([`RoomStage::open`]) and where the card has them past what it keeps free; the store's own last pages,
 //! sent to the host, make that room ([`Roomed::move_past`]) for a pass that reads enough to pay for the
-//! move ([`pays_moving`]). Without them the pass reads in place.
+//! move ([`pays_moving`]). Without them the pass reads in place. A call that has room of its own for the
+//! rows lends it ([`RoomStage::lend`]).
 
 use std::ops::{Deref, Range};
 use std::sync::Arc;
 
 use cuda_core::vmm::{self, VirtualReservation};
-use cuda_core::{CudaStream, DeviceCopy};
+use cuda_core::{CudaStream, DeviceBuffer, DeviceCopy};
 
 use super::host::{HostPage, RawMap};
 use super::kv::{CardKeep, RoomTensor};
@@ -193,12 +194,20 @@ pub(crate) struct CardRoom {
     pub(crate) page: u64,
 }
 
+/// Room lent a stage: its buffers there, and where each of its rooms starts.
+struct Lent<V> {
+    views: V,
+    bases: Vec<u64>,
+}
+
 /// A card copy of the rows of stores that hold several buffers ([`Roomed`]), laid out as the stores are, so a
 /// launch reads either by the same offsets ([module doc](self)).
 pub(crate) struct RoomStage<V: Views> {
     rows: Roomed<V>,
     held: Held,
     in_place: u64,
+    /// Room a call lends the stage while it has no pages of its own ([`RoomStage::lend`]).
+    lent: Option<Lent<V>>,
 }
 
 impl<V: Views> RoomStage<V> {
@@ -210,6 +219,59 @@ impl<V: Views> RoomStage<V> {
             rows,
             held: Held::default(),
             in_place: 0,
+            lent: None,
+        }
+    }
+
+    /// The stage's rows lie in `span` from now until [`RoomStage::take_back`], [`RoomStage::whole`] bytes the
+    /// caller lends it: `build` makes the buffers it holds at the addresses it is given theirs are at. Nothing
+    /// is brought over by this.
+    ///
+    /// # Errors
+    ///
+    /// By name: a span of fewer bytes.
+    ///
+    /// # Safety
+    /// `span` stays until [`RoomStage::take_back`] and every launch that read the stage is done, and nothing
+    /// else uses it meanwhile.
+    pub(crate) unsafe fn lend(
+        &mut self,
+        span: &DeviceBuffer<u32>,
+        build: impl FnOnce(&V, &dyn Fn(u64) -> u64) -> V,
+    ) -> Result<(), GpuError> {
+        if span.num_bytes() < self.whole() {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a span of {} bytes for a stage of {}",
+                    span.num_bytes(),
+                    self.whole()
+                ),
+            ));
+        }
+        self.close();
+        let mut at = span.cu_deviceptr();
+        let mut bases = Vec::with_capacity(self.rows.rooms.len());
+        for room in &self.rows.rooms {
+            bases.push(at);
+            at += room.card_whole() as u64;
+        }
+        let to = |ptr: u64| {
+            let holds = |r: &Room| (r.va(0)..r.va(0) + r.card_whole() as u64).contains(&ptr);
+            let rooms = self.rows.rooms.iter().zip(&bases);
+            // An empty buffer lies in no room and is read by no launch.
+            (rooms.into_iter().find(|(r, _)| holds(r)))
+                .map_or(ptr, |(r, base)| base + ptr - r.va(0))
+        };
+        let views = build(&self.rows, &to);
+        self.lent = Some(Lent { views, bases });
+        Ok(())
+    }
+
+    /// The lent room given back ([`RoomStage::lend`]): the rows there are no visit's.
+    pub(crate) fn take_back(&mut self) {
+        if self.lent.take().is_some() {
+            self.close();
         }
     }
 
@@ -350,22 +412,29 @@ impl<V: Views> RoomStage<V> {
             if !pays(store.host_within(live), live, reads) {
                 return Ok(store);
             }
-            if !self.is_open() {
+            if self.lent.is_none() && !self.is_open() {
                 self.in_place += 1;
                 return Ok(store);
             }
         }
-        let RoomStage { rows, held, .. } = self;
-        held.bring(visit, live, |new| copy_rows(rows, store, new))?;
-        Ok(rows)
+        let RoomStage {
+            rows, held, lent, ..
+        } = self;
+        let bases = lent.as_ref().map(|l| l.bases.as_slice());
+        held.bring(visit, live, |new| copy_rows((rows, bases), store, new))?;
+        Ok(match lent {
+            Some(lent) => &lent.views,
+            None => rows,
+        })
     }
 }
 
 /// The rows of the positions `positions` of every buffer of `theirs` copied to the same rows of `ours`, in the
-/// order of `theirs`' stream. Refused by name for buffers of another layout, positions past them, and rows
+/// order of `theirs`' stream, or to the same rows from the addresses `lent`, one a room of `ours`, in place of
+/// its own pages. Refused by name for buffers of another layout, positions past them, and rows
 /// `ours` has no page for: they would land on the page every unbacked one shares.
 fn copy_rows<V: Views>(
-    ours: &Roomed<V>,
+    (ours, lent): (&Roomed<V>, Option<&[u64]>),
     theirs: &Roomed<V>,
     positions: Range<usize>,
 ) -> Result<(), GpuError> {
@@ -382,18 +451,20 @@ fn copy_rows<V: Views>(
             format!("positions {positions:?} of a stage of {to:?} and a store of {from:?}"),
         ));
     }
-    for (to, from) in ours.rooms.iter().zip(&theirs.rooms) {
-        if to.fitted < positions.end {
-            return Err(GpuError::State {
-                what: WHAT,
-                missing: "the stage's pages",
-            });
-        }
+    for (i, (to, from)) in ours.rooms.iter().zip(&theirs.rooms).enumerate() {
+        let base = match lent {
+            Some(bases) => bases.get(i).copied(),
+            None => (to.fitted >= positions.end).then(|| to.va(0)),
+        };
+        let base = base.ok_or(GpuError::State {
+            what: WHAT,
+            missing: "the stage's pages",
+        })?;
         for (a, b) in to.runs.iter().zip(&from.runs) {
             let (at, end) = (b.written_from(positions.start), b.span(positions.end).1);
             from.by_side(at..end, |room, bytes| {
                 room.copy(
-                    to.va(0) + (a.at + (bytes.start - b.at)) as u64,
+                    base + (a.at + (bytes.start - b.at)) as u64,
                     room.va(0) + bytes.start as u64,
                     bytes.len(),
                 )
@@ -645,8 +716,8 @@ mod tests {
     /// may still back are counted before a page is asked for, and host pages given back once their rows are
     /// over are backed on the card by the next fit. Mutants: a copy that stops at the first page of the other
     /// side, one run of each buffer copied, a `close` that keeps the visit, an `open` that does not read
-    /// `leave`, a `short` without the promised bytes, a move to the host without the pages' bytes, and pages
-    /// given back that still count as fitted.
+    /// `leave`, a `short` without the promised bytes, a move to the host without the pages' bytes, pages
+    /// given back that still count as fitted, and a lent room whose second buffer starts where its first does.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_held_a_room_stage_reads_as_its_store_wherever_the_pages_lie() {
@@ -805,5 +876,35 @@ mod tests {
         let own: &Planes = &store;
         assert!(std::ptr::eq(read, own), "no stage: in place");
         assert_eq!(stage.in_place(), 1);
+
+        // Room a call lends holds the rows as the stage's own pages did, and gives them back with itself.
+        let mut store = build(Backing::Host);
+        store.fit(POSITIONS).expect("a fit");
+        write(&mut store, 0, 0);
+        let words = stage.whole() / size_of::<u32>();
+        let span = DeviceBuffer::<u32>::zeroed(&stream, words + 64).expect("a span");
+        let at = |b: &DeviceBuffer<u16>, to: &dyn Fn(u64) -> u64| {
+            // SAFETY: inside the span, which outlives the stage's use of it below.
+            unsafe { crate::tensor::borrowed::<u16>(to(b.cu_deviceptr()), b.len(), &ctx) }
+        };
+        let moved = |own: &Planes, to: &dyn Fn(u64) -> u64| [at(&own[0], to), at(&own[1], to)];
+        let narrow = DeviceBuffer::<u32>::zeroed(&stream, words - 1).expect("a span");
+        // SAFETY: refused before anything is built over the span.
+        let refused = unsafe { stage.lend(&narrow, moved) };
+        assert!(refused.is_err(), "a span of fewer bytes");
+        // SAFETY: the span is this test's alone, and it is waited for before it drops.
+        unsafe { stage.lend(&span, moved) }.expect("a loan");
+        for live in [HALF, POSITIONS] {
+            let read = stage.read(8, &store, live, 2 * live).expect("a read");
+            let own: &Planes = &store;
+            assert!(!std::ptr::eq(read, own), "the lent room");
+            check(read, live, (0, 0), "lent");
+        }
+        assert!(!stage.is_open() && stage.mapped() == 0);
+        stage.take_back();
+        let read = stage.read(8, &store, 1, 2).expect("a read");
+        let own: &Planes = &store;
+        assert!(std::ptr::eq(read, own), "given back: in place");
+        stream.synchronize().expect("the copies are done");
     }
 }

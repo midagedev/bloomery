@@ -33,9 +33,9 @@ use std::sync::OnceLock;
 mod registry;
 use registry::REGISTRY;
 pub use registry::{
-    AUTOTUNE, BEHIND, BULK_PROMPT, BULK_SHARE, BULK_SHARE_MAX, COLS8, ELASTIC, INK2_DENSE,
-    INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES, INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES,
-    INK2_PASSES_MAX, METAL_MX8, MXFP6, NL_WEIGHTS, NL_WEIGHTS_MAX, NL_WEIGHTS_MIN,
+    AUTOTUNE, BEHIND, BULK_PROMPT, BULK_ROUTE, BULK_SHARE, BULK_SHARE_MAX, COLS8, ELASTIC,
+    INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES, INK2_LOOPCD_REF, INK2_PASS_ACT,
+    INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, MXFP6, NL_WEIGHTS, NL_WEIGHTS_MAX, NL_WEIGHTS_MIN,
     NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS, PASS_WEIGHTS, PREPARE_Q8,
     PROJ_ACT, PROMPT_YIELD, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, RESEAT, RESEAT_MAX,
     ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX,
@@ -2215,6 +2215,18 @@ impl Levers {
             // At most `BULK_SHARE_MAX`.
             Some(Value::Count(n)) => Some(n as usize),
             ref v => panic!("{BULK_SHARE} holds {v:?}, not a count or a word"),
+        }
+    }
+
+    /// `BLOOMERY_BULK_ROUTE`: the rows of a walk of whole layers that go through the experts at once;
+    /// `None` when unset, the family's own.
+    #[must_use]
+    pub fn bulk_route(&self) -> Option<usize> {
+        match self.entry(BULK_ROUTE).value {
+            None => None,
+            // At most `BULK_ROUTE_MAX`.
+            Some(Value::Count(n)) => Some(n as usize),
+            ref v => panic!("{BULK_ROUTE} holds {v:?}, not a count"),
         }
     }
 
@@ -4463,21 +4475,45 @@ pub enum KvHost {
     /// free bytes would fall below the plan's margin (or the driver cannot
     /// make the card's for lack of free bytes). The plan is [`KvHost::Off`]'s.
     Spill,
+    /// [`KvHost::Spill`], the plan too, but for a card the margin would be passed on: the residency
+    /// machine's card experts make room for the page first, and it is backed on the host past what
+    /// they give.
+    Experts,
     /// Every plane page on the host: the plan counts the planes at no card
     /// position and against its host room instead.
     All,
 }
 
 impl KvHost {
-    /// The word the lever takes ([`KV_HOST`]'s three spellings), or `None` on
+    /// The word the lever takes ([`KV_HOST`]'s four spellings), or `None` on
     /// any other — the kind refuses it by name before this runs.
     #[must_use]
     pub fn parse(word: &str) -> Option<KvHost> {
         match word {
             "off" => Some(KvHost::Off),
             "spill" => Some(KvHost::Spill),
+            "experts" => Some(KvHost::Experts),
             "all" => Some(KvHost::All),
             _ => None,
+        }
+    }
+
+    /// Whether the planes' pages go to the card while it has room and to the host past that
+    /// ([`KvHost::Spill`], [`KvHost::Experts`]): the two differ in who makes the room.
+    #[must_use]
+    pub const fn spills(self) -> bool {
+        matches!(self, KvHost::Spill | KvHost::Experts)
+    }
+
+    /// The backing of a load whose word is `self`, `set` by the user or the load's own default, where
+    /// the card's experts `can` make room for a page or not: a default [`KvHost::Experts`] is
+    /// [`KvHost::Spill`] where they cannot. A set one stays, for the load to refuse by name, and no
+    /// other word moves.
+    #[must_use]
+    pub const fn on(self, set: bool, can: bool) -> KvHost {
+        match self {
+            KvHost::Experts if !set && !can => KvHost::Spill,
+            word => word,
         }
     }
 
@@ -4487,6 +4523,7 @@ impl KvHost {
         match self {
             KvHost::Off => "off",
             KvHost::Spill => "spill",
+            KvHost::Experts => "experts",
             KvHost::All => "all",
         }
     }

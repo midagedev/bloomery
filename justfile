@@ -2332,6 +2332,16 @@ gate-gpu-qwen4exp-e2e:
 gate-gpu-qwen4exp-narrow:
     BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py "$S" && python3 tools/ref/synth-qwen4.py --routed "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4-routed.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow'
 
+# The e2e gate's clause (bk2) alone: a long prompt that reads whole layers as a load arms it by itself, the experts of two
+# layers ahead in the card's own expert slots. A layer lends the upper half of its slots, so the fixture's four layers
+# hold no such loan: the file is tools/ref/synth-qwen4.py's `--deep`, eight layers of noise (5.0 GB, its SHA-256 pinned in
+# the script, made under $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4 when absent). A load whose card holds every expert is the
+# reference, and the file carries no fixture key, so the recipe names it under the real tier, without the card budget
+# tools/box.sh exports for the family's own fixture.
+[group('solo-real')]
+gate-gpu-qwen4exp-two-segments:
+    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py --deep "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_e2e && unset BLOOMERY_CARD_BUDGET && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth8.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_e2e --two-segments "$S/qwen4exp-synth8.gguf"'
+
 # Qwen3.8 UD-Q3_K_XL's i-quant routed experts (IQ3_XXS and IQ4_XS gate/up, IQ4_NL down) through the threaded host leg
 # on the 3090's plan (either card, shared/gate_card.rs): the leg's per-expert gate, up, combine and down and its union
 # call's tile equal an independent recompute from the file's rows by qdot's dot bit for bit on a sampled set of layers

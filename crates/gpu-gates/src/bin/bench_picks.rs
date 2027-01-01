@@ -47,6 +47,14 @@
 //!   (`runtime::hc_gated::MixForm`). The `_warm` rows read one weight copy over and over, out of L2: what a mix costs
 //!   without the way from memory. A `kcal hcmix` row gives the µs a mix and a pass that `ahead` saves.
 //!
+//! - `qsascore_n<n>`: the selection of a prompt chunk of 152 rows behind `n` cache rows over a cache of 131,072, four heads
+//!   and 512 pools kept (Qwen3.8-Flash-Next's): the score pass over every pool of the cache (`grid`,
+//!   `QsaKernels::enqueue_select`) against the heads in a launch of their own and the score pass over the live pools
+//!   (`live`, `enqueue_select_live`), each with the top-k pass behind it. The heads, scores, lists and lengths are compared.
+//! - `placemap_places`, `placemap_route`: what a route of 8,192 rows of ten slots over 512 experts pays to read where its
+//!   experts lie, in `ds41_ffn_places` and in `gemm_route_remap`: the places in mapped host memory, where a whole-layer walk
+//!   leaves them (`host`), against the same words in the card's (`card`). Every launch reads another row of places.
+//!
 //! Every candidate of a configuration gives the same bits (checked on their first launch, a mismatch is a named error, an
 //! all-zero result too; a `fewrow` group's arms of unequal widths are held to the one-column oracle, non-finite bits and
 //! columns that do not differ being named errors). `--check` stops there and needs no timing lease. `--time` (lead-only, through
@@ -76,6 +84,7 @@ mod picks {
     use crate::head_scan::{self, HeadScan};
     use bloomery_gpu::arch::qwen3moe::experts::{ExpertKernels, GateUpArgs};
     use bloomery_gpu::autotune::Mcol;
+    use bloomery_gpu::card_slots::{CardSlotKernels, Places};
     use bloomery_gpu::cols4::{self, Cols4Kernels, Q8Cols};
     use bloomery_gpu::fused::readback_q8act;
     use bloomery_gpu::gemm::{
@@ -92,9 +101,10 @@ mod picks {
     use bloomery_gpu::q8f32::{
         E4m3GemvArgs, E4m3Scales, E4m3Weight, GemvOut, Q8_0GemvMcolArgs, Q8F32Kernels, e4m3_planes,
     };
+    use bloomery_gpu::qsa::{self, QsaKernels, QsaScratch, SelectArgs};
     use bloomery_gpu::quant_sel::QuantSelKernels;
     use bloomery_gpu::raw_a16::{A16Order, RawA16Kernels};
-    use bloomery_gpu::{DeviceTensor, Gpu, GpuError, Q8Act, Window, WindowMut};
+    use bloomery_gpu::{DeviceTensor, Gpu, GpuError, MappedHost, Q8Act, Window, WindowMut, window};
     use bloomery_gpu_gates::{GateError, GateRng};
     use cuda_core::{CudaStream, DeviceBuffer};
     use gguf::quant::GgmlType;
@@ -531,6 +541,10 @@ mod picks {
             "dense"
         } else if cfg.family == "hcmix" {
             "mix"
+        } else if cfg.family == "qsascore" {
+            "score"
+        } else if cfg.family == "placemap" {
+            "places"
         } else if cands.len() == 1 {
             "single"
         } else {
@@ -2486,6 +2500,219 @@ mod picks {
         Ok(())
     }
 
+    /// The cache, a prompt chunk's rows and the pools kept of Flash-Next's selecting layers, and the cache rows the last of
+    /// a chunk's rows sees.
+    const SCORE_CTX: usize = 131_072;
+    const SCORE_ROWS: usize = 152;
+    const SCORE_KEPT: usize = 512;
+    const SCORE_DEPTHS: [usize; 3] = [4_096, 20_480, 38_912];
+    /// Pooled planes the launches take in turn.
+    const SCORE_PLANES: usize = 4;
+
+    /// The selection of a prompt chunk over the whole cache's pools and over the live ones (module doc).
+    fn qsascore(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
+        let label = |n: usize| format!("qsascore_n{n}");
+        if !SCORE_DEPTHS.iter().any(|&n| o.keeps(&label(n))) {
+            return Ok(());
+        }
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let k = QsaKernels::load(gpu.context())?;
+        let pools = qsa::pools_for(SCORE_CTX);
+        let m = SCORE_ROWS;
+        let up = |v: &[f32]| DeviceBuffer::from_host(stream, v);
+        let q = up(&mix_noise(m * qsa::HEADS * qsa::DIM, 5))?;
+        let gains: Vec<f32> = mix_noise(qsa::DIM, 3)
+            .iter()
+            .map(|v| 1.0 + 0.1 * v)
+            .collect();
+        let (gain, table) = (up(&gains)?, up(&mix_noise(SCORE_CTX * qsa::ROT, 11))?);
+        // Finite f16 values of 2^-3 to 1 either side of zero.
+        let half = |w: u32| ((w & 0x83ff) | (12 + (w >> 20) % 3) << 10) as u16;
+        let planes = (0..SCORE_PLANES)
+            .map(|p| {
+                let words = fill_pattern(pools * qsa::DIM + 7 * p).split_off(7 * p);
+                DeviceBuffer::from_host(stream, &words.into_iter().map(half).collect::<Vec<_>>())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for n in SCORE_DEPTHS {
+            if !o.keeps(&label(n)) {
+                continue;
+            }
+            let counts: Vec<u32> = (n + 1 - m..=n)
+                .map(u32::try_from)
+                .collect::<Result<_, _>>()?;
+            let counts = DeviceBuffer::from_host(stream, &counts)?;
+            let left = [(); 2].map(|()| QsaScratch::new(stream, m, SCORE_CTX, SCORE_KEPT));
+            let [grid, live] = left;
+            let left = [RefCell::new(grid?), RefCell::new(live?)];
+            let cands: Vec<Cand<'_>> = [("grid", None), ("live", Some(n))]
+                .into_iter()
+                .zip(&left)
+                .map(|((name, live), left)| {
+                    let (k, q, gain, table) = (&k, &q, &gain, &table);
+                    let (planes, n_keys) = (&planes, &counts);
+                    let enq: Enq<'_> = Box::new(move |s, c, _| {
+                        let a = SelectArgs {
+                            q,
+                            gain,
+                            table,
+                            n_keys,
+                            pooled: &planes[c],
+                            eps: 1e-6,
+                            ctx: SCORE_CTX,
+                            kept: SCORE_KEPT,
+                            m,
+                            fault: sink,
+                            scratch: &mut left.borrow_mut(),
+                        };
+                        match live {
+                            None => k.enqueue_select(s, a),
+                            Some(rows) => k.enqueue_select_live(s, a, rows),
+                        }
+                    });
+                    let mut cand = Cand::new(name, Layout::Col, enq);
+                    cand.readback = Some(Box::new(move |s, _| {
+                        let at = left.borrow();
+                        let mut all = at.q_out.to_host_vec(s)?;
+                        all.extend(at.scores.to_host_vec(s)?);
+                        let words = [at.list.to_host_vec(s)?, at.n_sel.to_host_vec(s)?];
+                        all.extend(words.iter().flatten().map(|&w| f32::from_bits(w)));
+                        Ok(all)
+                    }));
+                    cand
+                })
+                .collect();
+            let cfg = Cfg {
+                label: label(n),
+                family: "qsascore",
+                fields: format!("ctx={SCORE_CTX} live_rows={n} kept={SCORE_KEPT}"),
+                rows: m,
+                m: 1,
+                copies: SCORE_PLANES,
+                bytes: (n / qsa::POOL * qsa::DIM * 2) as u64,
+                rule: "grid",
+            };
+            run_cfg(gpu, o, &cfg, &cands)?;
+            if let Some(f) = gpu.take_fault()? {
+                return Err(format!("bench_picks: {}: a launch raised {f:?}", cfg.label).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// A long route's rows, its slots a row and the experts of a layer; the rows of places the launches take in turn.
+    const MAP_TOKENS: usize = 8_192;
+    const MAP_TOP_K: usize = 10;
+    const MAP_EXPERTS: usize = 512;
+    const MAP_ROWS: usize = N;
+
+    /// A route's two readers of its layer's places, which lie in mapped host memory or on the card (module doc).
+    fn placemap(gpu: &Gpu, o: &Opts, g32: &Gemm32Kernels) -> Result<(), GateError> {
+        const LABELS: [&str; 2] = ["placemap_places", "placemap_route"];
+        if !LABELS.iter().any(|l| o.keeps(l)) {
+            return Ok(());
+        }
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let slots = MAP_TOKENS * MAP_TOP_K;
+        let ids = DeviceBuffer::from_host(stream, &route_ids(MAP_TOKENS, MAP_TOP_K, MAP_EXPERTS))?;
+        // Row r holds another order of the layer's places: an odd factor keeps them one to one.
+        let words: Vec<u32> = (0..MAP_ROWS * MAP_EXPERTS)
+            .map(|i| ((i % MAP_EXPERTS * 167 + i / MAP_EXPERTS * 31) % MAP_EXPERTS) as u32)
+            .collect();
+        let page = MappedHost::new(
+            gpu.context(),
+            size_of_val(&words[..]),
+            "cuMemHostAlloc (the bench's places)",
+        )?;
+        // SAFETY: the page holds as many bytes as `words`, and no launch reads it yet.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                words.as_ptr().cast::<u8>(),
+                page.host_at(0),
+                size_of_val(&words[..]),
+            );
+        }
+        let card = DeviceBuffer::from_host(stream, &words)?;
+        // SAFETY: both spans hold `MAP_ROWS · MAP_EXPERTS` words the card reaches, and `page` and `card` outlive the
+        // candidates' launches and graphs, which `run_cfg` ends before it returns.
+        let rows_of = |base| unsafe {
+            (0..MAP_ROWS)
+                .map(|r| {
+                    window::<u32>(
+                        base + (r * MAP_EXPERTS * 4) as u64,
+                        MAP_EXPERTS,
+                        gpu.context(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let sides = [
+            ("host", rows_of(page.dev_at(0))),
+            ("card", rows_of(card.cu_deviceptr())),
+        ];
+        let cfg = |label: &str| Cfg {
+            label: label.to_owned(),
+            family: "placemap",
+            fields: format!("tokens={MAP_TOKENS} top_k={MAP_TOP_K} experts={MAP_EXPERTS}"),
+            rows: 1,
+            m: 1,
+            copies: MAP_ROWS,
+            bytes: (slots * size_of::<u32>()) as u64,
+            rule: "host",
+        };
+        let ids = &ids;
+        if o.keeps(LABELS[0]) {
+            let k = CardSlotKernels::load(gpu.context())?;
+            let k = &k;
+            let mut cands = Vec::new();
+            for (name, maps) in &sides {
+                let sel =
+                    std::rc::Rc::new(RefCell::new(DeviceBuffer::<u32>::zeroed(stream, slots)?));
+                let to = std::rc::Rc::clone(&sel);
+                let enq: Enq<'_> = Box::new(move |s, c, _| {
+                    let p = Places {
+                        ids,
+                        n: slots,
+                        map: &maps[c],
+                        row_off: 0,
+                        n_expert: MAP_EXPERTS,
+                    };
+                    k.enqueue_places(s, &p, sink, &mut to.borrow_mut())
+                });
+                let mut cand = Cand::new(name, Layout::Col, enq);
+                cand.readback = Some(Box::new(move |s, _| {
+                    let words = sel.borrow().to_host_vec(s)?;
+                    Ok(words.into_iter().map(f32::from_bits).collect())
+                }));
+                cands.push(cand);
+            }
+            run_cfg(gpu, o, &cfg(LABELS[0]), &cands)?;
+        }
+        if o.keeps(LABELS[1]) {
+            let mut cands = Vec::new();
+            for (name, maps) in &sides {
+                let route = GemmRoute::new(stream, slots, MAP_EXPERTS)?;
+                let route = std::rc::Rc::new(RefCell::new(route));
+                let to = std::rc::Rc::clone(&route);
+                let enq: Enq<'_> = Box::new(move |s, c, _| {
+                    g32.enqueue_route_remap(s, ids, &maps[c], slots, &mut to.borrow_mut(), sink)
+                });
+                let mut cand = Cand::new(name, Layout::Col, enq);
+                cand.readback = Some(Box::new(move |s, _| {
+                    let (cols, tiles) = route.borrow().read_back(s)?;
+                    let tiles = tiles.iter().flat_map(|t| [t.expert, t.start, t.len]);
+                    Ok(cols.into_iter().chain(tiles).map(f32::from_bits).collect())
+                }));
+                cands.push(cand);
+            }
+            run_cfg(gpu, o, &cfg(LABELS[1]), &cands)?;
+        }
+        if let Some(f) = gpu.take_fault()? {
+            return Err(format!("bench_picks: placemap: a launch raised {f:?}").into());
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let o = opts()?;
         let gpu = Gpu::new()?;
@@ -2501,6 +2728,8 @@ mod picks {
         ffncols(&gpu, &o)?;
         hcmix(&gpu, &o)?;
         headscan(&gpu, &o)?;
+        qsascore(&gpu, &o)?;
+        placemap(&gpu, &o, &g32)?;
         Ok(())
     }
 }
