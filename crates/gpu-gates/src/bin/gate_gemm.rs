@@ -4950,168 +4950,429 @@ mod gate {
             Ok(())
         }
 
-        /// The int8 twin's arms (`--bench-arm int8`, or `int8_<shape>_<type>` for one): a dense matrix's product over its
-        /// file's own codes decoded once ([`bloomery_gpu::gemm::Int8Twin`]), beside the file's product and the MXFP8
-        /// twin's. `qkv` is 10240 × 2560 and `out` 2560 × 6144, each under 4,096 rows. The file's product runs first and
-        /// last. `rel_rms` is an output's distance from the file's product, whose activations take a scale a 128 values
-        /// where the int8 twin's take one a 32.
+        /// The int8 twins' arms: a dense matrix's product over its file's own codes decoded once
+        /// ([`bloomery_gpu::gemm::Int8Twin`], `int8`) and over its values rounded to int8 under a scale a 256 values or a row
+        /// ([`bloomery_gpu::gemm::Int8Wide`], `int8w` and `int8w_row`), beside the file's product and the MXFP8 twin's. `qkv`
+        /// is 10240 × 2560 and `out` 2560 × 6144, each under 4,096 rows; the file's product runs first and last. Every case
+        /// then prints each arm's distance from the exact product of the file's values ([`Int8Rig::errors`]).
+        /// `--bench-arm int8` runs the four cases, `int8w` those and the one of outliers ([`Values::Outliers`], not timed),
+        /// `int8_<shape>_<type>` one.
         fn int8_arms(gpu: &bloomery_gpu::Gpu, arm: &str) -> Result<bool, GateError> {
-            use super::{GemmWeight, GgmlType};
-            const CASES: [(&str, &str, GgmlType); 4] = [
-                ("qkv", "q6k", GgmlType::Q6_K),
-                ("out", "q6k", GgmlType::Q6_K),
-                ("qkv", "iq4xs", GgmlType::IQ4_XS),
-                ("out", "iq3s", GgmlType::IQ3_S),
+            use super::GgmlType;
+            const CASES: [(&str, (usize, usize), GgmlType, Values); 5] = [
+                ("qkv_q6k", (10240, 2560), GgmlType::Q6_K, Values::Random),
+                ("out_q6k", (2560, 6144), GgmlType::Q6_K, Values::Random),
+                ("qkv_iq4xs", (10240, 2560), GgmlType::IQ4_XS, Values::Random),
+                ("out_iq3s", (2560, 6144), GgmlType::IQ3_S, Values::Random),
+                (
+                    "outliers_q6k",
+                    (2560, 2560),
+                    GgmlType::Q6_K,
+                    Values::Outliers,
+                ),
             ];
             let mut ran = false;
-            for (shape, word, ggml) in CASES {
-                if arm == "int8" || arm == format!("int8_{shape}_{word}") {
+            for (word, shape, ggml, values) in CASES {
+                let all = arm == "int8w" || (arm == "int8" && values == Values::Random);
+                if all || arm == format!("int8_{word}") {
                     ran = true;
-                    int8_case(gpu, shape, word, (ggml, GemmWeight::from_ggml(ggml)?))?;
+                    let op = format!("int8_{word}");
+                    let mut rig = Int8Rig::new(gpu, shape, ggml, values)?;
+                    if values == Values::Random {
+                        rig.times(gpu, &op)?;
+                    }
+                    rig.errors(gpu, &op)?;
+                    if let Some(fault) = gpu.take_fault()? {
+                        return Err(format!("{op}: a launch raised {fault:?}").into());
+                    }
                 }
             }
             Ok(ran)
         }
 
-        /// One case of [`int8_arms`].
-        fn int8_case(
-            gpu: &bloomery_gpu::Gpu,
-            shape: &str,
-            word: &str,
-            (ggml, ty): (super::GgmlType, super::GemmWeight),
-        ) -> Result<(), GateError> {
-            use bloomery_gpu::gemm::{
-                Gemm32Kernels, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels, GemmRoute,
-                Int8Twin, MmaForm, TWIN_SLOTS, TwinArm,
-            };
-            let (rows, k, cols) = match shape {
-                "out" => (2560usize, 6144usize, 4096usize),
-                _ => (10240, 2560, 4096),
-            };
-            let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
-            let gk = GemmKernels::load(gpu.context())?;
-            let g32 = Gemm32Kernels::load(gpu.context())?;
-            let words = k / 256 * ty.block_bytes() / 4;
-            let mut ws = Vec::with_capacity(TWIN_SLOTS);
-            for seed in 0..TWIN_SLOTS as u64 {
-                let v = super::bytes_to_words(&super::synthetic(ty, rows * k / 256, 0x1d8e + seed));
-                ws.push(DeviceTensor::<u32>::upload(stream, &v, rows, words)?);
-            }
-            let xs = DeviceBuffer::<f32>::from_host(stream, &fill_pattern_f32(cols * k))?;
-            let mut act = GemmAct::new(stream, cols, k)?;
-            let mut act8 = GemmAct32::new(stream, cols, k)?.with_form(stream, MmaForm::Mxfp8)?;
-            let mut route = GemmRoute::new(stream, cols, 1)?;
-            gk.enqueue_route_dense(stream, cols, &mut route, sink)?;
-            gpu.enqueue_quantize_gemm(&xs, cols, &mut act, sink)?;
-            g32.enqueue_quantize_gemm32(stream, &xs, cols, &mut act8, sink)?;
-            g32.enqueue_mxfp8_cols(stream, &xs, cols, &mut act8)?;
-            let mut y = DeviceBuffer::<f32>::zeroed(stream, cols * rows)?;
-            let mut fp8 = TwinArm::new(gpu, 1, (rows, k))?;
-            let mut int8 = Int8Twin::new(gpu, TWIN_SLOTS, (rows, k), cols)?;
-            int8.columns(stream, &act8, cols)?;
-            for (at, w) in ws.iter().enumerate() {
-                fp8.write_fp8(gpu, at, (ggml, w))?;
-                int8.write(gpu, at, (ggml, w))?;
-            }
-            let file = |s: &CudaStream, at: usize, y: &mut DeviceBuffer<f32>| {
-                gk.enqueue_gemm(
-                    s,
-                    GemmArgs {
-                        ty,
-                        w: &ws[at],
-                        rows_per_expert: rows,
-                        act: &act,
-                        route: &route,
-                        input: GemmInput::PerSlot,
-                        y,
-                    },
-                )
-            };
-            // The matrices in turn, across a case's bursts.
-            let turn = std::cell::Cell::new(0usize);
-            let next = || {
-                let at = turn.get();
-                turn.set((at + 1) % TWIN_SLOTS);
-                at
-            };
-            let fp8_in = (&xs, &act8, cols);
-            let us = [
-                ("file", burst(stream, &mut |s| file(s, next(), &mut y))?),
-                (
-                    "fp8_gemm",
-                    burst(stream, &mut |s| {
-                        fp8.gemm_fp8((&g32, s), next(), fp8_in, &mut y)
-                    })?,
-                ),
-                (
-                    "int8_write",
-                    burst(stream, &mut |_| {
-                        let at = next();
-                        int8.write(gpu, at, (ggml, &ws[at]))
-                    })?,
-                ),
-                (
-                    "int8_gemm",
-                    burst(stream, &mut |s| int8.gemm(s, next(), &act8, &mut y))?,
-                ),
-                (
-                    "int8_write_gemm",
-                    burst(stream, &mut |s| {
-                        let at = next();
-                        int8.write(gpu, at, (ggml, &ws[at]))?;
-                        int8.gemm(s, at, &act8, &mut y)
-                    })?,
-                ),
-                (
-                    "file_again",
-                    burst(stream, &mut |s| file(s, next(), &mut y))?,
-                ),
-            ];
-            let op = format!("int8_{shape}_{word}");
-            let macs = (cols * rows * k) as f64;
-            for (what, (lo, mean, hi)) in us {
-                let rate = if what.ends_with("write") {
-                    0.0
-                } else {
-                    macs / mean / 1e6
-                };
-                println!(
-                    "bench op={op} arm={what} us_min={lo:.1} us_mean={mean:.1} us_max={hi:.1} tmac_s={rate:.1}"
-                );
-            }
-            file(stream, 0, &mut y)?;
-            let want = y.to_host_vec(stream)?;
-            fp8.gemm_fp8((&g32, stream), 0, fp8_in, &mut y)?;
-            let got8 = y.to_host_vec(stream)?;
-            int8.gemm(stream, 0, &act8, &mut y)?;
-            let got = y.to_host_vec(stream)?;
-            let rel = |got: &[f32]| {
-                let (mut d, mut n) = (0.0f64, 0.0f64);
-                for (g, w) in got.iter().zip(&want).take(1024 * rows) {
-                    d += (f64::from(*g) - f64::from(*w)).powi(2);
-                    n += f64::from(*w).powi(2);
+        /// What an [`int8_arms`] case's weights and rows are.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Values {
+            /// Random blocks of the type and rows even in -1..1.
+            Random,
+            /// Heavy-tailed values, and in every 256 of a row, of the weights and of the activations, one at about fifty
+            /// times the size of the rest.
+            Outliers,
+        }
+
+        /// `n` Q6_K super-blocks of [`Values::Outliers`]: fifteen sub-blocks of scale 8 to 12 and bell-shaped codes, and
+        /// one of scale 127 that holds the code 31 once and -1 to 1 beside it, 3,937 against an rms of about 80.
+        fn outlier_blocks(n: usize, g: &mut super::Lcg) -> Vec<u8> {
+            let mut v = vec![0u8; n * 210];
+            for sb in v.as_chunks_mut::<210>().0 {
+                let (far, at) = (g.below(16), g.below(16));
+                for i in 0..256 {
+                    let bell = (0..4).map(|_| g.below(17) as i32 - 8).sum::<i32>() * 4 / 5;
+                    let code = match (i / 16 == far, i % 16 == at) {
+                        (true, true) => 31,
+                        (true, false) => g.below(3) as i32 - 1,
+                        (false, _) => bell.clamp(-32, 31),
+                    };
+                    let code = (code + 32) as u8;
+                    let (half, l) = (i / 128, i % 128);
+                    sb[64 * half + l % 64] |= (code & 15) << (4 * (l / 64));
+                    sb[128 + 32 * half + l % 32] |= (code >> 4) << (2 * (l / 32));
                 }
-                (d / n).sqrt()
-            };
-            let (rel_fp8, rel_int8) = (rel(&got8), rel(&got));
-            let today = (us[0].1.1 + us[5].1.1) / 2.0;
-            println!(
-                "bench op={op} rows={rows} k={k} cols={cols} rel_rms_fp8={rel_fp8:.4} rel_rms_int8={rel_int8:.4} \
-                 x_fp8={:.3} x_int8={:.3} x_int8_once={:.3}",
-                today / us[1].1.1,
-                today / us[3].1.1,
-                today / us[4].1.1,
-            );
-            if rel_int8.is_nan() || rel_int8 > 0.02 {
-                return Err(format!(
-                    "{op}: the int8 product is {rel_int8:.4} from the file's, over 0.02: a write or a product is wrong"
-                )
-                .into());
+                for u in 0..16 {
+                    sb[192 + u] = if u == far { 127 } else { 8 + g.below(5) as u8 };
+                }
+                // An f16 from 2^-9 to 2^-8.
+                let d = (6u16 << 10) | (g.next() as u16 & 0x3ff);
+                sb[208..210].copy_from_slice(&d.to_le_bytes());
             }
-            if let Some(fault) = gpu.take_fault()? {
-                return Err(format!("{op}: a launch raised {fault:?}").into());
+            v
+        }
+
+        /// `cols` rows of `k` activations of [`Values::Outliers`].
+        fn outlier_rows(cols: usize, k: usize, g: &mut super::Lcg) -> Vec<f32> {
+            let mut x = Vec::with_capacity(cols * k);
+            for _ in 0..cols * k / 256 {
+                let mut even = || g.below(1 << 20) as f32 / (1 << 20) as f32;
+                let mut run: Vec<f32> = (0..256)
+                    .map(|_| {
+                        (even() + even() + even() + even() - 2.0) * 3f32.sqrt()
+                            / even().max(0.05).sqrt()
+                    })
+                    .collect();
+                let rms = (run.iter().map(|v| v * v).sum::<f32>() / 256.0).sqrt();
+                run[g.below(256)] = 50.0 * rms;
+                x.extend(run);
             }
-            Ok(())
+            x
+        }
+
+        /// A case of [`int8_arms`]: a matrix in every form its arms read, in [`TWIN_SLOTS`](bloomery_gpu::gemm::TWIN_SLOTS)
+        /// places each, and its rows in every form.
+        struct Int8Rig {
+            gk: bloomery_gpu::gemm::GemmKernels,
+            g32: bloomery_gpu::gemm::Gemm32Kernels,
+            ty: super::GemmWeight,
+            ggml: super::GgmlType,
+            values: Values,
+            rows: usize,
+            k: usize,
+            /// The first matrix's bytes as the file holds them, and the rows.
+            file: Vec<u8>,
+            x: Vec<f32>,
+            ws: Vec<DeviceTensor<u32>>,
+            xs: DeviceBuffer<f32>,
+            act: bloomery_gpu::gemm::GemmAct,
+            act8: bloomery_gpu::gemm::GemmAct32,
+            route: bloomery_gpu::gemm::GemmRoute,
+            fp8: bloomery_gpu::gemm::TwinArm,
+            int8: bloomery_gpu::gemm::Int8Twin,
+            /// The wide twins: a scale a 256 values, and one a row.
+            wide: [bloomery_gpu::gemm::Int8Wide; 2],
+            y: DeviceBuffer<f32>,
+        }
+
+        impl Int8Rig {
+            const COLS: usize = 4096;
+
+            fn new(
+                gpu: &bloomery_gpu::Gpu,
+                (rows, k): (usize, usize),
+                ggml: super::GgmlType,
+                values: Values,
+            ) -> Result<Int8Rig, GateError> {
+                use bloomery_gpu::gemm::{
+                    Gemm32Kernels, GemmAct, GemmAct32, GemmKernels, GemmRoute, Int8Twin, Int8Wide,
+                    MmaForm, TWIN_SLOTS, TwinArm, WideRule,
+                };
+                let cols = Int8Rig::COLS;
+                let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+                let ty = super::GemmWeight::from_ggml(ggml)?;
+                let mut g = super::Lcg(0x1d8e);
+                let (mut file, mut ws) = (Vec::new(), Vec::with_capacity(TWIN_SLOTS));
+                for seed in 0..TWIN_SLOTS as u64 {
+                    let blocks = match values {
+                        Values::Random => super::synthetic(ty, rows * k / 256, 0x1d8e + seed),
+                        Values::Outliers => outlier_blocks(rows * k / 256, &mut g),
+                    };
+                    let v = super::bytes_to_words(&blocks);
+                    let words = k / 256 * ty.block_bytes() / 4;
+                    ws.push(DeviceTensor::<u32>::upload(stream, &v, rows, words)?);
+                    if seed == 0 {
+                        file = blocks;
+                    }
+                }
+                let x = match values {
+                    Values::Random => fill_pattern_f32(cols * k),
+                    Values::Outliers => outlier_rows(cols, k, &mut g),
+                };
+                let xs = DeviceBuffer::<f32>::from_host(stream, &x)?;
+                let gk = GemmKernels::load(gpu.context())?;
+                let g32 = Gemm32Kernels::load(gpu.context())?;
+                let mut act = GemmAct::new(stream, cols, k)?;
+                let mut act8 =
+                    GemmAct32::new(stream, cols, k)?.with_form(stream, MmaForm::Mxfp8)?;
+                let mut route = GemmRoute::new(stream, cols, 1)?;
+                gk.enqueue_route_dense(stream, cols, &mut route, sink)?;
+                gpu.enqueue_quantize_gemm(&xs, cols, &mut act, sink)?;
+                g32.enqueue_quantize_gemm32(stream, &xs, cols, &mut act8, sink)?;
+                g32.enqueue_mxfp8_cols(stream, &xs, cols, &mut act8)?;
+                let mut fp8 = TwinArm::new(gpu, 1, (rows, k))?;
+                let mut int8 = Int8Twin::new(gpu, TWIN_SLOTS, (rows, k), cols)?;
+                int8.columns(stream, &act8, cols)?;
+                let mut wide = [
+                    Int8Wide::new(gpu, TWIN_SLOTS, (rows, k), cols, WideRule::Block)?,
+                    Int8Wide::new(gpu, TWIN_SLOTS, (rows, k), cols, WideRule::Row)?,
+                ];
+                for (at, w) in ws.iter().enumerate() {
+                    fp8.write_fp8(gpu, at, (ggml, w))?;
+                    int8.write(gpu, at, (ggml, w))?;
+                    for twin in &mut wide {
+                        twin.write(gpu, at, (ggml, w))?;
+                    }
+                }
+                for twin in &mut wide {
+                    twin.columns(stream, &xs, cols, sink)?;
+                }
+                Ok(Int8Rig {
+                    y: DeviceBuffer::<f32>::zeroed(stream, cols * rows)?,
+                    gk,
+                    g32,
+                    ty,
+                    ggml,
+                    values,
+                    rows,
+                    k,
+                    file,
+                    x,
+                    ws,
+                    xs,
+                    act,
+                    act8,
+                    route,
+                    fp8,
+                    int8,
+                    wide,
+                })
+            }
+
+            /// The product of matrix `at` as arm `arm` makes it, into `y`.
+            fn product(
+                &mut self,
+                s: &CudaStream,
+                arm: &str,
+                at: usize,
+            ) -> Result<(), bloomery_gpu::GpuError> {
+                use bloomery_gpu::gemm::{GemmArgs, GemmInput};
+                let cols = Int8Rig::COLS;
+                match arm {
+                    "file" => self.gk.enqueue_gemm(
+                        s,
+                        GemmArgs {
+                            ty: self.ty,
+                            w: &self.ws[at],
+                            rows_per_expert: self.rows,
+                            act: &self.act,
+                            route: &self.route,
+                            input: GemmInput::PerSlot,
+                            y: &mut self.y,
+                        },
+                    ),
+                    "fp8" => {
+                        let x = (&self.xs, &self.act8, cols);
+                        self.fp8.gemm_fp8((&self.g32, s), at, x, &mut self.y)
+                    }
+                    "int8" => self.int8.gemm(s, at, &self.act8, &mut self.y),
+                    "int8w" => self.wide[0].gemm(s, at, 128, &mut self.y),
+                    "int8w_row" => self.wide[1].gemm(s, at, 128, &mut self.y),
+                    "int8w_row_c256" => self.wide[1].gemm(s, at, 256, &mut self.y),
+                    arm => Err(bloomery_gpu::GpuError::shape(
+                        "Int8Rig::product",
+                        format!("{arm}: no arm"),
+                    )),
+                }
+            }
+
+            /// Every arm's product, and the twins' writes and the wide columns, each burst over the matrices in turn.
+            fn times(&mut self, gpu: &bloomery_gpu::Gpu, op: &str) -> Result<(), GateError> {
+                use bloomery_gpu::gemm::TWIN_SLOTS;
+                let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+                let macs = (Int8Rig::COLS * self.rows * self.k) as f64;
+                let mut turn = 0usize;
+                let mut mean = std::collections::BTreeMap::new();
+                for what in [
+                    "file",
+                    "fp8_gemm",
+                    "int8_write",
+                    "int8_gemm",
+                    "int8_write_gemm",
+                    "int8w_columns",
+                    "int8w_write",
+                    "int8w_gemm",
+                    "int8w_write_gemm",
+                    "int8w_row_columns",
+                    "int8w_row_write",
+                    "int8w_row_gemm",
+                    "int8w_row_c256_gemm",
+                    "file_again",
+                ] {
+                    let arm = what.trim_end_matches("_again").trim_end_matches("_gemm");
+                    let twin = arm.trim_end_matches("_write").trim_end_matches("_columns");
+                    let by_row = usize::from(twin == "int8w_row");
+                    let us = burst(stream, &mut |s| {
+                        let at = turn % TWIN_SLOTS;
+                        turn += 1;
+                        if arm.ends_with("_columns") {
+                            return self.wide[by_row].columns(s, &self.xs, Int8Rig::COLS, sink);
+                        }
+                        if arm.ends_with("_write") {
+                            let w = (self.ggml, &self.ws[at]);
+                            if twin == "int8" {
+                                self.int8.write(gpu, at, w)?;
+                            } else {
+                                self.wide[by_row].write(gpu, at, w)?;
+                            }
+                        }
+                        if what.ends_with("_write") {
+                            return Ok(());
+                        }
+                        self.product(s, twin, at)
+                    })?;
+                    let rate = if what.ends_with("_write") || what.ends_with("_columns") {
+                        0.0
+                    } else {
+                        macs / us.1 / 1e6
+                    };
+                    println!(
+                        "bench op={op} arm={what} us_min={:.1} us_mean={:.1} us_max={:.1} tmac_s={rate:.1}",
+                        us.0, us.1, us.2
+                    );
+                    mean.insert(what, us.1);
+                }
+                let today = (mean["file"] + mean["file_again"]) / 2.0;
+                let x = |what: &str| today / mean[what];
+                println!(
+                    "bench op={op} rows={} k={} cols={} x_fp8={:.3} x_int8={:.3} x_int8_once={:.3} x_int8w={:.3} \
+                     x_int8w_once={:.3} x_int8w_row={:.3} x_int8w_row_c256={:.3}",
+                    self.rows,
+                    self.k,
+                    Int8Rig::COLS,
+                    x("fp8_gemm"),
+                    x("int8_gemm"),
+                    x("int8_write_gemm"),
+                    x("int8w_gemm"),
+                    x("int8w_write_gemm"),
+                    x("int8w_row_gemm"),
+                    x("int8w_row_c256_gemm"),
+                );
+                Ok(())
+            }
+
+            /// Each arm's rel_rms over 64 rows by 64 columns of the first matrix against the exact product of the file's
+            /// values and the f32 rows, in f64; for the wide twins also with their weights alone rounded, and their rows
+            /// alone. `over_rest` is what turns a rel_rms into the error's size beside the same product without each 256
+            /// values' largest. A wide output that is not its planes' rule bit for bit ends the run, and so does `int8` or `int8w`
+            /// over 0.02 on [`Values::Random`].
+            fn errors(&mut self, gpu: &bloomery_gpu::Gpu, op: &str) -> Result<(), GateError> {
+                const SIDE: usize = 64;
+                let stream = gpu.stream();
+                let (rows, k, cols) = (self.rows, self.k, Int8Rig::COLS);
+                let at_row = |i: usize| i * (rows / SIDE) + i % 16;
+                let at_col = |i: usize| i * (cols / SIDE) + i % 16;
+                let row_bytes = self.file.len() / rows;
+                let mut w = Vec::with_capacity(SIDE);
+                for i in 0..SIDE {
+                    let mut v = vec![0.0f32; k];
+                    gguf::dequant_row(
+                        self.ggml,
+                        &self.file[at_row(i) * row_bytes..][..row_bytes],
+                        &mut v,
+                    )?;
+                    w.push(v.into_iter().map(f64::from).collect::<Vec<f64>>());
+                }
+                let x: Vec<Vec<f64>> = (0..SIDE)
+                    .map(|i| {
+                        self.x[at_col(i) * k..][..k]
+                            .iter()
+                            .map(|v| f64::from(*v))
+                            .collect()
+                    })
+                    .collect();
+                let times = |a: &[Vec<f64>], b: &[Vec<f64>]| -> Vec<f64> {
+                    let dot =
+                        |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+                    (b.iter().flat_map(|b| a.iter().map(move |a| dot(a, b)))).collect()
+                };
+                let rms =
+                    |v: &[f64]| (v.iter().map(|v| v * v).sum::<f64>() / v.len() as f64).sqrt();
+                let exact = times(&w, &x);
+                let rel = |got: &[f64]| {
+                    let off: Vec<f64> = got.iter().zip(&exact).map(|(g, e)| g - e).collect();
+                    rms(&off) / rms(&exact)
+                };
+                let rest = |lines: &[Vec<f64>]| -> Vec<Vec<f64>> {
+                    let mut lines = lines.to_vec();
+                    for run in lines.iter_mut().flat_map(|l| l.as_chunks_mut::<256>().0) {
+                        if let Some(v) = run.iter_mut().max_by(|a, b| a.abs().total_cmp(&b.abs())) {
+                            *v = 0.0;
+                        }
+                    }
+                    lines
+                };
+                let over_rest = rms(&exact) / rms(&times(&rest(&w), &rest(&x)));
+                let mut line =
+                    format!("bench op={op} error rows={SIDE} cols={SIDE} over_rest={over_rest:.2}");
+                let mut wrong = Vec::new();
+                for arm in [
+                    "file",
+                    "fp8",
+                    "int8",
+                    "int8w",
+                    "int8w_row",
+                    "int8w_row_c256",
+                ] {
+                    self.product(stream, arm, 0)?;
+                    let y = self.y.to_host_vec(stream)?;
+                    let cells =
+                        || (0..SIDE).flat_map(|c| (0..SIDE).map(move |r| (at_row(r), at_col(c))));
+                    let got: Vec<f64> = cells().map(|(r, c)| f64::from(y[c * rows + r])).collect();
+                    let err = rel(&got);
+                    line += &format!(" rel_rms_{arm}={err:.4}");
+                    let held = matches!(arm, "int8" | "int8w") && self.values == Values::Random;
+                    if err.is_nan() || (held && err > 0.02) {
+                        wrong.push(format!("{arm}: {err:.4} from the exact product, over 0.02"));
+                    }
+                    let twin = match arm {
+                        "int8w" => &self.wide[0],
+                        "int8w_row" | "int8w_row_c256" => &self.wide[1],
+                        _ => continue,
+                    };
+                    let p = twin.planes(stream, 0)?;
+                    let off = cells()
+                        .filter(|&(r, c)| p.cell(r, c).to_bits() != y[c * rows + r].to_bits());
+                    let off = off.count();
+                    if off > 0 {
+                        wrong.push(format!(
+                            "{arm}: {off} of {} cells are not its rule's",
+                            SIDE * SIDE
+                        ));
+                    }
+                    if arm != "int8w_row_c256" {
+                        let pw: Vec<Vec<f64>> = (0..SIDE).map(|i| p.row(at_row(i))).collect();
+                        let px: Vec<Vec<f64>> = (0..SIDE).map(|i| p.column(at_col(i))).collect();
+                        line += &format!(
+                            " {arm}_weights_alone={:.4} {arm}_rows_alone={:.4}",
+                            rel(&times(&pw, &x)),
+                            rel(&times(&w, &px))
+                        );
+                    }
+                }
+                println!("{line}");
+                if wrong.is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!("{op}: {}", wrong.join("; ")).into())
+                }
+            }
         }
 
         /// The i-quant arms of the two GEMM families at the Qwen3.8 card
