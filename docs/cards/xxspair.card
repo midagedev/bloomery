@@ -1,0 +1,17 @@
+# The routed gate and up over pairs of tiles (gemm/pair.rs) with a step's weight read under no branch, beside the same launch before it
+#   (gate_gemm --bench-kernels --bench-arm gate_up_pair_<type>_walk, RTX 5090). The same bytes (gate_gemm --case gate_up_pairs), so only the time is asked.
+# Before [measured, pairs row, us, mean of two rounds]: IQ2_XXS 3,899, IQ3_XXS 3,384, IQ3_S 3,796, IQ2_S 4,610, IQ2_XS 4,432.
+# A full step's local words a lane, stored / loaded, and the weight words it waits for ahead of its products [measured on the code ptxas 13.3.73 makes of the compiler's PTX]:
+#   IQ2_XXS 16/14 and 2 to 0/0 and 0; IQ3_XXS 4/4 and 0 to 0/0 and 0; IQ3_S 6/6 and 0 to 0/3 and 0; IQ2_XS 9/9 and 0 to 2/2 and 1; IQ2_S 11/11 and 0 to 1/1 and 0.
+# What a word costs [derived]: a least-squares line through the fifteen times of five types over three forms of the launch, a level a type: 60 us a word loaded from local memory a step, 100 us of scatter. A wait ahead of the products is
+#   a loaded global latency, up to 375 us a launch; the line does not separate it from the words.
+# Predicted [derived], launch time after: IQ2_XXS 3,000..3,300, IQ3_XXS 3,050..3,300, IQ3_S 3,500..3,750, IQ2_S 3,950..4,450, IQ2_XS 4,000..4,400.
+kind: profile
+question: does IQ2_XXS's gate and up launch over pairs of tiles lose the time of its local memory once the step's weight read has no branch, with no other type slower?
+term: gate_up_pair_iq2xxs_walk's pairs row, its mean time after the change over before it, both builds in one sitting
+unit: ratio
+predict: 0.77..0.85
+condition: the timing lease, no other compute process on the card, 7 bursts of 64 after a warm-up burst, the tiles row of the two builds within 1 % of each other, no fault raised, gate_gemm --case gate_up_pairs and --case down_pairs green on the same build
+decide-in: keep it where IQ3_S, IQ3_XXS, IQ2_XS and IQ2_S are each no slower than before, and run the 32-bit places of the codes and scales only if IQ2_XS is above 4,250 us
+decide-below: as in the band, and time Q4_K and Q5_K, whose step now waits for eight weight words ahead of its products, before the next change of the step
+decide-above: the local words are not what the launch waits for; take the SM's stall reasons of the two builds (ncu) before another change of the step

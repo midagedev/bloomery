@@ -147,8 +147,8 @@ struct HalfRows {
 impl<R> Place<'_, R> {
     /// Whether the thread's block of step `h` is one of K's.
     #[inline(always)]
-    fn has(&self, h: usize) -> bool {
-        STEP_BLOCKS * h + self.cut.quarter < self.kb
+    fn has(&self, h: u32) -> bool {
+        STEP_BLOCKS * h as usize + self.cut.quarter < self.kb
     }
 
     /// Words `SCALES_AT + 2 · part` and the next of the line at `line`: its two scales of half `part`.
@@ -174,18 +174,18 @@ impl<R: FileRows> PairSteps for Place<'_, R> {
     }
 
     #[inline(always)]
-    fn steps(&self) -> usize {
-        self.kb.div_ceil(STEP_BLOCKS)
+    fn steps(&self) -> u32 {
+        self.kb.div_ceil(STEP_BLOCKS) as u32
     }
 
     #[inline(always)]
-    fn whole(&self, h: usize) -> bool {
-        STEP_BLOCKS * (h + 1) <= self.kb
+    fn whole(&self, h: u32) -> bool {
+        STEP_BLOCKS * (h as usize + 1) <= self.kb
     }
 
     /// The thread's block of its column: 32 codes and the scale.
     #[inline(always)]
-    unsafe fn copy(&self, h: usize, st: usize) {
+    unsafe fn copy(&self, h: u32, st: usize) {
         if !(self.cut.col_live && self.has(h)) {
             return;
         }
@@ -195,7 +195,7 @@ impl<R: FileRows> PairSteps for Place<'_, R> {
         // 32 bytes of the codes.
         unsafe {
             let line = self.sh.add(B_AT + st * B_STAGE_W + self.cut.col * LINE_W);
-            let b = STEP_BLOCKS * h + q;
+            let b = STEP_BLOCKS * h as usize + q;
             let from = self.codes.add(8 * b);
             cp_async_cg_16(line.add(8 * q), from);
             cp_async_cg_16(line.add(8 * q + 4), from.add(4));
@@ -205,11 +205,11 @@ impl<R: FileRows> PairSteps for Place<'_, R> {
 
     /// The five words that cover the file block of the thread's 32 values.
     #[inline(always)]
-    unsafe fn ask(&self, h: usize, live: bool) -> [u32; 5] {
-        if !(live && self.row_live && self.has(h)) {
+    unsafe fn ask(&self, h: u32) -> [u32; 5] {
+        if !(self.row_live && self.has(h)) {
             return [0; 5];
         }
-        let a = (R::at(self.b0 + (STEP_BLOCKS * h) as u32) / 4) as usize;
+        let a = (R::at(self.b0 + STEP_BLOCKS as u32 * h) / 4) as usize;
         // SAFETY: the file block is one of a row the stack holds (launch contract). Its 18 bytes start on an even
         // one, so they reach into the fifth word from the one that holds the first and no further.
         unsafe {
@@ -224,11 +224,11 @@ impl<R: FileRows> PairSteps for Place<'_, R> {
     }
 
     #[inline(always)]
-    unsafe fn land(&self, asked: [u32; 5], h: usize, live: bool, st: usize) {
-        if !(live && self.row_live && self.has(h)) {
+    unsafe fn land(&self, asked: [u32; 5], h: u32, st: usize) {
+        if !(self.row_live && self.has(h)) {
             return;
         }
-        let b = self.b0 + (STEP_BLOCKS * h) as u32;
+        let b = self.b0 + STEP_BLOCKS as u32 * h;
         let (d, c) = R::decode(asked, R::at(b) as usize, b as usize);
         let q = self.tid % STEP_BLOCKS;
         // SAFETY: row tid / 4 < PAIR_ROWS of stage `st`, on 16 bytes, the eight code words and the scale of block
@@ -244,7 +244,7 @@ impl<R: FileRows> PairSteps for Place<'_, R> {
     }
 
     #[inline(always)]
-    unsafe fn marks(&self, h: usize, st: usize) -> bool {
+    unsafe fn marks(&self, h: u32, st: usize) -> bool {
         if !(self.cut.col_live && self.has(h)) {
             return false;
         }
@@ -283,12 +283,12 @@ impl<R: FileRows> PairSteps for Place<'_, R> {
     unsafe fn fold<const EXACT: bool, const WHOLE: bool>(
         &self,
         rows: HalfRows,
-        (h, st, part): (usize, usize, usize),
+        (h, st, part): (u32, usize, usize),
         nt: usize,
         acc: &mut Cells,
         j0: usize,
     ) {
-        let first = STEP_BLOCKS * h + 2 * part;
+        let first = STEP_BLOCKS * h as usize + 2 * part;
         if !WHOLE && first >= self.kb {
             return; // block-uniform
         }
@@ -651,12 +651,13 @@ mod tests {
         }
     }
 
-    /// A 32-value block's five words cover its file block and its codes, for every block of a row: the words
-    /// [`FileRows::at`] names, against the block cut out of the bytes. Mutants: `at` without the division (Q2_0),
+    /// A 32-value block's five words cover its file block, for every block of a row: the words [`FileRows::at`]
+    /// names, against the block cut out of the bytes. Q2_0's codes too; IQ4_NL looks its codes up by `prmt`, which
+    /// runs on a card alone (`gate_gemm --case down_pairs` holds them). Mutants: `at` without the division (Q2_0),
     /// the half taken from the block's place in its step.
     #[test]
     fn a_blocks_words_are_its_file_blocks() {
-        fn holds<R: FileRows>(own: impl Fn(&[u8], usize) -> Vec<i8>) {
+        fn holds<R: FileRows>(decoded: impl Fn([u32; 5], usize, usize, &[u8])) {
             let blocks = 40usize;
             let bytes: Vec<u8> = (0..blocks / R::HOLDS * R::BYTES)
                 .map(|i| (i * 37 + i / 7) as u8)
@@ -673,29 +674,25 @@ mod tests {
                 let x = R::at(b as u32) as usize;
                 let a = x / 4;
                 let five: [u32; 5] = std::array::from_fn(|i| words[a + i]);
-                let (d, c) = R::decode(five, x, b);
                 let file = &bytes[b / R::HOLDS * R::BYTES..][..R::BYTES];
-                assert_eq!(d, u16::from_le_bytes([file[0], file[1]]), "block {b}");
-                let codes: Vec<i8> = c
-                    .iter()
-                    .flat_map(|w| w.to_le_bytes())
-                    .map(|v| v as i8)
-                    .collect();
-                assert_eq!(codes, own(file, b), "block {b}");
+                let covered: Vec<u8> = five.iter().flat_map(|w| w.to_le_bytes()).collect();
+                assert_eq!(&covered[x % 4..][..R::BYTES], file, "block {b}");
+                decoded(five, x, b, file);
             }
         }
-        holds::<Q2_0Rows>(|file, b| {
-            (32 * (b % 2)..32 * (b % 2) + 32)
+        holds::<Q2_0Rows>(|five, x, b, file| {
+            let (d, c) = Q2_0Rows::decode(five, x, b);
+            assert_eq!(d, u16::from_le_bytes([file[0], file[1]]), "block {b}");
+            let codes: Vec<i8> = c
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .map(|v| v as i8)
+                .collect();
+            let own: Vec<i8> = (32 * (b % 2)..32 * (b % 2) + 32)
                 .map(|j| ((file[2 + j / 4] >> (2 * (j % 4))) & 3) as i8 - 1)
-                .collect()
+                .collect();
+            assert_eq!(codes, own, "block {b}");
         });
-        holds::<Iq4NlRows>(|file, _| {
-            let of = |n: u8| gguf::iq_tables::KVALUES_IQ4NL[usize::from(n)];
-            let (lo, hi) = (
-                file[2..].iter().map(|&v| of(v & 15)),
-                file[2..].iter().map(|&v| of(v >> 4)),
-            );
-            lo.chain(hi).collect()
-        });
+        holds::<Iq4NlRows>(|_, _, _, _| ());
     }
 }

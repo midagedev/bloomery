@@ -108,7 +108,8 @@ pub(super) unsafe fn table_counts(n_tiles: &[u32]) -> (usize, usize) {
 
 /// One launch's step: what its threads read, stage and multiply of 128 values of K. Every function is called by
 /// the whole block, converged, but [`PairSteps::rows`] and [`PairSteps::fold`], which an active warp calls
-/// whole. Stage `st` is `h & 1` of the step `h` it holds.
+/// whole. Stage `st` is `h & 1` of the step `h` it holds. A step's number is 32 bits for the lane's registers
+/// (`pair.rs`, `Words`); a row of a stack that [`offsets_fit`] has fewer steps than bytes.
 pub(super) trait PairSteps {
     /// What a thread reads of a step one step ahead.
     type Asked: Copy;
@@ -119,29 +120,29 @@ pub(super) trait PairSteps {
 
     fn cut(&self) -> Cut;
     /// The steps of K.
-    fn steps(&self) -> usize;
+    fn steps(&self) -> u32;
     /// Whether step `h` has all of its 128 values.
-    fn whole(&self, h: usize) -> bool;
+    fn whole(&self, h: u32) -> bool;
     /// Start the thread's copies of step `h` of its column.
     ///
     /// # Safety
     /// `h < steps()`, and no thread reads stage `st` before the copies are waited for and a barrier.
-    unsafe fn copy(&self, h: usize, st: usize);
-    /// The thread's share of step `h`'s weights, nothing where not `live`.
+    unsafe fn copy(&self, h: u32, st: usize);
+    /// The thread's share of step `h`'s weights.
     ///
     /// # Safety
-    /// `h < steps()` where `live`.
-    unsafe fn ask(&self, h: usize, live: bool) -> Self::Asked;
-    /// `asked` of step `h` decoded into stage `st`, nothing where not `live`.
+    /// `h < steps()`.
+    unsafe fn ask(&self, h: u32) -> Self::Asked;
+    /// What [`PairSteps::ask`] read of step `h` decoded into stage `st`.
     ///
     /// # Safety
-    /// No thread reads the stage before the next barrier.
-    unsafe fn land(&self, asked: Self::Asked, h: usize, live: bool, st: usize);
+    /// `asked` is this thread's of step `h`, and no thread reads the stage before the next barrier.
+    unsafe fn land(&self, asked: Self::Asked, h: u32, st: usize);
     /// Whether a scale the thread copied of step `h` is one the F32 walk does not take (`grouped.rs`, "Range").
     ///
     /// # Safety
     /// Stage `st` is published.
-    unsafe fn marks(&self, h: usize, st: usize) -> bool;
+    unsafe fn marks(&self, h: u32, st: usize) -> bool;
     /// The lane's share of its warp's rows over part `part` of the step in stage `st`.
     ///
     /// # Safety
@@ -155,7 +156,7 @@ pub(super) trait PairSteps {
     unsafe fn fold<const EXACT: bool, const WHOLE: bool>(
         &self,
         rows: Self::Rows,
-        at: (usize, usize, usize),
+        at: (u32, usize, usize),
         nt: usize,
         acc: &mut Cells,
         j0: usize,
@@ -170,23 +171,26 @@ pub(super) trait PairSteps {
 /// Every thread of the block calls it, converged, and no thread still reads a stage.
 #[inline(always)]
 unsafe fn walk<S: PairSteps, const EXACT: bool>(s: &S, nx: usize, acc: &mut Cells) -> bool {
-    let (cut, steps) = (s.cut(), s.steps());
+    let cut = s.cut();
+    let steps = s.steps();
     let mut off = false;
     // SAFETY: step 0 into stage 0, which this fn's contract leaves free; one group commits its copies.
     unsafe {
         s.copy(0, 0);
         cp_async_commit_group();
-        s.land(s.ask(0, true), 0, true, 0);
+        s.land(s.ask(0), 0, 0);
     }
-    let mut h = 0usize;
+    let mut h = 0u32;
     while h < steps {
-        let st = h & 1;
+        let st = (h & 1) as usize;
         let more = h + 1 < steps;
-        // SAFETY: step h + 1 < steps where asked for. One group of copies a step and none newer, so waiting for
+        // The last step reads itself again and drops it, so that a step's read has no branch (`pair.rs`, `ask`).
+        let next = if more { h + 1 } else { h };
+        // SAFETY: next < steps. One group of copies a step and none newer, so waiting for
         // all leaves step h's complete; the barrier publishes them and step h's rows, and tells that every warp
         // is done with the stage of step h - 1, which step h + 1's copies fill.
         let asked = unsafe {
-            let asked = s.ask(h + 1, more);
+            let asked = s.ask(next);
             cp_async_wait_group(0);
             thread::sync_threads();
             if more {
@@ -234,8 +238,10 @@ unsafe fn walk<S: PairSteps, const EXACT: bool>(s: &S, nx: usize, acc: &mut Cell
                 part += 1;
             }
         }
-        // SAFETY: stage st ^ 1's rows are read after the next step's barrier.
-        unsafe { s.land(asked, h + 1, more, st ^ 1) };
+        if more {
+            // SAFETY: asked of step h + 1, and stage st ^ 1's rows are read after the next step's barrier.
+            unsafe { s.land(asked, h + 1, st ^ 1) };
+        }
         h += 1;
     }
     off

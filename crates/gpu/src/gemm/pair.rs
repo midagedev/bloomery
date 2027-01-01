@@ -72,16 +72,49 @@ const _: () = assert!(DYN_BYTES == 75_840 && PAIR_FEATURES == 64);
 const _: () = assert!(DYN_BYTES <= 101_376 && PAIR_COLS * H_PITCH <= D_AT);
 const _: () = assert!(B_AT.is_multiple_of(4) && D_AT.is_multiple_of(4) && C_AT.is_multiple_of(4));
 
+/// Where a thread reads and writes the stages: words of stage 0, the codes' from the block's first word on and the
+/// scales' a column. They are held from step to step in 32 bits because a lane of a 512-thread block has 128
+/// registers, for its 32 cells, a step's rows and factors and the next step's raw words. What does not fit goes to
+/// local memory, and a raw word that does is waited for ahead of the step's products, not behind them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Words {
+    /// The staged row it decodes into.
+    land: u32,
+    /// Its quarter of its column's codes.
+    copy: u32,
+    /// The first of its warp's sixteen staged rows.
+    rows: u32,
+    /// Its eight code words of the warp's first n-tile, and the first of that tile's two columns its cells are of.
+    codes: u32,
+    scales: u32,
+}
+
+impl Words {
+    /// Thread `tid`'s, `cut` its place. Every one is below [`DYN_BYTES`] / 4.
+    #[inline(always)]
+    fn of(tid: u32, cut: &Cut) -> Words {
+        let (lane, c0) = (tid % 32, cut.c0 as u32);
+        Words {
+            land: tid / 4 * A_ROW_W as u32,
+            copy: B_AT as u32 + tid / 4 * B_COL_W as u32 + 4 * (tid & 1) + 8 * (tid >> 1 & 1),
+            rows: 16 * cut.rg as u32 * A_ROW_W as u32,
+            codes: B_AT as u32 + (c0 + lane / 4) * B_COL_W as u32 + 8 * (lane & 3),
+            scales: c0 + 2 * (lane & 3),
+        }
+    }
+}
+
 /// One thread's place in its block, and the block's operands: a step is one 128-value block of `R`'s rows.
 struct Place<'a, R> {
     cut: Cut,
+    at: Words,
     /// The stack the thread's staged row is of, the gate's or the up's.
     w: &'a [u32],
     /// The block's shared memory.
     sh: *mut u32,
-    tid: usize,
+    tid: u32,
     n_sb: usize,
-    /// The first byte of the thread's row, and whether the matrix has the row.
+    /// The first byte of the thread's row, of the expert's first where the matrix has not the row, and whether it has.
     x0: u32,
     row_live: bool,
     /// The codes of the thread's column from its quarter of them on, the column's code sums and its scales.
@@ -104,8 +137,33 @@ struct Asked {
 impl<R> Place<'_, R> {
     /// The thread's first unit of its row.
     #[inline(always)]
-    fn unit(&self) -> usize {
+    fn unit(&self) -> u32 {
         2 * (self.tid & 3)
+    }
+
+    /// Word `w` of stage 0 of the rows or the codes, in stage `st`.
+    ///
+    /// # Safety
+    /// The word is one of the block's shared memory.
+    #[inline(always)]
+    unsafe fn staged(&self, w: u32, st: usize) -> *mut u32 {
+        // The rows' stages and the codes' are one length apart.
+        const _: () = assert!(A_STAGE_W == B_STAGE_W);
+        // SAFETY: this fn's contract.
+        unsafe { self.sh.add((w + st as u32 * A_STAGE_W as u32) as usize) }
+    }
+
+    /// Word `c` of stage `st` of the columns' scales (`at` is [`D_AT`]) or code sums ([`C_AT`]).
+    ///
+    /// # Safety
+    /// `c < PAIR_COLS`.
+    #[inline(always)]
+    unsafe fn of_column(&self, at: usize, c: u32, st: usize) -> *mut u32 {
+        // SAFETY: this fn's contract.
+        unsafe {
+            self.sh
+                .add((at as u32 + c + st as u32 * PAIR_COLS as u32) as usize)
+        }
     }
 }
 
@@ -120,19 +178,18 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
     }
 
     #[inline(always)]
-    fn steps(&self) -> usize {
-        2 * self.n_sb
+    fn steps(&self) -> u32 {
+        2 * self.n_sb as u32
     }
 
     #[inline(always)]
-    fn whole(&self, _h: usize) -> bool {
+    fn whole(&self, _h: u32) -> bool {
         true
     }
 
     /// A quarter of the block's codes, and on quarter 0 its scale.
     #[inline(always)]
-    unsafe fn copy(&self, h: usize, st: usize) {
-        let (col, quarter) = (self.cut.col, self.cut.quarter);
+    unsafe fn copy(&self, h: u32, st: usize) {
         if !self.cut.col_live {
             return;
         }
@@ -140,34 +197,31 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
         // runs, each term a multiple of four words, are block h's of a column inside the planes. Quarter q
         // is side q % 2 of the q6 permutation's runs q / 2 and q / 2 + 2.
         unsafe {
-            let to = self.sh.add(
-                B_AT + st * B_STAGE_W + col * B_COL_W + 4 * (quarter & 1) + 8 * (quarter >> 1),
-            );
-            let from = self.codes.add(32 * (h & !3) + 8 * (h & 3));
+            let to = self.staged(self.at.copy, st);
+            let from = self.codes.add((32 * (h & !3) + 8 * (h & 3)) as usize);
             cp_async_cg_16(to, from);
             cp_async_cg_16(to.add(16), from.add(64));
-            if quarter == 0 {
+            if self.tid & 3 == 0 {
                 cp_async_ca_4(
-                    self.sh.add(D_AT + st * PAIR_COLS + col),
-                    self.scales.add(h).cast::<u32>(),
+                    self.of_column(D_AT, self.tid / 4, st),
+                    self.scales.add(h as usize).cast::<u32>(),
                 );
             }
         }
     }
 
     #[inline(always)]
-    unsafe fn ask(&self, h: usize, live: bool) -> Asked {
-        let (x, hh) = (self.x0 + (h / 2) as u32 * R::BB as u32, h as u32 & 1);
-        let u = self.unit() as u32;
-        let raw = if live && self.row_live {
-            [R::load(self.w, x, hh, u), R::load(self.w, x, hh, u + 1)]
-        } else {
-            [[0; 8]; 2]
-        };
+    unsafe fn ask(&self, h: u32) -> Asked {
+        let (x, hh) = (self.x0 + h / 2 * R::BB as u32, h & 1);
+        let u = self.unit();
+        // Read whatever the thread's row and column, so that the raw words have one value a step: a branch round the
+        // loads gives each of their registers a second, the zeros of a thread that reads nothing, and a lane short of
+        // registers keeps both in local memory and waits for the loads ahead of the barrier to do it.
+        let raw = [R::load(self.w, x, hh, u), R::load(self.w, x, hh, u + 1)];
         let odd = matches!(R::SUM, Sum::Odd);
-        let sums = if odd && live && self.cut.col_live && self.cut.quarter == 1 {
+        let sums = if odd && self.cut.col_live && self.tid & 3 == 1 {
             // SAFETY: groups 4h .. 4h + 3 of the column, 16 bytes at a multiple of four words.
-            unsafe { *(self.sums.add(4 * h) as *const U32x4) }.0
+            unsafe { *(self.sums.add(4 * h as usize) as *const U32x4) }.0
         } else {
             [0; 4]
         };
@@ -175,22 +229,22 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
     }
 
     #[inline(always)]
-    unsafe fn land(&self, asked: Asked, _h: usize, live: bool, st: usize) {
-        if live && self.row_live {
+    unsafe fn land(&self, asked: Asked, _h: u32, st: usize) {
+        if self.row_live {
             // SAFETY: row tid / 4 < PAIR_ROWS of stage `st`, its units `unit()` and the next this thread's.
             unsafe {
-                let row = self.sh.add(st * A_STAGE_W + (self.tid / 4) * A_ROW_W);
-                let u = self.unit();
+                let row = self.staged(self.at.land, st);
+                let u = self.unit() as usize;
                 land_row::<R>(row, &asked.raw[0], asked.x, asked.hh, u);
                 land_row::<R>(row, &asked.raw[1], asked.x, asked.hh, u + 1);
             }
         }
-        if matches!(R::SUM, Sum::Odd) && live && self.cut.col_live && self.cut.quarter == 1 {
+        if matches!(R::SUM, Sum::Odd) && self.cut.col_live && self.tid & 3 == 1 {
             let s = asked.sums;
             // SAFETY: col < PAIR_COLS of stage `st`, this thread's alone on quarter 1. The sum of the sums is
             // the same modulo 2^32 signed or not.
             unsafe {
-                *self.sh.add(C_AT + st * PAIR_COLS + self.cut.col) = s[0]
+                *self.of_column(C_AT, self.tid / 4, st) = s[0]
                     .wrapping_add(s[1])
                     .wrapping_add(s[2])
                     .wrapping_add(s[3]);
@@ -199,10 +253,10 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
     }
 
     #[inline(always)]
-    unsafe fn marks(&self, _h: usize, st: usize) -> bool {
-        if self.cut.col_live && self.cut.quarter == 0 {
+    unsafe fn marks(&self, _h: u32, st: usize) -> bool {
+        if self.cut.col_live && self.tid & 3 == 0 {
             // SAFETY: col < PAIR_COLS of stage `st`, published by this fn's contract.
-            let d = unsafe { *self.sh.add(D_AT + st * PAIR_COLS + self.cut.col) };
+            let d = unsafe { *self.of_column(D_AT, self.tid / 4, st) };
             scale_off(f32::from_bits(d))
         } else {
             false
@@ -212,35 +266,28 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
     #[inline(always)]
     unsafe fn rows(&self, st: usize, _part: usize) -> Rows {
         // SAFETY: the warp's sixteen rows of stage `st`, published by this fn's contract.
-        unsafe {
-            read_rows::<R>(
-                self.sh.add(st * A_STAGE_W + 16 * self.cut.rg * A_ROW_W),
-                self.tid % 32,
-            )
-        }
+        unsafe { read_rows::<R>(self.staged(self.at.rows, st), (self.tid % 32) as usize) }
     }
 
     #[inline(always)]
     unsafe fn fold<const EXACT: bool, const WHOLE: bool>(
         &self,
         rows: Rows,
-        (_h, st, _part): (usize, usize, usize),
+        (_h, st, _part): (u32, usize, usize),
         nt: usize,
         acc: &mut Cells,
         j0: usize,
     ) {
-        let lane = self.tid % 32;
-        let (g, t) = (lane / 4, lane & 3);
-        let c0 = self.cut.c0;
-        let (n, n0) = (c0 + 8 * nt + g, c0 + 8 * nt + 2 * t);
-        // SAFETY: columns n and n0, n0 + 1 (n0 even) are staged ones of the block, words 8t .. 8t + 8 < 32 of
-        // column n the lane's.
+        // SAFETY: the lane's eight code words of one of the n-tile's columns, and its two columns from an even one
+        // on, are staged ones of the block. An n-tile is a fixed distance from the first one's words, so the eight
+        // of a step share their addresses.
         let cells = unsafe {
+            let scales = self.of_column(D_AT, self.at.scales, st).add(8 * nt);
             ntile::<R, EXACT>(
                 rows,
-                self.sh.add(B_AT + st * B_STAGE_W + n * B_COL_W + 8 * t),
-                self.sh.add(D_AT + st * PAIR_COLS + n0).cast::<f32>(),
-                self.sh.add(C_AT + st * PAIR_COLS + n0).cast::<i32>(),
+                self.staged(self.at.codes, st).add(8 * nt * B_COL_W),
+                scales.cast::<f32>(),
+                scales.add(C_AT - D_AT).cast::<i32>(),
                 [acc[j0], acc[j0 + 1], acc[j0 + 2], acc[j0 + 3]],
             )
         };
@@ -249,6 +296,13 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
         acc[j0 + 2] = cells[2];
         acc[j0 + 3] = cells[3];
     }
+}
+
+/// The row of its expert a thread reads for staged row `f` of a matrix of `rows`: a thread whose row is past the
+/// matrix reads the first and decodes nothing of it, so that no thread's read is a branch.
+#[inline(always)]
+fn row_read(f: usize, rows: usize) -> usize {
+    if f < rows { f } else { 0 }
 }
 
 /// A launch's operands beside the two stacks and the output.
@@ -377,12 +431,13 @@ unsafe fn pair_body<R: WideRow>(
     };
     let p = Place::<R> {
         cut,
+        at: Words::of(tid as u32, &cut),
         w: if sr % 16 < 8 { gate } else { up },
         sh,
-        tid,
+        tid: tid as u32,
         n_sb: o.n_sb,
         // The host holds a stack's bytes below 2^32.
-        x0: (expert * o.rows + f) as u32 * (R::BB as u32 * o.n_sb as u32),
+        x0: (expert * o.rows + row_read(f, o.rows)) as u32 * (R::BB as u32 * o.n_sb as u32),
         row_live: f < o.rows,
         codes,
         sums,
@@ -804,6 +859,49 @@ impl GemmKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over a block of full tiles, the threads' copies fill every code word of stage 0 once, their rows lie in the
+    /// rows' stage, and what a warp's lanes read of its n-tiles is each of its columns' code words once and the
+    /// scales of its columns' pairs.
+    #[test]
+    fn a_blocks_threads_cover_its_stages_once() {
+        let mut staged = vec![0u32; B_STAGE_W];
+        let mut read = vec![0u32; B_STAGE_W];
+        for tid in 0..PAIR_THREADS {
+            let cut = Cut::of(tid, PAIR_COLS, (0, 8, PAIR_FEATURES));
+            let w = Words::of(tid as u32, &cut);
+            assert_eq!(w.land as usize, tid / 4 * A_ROW_W);
+            assert_eq!(w.rows as usize, tid / 64 * 16 * A_ROW_W);
+            // A quarter is two runs of four words, sixteen words apart.
+            for run in [0, 16] {
+                for i in 0..4 {
+                    staged[w.copy as usize - B_AT + run + i] += 1;
+                }
+            }
+            for nt in 0..GEMM_NT {
+                let first = w.codes as usize - B_AT + 8 * nt * B_COL_W;
+                let (col, at) = (first / B_COL_W, first % B_COL_W);
+                assert_eq!((col / 8, at / 8), (tid / 32 % 2 * 8 + nt, tid % 4));
+                (first..first + 8).for_each(|i| read[i] += 1);
+                let n0 = w.scales as usize + 8 * nt;
+                assert_eq!((n0 / 8, n0 % 8), (col / 8, 2 * (tid % 4)));
+            }
+        }
+        for (i, (&s, &r)) in staged.iter().zip(&read).enumerate() {
+            // A column's words are 32 of its pitch; the eight groups of rows each read all of them.
+            let whole = u32::from(i % B_COL_W < 32);
+            assert_eq!((s, r), (whole, 8 * whole), "word {i}");
+        }
+    }
+
+    /// A thread's reads stay in its expert's rows, its own where the matrix has it: 96 rows leave the second slab of
+    /// 64 half empty.
+    #[test]
+    fn a_row_past_the_matrix_is_read_as_the_first() {
+        let at: Vec<usize> = (64..64 + PAIR_FEATURES).map(|f| row_read(f, 96)).collect();
+        assert!(at[..32].iter().copied().eq(64..96));
+        assert!(at[32..].iter().all(|&f| f == 0));
+    }
 
     /// What the fused launch has no entry for, each alone.
     #[test]
