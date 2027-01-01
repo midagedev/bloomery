@@ -112,6 +112,7 @@ When a round ends without merging its speed claim, add its row here in the same 
 | Idea | Where | Result | Why not | Revisit if |
 |---|---|---|---|---|
 | Two drafts in every window, without the stop on their probability | Mistral 5 Nano MTP, 5090 + host, greedy, 1,200 ids | 217.4 against 227.7 tok/s on conversation, 233.8 against 244.4 on prose, 3 rounds ([`m5dec-fork`](cards/m5dec-fork.card)) | A row the trunk refuses still costs its 0.8 ms, most of it host experts | A verify whose rows cost under 0.4 ms |
+| A chain of five drafts instead of three (`MTP35_WIDTH`) | Qwen3.8-27B GSQ-RCO IQ3_XXS with its own MTP layer, 5090, 32,768 positions, greedy, 256 ids | Default width, two alternations of two: prose 205 -> 197 tok/s, code 277 -> 290, Korean 175 -> 167, an 8.4k-id summary 198 -> 191; drafts kept a round 1.47 / 2.52 / 1.10 / 1.80 -> 1.63 / 3.35 / 1.13 / 2.19, the round 12.1 / 12.8 / 12.0 / 14.2 -> 13.4 / 15.0 / 12.9 / 16.8 ms; texts equal | A draft past the third is kept too seldom outside code for its step and its verify row | A width rule that asks for the longer chain only where the first three were kept |
 | n-gram drafting on the prompt set | CPU decode | 1.19 accepted a step against a 1.39 break-even (rig-log:cpu-dispatch-plan.md:60) | — | — |
 | The Markov head alone as a draft | DSpark | acc/positions 0.059–0.077 on five corpora against 0.34–0.36 break-even (rig-log:research/markov-accept-e6-report.md:3) | — | — |
 | A margin guard that re-steps wide-verify rows | Inkling 2 recall draft | No help (widemargin, PR #1235) | — | — |
