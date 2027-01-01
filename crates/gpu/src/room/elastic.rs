@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 pub use ::model::placement::elastic::ElasticStats;
 use ::model::placement::elastic::{GiveBackRule, fill_allowed, fill_slots};
 
+use super::is_out_of_memory;
 use super::kv::{FreedBytes, KvRoomBody};
 use crate::host::swap::{FillPhases, ResetPhases};
 use crate::{Gpu, GpuError};
@@ -300,11 +301,60 @@ pub const CARD_ROOM_ASK: u64 = 64 << 20;
 /// `cuGraphInstantiateWithFlags`, `cuGraphUpload`, or `cuMemAlloc`).
 #[must_use]
 pub(crate) fn is_driver_oom(e: &GpuError) -> bool {
-    matches!(
-        e,
-        GpuError::Driver { source, .. }
-            if source.0 == cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY
-    )
+    match e {
+        GpuError::Driver { source, .. } => is_out_of_memory(source),
+        GpuError::NoBuffer { .. } => true,
+        _ => false,
+    }
+}
+
+/// The driver's refusal `source` of an allocation of `bytes` by the entry point `what`, whose
+/// context is current on the thread: out of memory is [`GpuError::NoBuffer`] with the card's free
+/// bytes read now, which [`is_card_oom`] and [`is_driver_oom`] know as the driver's out-of-memory;
+/// any other refusal is the driver's error as it is.
+#[must_use]
+pub(crate) fn no_buffer(
+    what: &'static str,
+    bytes: Option<usize>,
+    source: cuda_core::DriverError,
+) -> GpuError {
+    no_buffer_at(what, bytes, source, || {
+        crate::current_mem_info().ok().map(|(free, _)| free)
+    })
+}
+
+/// [`no_buffer`] over `free`, the reading of the card.
+fn no_buffer_at(
+    what: &'static str,
+    bytes: Option<usize>,
+    source: cuda_core::DriverError,
+    free: impl FnOnce() -> Option<usize>,
+) -> GpuError {
+    if !is_out_of_memory(&source) {
+        return GpuError::from(source);
+    }
+    GpuError::NoBuffer {
+        what,
+        name: None,
+        bytes,
+        free: free(),
+        source,
+    }
+}
+
+/// `e`, the error of the part `part` of a load, by name where it is the card's memory running out
+/// with no buffer named: a part's caches, scratch and graphs are allocated at many sites, most of
+/// them cuda-core's own calls, so what no site named is at least named by its part. Any other
+/// error, and one that names its buffer, is returned as it is.
+#[must_use]
+pub(crate) fn load_oom(what: &'static str, part: &str, e: GpuError) -> GpuError {
+    match e {
+        GpuError::Driver { source, .. } if is_out_of_memory(&source) => {
+            no_buffer(what, None, source).for_buffer(part)
+        }
+        e @ GpuError::NoBuffer { .. } => e.for_buffer(part),
+        other => other,
+    }
 }
 
 /// Whether `e` is the card's own memory running out: a room's named refusal
@@ -1215,10 +1265,76 @@ mod tests {
         assert_eq!(reset.keeps(None, true), 0);
     }
 
-    /// `is_card_oom` matches card `NoRoom` and driver OOM; `is_driver_oom` matches only driver OOM.
+    /// A refused buffer of a load says the tensor, the bytes asked and the card's free bytes; the
+    /// first name given stays, a part of the load names what no site named, and a driver error that
+    /// is not the memory running out passes through unread and unnamed.
+    ///
+    /// FAIL-first: `no_buffer_at` or `load_oom` returning the driver's error as it is prints
+    /// neither name nor bytes; a `for_buffer` that renames puts the part over the tensor.
+    #[test]
+    fn a_refused_load_buffer_says_its_name_its_bytes_and_the_free_bytes() {
+        use cuda_core::DriverError;
+        use cuda_core::sys::{
+            cudaError_enum_CUDA_ERROR_INVALID_VALUE as INVALID,
+            cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY as FULL,
+        };
+        let joint = || {
+            no_buffer_at(
+                "DeviceTensor::unfilled",
+                Some(113_836_032),
+                DriverError(FULL),
+                || Some(70_254_592),
+            )
+        };
+        let e = joint().for_buffer("derived.blk.13.gdp_in.weight");
+        let e = load_oom("GpuModel::load_placed", "a derived weight", e);
+        assert!(
+            e.to_string().starts_with(
+                "DeviceTensor::unfilled: no card memory for derived.blk.13.gdp_in.weight: \
+                 113836032 B asked, 70254592 B free on the card after the refusal: "
+            ),
+            "{e}"
+        );
+        let e = load_oom("GpuModel::load_placed", "a derived weight", joint());
+        assert!(
+            e.to_string()
+                .contains("for a derived weight: 113836032 B asked"),
+            "{e}"
+        );
+        let e = no_buffer_at("test", None, DriverError(FULL), || None);
+        assert!(
+            e.to_string().contains(
+                "for an unnamed buffer: its bytes are not known here, the card's free bytes \
+                 could not be read"
+            ),
+            "{e}"
+        );
+        let e = no_buffer_at("test", Some(8), DriverError(INVALID), || {
+            panic!("the card is not read for another refusal")
+        });
+        assert!(
+            matches!(load_oom("test", "a part", e), GpuError::Driver { .. }),
+            "another refusal stays the driver's"
+        );
+        let roomed = oom().for_buffer("blk.3.ffn_down_exps.weight").to_string();
+        assert!(
+            roomed.contains("for blk.3.ffn_down_exps.weight"),
+            "{roomed}"
+        );
+    }
+
+    /// `is_card_oom` matches card `NoRoom` and driver OOM; `is_driver_oom` matches only driver OOM,
+    /// a load's refused buffer included.
     #[test]
     fn oom_classifiers_separate_driver_card_and_host_spill() {
         let drv = driver_oom();
+        let buffer = no_buffer_at(
+            "test",
+            Some(8),
+            cuda_core::DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY),
+            || Some(4),
+        );
+        assert!(is_card_oom(&buffer) && is_driver_oom(&buffer));
         let card_nr = oom();
         let spill_nr = GpuError::NoRoom {
             what: "test",

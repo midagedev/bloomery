@@ -1096,7 +1096,7 @@ impl<B: ChainBody> GpuModel<B> {
         let (p, residency) =
             placed_pre(&file, bytes, plan, card, host, (&[], 0), &[], None, derive)?;
         let t_body = Instant::now();
-        let body = body(&p.gpu, file, &p.weights, residency)?;
+        let body = body(&p.gpu, file, &p.weights, residency).map_err(body_oom)?;
         placed_done(p, body, t_body.elapsed())
     }
 
@@ -1282,7 +1282,7 @@ impl<B: ChainBody> GpuModel<B> {
                 )
             }
         };
-        let body = body(&p.gpu, &file, &p.weights, set, glue)?;
+        let body = body(&p.gpu, &file, &p.weights, set, glue).map_err(body_oom)?;
         placed_done(p, body, t_body.elapsed())
     }
 
@@ -3421,7 +3421,7 @@ fn placed_pre(
     rooms: Option<(BTreeSet<String>, BTreeMap<String, usize>)>,
     derive: impl FnOnce(&CudaStream, &Split, Range<usize>, &mut Weights) -> Result<(), GpuError>,
 ) -> Result<(PlacedPre, HostResidency), GpuError> {
-    let what = "GpuModel::load_placed";
+    let what = LOAD_PLACED;
     let spec = plan
         .machine
         .cards
@@ -3515,7 +3515,8 @@ fn placed_pre(
         };
         let upload = t.elapsed();
         let t = Instant::now();
-        derive(gpu.stream(), file, layers.clone(), &mut weights)?;
+        derive(gpu.stream(), file, layers.clone(), &mut weights)
+            .map_err(|e| crate::room::elastic::load_oom(what, "a derived weight", e))?;
         Ok((gpu, weights, [context, upload, t.elapsed()], read))
     };
     let (card_side, host_side, host_set) = if extra.is_empty() && !in_order {
@@ -3740,6 +3741,15 @@ fn stage_rows(what: &'static str, plan: &Plan<'_>, card: usize) -> Result<u64, G
         .ok_or_else(|| GpuError::shape(what, format!("the plan totals no card {card}")))
 }
 
+/// The entry point a placed load's errors name.
+const LOAD_PLACED: &str = "GpuModel::load_placed";
+
+/// A body's construction error on a placed load, with a refusal of card memory that no site named
+/// under the body's name.
+fn body_oom(e: GpuError) -> GpuError {
+    crate::room::elastic::load_oom(LOAD_PLACED, "the body's caches, scratch and graphs", e)
+}
+
 /// The placed load after its body, which took `built`: the output head the
 /// card carries, over the body's weights, or the host head the body hands over
 /// when the plan reads it on the host, and the model over all of it, with the
@@ -3760,7 +3770,10 @@ fn placed_done<B: ChainBody>(
     } = p;
     let t = Instant::now();
     let head = match head {
-        HeadSite::Card => Some(Head::of(&gpu, &weights, body.head_eps(), body.head_norm())?),
+        HeadSite::Card => Some(
+            Head::of(&gpu, &weights, body.head_eps(), body.head_norm())
+                .map_err(|e| crate::room::elastic::load_oom(LOAD_PLACED, "the output head", e))?,
+        ),
         HeadSite::Elsewhere => None,
         // The plan reads the head on the host and this load ends the pipeline: a body that hands
         // over no host side would otherwise load whole and fail at its first step's `no_head`.

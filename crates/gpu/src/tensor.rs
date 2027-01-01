@@ -5,6 +5,7 @@
 
 use crate::GpuError;
 use crate::graph::cu;
+use crate::room::elastic::no_buffer;
 use cuda_core::{
     CudaContext, CudaEvent, CudaStream, DeviceBuffer, DeviceCopy, PinnedHostBuffer, sys,
 };
@@ -1038,13 +1039,20 @@ impl<T: DeviceCopy> DeviceTensor<T> {
                 format!("data.len() {} != rows*cols = {}*{}", data.len(), rows, cols),
             ));
         }
-        let buf = DeviceBuffer::from_host(stream, data)?;
+        let buf = DeviceBuffer::from_host(stream, data)
+            .map_err(|e| no_buffer("DeviceTensor::upload", Some(size_of_val(data)), e))?;
         Ok(DeviceTensor { buf, rows, cols })
     }
 
     /// Zero-filled tensor (scratch / KV). Load-time only, like `upload`.
     pub fn zeroed(stream: &CudaStream, rows: usize, cols: usize) -> Result<Self, GpuError> {
-        let buf = DeviceBuffer::zeroed(stream, rows * cols)?;
+        let buf = DeviceBuffer::zeroed(stream, rows * cols).map_err(|e| {
+            no_buffer(
+                "DeviceTensor::zeroed",
+                Some(rows * cols * size_of::<T>()),
+                e,
+            )
+        })?;
         Ok(DeviceTensor { buf, rows, cols })
     }
 
@@ -1076,7 +1084,8 @@ impl<T: DeviceCopy> DeviceTensor<T> {
             0
         } else {
             // SAFETY: the stream's context is current and `bytes` is positive.
-            unsafe { cuda_core::memory::malloc_sync(bytes)? }
+            unsafe { cuda_core::memory::malloc_sync(bytes) }
+                .map_err(|e| no_buffer("DeviceTensor::unfilled", Some(bytes), e))?
         };
         // SAFETY: `ptr` owns this context's allocation of `len` elements, or
         // is null for no bytes; the buffer takes it over and frees it on drop.
@@ -1481,12 +1490,14 @@ thread_local! {
 ///   (`hw_held_the_views_give_back_their_context_handles`, 7 handles against 6); a settle of its
 ///   room test read 9.5 s and 2.8 s with the cache off, 0.5 s short of this bound. The same pass
 ///   without `checkpoint::saved`'s tests waited under 0.2 s, cold or warm.
-/// - The product calls no settle (a reset's give-back read the card's free bytes behind
+/// - A serving call makes no settle (a reset's give-back read the card's free bytes behind
 ///   `Gpu::settle_frees` until 2026-12-08 and measured a lag of 0 B on both resets of its gate,
-///   so the call went). The gates that do call it run alone and drain an idle device, which is
-///   milliseconds a cleanup; what would outlast the bound is a frees hold of another model's
-///   guarded call in the same process (minutes of a prefill), and that is a named
-///   [`crate::GpuError::Retirement`] with the hold counted in it.
+///   so the call went). The gates that do call it, and a load that rewrites more than
+///   [`crate::weights::OWED`] bytes of weights, drain an idle device, which is milliseconds a
+///   cleanup; what would outlast the bound is a frees hold of another model's guarded call in the
+///   same process (minutes of a prefill), and that is a named
+///   [`crate::GpuError::Retirement`] with the hold counted in it; a load that meets one
+///   fails by that name.
 ///
 /// FAIL-first: the tests that carry the bound as an argument,
 /// `hw_held_a_settle_past_its_bound_names_the_marker_the_wait_and_the_hold` (300 ms against a held
@@ -1538,8 +1549,9 @@ pub(crate) fn settled_handles(ctx: &Arc<CudaContext>, want: usize) -> usize {
 /// The thread runs the cleanups it finds ready in one pass in an order of its
 /// own, so one marker can run before a cleanup queued ahead of it in the same
 /// pass; the second marker is queued after the first ran, which puts it in a
-/// later pass than everything queued before the first. [`crate::Gpu::settle_frees`] calls it,
-/// and only gate bins call that: no path of a serving engine settles (the inkling2 reset
+/// later pass than everything queued before the first. Two callers: [`crate::Gpu::settle_frees`],
+/// which only gate bins call, and a load between the weights it rewrites
+/// ([`crate::weights::OWED`]). No call of a serving engine settles (the inkling2 reset
 /// give-back did until 2026-12-08, [`RETIREMENT_BOUND`]'s third reading). Refused by
 /// name on a thread with a frees hold up ([`crate::capsync::Frees`]): the thread it
 /// would wait for runs nothing until that hold drops.

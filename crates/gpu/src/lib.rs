@@ -366,6 +366,19 @@ pub enum GpuError {
         held_polls: u32,
         held_now: usize,
     },
+    /// The card had no memory for a buffer ([`room::elastic::no_buffer`]). `what` is the entry
+    /// point that asked and `name` the tensor or the part of the load the buffer is for, `None`
+    /// until a caller that knows it says so ([`GpuError::for_buffer`]). `bytes` is what was asked,
+    /// `None` where the allocation was made below any entry of ours; `free` the card's free bytes
+    /// read right after the refusal, `None` when they could not be read; `source` the driver's
+    /// refusal.
+    NoBuffer {
+        what: &'static str,
+        name: Option<String>,
+        bytes: Option<usize>,
+        free: Option<usize>,
+        source: cuda_core::DriverError,
+    },
     /// A room's fit could not back the pages the rows a sequence reached
     /// lie on: the device holds fewer free bytes than the fit asked, and
     /// nothing made room. `what` names the store the room backs; `detail`
@@ -438,6 +451,30 @@ impl GpuError {
                 spill,
                 page,
             },
+            other => other,
+        }
+    }
+
+    /// This refusal of card memory with the tensor `name` it was for: a [`GpuError::NoBuffer`]
+    /// that has no name yet, or a [`GpuError::NoRoom`], whose own name is its store's. Any other
+    /// error is returned as it is.
+    #[must_use]
+    pub(crate) fn for_buffer(self, name: &str) -> GpuError {
+        match self {
+            GpuError::NoBuffer {
+                what,
+                name: None,
+                bytes,
+                free,
+                source,
+            } => GpuError::NoBuffer {
+                what,
+                name: Some(name.to_owned()),
+                bytes,
+                free,
+                source,
+            },
+            e @ GpuError::NoRoom { .. } => e.noting_room(format_args!("for {name}")),
             other => other,
         }
     }
@@ -755,6 +792,25 @@ impl std::fmt::Display for GpuError {
                     "no hold: the thread is behind the cleanups ahead of the marker"
                 }
             ),
+            GpuError::NoBuffer {
+                what,
+                name,
+                bytes,
+                free,
+                source,
+            } => {
+                let name = name.as_deref().unwrap_or("an unnamed buffer");
+                write!(f, "{what}: no card memory for {name}: ")?;
+                match bytes {
+                    Some(b) => write!(f, "{b} B asked, ")?,
+                    None => write!(f, "its bytes are not known here, ")?,
+                }
+                match free {
+                    Some(b) => write!(f, "{b} B free on the card after the refusal")?,
+                    None => write!(f, "the card's free bytes could not be read")?,
+                }
+                write!(f, ": {source}")
+            }
             GpuError::NoRoom {
                 what,
                 detail,
@@ -787,7 +843,7 @@ impl std::fmt::Display for GpuError {
 impl std::error::Error for GpuError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            GpuError::Driver { source, .. } => Some(source),
+            GpuError::Driver { source, .. } | GpuError::NoBuffer { source, .. } => Some(source),
             GpuError::Module(e) => Some(&**e),
             GpuError::Launch(e) => Some(&**e),
             GpuError::Load(e) => Some(&**e),
@@ -3683,9 +3739,10 @@ impl Gpu {
     ///
     /// [`GpuError::Retirement`] when the thread ran no marker in `tensor::RETIREMENT_BOUND`
     /// (10 s): it is the process's one thread, behind a backlog of frees or held by another
-    /// thread's [`capsync::Frees`]. The engine calls it nowhere (a reset's give-back reads the
-    /// same free bytes without it); the gates that read the card after a model's drop do, and a
-    /// wedged thread is their named error. A thread that holds frees itself is refused by name.
+    /// thread's [`capsync::Frees`]. No serving call makes it (a reset's give-back reads the same
+    /// free bytes without it); the gates that read the card after a model's drop do, and a wedged
+    /// thread is their named error. A load waits for the same thread between the weights it
+    /// rewrites ([`weights::OWED`]). A thread that holds frees itself is refused by name.
     pub fn settle_frees(&self) -> Result<(), GpuError> {
         self.ctx.bind_to_thread()?;
         tensor::try_settle_retirements(self.stream())
