@@ -701,7 +701,8 @@ generate_ds41 qwen35moe_router_norm_m 0 0
 generate_ds41 qwen35moe_router_norm_m_prefetch 0 0
 generate_ds41 qwen35moe_router_norm_prefetch 0 0
 generate_ds41 qwen35moe_router_route 0 0
-generate_ds41 qwen35moe_router_route_512 0 0
+# PIN(2027-01-02): qwen35moe_router_route_512 spill 0 -> 24 B and JIT local 0 -> 8 B: the pick's own source took the place of the scan (crates/gpu/src/route_pick.rs); gate-ptx-spill, ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09. About 12 words a lane live across the pick and 35 to 70 more inside one of its forms [derived], far under the 255 registers, and gated_route_probe_512 holds the same body and more at 0/0: ptxas's allocation, not the demand. Its launches are a long prompt's, one a layer; no step or verify runs it.
+generate_ds41 qwen35moe_router_route_512 24 8
 generate_ds41 qwen3moe_combine 0 0
 generate_ds41 qwen3moe_combine_host 0 0
 generate_ds41 qwen3moe_combine_host_sh 0 0

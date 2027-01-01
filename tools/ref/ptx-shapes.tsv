@@ -1200,3 +1200,11 @@ generate_ds41 hc_narrow_up_mix_ahead_4 0 0
 generate_ds41 hc_narrow_down_4 0 0
 generate_ds41 hc_narrow_norm_4 0 0
 generate_ds41 hc_narrow_up_mix_4 0 0
+# PIN(2027-01-02): the gated router's pick alone (crates/gpu/src/arch/qwen3moe/route_probe.rs), and the live-tile score and its heads: unmeasured on this arch/capability; strict 0/0 pins until a scan reads them, not a measured no-spill claim.
+generate_ds41 gated_route_probe_128 0 0
+generate_ds41 gated_route_probe_256 0 0
+generate_ds41 gated_route_probe_512 0 0
+generate_ds41 gated_route_probe_fused_512 0 0
+generate_ds41 gated_route_probe_pairs 0 0
+generate_ds41 qsa_heads 0 0
+generate_ds41 qsa_score_live 0 0
