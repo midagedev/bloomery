@@ -196,6 +196,28 @@ pub fn widest_lent<E>(
     Ok(None)
 }
 
+/// The load line's words of the fewest ids a walk of whole layers pays from: `least`, over a link of `b_per_ms`
+/// bytes a ms. Where the load's calls take no walk of as many rows, `widest` at the most, they say `none` and what
+/// holds the walks under it: the link, where not one of `cap` rows, the most any takes, is enough; else the width
+/// the lever `set` names; else the calls the load's context holds.
+#[must_use]
+pub fn least_words(
+    (least, b_per_ms): (usize, u64),
+    (widest, cap): (usize, usize),
+    set: Option<&str>,
+) -> String {
+    let gbs = b_per_ms as f64 / 1e6;
+    if least <= widest {
+        return format!("least={least} link_gbs={gbs:.2}");
+    }
+    let why = match set {
+        _ if least > cap => format!("no walk takes more than {cap}: the link is too slow"),
+        Some(lever) => format!("the set width is {widest} rows ({lever})"),
+        None => format!("the calls of this context ask walks of {widest} rows at most"),
+    };
+    format!("least=none link_gbs={gbs:.2} (a walk pays from {least} ids, and {why})")
+}
+
 /// `run` over `body` and the part of it that `at` names, out of it meanwhile and back in it whatever `run`
 /// comes to, an unwind with it: what the part records of a call, a loan above all, is there for the calls
 /// after. `None`, and `run` not called, where `body` has no such part.
@@ -336,6 +358,35 @@ mod tests {
             widest_lent((UNIT, 32_768), 1, |_| Err("no room")),
             Err("no room")
         );
+    }
+
+    /// Each of the three that hold a load's walks under the least is named as itself: a width set to 4,096 rows on a
+    /// link whose walks pay from 8,192 ids is the lever's doing, and no slow link; a walk of just as many rows pays.
+    /// Mutant: `least > cap` as `least > widest` blames the link of 21.41 GB/s for the set width.
+    #[test]
+    fn a_load_without_a_walk_that_pays_says_what_holds_them_under_it() {
+        const LEVER: Option<&str> = Some("BLOOMERY_BULK_WALK");
+        let fast = |widest, set| least_words((8_192, 21_410_000), (widest, MOST), set);
+        for (widest, set) in [(32_768, None), (16_384, LEVER), (8_192, LEVER)] {
+            assert_eq!(fast(widest, set), "least=8192 link_gbs=21.41");
+        }
+        assert_eq!(
+            fast(4_096, LEVER),
+            "least=none link_gbs=21.41 (a walk pays from 8192 ids, and the set width is 4096 rows \
+             (BLOOMERY_BULK_WALK))"
+        );
+        assert_eq!(
+            fast(4_096, None),
+            "least=none link_gbs=21.41 (a walk pays from 8192 ids, and the calls of this context ask walks of \
+             4096 rows at most)"
+        );
+        for (widest, set) in [(MOST, None), (4_096, LEVER)] {
+            assert_eq!(
+                least_words((45_056, 3_000_000), (widest, MOST), set),
+                "least=none link_gbs=3.00 (a walk pays from 45056 ids, and no walk takes more than 40960: the \
+                 link is too slow)"
+            );
+        }
     }
 
     /// Every width is whole units within the most, named once, and cuts the call into as many walks as it was

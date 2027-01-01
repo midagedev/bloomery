@@ -1973,7 +1973,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               takes the width where the two cost the least (`runtime::bulk::walk_widths`), or the next one \
               down that the card's experts lend room for. A number sets the width of every call, and half \
               of it where the room is short: `16384` beside `BLOOMERY_BULK_ROUTE=8192` is the same-binary \
-              arm. The answer's bits are the same at every number.",
+              arm. One under the fewest ids a walk pays from leaves the calls whose K/V is on the card to the \
+              ubatches, and the load line says so (`least=none`). The answer's bits are the same at every \
+              width of a walk.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

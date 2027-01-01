@@ -18,3 +18,6 @@ decide-in: if live_us_mean is 11 us or more above it (30 ms of the prompt), the 
   derived bound, and a card test of the lists at near ties; under 11 us nothing is integrated and the live form stays
 decide-below: as inside the band, and the head pass and the top-k pass are the selection's largest terms next
 decide-above: under live_us_mean - 11 it still goes in; otherwise the kernel is removed and the live form stays
+# RESULT 2027-01-01 (RTX 5090, tree 8bfd61cc8, lease held; grid and live the same bits, mma 1.57e-7 rms from them in a band of 1e-5): mma_us_mean 38.9 at 38,912 cache rows against live 62.6;
+#   26.5 against 35.6 at 20,480, and 18.2 against 14.1 at 4,096. Over the band, and 23.7 us under the live form at 38,912, so by the rule above it goes in. It is not wired: the heads are not the
+#   live form's to the last bit, and whether the prompt takes that is open. The engine runs the live form; in a 38,972-id prompt's trace it takes 73 ms.

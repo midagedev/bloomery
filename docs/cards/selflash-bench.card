@@ -20,3 +20,7 @@ decide-in: the ring stays the prompt's walk, the tiles' gated f16 entry is remov
 decide-below: L2 gives more than the FP4 product showed: a ring of five places is next on paper (the block has 15 KB of its half SM left)
 decide-above: under 140 us it still goes in; then, or at the tiles' time, L2's rate under gathered rows is the bound: ncu's lts__t_sectors of both forms, and
   the next lever is fewer bytes (rows that share listed keys staged once), not another schedule
+# RESULT 2027-01-01 (RTX 5090, tree 8bfd61cc8, lease held, both forms hold the same bits): ring_us_mean 119.3 at 38,912 cache rows against 146.5 by tiles (0.815); 119.9 against 147.9 at 4,096,
+#   122.2 against 146.9 at 20,480, 151.3 against 167.6 at 129,536. Over the band by 1.3 us and under 140: the ring is the prompt's walk. In the traces of a 38,972-id prompt the launches take
+#   356.6 ms where they took 409.6. The sectors L2 gives under gathered rows were not counted: not run. The tiles' f16 entry stays: it is what the ring is held to, bit for bit, in
+#   flash_gqa_prefill's hw_ring_is_the_tiles_listed_walk and gate_qwen35moe_attn's clause 22.

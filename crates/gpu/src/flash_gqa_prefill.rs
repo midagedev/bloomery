@@ -4313,7 +4313,9 @@ mod flash_gqa_prefill_kernels {
 
     /// [`gqa_prefill_flash_256_p12_sel_gated`]'s attention by whole tiles
     /// ([`prefill_256_sel`], the body of the quantized caches' entries over the
-    /// f16 planes): the same bits, the form `bench_picks` times the ring against.
+    /// f16 planes): the same bits. No model launches it. The ring is held to it
+    /// bit for bit (`hw_ring_is_the_tiles_listed_walk`, `gate_qwen35moe_attn`'s
+    /// clause 22) and timed against it (`bench_picks`).
     #[allow(
         clippy::too_many_arguments,
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -6361,9 +6363,10 @@ impl FlashGqaPrefill {
 
     /// [`FlashGqaPrefill::enqueue_256_p12_sel_gated`]'s rows over an f16 cache
     /// by the whole tiles of the quantized caches' walk
-    /// (`gqa_prefill_flash_256_p12_sel_gated_tiles`): the bench's other arm, the
-    /// same bits. A cache of another format and a group that is not [`PACK_12`]
-    /// are refused by name. Asynchronous, allocation-free, capturable.
+    /// (`gqa_prefill_flash_256_p12_sel_gated_tiles`): the same bits, the form the
+    /// tests hold the ring to; no model launches it. A cache of another format and
+    /// a group that is not [`PACK_12`] are refused by name. Asynchronous,
+    /// allocation-free, capturable.
     pub fn enqueue_256_p12_sel_gated_tiles(
         &self,
         stream: &CudaStream,

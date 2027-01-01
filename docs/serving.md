@@ -657,18 +657,20 @@ room for. `BLOOMERY_BULK_WALK=N` (4,096 to 40,960) sets the most rows a walk tak
 to 40,960) the rows that go through the experts at once; `2048` borrows no room for them. A shorter turn of a deep
 conversation does the same where part of its K/V lies on the host and the card has no room for a copy of it: every row
 would read 2,048 positions of it over the link, and a walk brings it over once. About 850 ids are enough at 39,000
-positions [derived]. The lent experts are back before the first decode step, and a prompt that begins a conversation
-leaves the card with the experts its last 2,048 rows routed to. The load line says `bulk_prompt=` with the sizes, the
-most rows a walk and a run of its experts take (`walk_rows=`, `route_rows=`, `own` for a ubatch's) and why where the
-card lends too little for the width the load would ask, the fewest ids (`least=`, or `none` where the link is so slow
-that no walk pays) and the link's rate they follow from (`link_gbs=`), or why it is off: all experts on the card, a
-second card that holds a part of them, a card that shares the host's memory, too few on this one to lend two layers'
-room and the rows' (about 2.9 GB for Flash-Next's GSQ-RCO IQ3_XXS file [derived]), or `BLOOMERY_PREFILL=steps`. A prompt
-that holds an image, and one read in parts beside a busy slot, run as before. When a long prompt finds too little room
-later, as a deep conversation takes it, the server says why once (`bulk prompt:`) and runs it in narrower walks, in
-walks whose ubatches send their own rows through the experts, or as before. Its bits are those of a card that holds
-every expert; the host's sums differ from them in the last bits. `BLOOMERY_BULK_PROMPT=off` keeps every prompt shared
-with the host, and a load that cannot run it refuses `on` by name.
+positions [derived]. With `BLOOMERY_BULK_WALK` under the fewest ids a walk pays from (8,192, more on a slow link), only
+such turns walk. The lent experts are back before the first decode step, and a prompt that begins a conversation leaves
+the card with the experts its last 2,048 rows routed to. The load line says `bulk_prompt=` with the sizes, the most rows
+a walk and a run of its experts take (`walk_rows=`, `route_rows=`, `own` for a ubatch's) and why where the card lends
+too little for the width the load would ask, the fewest ids (`least=`) and the link's rate they follow from
+(`link_gbs=`), or why it is off: all experts on the card, a second card that holds a part of them, a card that shares
+the host's memory, too few on this one to lend two layers' room and the rows' (about 2.9 GB for Flash-Next's GSQ-RCO
+IQ3_XXS file [derived]), or `BLOOMERY_PREFILL=steps`. `least=none` is a load whose walks hold fewer ids than one pays
+from, and the line names what keeps them there: the width set, a link so slow that 40,960 ids are too few, or a context
+whose calls ask no wider walk. A prompt that holds an image, and one read in parts beside a busy slot, run as before.
+When a long prompt finds too little room later, as a deep conversation takes it, the server says why once (`bulk
+prompt:`) and runs it in narrower walks, in walks whose ubatches send their own rows through the experts, or as before.
+Its bits are those of a card that holds every expert; the host's sums differ from them in the last bits.
+`BLOOMERY_BULK_PROMPT=off` keeps every prompt shared with the host, and a load that cannot run it refuses `on` by name.
 
 Residency makes tokens depend on history: section 12 says how, and `BLOOMERY_RESIDENCY=off` gives repeatable tokens at
 its cost in speed. `POST /residency/reset` returns to the load's placement.
@@ -1914,15 +1916,14 @@ low-bit matrix on the card and run prompt units of 128 rows or more on it with 8
 the attention layers' four). Decode steps, shorter units, the routed experts and every other matrix read the file's
 values under every word. A prompt's pass writes each copy once, into room the layers take turns in. That room is the
 card's, so the plan puts fewer experts there: about 14 MB for `fp8-shared` and 107 MB for `fp8` at prompt units of 4,096
-rows. Unset, such a load runs
-`file`: `fp8` is the faster word and an accuracy choice, so it is asked for by name. A named word stops the start by name
-where the load cannot run it (a build without the native FP8 product, `-ub` under 128, a file with no such matrix). Qwen4-35B-A3B runs the same layers and was not scored under either word. A cache file belongs to the word whose prompts wrote it: a server on another word
-refuses it, and a restart onto another word starts with an empty cache. A file from a release without these words is
-`file`'s. On the GSQ-RCO IQ3_XXS file the mean KL divergence
-from `file` is 0.0081 nat for `fp8-shared` and 0.0169 for `fp8`. Against a BF16 reference `file` itself stands at 0.0075,
-`fp8-shared` at 0.0084 and `fp8` at 0.0171, with the same first choice at 97.3 % of the positions for `file` and 95.8 %
-for `fp8`. On an RTX 5090 `fp8` takes the first token of a 38,987-id prompt from 5.8 to 5.0 s and of a 129,776-id prompt
-from 19.3 to 16.6 s; `fp8-shared` moves neither by more than 1 %.
+rows. Unset, such a load runs `file`: both `fp8` words move the answers, so they are asked for by name. A named word
+stops the start by name where the load cannot run it (a build without the native FP8 product, `-ub` under 128, a file
+with no such matrix). Qwen4-35B-A3B runs the same layers and was not scored under either word. A cache file belongs to
+the word whose prompts wrote it: a server on another word refuses it, and a restart onto another word starts with an
+empty cache. A file from a release without these words is `file`'s. On the GSQ-RCO IQ3_XXS file the mean KL divergence
+from `file` is 0.0081 nat for `fp8-shared` and 0.0169 for `fp8`. Against a BF16 reference `file` itself stands at
+0.0075, `fp8-shared` at 0.0084 and `fp8` at 0.0171, with the same first choice at 97.3 % of the positions for `file` and
+95.8 % for `fp8`. What either word takes off a prompt's time is not measured on this version.
 
 On a dense Qwen3.5 to Qwen3.8 file `fp8` is `fp4`, except that the matrices a prompt past position 16,384 leaves at the
 file's values are read as MXFP8 copies (not scored); no load runs it unset. Glimmer leaves no such matrix and refuses

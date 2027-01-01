@@ -22,3 +22,6 @@ decide-below: as inside the band, and the tier joins that still read a slot at a
   ds41_ffn_card_acc tier entries) take the same order
 decide-above: just sass-scan of card_sum_join_bf16 says how many reads go out before the first wait; fewer than 30 is the
   compiler's order and is fixed there, 30 and still over asks for four values a thread on paper
+# RESULT 2027-01-01 (RTX 5090, tree 8bfd61cc8, lease held, both orders give the same bits): ahead_us_mean 381.7 at 8,192 BF16 rows against 462.4 a slot at a time
+#   (0.825; the first order read again 1.0015), and 1.487 us against 2.745 for a decode step's one F32 row (0.542). In the band: every slot's row is read first.
+#   In the two traces of a 38,972-id prompt beside it the join takes 88.7 ms where it took 107.5.

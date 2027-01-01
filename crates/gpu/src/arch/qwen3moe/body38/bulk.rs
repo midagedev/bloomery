@@ -51,7 +51,9 @@ use model::arch::qwen35moe::bulk::{
     BULK_SEGMENTS, BULK_STAGE_GROUP, BULK_STAGE_GROUPS, BULK_WALK_ROWS, bulk_asks, bulk_least,
     bulk_least_in_place, walk_price,
 };
-use runtime::bulk::{WalkPrice, beside, even_walks, walk_widths, widest_lent, widest_walk};
+use runtime::bulk::{
+    WalkPrice, beside, even_walks, least_words, walk_widths, widest_lent, widest_walk,
+};
 use runtime::reseat::{Policy, TOKENS};
 
 use super::{Body38, Plant, TargetRows, Unit38, WHAT, WalkRows38, dense_rows, geo, planted};
@@ -370,10 +372,11 @@ impl Body38 {
         let (rows, (route, beside), narrower) =
             self.lent_now(gpu.stream(), &owner, (widths, asked), (arm.route, stage))?;
         let said = match least.copies {
-            Some((_, rate)) if least.ids > widths.most => {
-                format!("least=none link_gbs={:.2}", rate as f64 / 1e6)
-            }
-            Some((_, rate)) => format!("least={} link_gbs={:.2}", least.ids, rate as f64 / 1e6),
+            Some((_, rate)) => least_words(
+                (least.ids, rate),
+                (widths.most, BULK_WALK_ROWS),
+                arm.most.map(|_| bloomery_levers::BULK_WALK),
+            ),
             None => format!("least={} (set)", least.ids),
         };
         let Some(card) = self.wide.card.as_mut() else {

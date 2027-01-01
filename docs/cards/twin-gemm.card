@@ -20,3 +20,7 @@ condition: the timing lease, no other compute process on the card, 7 bursts of 6
 decide-in: wire the experts as NVFP4 for the types whose x_fp4_half is 1.7 or more, and ask the user with the KLD of kldprobe's fp4 arms beside it
 decide-below: read fp4_write against its bytes first; with the write at its bytes and the ratio still under 1.7 the experts stay at the file's values and the row goes to docs/perf-tried.md
 decide-above: check rel_rms and the file's rate against the trace's 58.7 TMAC/s before crediting it; a slow file arm is the bench's shape, not a gain
+# RESULT 2027-01-01 (RTX 5090, lease held, the file read again within 1.1 %): x_fp4_half of twin_moe_iq3xxs 1.818; IQ2_S 2.389, IQ2_XS 2.160, IQ2_XXS 1.756, IQ3_S 2.589. rel_rms 0.127 to 0.142.
+#   fp4_gemm 80 to 82 us and fp4_write 131 to 140. The stand-in of a routed MXFP8 tile: x_fp8_half 0.80 to 1.26, which closes that tile. Dense, a write a product: x_fp4_once 3.54 to 4.62 and
+#   x_fp8_once 2.16 to 2.83 (q and qkv of IQ4_XS and Q6_K). In the band. The experts stay at the file's values, whose bits the pairs of tiles keep (exptile.card); the dense sites take MXFP8
+#   where BLOOMERY_PASS_WEIGHTS asks for it.

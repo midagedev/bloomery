@@ -19,3 +19,6 @@ condition: one lease, the 5090 alone, the file read into memory before the first
 decide-in: the default stands; the next round takes the tile of eight-bit floats, whose run costs 61 ms and whose planes cost 115 ms a walk [derived]
 decide-below: a longer cut than predicted: time BLOOMERY_BULK_WALK=40960 as the default's candidate at 38,987 ids in the next sitting
 decide-above: a shorter cut: trace one walk of 20,480 rows by kernel; a cut under 1 % sets the most back to 16,384 rows, one run a walk
+# RESULT 2027-01-01 (RTX 5090, one binary, two servers an arm in the order old, unset, one walk, one walk, unset, old; not the five rounds above): first token at 38,987 ids 5.66, 5.67 s unset
+#   against 5.79, 5.84 in walks of 16,384 and runs of 8,192: -2.6 %, in the band, and the default stands. 9,535 ids 1.58, 1.58 against 1.62, 1.62; 129,776 ids 18.82, 19.05 against 19.32, 19.28.
+#   BLOOMERY_BULK_WALK=40960: 5.72, 5.72 s at 38,987 ids, 1.59, 1.59 and 18.93, 18.94 at the others. BLOOMERY_BULK_WALK=16384 alone and the second token's time: not run.
