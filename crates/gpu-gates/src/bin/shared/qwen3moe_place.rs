@@ -1607,7 +1607,7 @@ pub fn tile35(
 /// A model with no body, which an open one is not.
 #[allow(
     dead_code,
-    reason = "the serve seat reads it; the gates and the CLI include the planner without it"
+    reason = "the serve seat and the dense 27B's gate read it; the other gates and the CLI include the planner without it"
 )]
 pub fn side35(m: &Qwen35moeModel) -> Result<Option<String>, GateError> {
     if m.routed()? || m.body("qwen3moe_place::side35")?.placed().is_some() {

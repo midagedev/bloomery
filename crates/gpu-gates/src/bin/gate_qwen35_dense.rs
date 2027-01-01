@@ -36,6 +36,17 @@
 //! reads 0 and `t_long_moves` is red); the up's planes in the gate's slot (`twin_sites` adding every site to the first list: the
 //! first long unit is refused by name); the FFN norm's rows quantized for the file's types (`ffn_front` with `n.gate_ty`: the
 //! same).
+//!
+//! The side-by-side clauses (module `side`, real tier, `--only s` alone) hold the dense blocks' products that read a pass of two
+//! to four rows side by side (`bloomery_gpu::cols4`), on any file of the family by its path, with no reference set and every other
+//! site of a pass on its own gemv (no BF16 tile). `s_sites`: the FFN matrices of a type read so, counted off the file's header, are
+//! some, and the number the load reports in the line a server prints. `s_rows_launch`: a captured pass of two, three and four rows
+//! launches that many of them. `s_rows_are_steps`: two such passes, one behind the other, leave each row's logits and token and every
+//! layer's store bit for bit as the same ids step by step: a row's codes, sums and scales are the ones its step quantizes, and its
+//! terms are added in its step's order. Mutants: two columns swapped where the entries store them (`cols4::eight`), and the block a
+//! column's codes are written to off by one inside its bank (`cols4::seat`): `s_rows_are_steps` is red at every width, its stores from
+//! layer 1 on, as layer 0's are written before any FFN. A pass of up to four rows holds one bank, so no clause here reaches the
+//! second's place.
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {
@@ -73,6 +84,14 @@ mod qwen3_folder;
 #[cfg(feature = "gpu")]
 #[path = "shared/dense_e2e.rs"]
 mod dense_e2e;
+
+#[cfg(feature = "gpu")]
+#[path = "shared/qwen3moe_place.rs"]
+#[allow(
+    dead_code,
+    reason = "the gate reads the load line of the products that read rows side by side; the planner serves the CLI and the seats"
+)]
+mod q3place;
 
 #[cfg(feature = "gpu")]
 mod gate {
@@ -144,10 +163,12 @@ mod gate {
         let only = std::env::args().skip_while(|a| a != "--only").nth(1);
         match Tier::from_env()? {
             Tier::Real if only.as_deref() == Some("t") => super::twin::run(),
+            Tier::Real if only.as_deref() == Some("s") => super::side::run(),
             Tier::Real => {
                 dense_e2e::run::<Qwen38d>(&ROW)?;
                 if only.is_none() {
                     super::twin::run()?;
+                    super::side::run()?;
                 }
                 super::nv::declare()
             }
@@ -389,6 +410,154 @@ mod twin {
             ok &= picks && parts == [true; 2] && after;
         }
         if ok { Ok(()) } else { Err(checks_failed()) }
+    }
+}
+
+/// The module doc's side-by-side clauses.
+#[cfg(feature = "gpu")]
+mod side {
+    use super::q3place::side35;
+    use super::q35_clauses::{PathRun, decode_run, fresh, lcg_ids, same_run, stores};
+    use bloomery_gpu::arch::qwen3moe::{Open35, Qwen35moeModel};
+    use bloomery_gpu::kv_format::KvQ8;
+    use bloomery_gpu::model::StepMode;
+    use bloomery_gpu::quant_sel::ROWS_PER_BLOCK;
+    use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path, verdict};
+    use bloomery_levers::PassWeights;
+    use gguf::Split;
+    use model::placement::kernels::narrow;
+
+    const CTX: usize = 256;
+    /// The passes of each width, one behind the other: the second starts from what the first left.
+    const PASSES: usize = 2;
+    const WIDEST: usize = narrow::INTERLEAVED_COLS;
+
+    /// What the file's header says of its first `layers` dense blocks.
+    struct Header {
+        /// The matrices of a type read side by side.
+        sites: usize,
+        /// The rows of the tallest matrix.
+        rows: usize,
+    }
+
+    impl Header {
+        fn of(split: &Split, layers: usize) -> Result<Header, GateError> {
+            let (mut sites, mut rows) = (0, 0);
+            for l in 0..layers {
+                for stem in ["ffn_gate", "ffn_up", "ffn_down"] {
+                    let name = format!("blk.{l}.{stem}.weight");
+                    let (_, t) = split
+                        .find(&name)
+                        .ok_or_else(|| format!("the file holds no {name}"))?;
+                    sites += usize::from(narrow::among(t.ty, &narrow::INTERLEAVED));
+                    rows = rows.max(usize::try_from(t.dims[1])?);
+                }
+            }
+            Ok(Header { sites, rows })
+        }
+    }
+
+    /// The dense blocks' launches of a captured pass of `N` rows that read its rows side by side, at one matrix row a warp and
+    /// at two. The head may launch the same entries, over more blocks than any FFN matrix takes: its rows are the vocabulary's.
+    fn launched<const N: usize>(
+        m: &mut Qwen35moeModel,
+        file: &Header,
+    ) -> Result<[usize; 2], GateError> {
+        m.capture_rows::<N>()?;
+        let nodes = m.rows_graph_nodes::<N>()?;
+        let count = |end: &str| {
+            nodes
+                .iter()
+                .filter_map(|n| n.kernel.as_ref())
+                .filter(|k| k.name.ends_with(end) && !k.name.starts_with("quantize"))
+                .filter(|k| k.grid[0] as usize <= file.rows.div_ceil(ROWS_PER_BLOCK))
+                .count()
+        };
+        Ok(["_cols4", "_cols4_two"].map(count))
+    }
+
+    /// `ids` in passes of `N` rows from zero stores.
+    fn passes<const N: usize>(m: &mut Qwen35moeModel, ids: &[u32]) -> Result<PathRun, GateError> {
+        let (rows, rest) = ids.as_chunks::<N>();
+        if !rest.is_empty() {
+            return Err(format!("{} ids in passes of {N}", ids.len()).into());
+        }
+        fresh(m)?;
+        let (mut logits, mut tokens) = (Vec::new(), Vec::new());
+        for &pass in rows {
+            tokens.extend(m.step_rows::<N>(pass)?);
+            logits.extend(m.rows_logits::<N>()?);
+        }
+        Ok(PathRun {
+            logits,
+            tokens,
+            stores: stores(m)?,
+        })
+    }
+
+    fn width<const N: usize>(
+        m: &mut Qwen35moeModel,
+        file: &Header,
+        ids: &[u32],
+    ) -> Result<bool, GateError> {
+        let [one, two] = launched::<N>(m, file)?;
+        let launch = one + two == file.sites;
+        println!(
+            "  s_rows_launch: a pass of {N} rows reads them side by side in {} launches of its dense blocks ({one} at one matrix \
+             row a warp, {two} at two), the header {} {}",
+            one + two,
+            file.sites,
+            verdict(launch)
+        );
+        let ids = &ids[..PASSES * N];
+        let steps = decode_run(m, ids, false)?;
+        let got = passes::<N>(m, ids)?;
+        let label = format!(
+            "s_rows_are_steps, {PASSES} passes of {N} rows vs {} steps",
+            ids.len()
+        );
+        Ok(same_run(&label, &got, &steps) && launch)
+    }
+
+    pub fn run() -> Result<(), GateError> {
+        let path = ref_model_path()?;
+        println!(
+            "(s) two to four rows side by side in the dense blocks of {}",
+            path.display()
+        );
+        let o = Open35 {
+            ctx: CTX,
+            mma: false,
+            ubatch: CTX,
+            kv: KvQ8::F16,
+            media: false,
+            weights: PassWeights::File,
+        };
+        let (mut m, split) = super::qwen35_open::open_options(&path, o, &|_| {})?;
+        let file = Header::of(&split, m.layers().len())?;
+        drop(split);
+        // As the load leaves it, said: on the tile a row is not its step's bit for bit, and no clause here is of it.
+        m.set_tile(None)?;
+        m.set_mode(StepMode::Graph);
+        let line = side35(&m)?.ok_or("a trunk with no line for its dense blocks")?;
+        let sites = file.sites > 0
+            && line == format!("load side_by_side rows=2..{WIDEST} sites={}", file.sites);
+        println!(
+            "  s_sites: {line:?}, the header {} {}",
+            file.sites,
+            verdict(sites)
+        );
+        let ids = lcg_ids(PASSES * WIDEST, m.n_vocab()?);
+        let widths = [
+            width::<2>(&mut m, &file, &ids)?,
+            width::<3>(&mut m, &file, &ids)?,
+            width::<4>(&mut m, &file, &ids)?,
+        ];
+        if sites && widths == [true; 3] {
+            Ok(())
+        } else {
+            Err(checks_failed())
+        }
     }
 }
 

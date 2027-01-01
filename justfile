@@ -2200,7 +2200,9 @@ gate-gpu-clef-hidden:
 # GGUF twin: ours on the twin against mainline's logits rows (`just dump-logits-qwen38nv`) within the bands the activation rule's
 # derived term and the oracle's own CPU floor give, ours on the folder with its FP8 projections read as Q8_0 equal bit for bit to
 # ours on the twin, and ours on the folder as a server opens it (FP8 kept on a card with FP8 products) within the FP8 products'
-# own derived band of the twin. The gate lock; no lease.
+# own derived band of the twin. The real tier ends with the clauses that read no set and take any file of the family by
+# BLOOMERY_REF_MODEL, each alone by its word behind the bin's name: `--only t`, the prompt pass over NVFP4 twins, and `--only s`, the
+# dense blocks' products that read two to four rows side by side against the one-row steps, bit for bit. The gate lock; no lease.
 gate-gpu-qwen38d:
     BLOOMERY_MODEL=qwen38d ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,checkpoint --release --bin gate_qwen35_dense && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen35_dense'
 
