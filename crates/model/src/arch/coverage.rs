@@ -2386,6 +2386,30 @@ fn host_matrix_unrun(t: &ModelTensor) -> Option<Need> {
     })
 }
 
+/// The item for a matrix the Inkling 2 body reads in the type ([`TYPE_PINS`], [`ROW_PINS`]) but not at
+/// the shape, which a load would meet only after the weights went up:
+///
+/// - an attention matrix whose rows the prompt pass's matmul cannot tile
+///   ([`crate::placement::kernels::wide_takes_rows`]: the sink projection's one row a head, which the
+///   files hold in BF16 or F32) — every step would run and the first prompt stop;
+/// - a Q6_K head over rows of an odd count of super-blocks: `gpu/src/head.rs`'s launch of it reads
+///   whole words, which such rows do not fill.
+fn inkling2_matrix_unrun(t: &ModelTensor) -> Option<Need> {
+    let [k, rows, ..] = t.dims[..] else {
+        return None;
+    };
+    let what = match t.role {
+        Role::Attention if !crate::placement::kernels::wide_takes_rows(t.ty, rows as usize) => {
+            "attention matrix of a row count the prompt pass's matmul does not tile"
+        }
+        Role::Head if t.ty == GgmlType::Q6_K && !(k / 256).is_multiple_of(2) => {
+            "output head over rows of an odd count of super-blocks"
+        }
+        _ => return None,
+    };
+    Some(Need::WeightFormat { what, ty: t.ty })
+}
+
 /// What the host engine (`crates/model`) runs of a described file, one row per site: the router
 /// that picks the top experts of a softmax, the SwiGLU feed-forward and the ungated shared
 /// expert. The attention mixers, the recurrent layers, the hyper-connections and the gated
@@ -2676,9 +2700,12 @@ fn check_for(
         for need in weight_formats(program, t) {
             at(t.layer, need);
         }
-        if program == Some(Program::Host)
-            && let Some(need) = host_matrix_unrun(t)
-        {
+        let shaped = match program {
+            Some(Program::Host) => host_matrix_unrun(t),
+            Some(Program::Inkling2Body) => inkling2_matrix_unrun(t),
+            _ => None,
+        };
+        if let Some(need) = shaped {
             at(t.layer, need);
         }
     }

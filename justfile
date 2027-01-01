@@ -5345,10 +5345,11 @@ gate-gpu-inkling2-draft:
 # official folder (the profile's DSPARK_HF), both on one target load in its shadow. The GGUF's keys state the folder's draft and its
 # tensors are the folder's (F32/BF16 bit for bit, Q8_0 within half a code and the scale's rounding); the first proposed id agrees with the
 # folder draft's at 98 % or more; per corpus its τ is within 15 % of the reference's. Real tier only: the files and the prompts
-# ($BLOOMERY_DATA/inkling2-draft-prompts) are gate-gpu-inkling2-draft's. Wall [derived: the load under a minute, about thirteen thousand
-# one-id target steps, twice as many appends and two proposals a step].
-gate-gpu-inkling2-draft-gguf:
-    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-inkling2-draft-gguf && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,dspark-hf --release --bin gate_inkling2_draft_gguf && . tools/ref/ref-paths.sh && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_draft_gguf --draft "$DSPARK_HF" --prompts "$BLOOMERY_DATA/inkling2-draft-prompts"'
+# ($BLOOMERY_DATA/inkling2-draft-prompts) are gate-gpu-inkling2-draft's. GGUF names another file of the draft to hold in the same clauses, by
+# its full path on the box: the one llama.cpp's converter writes with its tables ready, which a K-quant target takes. Wall [derived: the load
+# under a minute, about thirteen thousand one-id target steps, twice as many appends and two proposals a step].
+gate-gpu-inkling2-draft-gguf GGUF='':
+    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-inkling2-draft-gguf && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,dspark-hf --release --bin gate_inkling2_draft_gguf && . tools/ref/ref-paths.sh && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_draft_gguf --draft "$DSPARK_HF" --prompts "$BLOOMERY_DATA/inkling2-draft-prompts" {{ if GGUF == "" { "" } else { "--gguf " + GGUF } }}'
 
 # The recall draft on the Inkling 2 seat of bloomery-serve over the Mini's real file (crates/gpu-gates/src/bin/gate_inkling2_recall.rs): one server
 # under BLOOMERY_DRAFT=off and one under recall answer three prompts at temperature 0 from an empty cache; the repeating prompt's answer carries

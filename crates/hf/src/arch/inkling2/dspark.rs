@@ -31,12 +31,20 @@
 //!   folds ([`runtime::dspark::Fold`]); the target's `final_logit_softcapping` on the sum. The ids
 //!   are the target's unpadded vocabulary (`unpadded_vocab_size`); `markov_w1` holds a row for each
 //!   padded id (`vocab_size`).
+//!
+//! Two GGUF writings of it exist, both of arch `dflash`, told apart by what they hold
+//! ([`Tables`]). [`Tables::Trained`] has the folder's tensors under llama.cpp's names and states
+//! every number. [`Tables::Ready`] (`conversion/inkling2.py`'s `Inkling2DSparkModel`) holds the
+//! tables as a block reads them, a mix's softmax and the correction's fold, a copy of the mask row
+//! for each masked row and the target's embedding gain beside them, and both of the head's tables
+//! over the unpadded ids; its window key counts the anchor's own position, and the rank and the ids
+//! are the head tables' dims, which no key states.
 
 use gguf::{GgmlType, Split, Value as GgufValue};
 use models::{LoopSpec, Visit, visits};
 use runtime::dspark::{
     BaseHead, Context, DraftVocab, DsparkShape, Fold, HeadKind, HeadMatrix, HeadPlace, RnnCap,
-    RnnOut, RnnRow, RnnStart, TapRow,
+    RnnOut, RnnRow, RnnStart, Tables, TapRow,
 };
 use safetensors::{Dtype, Safetensors};
 use serde_json::Value;
@@ -116,6 +124,8 @@ pub struct Draft {
     /// The recurrent head's rank, `markov_rank`: the shape's head's.
     pub rank: usize,
     pub backbone: Backbone,
+    /// How the file writes the mixes and the correction.
+    pub tables: Tables,
     pub target: Target,
     /// Each tap against the target's applications ([`DsparkShape::tap_rows`]).
     pub taps: Vec<TapRow>,
@@ -126,13 +136,14 @@ pub struct Draft {
 pub struct Plan {
     /// The target's output matrix, read in place: the block's base projection and the fold's.
     pub base: BaseHead,
-    /// `W2 = output · hidden_out` and `c = output · b`, over the unpadded ids.
+    /// `W2 = output · hidden_out` and `c = output · b`, over the unpadded ids: made by the load, or
+    /// the file's own ([`Tables`]).
     pub fold: Fold,
-    /// `fuse_weight`'s rows and row length: a mix a draft layer and the head's, a weight a tap.
+    /// The mixes and each one's weights: a mix a draft layer and the head's, a weight a tap.
     pub fuse: [usize; 2],
     /// `rnn_proj`'s rows and row length.
     pub joint: [usize; 2],
-    /// `markov_w1`'s rows: one a padded id.
+    /// `markov_w1`'s rows ([`Draft::w1_rows`]).
     pub w1_rows: usize,
 }
 
@@ -154,6 +165,19 @@ struct Stated {
     rank: usize,
     /// The ids a drafted row scores.
     unpadded: usize,
+    tables: Tables,
+}
+
+impl Draft {
+    /// `markov_w1`'s rows: one a padded id, or one a scored id where the file writes its tables
+    /// ready.
+    #[must_use]
+    pub fn w1_rows(&self) -> usize {
+        match self.tables {
+            Tables::Trained => self.target.padded_vocab,
+            Tables::Ready => self.target.unpadded_vocab,
+        }
+    }
 }
 
 /// The draft `s` states over `target`: its shape checked and its taps planned against the target's
@@ -221,6 +245,7 @@ fn draft(s: Stated, target: Target) -> Result<Draft, Error> {
         shape,
         rank: s.rank,
         backbone,
+        tables: s.tables,
         target,
         taps,
     })
@@ -336,44 +361,69 @@ pub fn read(config_json: &str) -> Result<Draft, Error> {
         taps: ids(mtp, "target_layer_ids")?,
         rank: size(mtp, "markov_rank")?,
         unpadded: target.unpadded_vocab,
+        tables: Tables::Trained,
     };
     draft(stated, target)
 }
 
 /// The key `dflash.dspark.markov_rank`'s suffix: with [`GGUF_FUSE`], what makes a `dflash` file this
-/// draft's GGUF.
+/// draft's GGUF, its tables as trained.
 const GGUF_RANK: &str = "dspark.markov_rank";
-/// The fused context's tensor in the GGUF ([`gguf_name`] of `fuse_weight`).
+/// The fused context's tensor in that GGUF ([`gguf_name`] of `fuse_weight`).
 const GGUF_FUSE: &str = "dspark_fuse.weight";
+/// The key `dflash.has_markov_context`'s suffix: true, with [`GGUF_MIX`], what makes a `dflash` file
+/// this draft's GGUF, its tables ready.
+const GGUF_CONTEXT: &str = "has_markov_context";
+/// The head's mix in that GGUF ([`gguf_name`] of `markov_head.dflare_mix`).
+const GGUF_MIX: &str = "markov_ctx_mix.weight";
+/// The fold's matrix in that GGUF, whose dims state the rank and the ids.
+const GGUF_W2: &str = "markov_w2.weight";
 /// The architecture string llama.cpp's converter writes for a DSpark draft.
 const GGUF_ARCH: &str = "dflash";
 
-/// Whether `split` is this draft's GGUF (llama.cpp's DSpark convention, `dspark-<model>-<quant>.gguf`):
-/// a `dflash` file that states the Markov head's rank and holds the fused context. V4.1's, Mistral
-/// Large 4's and DFlash2's drafts share the architecture string and hold no fused context.
+/// The tables of this draft's GGUF `split` (llama.cpp's DSpark convention,
+/// `dspark-<model>-<quant>.gguf`), `None` for any other file: a `dflash` file that states the Markov
+/// head's rank and holds the fused context's logits, or one that states a head reading the context
+/// and holds its mix. V4.1's, Mistral Large 4's and DFlash2's drafts share the architecture string
+/// and hold neither.
 #[must_use]
-pub fn is_gguf(split: &Split) -> bool {
-    split.architecture() == Some(GGUF_ARCH)
-        && split.value(&split.arch_key(GGUF_RANK)).is_some()
-        && split.find(GGUF_FUSE).is_some()
+pub fn gguf_tables(split: &Split) -> Option<Tables> {
+    if split.architecture() != Some(GGUF_ARCH) {
+        return None;
+    }
+    let value = |suffix| split.value(&split.arch_key(suffix));
+    if value(GGUF_RANK).is_some() && split.find(GGUF_FUSE).is_some() {
+        Some(Tables::Trained)
+    } else if value(GGUF_CONTEXT).and_then(GgufValue::as_bool) == Some(true)
+        && split.find(GGUF_MIX).is_some()
+    {
+        Some(Tables::Ready)
+    } else {
+        None
+    }
 }
 
-/// llama.cpp's converter's name of the draft's tensor `name` (a name of [`tensors`]), or `None` for
-/// a name the draft does not read. Each pair was held value for value against the folder's
-/// `mtp.safetensors`: the two final gains are told apart by value alone, `norm` the converter's
-/// `output_norm` and the head's `dflare_norm` its `dspark_norm`.
+/// llama.cpp's converter's name of the draft's tensor `name` (a name of [`tensors`]) in a GGUF of
+/// `tables`, or `None` for a name that draft does not read. The two final gains are told apart by
+/// value alone: `norm` is the converter's `output_norm`, the head's `dflare_norm` its `dspark_norm`
+/// or `markov_ctx_norm`.
 #[must_use]
-pub fn gguf_name(name: &str) -> Option<String> {
-    let model = match name {
-        "fuse_weight" => Some(GGUF_FUSE),
-        "mask_embed" => Some("mask_embd.weight"),
-        "norm.weight" => Some("output_norm.weight"),
-        "markov_head.dflare_norm.weight" => Some("dspark_norm.weight"),
-        "markov_head.markov_w1.weight" => Some("markov_w1.weight"),
-        "markov_head.rnn_proj.weight" => Some("joint_proj.weight"),
-        "markov_head.rnn_proj.bias" => Some("joint_proj.bias"),
-        "markov_head.hidden_out.weight" => Some("dspark_hidden_out.weight"),
-        "markov_head.hidden_out.bias" => Some("dspark_hidden_out.bias"),
+pub fn gguf_name(tables: Tables, name: &str) -> Option<String> {
+    let model = match (tables, name) {
+        (_, "mask_embed") => Some("mask_embd.weight"),
+        (_, "norm.weight") => Some("output_norm.weight"),
+        (_, "markov_head.markov_w1.weight") => Some("markov_w1.weight"),
+        (_, "markov_head.rnn_proj.weight") => Some("joint_proj.weight"),
+        (_, "markov_head.rnn_proj.bias") => Some("joint_proj.bias"),
+        (Tables::Trained, "fuse_weight") => Some(GGUF_FUSE),
+        (Tables::Trained, "markov_head.dflare_norm.weight") => Some("dspark_norm.weight"),
+        (Tables::Trained, "markov_head.hidden_out.weight") => Some("dspark_hidden_out.weight"),
+        (Tables::Trained, "markov_head.hidden_out.bias") => Some("dspark_hidden_out.bias"),
+        (Tables::Ready, "embed_norm.weight") => Some("token_embd_norm.weight"),
+        (Tables::Ready, "markov_head.dflare_mix") => Some(GGUF_MIX),
+        (Tables::Ready, "markov_head.dflare_norm.weight") => Some("markov_ctx_norm.weight"),
+        (Tables::Ready, "markov_head.markov_w2.weight") => Some(GGUF_W2),
+        (Tables::Ready, "markov_head.markov_w2.bias") => Some("markov_w2.bias"),
         _ => None,
     };
     if let Some(m) = model {
@@ -382,7 +432,11 @@ pub fn gguf_name(name: &str) -> Option<String> {
     let (layer, tail) = name.strip_prefix("layers.")?.split_once('.')?;
     let l: usize = layer.parse().ok()?;
     let stem = match tail {
-        "dflare_norm.weight" => "dflare_norm.weight",
+        "dflare_norm.weight" => match tables {
+            Tables::Trained => "dflare_norm.weight",
+            Tables::Ready => "ctx_norm.weight",
+        },
+        "dflare_mix" if tables == Tables::Ready => "ctx_mix.weight",
         "input_layernorm.weight" => "attn_norm.weight",
         "post_attention_layernorm.weight" => "ffn_norm.weight",
         "self_attn.q_proj.weight" => "attn_q.weight",
@@ -454,38 +508,80 @@ fn key_list<T>(
         .collect()
 }
 
-/// The draft the GGUF file `split` states, over `target` (the target's own header or config): the
-/// same [`Draft`] the folder's config gives for the same draft. A file that is not this draft's
-/// ([`is_gguf`]), a confidence head, a drafting anchor row, a causal block, a rotation of part of a
-/// head, keys and values of different widths, and a width, vocabulary or cap other than the
-/// target's are refused by name.
-pub fn read_gguf(split: &Split, target: Target) -> Result<Draft, Error> {
-    if !is_gguf(split) {
-        return Err(Error::Unsupported(format!(
-            "{:?} with{} `{}` and{} `{GGUF_FUSE}`: not an Inkling 2 DSpark draft",
-            split.architecture(),
-            if split.value(&split.arch_key(GGUF_RANK)).is_some() {
-                ""
-            } else {
-                "out"
-            },
-            split.arch_key(GGUF_RANK),
-            if split.find(GGUF_FUSE).is_some() {
-                ""
-            } else {
-                "out"
-            },
-        )));
+/// The head's rank and the ids it scores, as `split` states them: two keys, the padded count held to
+/// the target's beside them, or the dims of the fold's matrix ([`GGUF_W2`]).
+fn head_size(split: &Split, tables: Tables, target: &Target) -> Result<(usize, usize), Error> {
+    if tables == Tables::Ready {
+        let dims = split.find(GGUF_W2).map(|(_, t)| t.dims.as_slice());
+        let sized = match dims {
+            Some(&[rank, ids]) => usize::try_from(rank).ok().zip(usize::try_from(ids).ok()),
+            _ => None,
+        };
+        return sized.ok_or_else(|| Error::Tensor {
+            name: GGUF_W2.into(),
+            detail: format!("has dims {dims:?}; the head reads a row of its rank an id"),
+        });
     }
-    for (suffix, want) in [
-        ("has_confidence_head", false),
-        ("sample_from_anchor", false),
-        ("attention.causal", false),
+    let padded = key_size(split, "vocab_size")?;
+    if padded != target.padded_vocab {
+        return Err(Error::Key {
+            key: split.arch_key("vocab_size"),
+            detail: format!(
+                "is {padded}; the target's output matrix holds {} rows",
+                target.padded_vocab
+            ),
+        });
+    }
+    Ok((
+        key_size(split, GGUF_RANK)?,
+        key_size(split, "vocab_size_unpadded")?,
+    ))
+}
+
+/// The positions back a windowed layer reads: the key, less the anchor's own position where the file
+/// counts it ([`Tables::Ready`]: llama.cpp's own count).
+fn window_of(split: &Split, tables: Tables) -> Result<usize, Error> {
+    const SUFFIX: &str = "attention.sliding_window";
+    let stated = key_size(split, SUFFIX)?;
+    let back = match tables {
+        Tables::Trained => Some(stated),
+        Tables::Ready => stated.checked_sub(1),
+    };
+    back.filter(|&n| n > 0).ok_or_else(|| Error::Key {
+        key: split.arch_key(SUFFIX),
+        detail: format!("is {stated}: no position before the anchor's"),
+    })
+}
+
+/// The draft the GGUF file `split` states, over `target` (the target's own header or config): the
+/// same [`Draft`] the folder's config gives for the same draft, but for its [`Tables`]. A file that
+/// is not this draft's ([`gguf_tables`]), a confidence head, a drafting anchor row, a causal block,
+/// a rotation of part of a head, keys and values of different widths, and a width, vocabulary or
+/// cap other than the target's are refused by name.
+pub fn read_gguf(split: &Split, target: Target) -> Result<Draft, Error> {
+    let Some(tables) = gguf_tables(split) else {
+        let key = |suffix| split.arch_key(suffix);
+        return Err(Error::Unsupported(format!(
+            "{:?} with neither `{}` and `{GGUF_FUSE}` nor `{}` and `{GGUF_MIX}`: not an Inkling 2 \
+             DSpark draft",
+            split.architecture(),
+            key(GGUF_RANK),
+            key(GGUF_CONTEXT),
+        )));
+    };
+    for suffix in [
+        "has_confidence_head",
+        "sample_from_anchor",
+        "attention.causal",
     ] {
-        if key_bool(split, suffix)? != want {
+        // The ready form's writer states no causal key: its block is never causal.
+        let unstated = tables == Tables::Ready
+            && suffix == "attention.causal"
+            && split.value(&split.arch_key(suffix)).is_none();
+        if !unstated && key_bool(split, suffix)? {
             return Err(Error::Key {
                 key: split.arch_key(suffix),
-                detail: format!("is {}; the draft's anchor form takes {want}", !want),
+                detail: "is true; the draft's anchor form takes false".into(),
             });
         }
     }
@@ -499,16 +595,7 @@ pub fn read_gguf(split: &Split, target: Target) -> Result<Draft, Error> {
             });
         }
     }
-    let padded = key_size(split, "vocab_size")?;
-    if padded != target.padded_vocab {
-        return Err(Error::Key {
-            key: split.arch_key("vocab_size"),
-            detail: format!(
-                "is {padded}; the target's output matrix holds {} rows",
-                target.padded_vocab
-            ),
-        });
-    }
+    let (rank, unpadded) = head_size(split, tables, &target)?;
     let softcap = key_f32(split, "final_logit_softcapping")?;
     if softcap != target.softcap {
         return Err(Error::Key {
@@ -531,40 +618,58 @@ pub fn read_gguf(split: &Split, target: Target) -> Result<Draft, Error> {
         intermediate: key_size(split, "feed_forward_length")?,
         eps: key_f32(split, "attention.layer_norm_rms_epsilon")?,
         rope_theta: f64::from(key_f32(split, "rope.freq_base")?),
-        window: key_size(split, "attention.sliding_window")?,
+        window: window_of(split, tables)?,
         block: key_size(split, "block_size")?,
         taps: key_list(split, "target_layers", "sizes", |v| {
             v.as_unsigned().and_then(|n| usize::try_from(n).ok())
         })?,
-        rank: key_size(split, GGUF_RANK)?,
-        unpadded: key_size(split, "vocab_size_unpadded")?,
+        rank,
+        unpadded,
+        tables,
     };
     draft(stated, target)
 }
 
-/// Every tensor the draft reads, by the file's names, each with its shape rows first.
+/// Every tensor the draft reads, each with its shape rows first: by the folder's names, and by names
+/// beside them for what only a file of [`Tables::Ready`] holds (`layers.N.dflare_mix`,
+/// `markov_head.{dflare_mix, markov_w2}`, `embed_norm.weight`).
 #[must_use]
 pub fn tensors(d: &Draft) -> Vec<(String, Vec<usize>)> {
     let b = &d.backbone;
     let (h, hd, ff, r) = (b.hidden, b.head_dim, b.intermediate, d.rank);
     let (q, kv) = (b.heads * hd, b.kv_heads * hd);
     let model = |name: &str, shape: &[usize]| (name.to_string(), shape.to_vec());
-    let mut out = vec![
-        (
-            "fuse_weight".to_string(),
-            d.shape.fuse_dims().map_or_else(Vec::new, Vec::from),
-        ),
-        model("mask_embed", &[h]),
+    let (ids, taps) = (d.target.unpadded_vocab, d.shape.taps.len());
+    let mut out = match d.tables {
+        Tables::Trained => vec![
+            (
+                "fuse_weight".to_string(),
+                d.shape.fuse_dims().map_or_else(Vec::new, Vec::from),
+            ),
+            model("mask_embed", &[h]),
+            model("markov_head.hidden_out.weight", &[h, r]),
+            model("markov_head.hidden_out.bias", &[h]),
+        ],
+        Tables::Ready => vec![
+            model("markov_head.dflare_mix", &[taps]),
+            model("mask_embed", &[d.shape.block.saturating_sub(1), h]),
+            model("markov_head.markov_w2.weight", &[ids, r]),
+            model("markov_head.markov_w2.bias", &[ids]),
+            model("embed_norm.weight", &[h]),
+        ],
+    };
+    out.extend([
         model("norm.weight", &[h]),
         model("markov_head.dflare_norm.weight", &[h]),
-        model("markov_head.markov_w1.weight", &[d.target.padded_vocab, r]),
+        model("markov_head.markov_w1.weight", &[d.w1_rows(), r]),
         model("markov_head.rnn_proj.weight", &[3 * r, ROW.joint_in(r, h)]),
         model("markov_head.rnn_proj.bias", &[3 * r]),
-        model("markov_head.hidden_out.weight", &[h, r]),
-        model("markov_head.hidden_out.bias", &[h]),
-    ];
+    ]);
     for l in 0..b.layers {
         let at = |name: &str, shape: &[usize]| (format!("layers.{l}.{name}"), shape.to_vec());
+        if d.tables == Tables::Ready {
+            out.push(at("dflare_mix", &[taps]));
+        }
         out.extend([
             at("dflare_norm.weight", &[h]),
             at("input_layernorm.weight", &[h]),
@@ -626,7 +731,8 @@ pub fn check_gguf(d: &Draft, file: &Split) -> Result<(), Error> {
             name: name.clone(),
             detail,
         };
-        let g = gguf_name(name).ok_or_else(|| refuse("has no name in the GGUF draft".into()))?;
+        let g = gguf_name(d.tables, name)
+            .ok_or_else(|| refuse("has no name in the GGUF draft".into()))?;
         let (_, t) = file
             .find(&g)
             .ok_or_else(|| refuse(format!("is missing (the file's {g})")))?;
@@ -648,9 +754,26 @@ pub fn check_gguf(d: &Draft, file: &Split) -> Result<(), Error> {
     }
 }
 
-/// What a load builds beside the target's resident output matrix of type `matrix`, read in place.
+/// What a load builds beside the target's resident output matrix of type `matrix`, read in place. A
+/// matrix the load would fold trained tables through is one of Q8_0, BF16 or E4M3 codes, refused by
+/// name otherwise; ready tables go beside a matrix of any type a head reads.
 pub fn plan(d: &Draft, matrix: HeadMatrix) -> Result<Plan, Error> {
     let base = BaseHead::plan(matrix, HeadPlace::InPlace)?;
+    let folds = matches!(
+        matrix,
+        HeadMatrix::Q8_0
+            | HeadMatrix::Bf16
+            | HeadMatrix::Mxfp8
+            | HeadMatrix::Mxfp6
+            | HeadMatrix::Fp8B128
+    );
+    if d.tables == Tables::Trained && !folds {
+        return Err(Error::Unsupported(format!(
+            "the correction as trained over a target whose output matrix is {matrix:?}: the load \
+             folds it through a Q8_0, BF16 or E4M3 matrix; a file that holds the fold \
+             (`{GGUF_W2}`) takes any"
+        )));
+    }
     let fold = d
         .shape
         .fold()
@@ -664,7 +787,7 @@ pub fn plan(d: &Draft, matrix: HeadMatrix) -> Result<Plan, Error> {
         fold,
         fuse,
         joint: [3 * d.rank, ROW.joint_in(d.rank, d.backbone.hidden)],
-        w1_rows: d.target.padded_vocab,
+        w1_rows: d.w1_rows(),
     })
 }
 
@@ -848,7 +971,7 @@ mod tests {
             .filter(|(n, _)| n != drop)
             .map(|(n, s)| {
                 // A name of no draft tensor stands as the file's own.
-                let name = gguf_name(n).unwrap_or_else(|| n.clone());
+                let name = gguf_name(Tables::Trained, n).unwrap_or_else(|| n.clone());
                 let count: usize = s.iter().product();
                 let (type_id, nbytes) = match s.len() {
                     1 => (0, 4 * count),
@@ -877,7 +1000,7 @@ mod tests {
         let d = read(CONFIG).expect("the config reads");
         let want = tensors(&d);
         let file = gguf("", |_| {}, &want);
-        assert!(is_gguf(&file));
+        assert_eq!(gguf_tables(&file), Some(Tables::Trained));
         assert_eq!(
             read_gguf(&file, d.target.clone()).expect("the GGUF reads"),
             d
@@ -926,7 +1049,7 @@ mod tests {
             Err(Error::Unsupported(m)) if m.contains("89 ids for a target of 90")
         ));
         let unfused = gguf("fuse_weight", |_| {}, &want);
-        assert!(!is_gguf(&unfused));
+        assert_eq!(gguf_tables(&unfused), None);
         assert!(matches!(
             read_gguf(&unfused, d.target.clone()),
             Err(Error::Unsupported(_))
@@ -947,6 +1070,259 @@ mod tests {
             check_gguf(&d, &gguf("", |_| {}, &extra)),
             Err(Error::Tensor { name, .. }) if name == "blk.0.attn_q_ctx.weight"
         ));
+    }
+
+    /// The Mini as its file's header states it: 24 layers, the core 6..18 run three times.
+    fn mini() -> Target {
+        let core = LoopSpec {
+            core_start: 6,
+            core_end: 18,
+            passes: 3,
+            gate_rank: Some(32),
+            damp: false,
+            later_window: None,
+        };
+        Target::new(2304, (201_024, 200_058), 30.0, 24, Some(core)).expect("the Mini's facts")
+    }
+
+    /// The header of `dspark-Inkling-2-Mini-Q8_0.gguf` as published, less its tokenizer: each tensor
+    /// by the file's own name with ggml's dims, a matrix Q8_0 and a vector F32. `edit` is applied to
+    /// the keys and the tensors last.
+    fn published(
+        edit: impl Fn(&mut Vec<(String, GgufValue)>, &mut Vec<(String, Vec<u64>)>),
+    ) -> Split {
+        use gguf::write::{Layout, TensorDecl};
+        let u = GgufValue::U32;
+        let f = GgufValue::F32;
+        let bools = |v: &[bool]| GgufValue::Array(v.iter().map(|&b| GgufValue::Bool(b)).collect());
+        let mut kvs: Vec<(String, GgufValue)> = [
+            ("block_count", u(3)),
+            ("context_length", u(1_048_576)),
+            ("embedding_length", u(2304)),
+            ("feed_forward_length", u(9216)),
+            ("attention.head_count", u(24)),
+            ("attention.head_count_kv", u(8)),
+            ("attention.key_length", u(128)),
+            ("attention.value_length", u(128)),
+            ("rope.dimension_count", u(128)),
+            ("rope.freq_base", f(1e6)),
+            ("attention.layer_norm_rms_epsilon", f(1e-6)),
+            ("attention.sliding_window", u(1025)),
+            (
+                "attention.sliding_window_pattern",
+                bools(&[true, false, true]),
+            ),
+            ("final_logit_softcapping", f(30.0)),
+            ("block_size", u(8)),
+            (
+                "target_layers",
+                GgufValue::Array([5, 23, 41, 48].map(u).to_vec()),
+            ),
+            ("sample_from_anchor", GgufValue::Bool(false)),
+            ("has_confidence_head", GgufValue::Bool(false)),
+            ("has_markov_context", GgufValue::Bool(true)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (format!("dflash.{k}"), v))
+        .collect();
+        kvs.insert(
+            0,
+            (
+                gguf::GENERAL_ARCHITECTURE.to_string(),
+                GgufValue::String("dflash".into()),
+            ),
+        );
+        let mut tensors: Vec<(String, Vec<u64>)> = Vec::new();
+        for l in 0..3 {
+            for (stem, dims) in [
+                ("ctx_mix", &[4][..]),
+                ("ctx_norm", &[2304]),
+                ("attn_norm", &[2304]),
+                ("ffn_down", &[9216, 2304]),
+                ("ffn_gate", &[2304, 9216]),
+                ("ffn_up", &[2304, 9216]),
+                ("ffn_norm", &[2304]),
+                ("attn_k_norm", &[128]),
+                ("attn_k_ctx_norm", &[128]),
+                ("attn_k", &[2304, 1024]),
+                ("attn_k_ctx", &[2304, 1024]),
+                ("attn_output", &[3072, 2304]),
+                ("attn_q_norm", &[128]),
+                ("attn_q", &[2304, 3072]),
+                ("attn_v", &[2304, 1024]),
+                ("attn_v_ctx", &[2304, 1024]),
+            ] {
+                tensors.push((format!("blk.{l}.{stem}.weight"), dims.to_vec()));
+            }
+        }
+        for (name, dims) in [
+            ("markov_ctx_mix.weight", &[4][..]),
+            ("markov_ctx_norm.weight", &[2304]),
+            ("markov_w1.weight", &[256, 200_058]),
+            ("joint_proj.bias", &[768]),
+            ("joint_proj.weight", &[5120, 768]),
+            ("mask_embd.weight", &[2304, 7]),
+            ("output_norm.weight", &[2304]),
+            ("token_embd_norm.weight", &[2304]),
+            ("markov_w2.weight", &[256, 200_058]),
+            ("markov_w2.bias", &[200_058]),
+        ] {
+            tensors.push((name.to_string(), dims.to_vec()));
+        }
+        edit(&mut kvs, &mut tensors);
+        let decls = tensors
+            .into_iter()
+            .map(|(name, dims)| {
+                let count: u64 = dims.iter().product();
+                let (type_id, nbytes) = match dims.len() {
+                    1 => (0, 4 * count),
+                    _ => (8, count / 32 * 34),
+                };
+                TensorDecl {
+                    name,
+                    dims,
+                    type_id,
+                    nbytes,
+                }
+            })
+            .collect();
+        let layout = Layout::new(&kvs, decls).expect("the header lays out");
+        let path = std::env::temp_dir().join(format!(
+            "bloomery-ink2-published-{}.gguf",
+            std::process::id()
+        ));
+        Split::header_only(path, &layout).expect("the header-only split opens")
+    }
+
+    /// The published file, which states neither a rank nor a vocabulary and holds its tables ready,
+    /// reads as the Mini's draft: the rank and the ids off its tables, a window one short of its key,
+    /// the taps of the looped trunk, and every tensor of the file one the draft reads, at its shape.
+    /// Beside a target whose output is a K-quant or an i-quant it plans as beside a Q8_0 one.
+    ///
+    /// Mutants: the window as the key states it (1,025); `markov_w1` at the padded ids (its tensor
+    /// refused); `dflare_mix` named as the trained form names no tensor (refused as missing).
+    #[test]
+    fn the_published_gguf_states_the_minis_draft() {
+        let file = published(|_, _| {});
+        assert_eq!(gguf_tables(&file), Some(Tables::Ready));
+        let d = read_gguf(&file, mini()).expect("the published header reads");
+        check_gguf(&d, &file).expect("the header holds the draft and nothing else");
+        assert_eq!(tensors(&d).len(), 58);
+        let b = &d.backbone;
+        assert_eq!(
+            (d.rank, d.shape.block, b.window, b.windowed.as_slice()),
+            (256, 8, Some(1024), [true, false, true].as_slice())
+        );
+        assert_eq!(d.shape.vocab, DraftVocab::Full { n: 200_058 });
+        let at = |application, layer, pass| TapRow::Entering {
+            application,
+            visit: Visit { layer, pass },
+        };
+        assert_eq!(
+            d.taps,
+            vec![at(5, 5, 0), at(23, 11, 1), at(41, 17, 2), TapRow::Final]
+        );
+        for matrix in [HeadMatrix::Q5K, HeadMatrix::LowBit, HeadMatrix::Q8_0] {
+            let p = plan(&d, matrix).expect("the plan");
+            assert_eq!(
+                (p.w1_rows, p.fold.rows, p.fuse, p.joint),
+                (200_058, 200_058, [4, 4], [768, 5120])
+            );
+        }
+    }
+
+    /// The same draft in its two writings differs in the tables alone: over one target, the small
+    /// config's numbers give one shape, one backbone and one set of taps.
+    #[test]
+    fn the_ready_tables_change_the_tensors_and_not_the_draft() {
+        let d = read(CONFIG).expect("the config reads");
+        let ready = Draft {
+            tables: Tables::Ready,
+            ..d.clone()
+        };
+        let (a, b) = (tensors(&d), tensors(&ready));
+        let only = |x: &[(String, Vec<usize>)], y: &[(String, Vec<usize>)]| -> Vec<String> {
+            x.iter()
+                .filter(|(n, _)| !y.iter().any(|(m, _)| m == n))
+                .map(|(n, _)| n.clone())
+                .collect()
+        };
+        assert_eq!(
+            only(&a, &b),
+            [
+                "fuse_weight",
+                "markov_head.hidden_out.weight",
+                "markov_head.hidden_out.bias"
+            ]
+        );
+        assert_eq!(
+            only(&b, &a),
+            [
+                "markov_head.dflare_mix",
+                "markov_head.markov_w2.weight",
+                "markov_head.markov_w2.bias",
+                "embed_norm.weight",
+                "layers.0.dflare_mix",
+                "layers.1.dflare_mix"
+            ]
+        );
+        assert_eq!((d.w1_rows(), ready.w1_rows()), (96, 90));
+    }
+
+    /// A published file for another target or shape is refused by name, and so is the trained form
+    /// beside an output matrix the load cannot fold through, where the ready one is not.
+    ///
+    /// Mutant: the plan without its fold's types takes the trained form over Q5_K.
+    #[test]
+    fn a_published_gguf_for_another_target_is_refused_by_name() {
+        let key = |name: &'static str, v: GgufValue| {
+            let file = published(|kvs, _| {
+                let at = format!("dflash.{name}");
+                match kvs.iter_mut().find(|(k, _)| *k == at) {
+                    Some(kv) => kv.1 = v.clone(),
+                    None => kvs.push((at, v.clone())),
+                }
+            });
+            match read_gguf(&file, mini()) {
+                Err(Error::Key { key: k, .. }) => assert_eq!(k, format!("dflash.{name}")),
+                other => panic!("{name}: {other:?}"),
+            }
+        };
+        key("attention.causal", GgufValue::Bool(true));
+        key("sample_from_anchor", GgufValue::Bool(true));
+        key("attention.sliding_window", GgufValue::U32(1));
+        key("final_logit_softcapping", GgufValue::F32(50.0));
+        let short = published(|_, t| {
+            for (_, dims) in t.iter_mut().filter(|(n, _)| n.starts_with("markov_w")) {
+                *dims.last_mut().expect("dims") = 200_000;
+            }
+        });
+        assert!(matches!(
+            read_gguf(&short, mini()),
+            Err(Error::Unsupported(m)) if m.contains("200000 ids for a target of 200058")
+        ));
+        let bare = published(|_, t| t.retain(|(n, _)| n != "markov_ctx_mix.weight"));
+        assert!(matches!(
+            read_gguf(&bare, mini()),
+            Err(Error::Unsupported(m)) if m.contains("not an Inkling 2 DSpark draft")
+        ));
+        let d = read_gguf(&published(|_, _| {}), mini()).expect("the published header reads");
+        let one_mask = published(|_, t| {
+            for (_, dims) in t.iter_mut().filter(|(n, _)| n == "mask_embd.weight") {
+                dims[1] = 1;
+            }
+        });
+        assert!(matches!(
+            check_gguf(&d, &one_mask),
+            Err(Error::Tensor { name, .. }) if name == "mask_embed"
+        ));
+        let trained = read(CONFIG).expect("the config reads");
+        for matrix in [HeadMatrix::Q5K, HeadMatrix::LowBit, HeadMatrix::Nvfp4] {
+            assert!(matches!(
+                plan(&trained, matrix),
+                Err(Error::Unsupported(m)) if m.contains("folds it through")
+            ));
+        }
     }
 
     /// The Inkling 2 Mini's folder (`$BLOOMERY_INKLING2_HF`): its config reads, `mtp.safetensors`'s
