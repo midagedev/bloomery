@@ -3550,8 +3550,8 @@ impl DownForm {
     ///
     /// Why two tiles: on an RTX 5090, with Flash-Next's 324 rows of 10,240
     /// values, a mix takes less time by 34 us up to 64 columns with its down in
-    /// the fine tile, by 27 at 256, 14 at 512 and 8 at 1,024, and more by 19 at
-    /// 2,107 and 72 at 4,096 [measured, `docs/cards/hcdown-tile.card`].
+    /// the fine tile, by 27 at 256, 14 at 512 and 8 at 1,024, and more by 24 at
+    /// 1,536, 19 at 2,107 and 72 at 4,096 [measured, `docs/cards/hcdown-tile.card`].
     /// - While a launch has fewer blocks than the card has multiprocessors it
     ///   lasts as long as one block: 40 stages of about a microsecond in the
     ///   whole tile, 20 of about 0.3 in the fine one [derived].

@@ -29,5 +29,5 @@ decide-below: the fine tile costs more than its reads; with the sign at 64 colum
 decide-above: the reads are cheaper than the 4,096-column server runs say; the 1,024 row decides, and if it is positive too a shape
   between 1,024 and 2,107 columns is added and run before FINE_MOST moves
 # RESULT 2027-01-02 (RTX 5090, tree fd3a2e2f3, lease held, both forms one set of bits): fine_saved_us 34.4 at 1 column, 34.0 at 4, 34.7 at 8, 34.9 at 17, 33.8 at 64,
-#   26.7 at 256, 13.6 at 512, 8.1 at 1,024, -18.5 at 2,107, -72.3 at 4,096. Over the band at 256 and still positive at 1,024: FINE_MOST goes from 448 to 1,024. It goes no
-#   further without a row between 1,024 and 2,107, which hcwide_fnext_m1536 is for.
+#   26.7 at 256, 13.6 at 512, 8.1 at 1,024, -18.5 at 2,107, -72.3 at 4,096. Over the band at 256 and still positive at 1,024: FINE_MOST goes from 448 to 1,024. The row
+#   between, hcwide_fnext_m1536, run on tree e2a75edbb: -23.7. So it stays at 1,024.
