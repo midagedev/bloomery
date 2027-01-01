@@ -165,7 +165,10 @@ pub(super) trait PairSteps {
 /// Every thread of the block calls it, converged, and no thread still reads a stage.
 #[inline(always)]
 unsafe fn walk<S: PairSteps, const EXACT: bool>(s: &S, nx: usize, acc: &mut Cells) -> bool {
-    let (cut, steps) = (s.cut(), s.steps());
+    let cut = s.cut();
+    // The count is 32 bits for the lane's registers (`pair.rs`, `Words`); a row of a stack that `offsets_fit`
+    // has fewer steps than bytes.
+    let steps = s.steps() as u32;
     let mut off = false;
     // SAFETY: step 0 into stage 0, which this fn's contract leaves free; one group commits its copies.
     unsafe {
@@ -173,10 +176,10 @@ unsafe fn walk<S: PairSteps, const EXACT: bool>(s: &S, nx: usize, acc: &mut Cell
         cp_async_commit_group();
         s.land(s.ask(0, true), 0, true, 0);
     }
-    let mut h = 0usize;
-    while h < steps {
-        let st = h & 1;
-        let more = h + 1 < steps;
+    let mut k = 0u32;
+    while k < steps {
+        let (h, st) = (k as usize, (k & 1) as usize);
+        let more = k + 1 < steps;
         // SAFETY: step h + 1 < steps where asked for. One group of copies a step and none newer, so waiting for
         // all leaves step h's complete; the barrier publishes them and step h's rows, and tells that every warp
         // is done with the stage of step h - 1, which step h + 1's copies fill.
@@ -231,7 +234,7 @@ unsafe fn walk<S: PairSteps, const EXACT: bool>(s: &S, nx: usize, acc: &mut Cell
         }
         // SAFETY: stage st ^ 1's rows are read after the next step's barrier.
         unsafe { s.land(asked, h + 1, more, st ^ 1) };
-        h += 1;
+        k += 1;
     }
     off
 }
