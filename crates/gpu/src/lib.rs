@@ -225,8 +225,8 @@ pub type NemotronHModel = GpuModel<arch::nemotron_h::Body>;
 pub type NemotronHMoeModel = GpuModel<arch::nemotron_h_moe::Body>;
 pub use tensor::{
     DeviceTensor, HostFill, LentUploads, PartedBuffer, PinnedStage, Pitched, Q8Act, TensorWindow,
-    Window, WindowMut, copy_row, dtod_2d, fill_u32_async, host_filled, host_filled_beside, to_host,
-    upload_2d, window, write_u32_async,
+    Window, WindowMut, copy_row, dtod_2d, fill_u32_async, host_filled, host_filled_beside,
+    pinned_zeroed, to_host, upload_2d, window, write_u32_async,
 };
 
 /// Host-side failure: context creation, module loading, device allocation,
@@ -366,17 +366,20 @@ pub enum GpuError {
         held_polls: u32,
         held_now: usize,
     },
-    /// The card had no memory for a buffer ([`room::elastic::no_buffer`]). `what` is the entry
+    /// The driver had no memory for a buffer ([`room::elastic::no_buffer`]). `what` is the entry
     /// point that asked and `name` the tensor or the part of the load the buffer is for, `None`
-    /// until a caller that knows it says so ([`GpuError::for_buffer`]). `bytes` is what was asked,
-    /// `None` where the allocation was made below any entry of ours; `free` the card's free bytes
-    /// read right after the refusal, `None` when they could not be read; `source` the driver's
-    /// refusal.
+    /// until a caller that knows it says so ([`GpuError::for_buffer`]). `memory` says whose memory
+    /// was asked, which the driver's code does not: it is one code for the card's and for the
+    /// host's page-locked memory. `bytes` is what was asked, `None` where the allocation was made
+    /// below any entry of ours. `free` holds the card's free bytes and the host's available bytes,
+    /// both read right after the refusal, `None` when one could not be read; `source` is the
+    /// driver's refusal.
     NoBuffer {
         what: &'static str,
         name: Option<String>,
+        memory: Memory,
         bytes: Option<usize>,
-        free: Option<usize>,
+        free: FreeBytes,
         source: cuda_core::DriverError,
     },
     /// A room's fit could not back the pages the rows a sequence reached
@@ -407,6 +410,49 @@ pub enum GpuError {
     /// moved and the model is not poisoned; the slot's own reset gives its
     /// pages back and leaves it whole.
     SlotRoom { slot: usize, source: Box<GpuError> },
+}
+
+/// Whose memory a refused buffer asked for ([`GpuError::NoBuffer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Memory {
+    /// The card's.
+    Card,
+    /// The host's, page-locked for the card (`cuMemAllocHost`, `cuMemHostAlloc`,
+    /// `cuMemHostRegister`).
+    Host,
+    /// The refusal came from a call that does not say: the driver answers both with one code.
+    Unsaid,
+}
+
+impl std::fmt::Display for Memory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Memory::Card => "card memory",
+            Memory::Host => "page-locked host memory",
+            Memory::Unsaid => "memory (the card's or the host's, the driver does not say)",
+        })
+    }
+}
+
+/// What a refused buffer left ([`GpuError::NoBuffer`]): the card's free bytes and the host's
+/// available bytes, `None` for one that could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeBytes {
+    pub card: Option<usize>,
+    pub host: Option<u64>,
+}
+
+impl std::fmt::Display for FreeBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.card {
+            Some(b) => write!(f, "the card has {b} B free")?,
+            None => write!(f, "the card's free bytes could not be read")?,
+        }
+        match self.host {
+            Some(b) => write!(f, " and the host {b} B available"),
+            None => write!(f, " and the host's available bytes could not be read"),
+        }
+    }
 }
 
 impl GpuError {
@@ -464,12 +510,14 @@ impl GpuError {
             GpuError::NoBuffer {
                 what,
                 name: None,
+                memory,
                 bytes,
                 free,
                 source,
             } => GpuError::NoBuffer {
                 what,
                 name: Some(name.to_owned()),
+                memory,
                 bytes,
                 free,
                 source,
@@ -795,21 +843,18 @@ impl std::fmt::Display for GpuError {
             GpuError::NoBuffer {
                 what,
                 name,
+                memory,
                 bytes,
                 free,
                 source,
             } => {
                 let name = name.as_deref().unwrap_or("an unnamed buffer");
-                write!(f, "{what}: no card memory for {name}: ")?;
+                write!(f, "{what}: no {memory} for {name}: ")?;
                 match bytes {
-                    Some(b) => write!(f, "{b} B asked, ")?,
-                    None => write!(f, "its bytes are not known here, ")?,
+                    Some(b) => write!(f, "{b} B asked; ")?,
+                    None => write!(f, "its bytes are not known here; ")?,
                 }
-                match free {
-                    Some(b) => write!(f, "{b} B free on the card after the refusal")?,
-                    None => write!(f, "the card's free bytes could not be read")?,
-                }
-                write!(f, ": {source}")
+                write!(f, "after the refusal {free}: {source}")
             }
             GpuError::NoRoom {
                 what,

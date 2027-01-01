@@ -283,7 +283,7 @@ impl MediaStage {
     fn new(stream: &CudaStream, width: usize) -> Result<MediaStage, GpuError> {
         let ctx = stream.context();
         Ok(MediaStage {
-            host: PinnedHostBuffer::zeroed(ctx, 0)?,
+            host: crate::tensor::pinned_zeroed(ctx, 0, "cuMemAllocHost (the image rows)")?,
             copied: ctx.new_event_with_flags(None)?,
             width,
             spans: Vec::new(),
@@ -305,7 +305,11 @@ impl MediaStage {
         self.end();
         let total: usize = spans.iter().map(|s| s.rows.len()).sum();
         if total > self.host.len() {
-            self.host = PinnedHostBuffer::zeroed(stream.context(), total)?;
+            self.host = crate::tensor::pinned_zeroed(
+                stream.context(),
+                total,
+                "cuMemAllocHost (the image rows)",
+            )?;
         }
         let mut from = 0;
         for s in spans {

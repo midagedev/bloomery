@@ -240,7 +240,11 @@ impl DraftTaps {
         let out = rows * self.width();
         if self.stage.as_ref().is_none_or(|b| b.len() < out) {
             self.copied.synchronize()?;
-            self.stage = Some(PinnedHostBuffer::zeroed(&self.ctx, out)?);
+            self.stage = Some(crate::tensor::pinned_zeroed(
+                &self.ctx,
+                out,
+                "cuMemAllocHost (the draft's taps)",
+            )?);
         }
         if self.rows_out.len() < out {
             self.rows_out = host_filled(out);

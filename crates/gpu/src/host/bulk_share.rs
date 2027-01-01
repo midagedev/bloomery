@@ -708,7 +708,11 @@ impl Rows {
         let chunks = (0..chunks)
             .map(|_| {
                 Ok(Mutex::new(ChunkRows {
-                    x: PinnedHostBuffer::zeroed(ctx, rows * shape.hidden)?,
+                    x: crate::tensor::pinned_zeroed(
+                        ctx,
+                        rows * shape.hidden,
+                        "cuMemAllocHost (the bulk share's rows)",
+                    )?,
                     sums: PinnedStage::new(ctx, rows * shape.hidden)?,
                     owner: None,
                 }))
@@ -790,8 +794,16 @@ impl Port {
         let ctx = gpu.context();
         Ok(Port {
             down: down.clone(),
-            weights: PinnedHostBuffer::zeroed(ctx, rows * used)?,
-            ids: PinnedHostBuffer::zeroed(ctx, rows * used)?,
+            weights: crate::tensor::pinned_zeroed(
+                ctx,
+                rows * used,
+                "cuMemAllocHost (the bulk share's weights)",
+            )?,
+            ids: crate::tensor::pinned_zeroed(
+                ctx,
+                rows * used,
+                "cuMemAllocHost (the bulk share's ids)",
+            )?,
             pieces: vec![Piece::new(down)?],
             sent: 0,
             m: 0,

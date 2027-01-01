@@ -65,7 +65,7 @@ impl Pool {
     /// place the pool allocates.
     fn grow(&mut self, ctx: &Arc<CudaContext>, size: usize) -> Result<(), GpuError> {
         let t = Instant::now();
-        let mem = PinnedHostBuffer::<u8>::zeroed(ctx, size)?;
+        let mem = crate::tensor::pinned_zeroed::<u8>(ctx, size, "cuMemAllocHost (a staging slab)")?;
         self.grown_ms += t.elapsed().as_secs_f64() * 1e3;
         self.grown += 1;
         self.held += size;

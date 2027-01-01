@@ -213,7 +213,11 @@ impl RowTail {
     pub fn new(gpu: &Gpu, planes: usize, used: usize) -> Result<RowTail, GpuError> {
         let ctx = gpu.context();
         Ok(RowTail {
-            ids: PinnedHostBuffer::zeroed(ctx, tail_bytes(planes, used) / size_of::<u32>())?,
+            ids: crate::tensor::pinned_zeroed(
+                ctx,
+                tail_bytes(planes, used) / size_of::<u32>(),
+                "cuMemAllocHost (the last rows' ids)",
+            )?,
             planes,
             used,
             held: 0..0,

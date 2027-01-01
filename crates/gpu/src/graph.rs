@@ -11,6 +11,7 @@
 //! replay is the common starting line, not an optimization to earn later.
 
 use crate::GpuError;
+use crate::room::elastic::no_pinned;
 use cuda_core::{
     CudaContext, CudaEvent, CudaStream, DeviceBuffer, DeviceCopy, DriverError, PinnedHostBuffer,
     sys,
@@ -33,8 +34,9 @@ pub(crate) fn cu(result: sys::CUresult, what: &'static str) -> Result<(), GpuErr
     })
 }
 
-/// A driver result as cuda-core's error, for [`CudaContext::record_err`] on a
-/// drop path, where nothing can return it.
+/// A driver result as cuda-core's error: for [`CudaContext::record_err`] on a
+/// drop path, where nothing can return it, and for a refusal of page-locked
+/// memory, which names more than its call ([`no_pinned`]).
 fn driver(result: sys::CUresult) -> Result<(), DriverError> {
     if result == sys::cudaError_enum_CUDA_SUCCESS {
         Ok(())
@@ -942,7 +944,7 @@ impl MappedHost {
                 sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP | flags,
             )
         };
-        cu(rc, what)?;
+        driver(rc).map_err(|e| no_pinned(what, bytes, e))?;
         let mut dev: sys::CUdeviceptr = 0;
         // SAFETY: `host` is the mapped allocation just made; the flags must be 0.
         let rc = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, host, 0) };
@@ -1032,7 +1034,7 @@ impl MappedHost {
                 sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_DEVICEMAP,
             )
         };
-        cu(rc, what)?;
+        driver(rc).map_err(|e| no_pinned(what, bytes, e))?;
         let mut dev: sys::CUdeviceptr = 0;
         // SAFETY: the context is current (bound above), `dev` is a live local
         // the call writes, and `host` is the mapping registered just above;
@@ -1447,10 +1449,7 @@ impl<T: DeviceCopy> StagedRows<T> {
         let len = rows.checked_mul(width).ok_or_else(|| {
             GpuError::shape("StagedRows::new", format!("{rows} rows of {width} values"))
         })?;
-        let staging = PinnedHostBuffer::zeroed(ctx, len).map_err(|source| GpuError::Driver {
-            op: Some(op),
-            source,
-        })?;
+        let staging = crate::tensor::pinned_zeroed(ctx, len, op)?;
         Ok(StagedRows {
             flags: HostFlags::new(ctx, rows)?,
             staging,

@@ -863,7 +863,11 @@ pub fn attach(m: &mut GlimmerModel, head: HostHead) -> Result<(), GpuError> {
             if body.host.is_some() { "some" } else { "none" }
         )));
     }
-    let page = PinnedHostBuffer::zeroed(gpu.context(), crate::PASS_ROWS * body.hidden)?;
+    let page = bloomery_gpu::pinned_zeroed(
+        gpu.context(),
+        crate::PASS_ROWS * body.hidden,
+        "cuMemAllocHost (the host head's rows)",
+    )?;
     body.host = Some(HostPart {
         head,
         page,

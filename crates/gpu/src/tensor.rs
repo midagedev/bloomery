@@ -5,7 +5,7 @@
 
 use crate::GpuError;
 use crate::graph::cu;
-use crate::room::elastic::no_buffer;
+use crate::room::elastic::{no_buffer, no_pinned};
 use cuda_core::{
     CudaContext, CudaEvent, CudaStream, DeviceBuffer, DeviceCopy, PinnedHostBuffer, sys,
 };
@@ -411,6 +411,18 @@ pub fn to_host<T: HostFill>(
     Ok(host)
 }
 
+/// `len` zeroed elements of page-locked host memory in `ctx`, for the buffer `what` names
+/// (`cuMemAllocHost (the upload ring)`). The driver refuses it with the code it refuses the
+/// card's memory with, so a refusal says it was the host's ([`crate::GpuError::NoBuffer`]).
+pub fn pinned_zeroed<T: DeviceCopy>(
+    ctx: &Arc<CudaContext>,
+    len: usize,
+    what: &'static str,
+) -> Result<PinnedHostBuffer<T>, GpuError> {
+    PinnedHostBuffer::zeroed(ctx, len)
+        .map_err(|e| no_pinned(what, len.saturating_mul(size_of::<T>()), e))
+}
+
 /// Reusable page-locked host staging buffer paired with a completion event for
 /// asynchronous host-to-device uploads without `stream.synchronize()` stalls.
 /// This is the single owner of the pinned-host + completion-event invariant
@@ -425,7 +437,7 @@ impl<T: DeviceCopy> PinnedStage<T> {
     /// Allocate a zeroed pinned staging buffer of `len` elements in `ctx`.
     pub fn new(ctx: &Arc<CudaContext>, len: usize) -> Result<Self, GpuError> {
         Ok(Self {
-            host: PinnedHostBuffer::zeroed(ctx, len)?,
+            host: pinned_zeroed(ctx, len, "cuMemAllocHost (PinnedStage)")?,
             copied: ctx.new_event_with_flags(None)?,
         })
     }
@@ -677,7 +689,7 @@ impl<T: DeviceCopy> PinnedRead<T> {
     /// Allocate a zeroed pinned readback buffer of `len` elements in `ctx`.
     pub fn new(ctx: &Arc<CudaContext>, len: usize) -> Result<Self, GpuError> {
         Ok(Self {
-            host: PinnedHostBuffer::zeroed(ctx, len)?,
+            host: pinned_zeroed(ctx, len, "cuMemAllocHost (PinnedRead)")?,
             copied: ctx.new_event_with_flags(None)?,
         })
     }

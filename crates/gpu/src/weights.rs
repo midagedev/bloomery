@@ -3722,14 +3722,18 @@ mod tests {
             let e = got.err().expect("64 TiB on a card");
             assert!(crate::is_card_oom(&e), "{e}");
             let crate::GpuError::NoBuffer {
-                name, bytes, free, ..
+                name,
+                memory: crate::Memory::Card,
+                bytes,
+                free,
+                ..
             } = &e
             else {
                 panic!("{want}: {e}");
             };
             assert_eq!(name.as_deref(), Some(want));
             assert_eq!(*bytes, Some(SIDE * SIDE * 4));
-            assert!(free.is_some_and(|b| b > 0), "{e}");
+            assert!(free.card.is_some_and(|b| b > 0), "{e}");
         }
     }
 
