@@ -114,7 +114,7 @@ mod tests {
     /// its launch reads the previous layer's.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_a_launch_reads_its_own_layers_places() {
+    fn hw_held_a_launch_reads_its_own_layers_places() {
         const WORDS: usize = 512;
         const WAIT: Duration = Duration::from_millis(50);
         let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");

@@ -1307,8 +1307,17 @@ impl HostFlags {
 
     /// Enqueue on `stream` a wait until flag `i` is raised: one batch of
     /// [`FLAG_WAIT_OPS`] stream memory operation, one graph node when
-    /// captured. Capturable, allocation-free.
+    /// captured. Capturable, allocation-free. In this crate's tests the caller
+    /// shuts the stream by hand, so it runs alone
+    /// (`checkpoint::hold::require_serial_pass`).
     pub fn enqueue_wait(&self, stream: &CudaStream, i: usize) -> Result<(), GpuError> {
+        #[cfg(test)]
+        crate::checkpoint::hold::require_serial_pass("HostFlags::enqueue_wait");
+        self.wait_for(stream, i)
+    }
+
+    /// [`HostFlags::enqueue_wait`] of a flag a service raises.
+    fn wait_for(&self, stream: &CudaStream, i: usize) -> Result<(), GpuError> {
         self.word(i, "HostFlags::enqueue_wait")?;
         let mut ops = [op_wait_geq(self.page.dev_at(i * FLAG_STRIDE), 1)];
         const _: () = assert!(FLAG_WAIT_OPS == 1);
@@ -1460,7 +1469,7 @@ impl<T: DeviceCopy> StagedRows<T> {
                 format!("{len} values of a row at {at} of {}", dst.len()),
             ));
         }
-        self.flags.enqueue_wait(stream, row)?;
+        self.flags.wait_for(stream, row)?;
         // SAFETY: the destination is values `at .. at + len` of `dst`
         // (checked above), borrowed mutably for the enqueue; the source is
         // the row in page-locked memory this value owns, whose owner drops
@@ -1881,7 +1890,7 @@ mod tests {
     /// launch.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_host_flag_holds_a_copy_until_raised() {
+    fn hw_held_a_host_flag_holds_a_copy_until_raised() {
         const N: usize = 1024;
         let (ctx, stream) = capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
         let flags = HostFlags::new(&ctx, 2).expect("two host flags");

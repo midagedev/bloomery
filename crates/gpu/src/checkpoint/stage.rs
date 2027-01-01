@@ -134,7 +134,7 @@ mod tests {
     /// [`CopyStage::end`] (the third reads the next owner's bytes).
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_a_staged_copy_holds_its_own_mark() {
+    fn hw_held_a_staged_copy_holds_its_own_mark() {
         let (ctx, engine) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
         let copy = ctx.new_stream().expect("a copy stream");
         let holds = HostFlags::new(&ctx, 3).expect("the holds");
