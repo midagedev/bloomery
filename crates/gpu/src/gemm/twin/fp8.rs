@@ -182,7 +182,7 @@ mod round {
     #[inline(always)]
     pub(super) fn scale(amax: f32) -> (u32, f32) {
         let bits = (amax * (1.0 / 448.0)).to_bits();
-        let exp = ((bits >> 23) + u32::from(bits & 0x7f_ffff != 0)).clamp(1, 254);
+        let exp = ((bits >> 23) + u32::from(bits & 0x7f_ffff != 0)).clamp(10, 254);
         (exp, f32::from_bits((254 - exp) << 23))
     }
 }
@@ -491,7 +491,7 @@ mod tests {
             let s = 2f64.powi(exp - 127);
             let amax = want.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));
             // A block of zeros has the least scale of the format.
-            let least = amax > 224.0 * s * 0.999_999 || (amax == 0.0 && exp == 1);
+            let least = amax > 224.0 * s * 0.999_999 || (amax == 0.0 && exp == 10);
             assert!(
                 amax <= 448.0 * s * 1.000_001 && least,
                 "{ty:?} block {b}: scale {s:e} for {amax:e}"
