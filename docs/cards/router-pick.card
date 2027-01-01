@@ -12,6 +12,13 @@
 # fused rows says whether it is. Over 48 layers 243 us of Flash-Next's 8.5 ms pass; Qwen4 has 176 of its router's 507 us on the
 # path, so about 35 of the 97 it saves.
 # The run is router-rows.card's, which decides the smaller change first: this card's term is read off the same rows.
+# RESULT (2027-01-01, just bench-picks --arm router_, RTX 5090, 32 arms bits=equal, A/A within 0.05) [measured], us a launch saved
+# against the scan at 3 rows, as rounds / list / rounds_at_once / list_at_once: Flash-Next fused, 10 picks 1.68 / 1.78 / 2.06 / 2.20 of
+# 13.92; Qwen4 fused, 8 picks 0.61 / 0.62 / 0.79 / 0.77. At 8 rows the list falls behind: 1.85 against 2.09, and 0.39 against 0.80. At
+# one pick it loses to the scan on Qwen4 by 0.10 to 0.21, where rounds_at_once saves 0.16 to 0.19. routing_us 4.37 and 2.34.
+# OUTCOME: below the band. The scan cost 4.4 us where the latency count said 6.2: a round of it is 0.27 us (512) and 0.18 (256), not
+# 0.46 and 0.30. The term is on the path all the same, so the softmax at once stays for every router, with rounds up to 8 picks and the
+# list from 9 (`route_pick::LIST_FROM`); the scan and the serial softmax left the engine.
 kind: profile
 question: does the routing warp cost a third of its time when no pick waits for the one before it?
 term: list_at_once_saved_us in `kcal routed label=router_fnext_fused_u10_m3`, RTX 5090 (just bench-picks --arm router_)

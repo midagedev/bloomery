@@ -1,28 +1,29 @@
-//! The gated router's routing warp in every form ([`Arm`]), for the pick bench (`bench_picks --arm
-//! router_`) and the test that holds the forms to one another's bits. No engine path launches it.
+//! The gated router's routing warp in each form of its pick ([`Arm`]), and the logits of a BF16 weight from a block that no
+//! engine entry has ([`Block::Split`]), for the pick bench (`bench_picks --arm router_`) and the test that holds the forms
+//! to the contract's bits. No engine path launches it.
 //!
 //! An entry takes the arm as a launch argument and is otherwise the engine's: the routing alone at
 //! 128, 256 and 512 experts (`qwen35moe_router_route`; the engine has no 128), and the two fused
 //! launches the served files run, 512 experts over a BF16 weight
 //! (`qwen35moe_router_fused_512_bf16_mma`, Qwen3.8-Flash-Next) and 256 over an F32 weight and BF16
 //! pairs (`qwen35moe_router_pairs`, Qwen4-35B-A3B). [`Arm::Unrouted`] leaves the routing out, so a
-//! fused launch less it is the routing's share of that launch. A fused launch takes the weight rows a
-//! block computes too, which its grid carries (the engine's launcher picks them by the card's
-//! multiprocessors).
+//! fused launch less it is the routing's share of that launch.
 
 use super::router::gated::RouterWeight;
 use super::router::{
-    F32Vecs, RouteForm, gated_mma_fused_body, gated_pairs_body, gated_route_body, route_warp_gated,
+    Bf16Vecs, F32Vecs, RouteForm, gated_mma_fused_body, gated_pairs_body, gated_route_body,
+    route_warp_gated,
 };
 use crate::fault::{FaultSink, FaultSite};
 use crate::gemm::{NARROW_ROWS, NARROW_WORDS};
-use crate::route_pick::{LIST, ROUNDS, RouteOut, SCAN};
+use crate::route_core::{sigmoid, take};
+use crate::route_pick::RouteOut;
 use crate::route_softmax::{FUSED_THREADS_U32, FUSED_WARPS, MAX_TOKENS, RouterBufs};
 use crate::tensor::check_alignment;
 use crate::{GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::vector::{F32x4, U32x4, as_vectors};
-use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract};
+use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, warp};
 use cuda_host::cuda_module;
 use std::sync::Arc;
 
@@ -30,40 +31,192 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Arm {
-    /// A walk and a butterfly a slot, and the softmax an entry at a time.
-    Scan = 0,
-    /// Two reductions a slot over entries in registers.
+    /// The contract written out ([`contract_warp`]), what the other forms' bits are held to.
+    Contract = 0,
+    /// The engine's routing with rounds at every pick count.
     Rounds = 1,
-    /// The entries at or above a bound, listed and ranked once.
+    /// The engine's routing with the list at every pick count.
     List = 2,
-    /// [`Arm::Rounds`] behind the softmax whose entries are in flight together.
-    RoundsAtOnce = 3,
-    /// [`Arm::List`] behind that softmax.
-    ListAtOnce = 4,
     /// No routing: the launch writes its logits, where it has any, and nothing else.
-    Unrouted = 5,
+    Unrouted = 3,
 }
 
 impl Arm {
-    /// The forms that route, [`Arm::Scan`] first.
-    pub const ROUTING: [Arm; 5] = [
-        Arm::Scan,
-        Arm::Rounds,
-        Arm::List,
-        Arm::RoundsAtOnce,
-        Arm::ListAtOnce,
-    ];
+    /// The pick's two forms; the engine takes one by the pick count (`route_pick::LIST_FROM`).
+    pub const FORMS: [Arm; 2] = [Arm::Rounds, Arm::List];
+
+    /// The form the engine routes `used` picks with.
+    #[must_use]
+    pub fn shipped(used: usize) -> Arm {
+        if used < crate::route_pick::LIST_FROM {
+            Arm::Rounds
+        } else {
+            Arm::List
+        }
+    }
 
     /// The arm's name in the bench's rows.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
-            Arm::Scan => "scan",
+            Arm::Contract => "contract",
             Arm::Rounds => "rounds",
             Arm::List => "list",
-            Arm::RoundsAtOnce => "rounds_at_once",
-            Arm::ListAtOnce => "list_at_once",
             Arm::Unrouted => "unrouted",
+        }
+    }
+}
+
+/// The block that computes a fused launch's logits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Block {
+    /// `gated_mma_fused_body`'s, the engine's for a BF16 weight: sixteen rows, a row's `k / 16` products one after another
+    /// in one warp, an operand the tensor cores refuse replayed.
+    Chain,
+    /// `gated_pairs_body`'s, the engine's for an F32 weight and pairs: so many rows, a power of two up to sixteen, a row's
+    /// products split over the eight warps and their partial sums added.
+    ///
+    /// Over a BF16 weight and F32 activations no engine entry has it. Its logits are not the chain's bits: the same
+    /// products of the same rounded operands, added in another order. They are one token's bits at every token count and
+    /// every grid, and nothing is replayed: a replay keeps the chain's bits to the exact tile's, which a split sum leaves
+    /// anyway, and an operand past BF16 gives a logit that is not finite, which the routing refuses by its fault.
+    Split(usize),
+}
+
+/// The gated router's contract for one token, one operation after another: a walk of the lane's entries out of shared
+/// memory for every stage of the softmax, and for every slot a walk of them and a butterfly under
+/// [`take`](crate::route_core::take)`::<false>`.
+///
+/// # Safety
+/// [`route_warp_gated`]'s, `PER_LANE` at most 32.
+#[inline(always)]
+unsafe fn contract_warp<const PER_LANE: usize>(
+    g: f32,
+    p: *mut f32,
+    used: usize,
+    out: &mut impl RouteOut,
+    fault: FaultSink,
+) {
+    let lane = warp::lane_id() as usize;
+    let mut finite = g.is_finite();
+    let mut j = 0usize;
+    while j < PER_LANE {
+        // SAFETY: lane + 32 j < n, this lane's own entry (this fn's contract).
+        finite &= unsafe { *p.add(lane + 32 * j) }.is_finite();
+        j += 1;
+    }
+    // Warp-uniform: every lane leaves the ballot with the same mask.
+    if warp::ballot(!finite) != 0 {
+        let mut j = 0usize;
+        while j < PER_LANE {
+            // SAFETY: lane + 32 j < n, this lane's own slot (this fn's contract).
+            unsafe { out.prob(lane + 32 * j, f32::NAN) };
+            j += 1;
+        }
+        if lane == 0 {
+            out.raise(fault);
+            let mut s = 0usize;
+            while s <= used {
+                // SAFETY: s <= used, a slot of the token's, and lane 0 its only writer.
+                unsafe { out.weight(s, f32::NAN) };
+                s += 1;
+            }
+        }
+        return;
+    }
+    let mut mx = f32::NEG_INFINITY;
+    let mut j = 0usize;
+    while j < PER_LANE {
+        // SAFETY: as in the finiteness walk.
+        mx = mx.max(unsafe { *p.add(lane + 32 * j) });
+        j += 1;
+    }
+    let mut off = 16u32;
+    while off > 0 {
+        mx = mx.max(warp::shuffle_xor_f32(mx, off));
+        off >>= 1;
+    }
+    let mut sum = 0.0f64;
+    let mut j = 0usize;
+    while j < PER_LANE {
+        // SAFETY: as in the finiteness walk; this lane is the entry's only reader and writer.
+        unsafe {
+            let at = p.add(lane + 32 * j);
+            let e = (*at - mx).exp();
+            *at = e;
+            sum += f64::from(e);
+        }
+        j += 1;
+    }
+    let mut off = 16u32;
+    while off > 0 {
+        sum += warp::shuffle_xor_f64(sum, off);
+        off >>= 1;
+    }
+    let inv = sum as f32;
+    let mut j = 0usize;
+    while j < PER_LANE {
+        // SAFETY: lane + 32 j < n, this lane's own entry and probability.
+        unsafe {
+            let at = p.add(lane + 32 * j);
+            let pj = *at / inv;
+            *at = pj;
+            out.prob(lane + 32 * j, pj);
+        }
+        j += 1;
+    }
+    // Every lane reads each slot's winner, whichever lane wrote it.
+    warp::sync_mask(u32::MAX);
+    // Bit `j`: this lane's entry `j` is taken.
+    let mut taken = 0u32;
+    let mut chosen = 0.0f64;
+    let mut mine = 0.0f32;
+    let mut s = 0usize;
+    while s < used {
+        let (mut bv, mut bi) = (f32::NEG_INFINITY, 0u32);
+        let mut j = 0usize;
+        while j < PER_LANE {
+            let e = lane + 32 * j;
+            // SAFETY: e < n, this lane's own entry.
+            let v = unsafe { *p.add(e) };
+            if (taken >> j) & 1 == 0 && take::<false>(v, e as u32, bv, bi) {
+                (bv, bi) = (v, e as u32);
+            }
+            j += 1;
+        }
+        let mut off = 16u32;
+        while off > 0 {
+            let (ov, oi) = (warp::shuffle_xor_f32(bv, off), warp::shuffle_xor(bi, off));
+            if take::<false>(ov, oi, bv, bi) {
+                (bv, bi) = (ov, oi);
+            }
+            off >>= 1;
+        }
+        if bi as usize % 32 == lane {
+            taken |= 1 << (bi as usize / 32);
+        }
+        // SAFETY: bi < n, published to the warp and not written since.
+        let pw = unsafe { *p.add(bi as usize) };
+        chosen += f64::from(pw);
+        if lane == s {
+            mine = pw;
+        }
+        if lane == 0 {
+            // SAFETY: s < used, and lane 0 is the slot's only writer.
+            unsafe { out.id(s, bi) };
+        }
+        s += 1;
+    }
+    let chosen = chosen as f32;
+    if lane < used {
+        // SAFETY: lane < used, and lane `lane` is the slot's only writer.
+        unsafe { out.weight(lane, mine / chosen) };
+    }
+    if lane == 0 {
+        // SAFETY: slot `used` is the gate's, and lane 0 its only writer.
+        unsafe {
+            out.id(used, 32 * PER_LANE as u32);
+            out.weight(used, sigmoid(g));
         }
     }
 }
@@ -85,11 +238,10 @@ impl RouteForm for Form {
         // SAFETY: every form's contract is this fn's; the arm is the launch's, one for the warp.
         unsafe {
             match self.0 {
-                0 => route_warp_gated::<PER_LANE, SCAN, false>(g, p, used, out, fault),
-                1 => route_warp_gated::<PER_LANE, ROUNDS, false>(g, p, used, out, fault),
-                2 => route_warp_gated::<PER_LANE, LIST, false>(g, p, used, out, fault),
-                3 => route_warp_gated::<PER_LANE, ROUNDS, true>(g, p, used, out, fault),
-                4 => route_warp_gated::<PER_LANE, LIST, true>(g, p, used, out, fault),
+                0 => contract_warp::<PER_LANE>(g, p, used, out, fault),
+                // A token takes 1 to 32 picks: no count reaches the list, and every one does.
+                1 => route_warp_gated::<PER_LANE, 33>(g, p, used, out, fault),
+                2 => route_warp_gated::<PER_LANE, 1>(g, p, used, out, fault),
                 _ => {}
             }
         }
@@ -356,13 +508,77 @@ mod probe_kernels {
             return;
         };
         // SAFETY: P and LAST are this block's own shared allocations; every thread arrives
-        // converged on ⌈257 / 16⌉ blocks of 256; the launch contract and the launcher's checks are
-        // the body's.
+        // converged on the grid the body reads its rows off, of blocks of 256; the launch contract
+        // and the launcher's checks are the body's.
         unsafe {
-            gated_pairs_body::<8, 4, false, _>(
+            gated_pairs_body::<8, 4, false, _, _>(
                 Form(arm),
                 F32Vecs(wv),
-                xv,
+                Bf16Vecs(xv),
+                (k as usize, m_cols as usize, used as usize),
+                SharedArray::as_raw_mut_ptr(&raw mut LAST),
+                SharedArray::as_raw_mut_ptr(&raw mut P),
+                &mut logits,
+                &mut probs,
+                &mut ids,
+                &mut weights,
+                &mut done,
+                fault,
+            );
+        }
+    }
+
+    /// `qwen35moe_router_fused_512_bf16_mma`'s launch with the products of a row split over the block's warps
+    /// ([`Block::Split`]), in the form `arm`. A warp's twenty products of 2,560 values load in one trip to memory.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            m_cols >= 1,
+            m_cols <= 8,
+            used >= 1,
+            used <= 32,
+            2 * w.len() >= 513 * k,
+            x.len() >= m_cols * k,
+            logits.len() >= 513 * m_cols,
+            probs.len() >= 512 * m_cols,
+            ids.len() >= (used + 1) * m_cols,
+            weights.len() >= (used + 1) * m_cols,
+            done.len() >= 1
+        )
+    )]
+    pub fn gated_route_probe_split_512(
+        arm: u32,
+        w: &[u32],
+        x: &[f32],
+        k: u32,
+        m_cols: u32,
+        used: u32,
+        mut logits: DisjointSlice<f32>,
+        mut probs: DisjointSlice<f32>,
+        mut ids: DisjointSlice<u32>,
+        mut weights: DisjointSlice<f32>,
+        mut done: DisjointSlice<u32>,
+        fault: FaultSink,
+    ) {
+        static mut P: SharedArray<f32, { MAX_TOKENS * 512 }> = SharedArray::UNINIT;
+        static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
+        let (Some(wv), Some(xv)) = (as_vectors::<U32x4>(w), as_vectors::<F32x4>(x)) else {
+            fault.raise(FaultSite::Router);
+            return;
+        };
+        // SAFETY: as in `gated_route_probe_pairs`.
+        unsafe {
+            gated_pairs_body::<16, 5, false, _, _>(
+                Form(arm),
+                Bf16Vecs(wv),
+                F32Vecs(xv),
                 (k as usize, m_cols as usize, used as usize),
                 SharedArray::as_raw_mut_ptr(&raw mut LAST),
                 SharedArray::as_raw_mut_ptr(&raw mut P),
@@ -482,9 +698,9 @@ impl RouteProbe {
         Ok(())
     }
 
-    /// Enqueue the fused router of `m` tokens in the form `arm`, `per` weight rows a block (a power
-    /// of two up to 16): a BF16 weight's at 512 experts,
-    /// `x` the activations, or an F32 weight's at 256, `x` their BF16 pairs, as
+    /// Enqueue the fused router of `m` tokens in the form `arm`, its logits from a `block`: a BF16
+    /// weight's at 512 experts, `x` the activations, or an F32 weight's at 256 (split blocks alone),
+    /// `x` their BF16 pairs, as
     /// [`RouterKernels::enqueue_fused`](super::router::gated::RouterKernels::enqueue_fused) and
     /// [`RouterKernels::enqueue_pairs`](super::router::gated::RouterKernels::enqueue_pairs) take
     /// them.
@@ -495,7 +711,7 @@ impl RouteProbe {
     pub fn enqueue_fused(
         &self,
         stream: &CudaStream,
-        (arm, per): (Arm, usize),
+        (arm, block): (Arm, Block),
         w: RouterWeight<'_>,
         x: &DeviceBuffer<f32>,
         m: usize,
@@ -503,9 +719,13 @@ impl RouteProbe {
         out: &mut RouterBufs,
     ) -> Result<(), GpuError> {
         let what = "qwen3moe::route_probe::enqueue_fused";
-        let (experts, rows, k, unit, per_word) = match w {
-            RouterWeight::Bf16 { w } => (512, w.rows(), 2 * w.cols(), 32, 1),
-            RouterWeight::F32(w) => (256, w.rows(), w.cols(), 512, 2),
+        let (experts, rows, k, per_word) = match w {
+            RouterWeight::Bf16 { w } => (512, w.rows(), 2 * w.cols(), 1),
+            RouterWeight::F32(w) => (256, w.rows(), w.cols(), 2),
+        };
+        let (per, unit) = match block {
+            Block::Chain => (NARROW_ROWS, 32),
+            Block::Split(per) => (per, 512),
         };
         let dims = out.dims();
         if !dims.gated() || dims.experts() != experts || rows != experts + 1 {
@@ -565,17 +785,25 @@ impl RouteProbe {
                 )?;
             }};
         }
-        match w {
-            RouterWeight::Bf16 { w } => launch!(
+        match (w, block) {
+            (RouterWeight::Bf16 { w }, Block::Chain) => launch!(
                 prepare_gated_route_probe_fused_512,
                 gated_route_probe_fused_512,
                 w.buf()
             ),
-            RouterWeight::F32(w) => launch!(
+            (RouterWeight::Bf16 { w }, Block::Split(_)) => launch!(
+                prepare_gated_route_probe_split_512,
+                gated_route_probe_split_512,
+                w.buf()
+            ),
+            (RouterWeight::F32(w), Block::Split(_)) => launch!(
                 prepare_gated_route_probe_pairs,
                 gated_route_probe_pairs,
                 w.buf()
             ),
+            (RouterWeight::F32(_), Block::Chain) => {
+                return Err(GpuError::shape(what, "no chain block over an F32 weight"));
+            }
         }
         Ok(())
     }
@@ -586,7 +814,7 @@ mod tests {
     use super::*;
     use crate::Gpu;
     use crate::arch::qwen3moe::router::gated::RouterKernels;
-    use crate::route_softmax::RouterDims;
+    use crate::route_softmax::{self, RouterDims};
     use model::arch::models::shape::{MoeShape, rules};
 
     /// Tokens a family of logits has.
@@ -663,24 +891,27 @@ mod tests {
         probs.iter().filter(|&&p| p >= best[used - 1]).count()
     }
 
-    /// Every form of the routing warp leaves the scan's bits, and so do the engine's own entries:
-    /// probabilities, ids and weights, over [`FAMILIES`] at 128, 256 and 512 experts and 1 to 32
-    /// picks, lists short and too long among them. The scan's picks are the host's sort of its
-    /// probabilities, its weights the host's over them. A token with a NaN or an infinity, in an
-    /// expert's logit or the gate's, raises the router's fault in every form, gets NaNs and keeps
-    /// its ids, the tokens beside it unharmed.
+    /// Every form of the routing warp leaves the contract's bits ([`contract_warp`]), and so do the
+    /// engine's own entries, the plain router's at 128 experts among them: probabilities, ids and
+    /// weights, over [`FAMILIES`] at 128, 256 and 512 experts and 1 to 32 picks, lists short and too
+    /// long among them. The contract's picks are the host's sort of its probabilities, its weights the
+    /// host's over them. A token with a NaN or an infinity, in an expert's logit or the gate's, raises
+    /// the router's fault in every form, gets NaNs and keeps its ids, the tokens beside it unharmed.
     ///
-    /// Mutants, each with the assertion it turns red: [`crate::route_pick`]'s `comes_first` without
-    /// the place (`a.0 > b.0`), "ids" of the tied family; `list_picks` returning false without
-    /// writing `v` back, "ids" of the random family past 20 picks; `softmax_at_once` with `small`
-    /// left false, "probabilities" of the denormal family.
+    /// Mutants, each with the assertion it turns red first: [`crate::route_pick`]'s `comes_first`
+    /// without the place (`a.0 > b.0`), "List: ids" of the tied family; `list_picks` returning false
+    /// without writing `v` back, "List: ids" of the random family past 20 picks; `route_token` with
+    /// `small` left false, "probabilities" of the denormal family; `best_entry` with its winner's key
+    /// left, "Rounds: ids" of the random family at 2 picks; `round_picks` without the one added to the
+    /// bits, "Rounds: weights" of the random family at 2 picks.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_every_form_of_the_routing_warp_is_the_scan() {
+    fn hw_every_form_of_the_routing_warp_is_the_contract() {
         let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
         let s = gpu.stream();
         let probe = RouteProbe::load(gpu.context()).expect("the probe");
         let engine = RouterKernels::load(gpu.context()).expect("the router");
+        let plain = route_softmax::RouterKernels::load(gpu.context()).expect("the plain router");
         let sink = gpu.layer_sink(0).expect("a sink");
         // The launch's outputs as bits, and whether it raised the router's fault.
         let run = |arm: Arm, logits: &DeviceBuffer<f32>, n: usize, used: usize, tokens: usize| {
@@ -713,7 +944,8 @@ mod tests {
                 let logits = DeviceBuffer::from_host(s, &clean).expect("logits");
                 for used in 1..=32usize {
                     let at = format!("{n} experts, {family}, {used} picks");
-                    let (probs, ids, weights, raised) = run(Arm::Scan, &logits, n, used, TOKENS);
+                    let (probs, ids, weights, raised) =
+                        run(Arm::Contract, &logits, n, used, TOKENS);
                     assert_eq!(raised, None, "{at}: a fault over finite logits");
                     for t in 0..TOKENS {
                         let p: Vec<f32> = probs[t * n..][..n]
@@ -734,34 +966,50 @@ mod tests {
                         short += usize::from(!long_list);
                         subnormal += p.iter().filter(|p| p.is_subnormal()).count();
                     }
-                    for arm in Arm::ROUTING {
+                    for arm in Arm::FORMS {
                         let got = run(arm, &logits, n, used, TOKENS);
                         assert_eq!(got.0, probs, "{at}, {arm:?}: probabilities");
                         assert_eq!(got.1, ids, "{at}, {arm:?}: ids");
                         assert_eq!(got.2, weights, "{at}, {arm:?}: weights");
                         assert_eq!(got.3, None, "{at}, {arm:?}: a fault");
                     }
-                    if n == 128 {
-                        continue; // no engine entry of the gated router
-                    }
+                    // The engine's entry at this width: the gated router's, or the plain one's over the
+                    // same logits without the gate's.
+                    let gated = n != 128;
                     let dims = RouterDims::of(MoeShape {
-                        rule: rules::SOFTMAX_NORM_GATED,
+                        rule: if gated {
+                            rules::SOFTMAX_NORM_GATED
+                        } else {
+                            rules::SOFTMAX_NORM
+                        },
                         experts: n as u32,
                         top_k: used as u32,
                     })
                     .expect("the router's shape");
                     let mut out = RouterBufs::for_ubatch(s, dims, TOKENS).expect("the outputs");
-                    out.logits = DeviceBuffer::from_host(s, &clean).expect("logits");
-                    engine
-                        .enqueue_route(s, TOKENS, sink, &mut out)
-                        .expect("the engine's routing");
+                    if gated {
+                        out.logits = DeviceBuffer::from_host(s, &clean).expect("logits");
+                        engine.enqueue_route(s, TOKENS, sink, &mut out)
+                    } else {
+                        let rows = clean.chunks_exact(row).flat_map(|t| &t[..n]);
+                        let rows: Vec<f32> = rows.copied().collect();
+                        out.logits = DeviceBuffer::from_host(s, &rows).expect("logits");
+                        plain.enqueue_route(s, TOKENS, sink, &mut out)
+                    }
+                    .expect("the engine's routing");
                     s.synchronize().expect("synchronized");
+                    let slots = |v: &[u32]| -> Vec<u32> {
+                        let rows = v.chunks_exact(used + 1);
+                        rows.flat_map(|t| &t[..used + usize::from(gated)])
+                            .copied()
+                            .collect()
+                    };
                     let got = out.probs.to_host_vec(s).expect("probabilities");
                     assert_eq!(bits(&got), probs, "{at}, the engine's: probabilities");
                     let got = out.ids.to_host_vec(s).expect("ids");
-                    assert_eq!(got, ids, "{at}, the engine's: ids");
+                    assert_eq!(got, slots(&ids), "{at}, the engine's: ids");
                     let got = out.weights.to_host_vec(s).expect("weights");
-                    assert_eq!(bits(&got), weights, "{at}, the engine's: weights");
+                    assert_eq!(bits(&got), slots(&weights), "{at}, the engine's: weights");
                 }
                 if family != "random" {
                     continue;
@@ -774,8 +1022,8 @@ mod tests {
                 }
                 let bad = DeviceBuffer::from_host(s, &bad).expect("logits");
                 let used = 10;
-                let whole = run(Arm::Scan, &logits, n, used, TOKENS);
-                for arm in Arm::ROUTING {
+                let whole = run(Arm::Contract, &logits, n, used, TOKENS);
+                for arm in Arm::FORMS {
                     let at = format!("{n} experts, not finite, {arm:?}");
                     let (probs, ids, weights, raised) = run(arm, &bad, n, used, TOKENS);
                     assert_eq!(raised, Some(Some(FaultSite::Router)), "{at}: the fault");

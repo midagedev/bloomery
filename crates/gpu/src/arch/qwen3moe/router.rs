@@ -11,8 +11,7 @@ use crate::gemm::{NARROW_ROWS, bf16_mma_narrow};
 use crate::q8f32::{
     Bf16Words, RowValues, f32_lane_partial_1col_w32, f32_lane_partials, gemv_lane_sums,
 };
-use crate::route_core::sigmoid;
-use crate::route_pick::{LIST, QUOTIENT_FLOOR, RouteOut, quotient, top_picks};
+use crate::route_pick::{LIST_FROM, RouteOut, TokenRoute, route_token};
 use crate::route_softmax::{FUSED_WARPS, MAX_TOKENS};
 use crate::store_cols;
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
@@ -20,35 +19,6 @@ use cuda_device::convert::cvt_bf16x2_f32;
 use cuda_device::vector::{F32x4, U32x4};
 use cuda_device::wmma::mma_m16n8k16_f32_bf16;
 use cuda_device::{DisjointSlice, thread, threadfence, warp};
-
-/// Token `t`'s slots of a router's outputs: `n` probabilities and `slots` ids
-/// and weights a token.
-struct TokenRoute<'a, 'p, 'i, 'w> {
-    t: usize,
-    n: usize,
-    slots: usize,
-    probs: &'a mut DisjointSlice<'p, f32>,
-    ids: &'a mut DisjointSlice<'i, u32>,
-    weights: &'a mut DisjointSlice<'w, f32>,
-}
-
-impl RouteOut for TokenRoute<'_, '_, '_, '_> {
-    #[inline(always)]
-    unsafe fn prob(&mut self, e: usize, v: f32) {
-        // SAFETY: inside token t's probabilities (`route_warp_gated`'s contract).
-        unsafe { *self.probs.get_unchecked_mut(self.t * self.n + e) = v };
-    }
-    #[inline(always)]
-    unsafe fn id(&mut self, s: usize, v: u32) {
-        // SAFETY: inside token t's ids (`route_warp_gated`'s contract).
-        unsafe { *self.ids.get_unchecked_mut(self.t * self.slots + s) = v };
-    }
-    #[inline(always)]
-    unsafe fn weight(&mut self, s: usize, v: f32) {
-        // SAFETY: inside token t's weights (`route_warp_gated`'s contract).
-        unsafe { *self.weights.get_unchecked_mut(self.t * self.slots + s) = v };
-    }
-}
 
 /// What a routing warp of this file's bodies runs: [`Shipped`] in the engine's entries, every form
 /// in `route_probe`'s.
@@ -82,7 +52,7 @@ impl RouteForm for Shipped {
         fault: FaultSink,
     ) {
         // SAFETY: this fn's contract.
-        unsafe { route_warp_gated::<PER_LANE, LIST, true>(g, p, used, out, fault) };
+        unsafe { route_warp_gated::<PER_LANE, LIST_FROM>(g, p, used, out, fault) };
     }
 }
 
@@ -90,17 +60,10 @@ impl RouteForm for Shipped {
 /// expert's gate ([`gated`]'s contract): `32 · PER_LANE` experts, lane `L`
 /// owning experts `L + 32 j`. On entry `p` holds the token's expert logits,
 /// entry `e` expert `e`'s, each written by the lane that owns it, and every
-/// lane brings the gate's logit in `g`. The warp turns `p` into the
-/// probabilities in place, hands `out` every expert's, then per slot the id
-/// and the weight: slots `s < used` in rank order
-/// ([`top_picks`](crate::route_pick::top_picks) in the form `PICK`), slot
-/// `used` the shared expert, `(n, sigmoid(g))`. `AT_ONCE` takes the softmax
-/// in [`softmax_at_once`] and not in [`softmax_in_turn`]. Every form leaves
-/// the same bits; `p` is scratch afterwards.
-///
-/// A token with a non-finite logit among the `n + 1` raises
-/// [`FaultSite::Router`](crate::FaultSite::Router) on `fault`, gets NaN probabilities and weights in
-/// every slot, and keeps its ids; the warp returns before the softmax.
+/// lane brings the gate's logit in `g`; then
+/// [`route_token`](crate::route_pick::route_token) with that gate, over `p`:
+/// the softmax, the `used` picks (listed from `FROM` picks on) and in slot
+/// `used` the shared expert, `(n, sigmoid(g))`, or a refused token's NaNs.
 ///
 /// # Safety
 ///
@@ -108,229 +71,29 @@ impl RouteForm for Shipped {
 /// `used`; `p` points to `32 · PER_LANE` entries of the block's shared memory
 /// that no other warp touches, written as above; `1 <= used <= 32`; `out`'s
 /// `32 · PER_LANE` probabilities and its slots up to `used` are written by
-/// this warp alone; `PER_LANE` a multiple of 4, at most 32.
+/// this warp alone; `PER_LANE` is 3 to 32.
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+)]
 #[inline(always)]
-pub(super) unsafe fn route_warp_gated<
-    const PER_LANE: usize,
-    const PICK: u32,
-    const AT_ONCE: bool,
->(
+pub(super) unsafe fn route_warp_gated<const PER_LANE: usize, const FROM: usize>(
     g: f32,
     p: *mut f32,
     used: usize,
     out: &mut impl RouteOut,
     fault: FaultSink,
 ) {
-    let n = 32 * PER_LANE;
-    let lane = warp::lane_id() as usize;
-    // SAFETY: this fn's contract is each one's.
-    let finite = unsafe {
-        if AT_ONCE {
-            softmax_at_once::<PER_LANE>(g, p, out)
-        } else {
-            softmax_in_turn::<PER_LANE>(g, p, out)
-        }
-    };
-    // Warp-uniform: both take it from a ballot.
-    if !finite {
-        let mut j = 0usize;
-        while j < PER_LANE {
-            // SAFETY: lane + 32 j < n — the token's probs slots (this fn's
-            // contract); entries `lane + 32 j` are this lane's own.
-            unsafe { out.prob(lane + 32 * j, f32::NAN) };
-            j += 1;
-        }
-        if lane == 0 {
-            out.raise(fault);
-            let mut s = 0usize;
-            while s <= used {
-                // SAFETY: s <= used, inside the token's weights slots (this
-                // fn's contract); lane 0 is the only writer.
-                unsafe { out.weight(s, f32::NAN) };
-                s += 1;
-            }
-        }
-        return;
-    }
-    // Every lane reads the others' probabilities.
-    warp::sync_mask(u32::MAX);
-    // SAFETY: `p` holds the token's probabilities, published above, each in 0
-    // to 1 (an exp of at most 0 over a sum of at least 1); the rest is this
-    // fn's contract.
-    unsafe { top_picks::<PER_LANE, PICK>(p, used, out) };
-    if lane == 0 {
-        // SAFETY: slot `used` is the token's last ids and weights slot (this
-        // fn's contract); lane 0 is its only writer.
-        unsafe {
-            out.id(used, n as u32);
-            out.weight(used, sigmoid(g));
-        }
-    }
-}
-
-/// The softmax of a token's logits in `p`, in place and into `out`, a walk of
-/// the lane's entries a stage and an entry at a time: false on every lane,
-/// with nothing written, when one of them or `g` is not finite.
-///
-/// # Safety
-/// [`route_warp_gated`]'s.
-#[inline(always)]
-unsafe fn softmax_in_turn<const PER_LANE: usize>(
-    g: f32,
-    p: *mut f32,
-    out: &mut impl RouteOut,
-) -> bool {
-    let lane = warp::lane_id() as usize;
-    let mut finite = g.is_finite();
-    let mut j = 0usize;
-    while j < PER_LANE {
-        // SAFETY: lane + 32 j < n, this lane's own entry (this fn's
-        // contract).
-        let x = unsafe { *p.add(lane + 32 * j) };
-        // `&`, not `&&`: every test runs.
-        finite &= x.is_finite();
-        j += 1;
-    }
-    // Warp-uniform: every lane leaves the ballot with the same mask.
-    if warp::ballot(!finite) != 0 {
-        return false;
-    }
-    let mut mx = f32::NEG_INFINITY;
-    let mut j = 0usize;
-    while j < PER_LANE {
-        // SAFETY: as in the finiteness walk.
-        mx = mx.max(unsafe { *p.add(lane + 32 * j) });
-        j += 1;
-    }
-    let mx = warp_max(mx);
-    // Each entry becomes its exp, summed in f64 in ascending `j`.
-    let mut sum = 0.0f64;
-    let mut j = 0usize;
-    while j < PER_LANE {
-        // SAFETY: as in the finiteness walk; this lane is the entry's only
-        // reader and writer.
-        unsafe {
-            let at = p.add(lane + 32 * j);
-            let e = (*at - mx).exp();
-            *at = e;
-            sum += f64::from(e);
-        }
-        j += 1;
-    }
-    let inv = warp_sum(sum) as f32;
-    let mut j = 0usize;
-    while j < PER_LANE {
-        // SAFETY: lane + 32 j < n — inside the token's shared entries and
-        // its probs slots (this fn's contract); entries `lane + 32 j` are
-        // this lane's own.
-        unsafe {
-            let at = p.add(lane + 32 * j);
-            let pj = *at / inv;
-            *at = pj;
-            out.prob(lane + 32 * j, pj);
-        }
-        j += 1;
-    }
-    true
-}
-
-/// [`softmax_in_turn`]'s bits with a stage's `PER_LANE` entries in flight
-/// together: the lane's logits stay in registers from the one load on, the
-/// finiteness and the maximum come from one walk, and the divisions by the
-/// common sum are [`quotient`]s. The f64 sum alone runs an entry at a time,
-/// since its order is part of its bits. A warp with an exp so small that
-/// [`quotient`] does not take it divides.
-///
-/// # Safety
-/// [`route_warp_gated`]'s.
-#[allow(
-    clippy::needless_range_loop,
-    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
-)]
-#[inline(always)]
-unsafe fn softmax_at_once<const PER_LANE: usize>(
-    g: f32,
-    p: *mut f32,
-    out: &mut impl RouteOut,
-) -> bool {
-    // The divisor is at most n.
-    const { assert!(32 * PER_LANE <= 1024) };
     let lane = warp::lane_id() as usize;
     let mut x = [0.0f32; PER_LANE];
-    let mut finite = g.is_finite();
-    let mut best = [f32::NEG_INFINITY; 4];
     for j in 0..PER_LANE {
         thread::__unroll_config::<0>();
-        // SAFETY: lane + 32 j < n, this lane's own entry (this fn's
+        // SAFETY: lane + 32 j < 32·PER_LANE, this lane's own entry (this fn's
         // contract).
         x[j] = unsafe { *p.add(lane + 32 * j) };
-        finite &= x[j].is_finite();
-        best[j % 4] = best[j % 4].max(x[j]);
     }
-    // Warp-uniform: every lane leaves the ballot with the same mask.
-    if warp::ballot(!finite) != 0 {
-        return false;
-    }
-    let mx = warp_max(best[0].max(best[1]).max(best[2].max(best[3])));
-    let mut e = [0.0f32; PER_LANE];
-    let mut small = false;
-    for j in 0..PER_LANE {
-        thread::__unroll_config::<0>();
-        e[j] = (x[j] - mx).exp();
-        small |= (e[j] != 0.0) & (e[j] < QUOTIENT_FLOOR);
-    }
-    let mut sum = 0.0f64;
-    for j in 0..PER_LANE {
-        thread::__unroll_config::<0>();
-        sum += f64::from(e[j]);
-    }
-    let inv = warp_sum(sum) as f32;
-    let r = 1.0 / inv;
-    // Warp-uniform, as above.
-    if warp::ballot(small) != 0 {
-        for j in 0..PER_LANE {
-            thread::__unroll_config::<0>();
-            e[j] /= inv;
-        }
-    } else {
-        for j in 0..PER_LANE {
-            thread::__unroll_config::<0>();
-            e[j] = quotient(e[j], inv, r);
-        }
-    }
-    for j in 0..PER_LANE {
-        thread::__unroll_config::<0>();
-        // SAFETY: lane + 32 j < n — inside the token's shared entries and its
-        // probs slots (this fn's contract), this lane's own.
-        unsafe {
-            *p.add(lane + 32 * j) = e[j];
-            out.prob(lane + 32 * j, e[j]);
-        }
-    }
-    true
-}
-
-/// The greatest of the lanes' `v`, on every lane.
-#[inline(always)]
-fn warp_max(mut v: f32) -> f32 {
-    let mut off = 16u32;
-    while off > 0 {
-        v = v.max(warp::shuffle_xor_f32(v, off));
-        off >>= 1;
-    }
-    v
-}
-
-/// The lanes' `v` summed by a butterfly: both lanes of a pair add the same
-/// two values, so every lane leaves with the same sum.
-#[inline(always)]
-fn warp_sum(mut v: f64) -> f64 {
-    let mut off = 16u32;
-    while off > 0 {
-        v += warp::shuffle_xor_f64(v, off);
-        off >>= 1;
-    }
-    v
+    // SAFETY: this fn's contract; the lane has read its entries.
+    unsafe { route_token::<PER_LANE, FROM>(x, Some(g), p, used, out, fault) };
 }
 
 /// The fused entries' tail of [`crate::route_softmax`] (`publish_route`) for a
@@ -533,10 +296,10 @@ pub(super) unsafe fn fused_row_sums<W: RowValues>(
     gemv_lane_sums(partials, m_cols)
 }
 
-/// Weight rows a block of a narrow launch computes over `n` experts and their
-/// gate, read off its grid: `n / rows + 1` blocks, `rows` a power of two up to
-/// [`NARROW_ROWS`] that the launcher picks (`gated::rows_a_block`). The gate's
-/// row is the last block's, alone.
+/// Weight rows a block of a pairs launch ([`gated_pairs_body`]) computes over
+/// `n` experts and their gate, read off its grid: `n / rows + 1` blocks, `rows`
+/// a power of two up to [`NARROW_ROWS`] that the launcher picks
+/// (`gated::rows_a_block`). The gate's row is the last block's, alone.
 #[inline(always)]
 fn block_rows(n: usize) -> usize {
     n >> (thread::gridDim_x() - 1).trailing_zeros()
@@ -544,20 +307,19 @@ fn block_rows(n: usize) -> usize {
 
 /// [`gated_fused_body`] on the dense MMA tile's arithmetic, for a BF16
 /// weight's words on a device whose ubatch logits run that tile: block `b`
-/// computes its [`block_rows`] of every token as [`bf16_mma_narrow`] does, so
+/// computes rows `16·b ..` of every token as [`bf16_mma_narrow`] does, so
 /// each logit is the ubatch launch's bits for its token. A cell the narrow
 /// block leaves to the exact owner (its row or its token holds an operand
 /// outside the tensor cores' range) takes the fused entry's row sum
 /// ([`fused_row_sums`], `f32_gemv`'s bits over the widened weight), the
 /// exact tile's bits that the ubatch launch's replay leaves: warp `w` sums
-/// those of rows `2w` and `2w + 1` the block has when one of their cells
-/// replays. Then
+/// the block's rows `2w` and `2w + 1` when one of their cells replays. Then
 /// [`publish_route_gated`], over the stages' memory.
 ///
 /// # Safety
 ///
-/// Every thread of the block calls it, converged; the grid is
-/// [`block_rows`]', of [`FUSED_THREADS`](crate::route_softmax::FUSED_THREADS); `last` is one block-shared word and
+/// Every thread of the block calls it, converged; the grid is `⌈(n + 1) /
+/// 16⌉` blocks of [`FUSED_THREADS`](crate::route_softmax::FUSED_THREADS); `last` is one block-shared word and
 /// `sh` the narrow block's `gemm::NARROW_WORDS` 16-byte aligned shared words,
 /// which nothing else touches; `1 <= m_cols <= MAX_TOKENS`, `1 <= used <=
 /// 32`, `k` a positive multiple of 32; `w` holds `(n + 1)·k / 2` words and
@@ -591,16 +353,14 @@ pub(super) unsafe fn gated_mma_fused_body<const PER_LANE: usize>(
 ) {
     let rows = 32 * PER_LANE + 1;
     let m = m_cols as usize;
-    let per = block_rows(32 * PER_LANE);
-    let row0 = thread::blockIdx_x() as usize * per;
+    let row0 = thread::blockIdx_x() as usize * NARROW_ROWS;
     let wi = thread::threadIdx_x() as usize / 32;
     let lane = warp::lane_id() as usize;
     // SAFETY: all FUSED_THREADS = 256 threads are here, converged; row0 < rows (the grid's last
-    // block starts below rows), per a power of two up to NARROW_ROWS, n = m_cols <= MAX_TOKENS =
-    // NARROW_COLS, k a positive multiple of 32, w holds rows·k/2 words and x m_cols·k values, both
-    // 16-byte aligned, and sh is the block's NARROW_WORDS aligned shared words, by this fn's
-    // contract.
-    let tile = unsafe { bf16_mma_narrow(w, x, (rows, k as usize, m), (row0, per), sh) };
+    // block starts below rows), n = m_cols <= MAX_TOKENS = NARROW_COLS, k a positive multiple of
+    // 32, w holds rows·k/2 words and x m_cols·k values, both 16-byte aligned, and sh is the
+    // block's NARROW_WORDS aligned shared words, by this fn's contract.
+    let tile = unsafe { bf16_mma_narrow(w, x, (rows, k as usize, m), row0, sh) };
     if wi == 0 {
         // SAFETY: warp 0; logits holds rows·m_cols outputs and this block
         // alone writes its rows.
@@ -610,7 +370,7 @@ pub(super) unsafe fn gated_mma_fused_body<const PER_LANE: usize>(
     while i < NARROW_ROWS / FUSED_WARPS {
         let r = (NARROW_ROWS / FUSED_WARPS) * wi + i;
         // Warp-uniform: the replay flags are the block's.
-        if r < per && row0 + r < rows && tile.replays_row(r, m) {
+        if row0 + r < rows && tile.replays_row(r, m) {
             // SAFETY: row row0 + r < rows, so the words hold its k values;
             // x.len() >= m_cols·k, k a positive multiple of 32, m_cols in
             // 1..=8; the whole warp is here, converged.
@@ -650,17 +410,19 @@ pub(super) unsafe fn gated_mma_fused_body<const PER_LANE: usize>(
     }
 }
 
-/// The rows of a joined router weight as the tensor cores read them: eight
-/// words of BF16 pairs, sixteen values in order.
+/// The rows of a joined router weight, or tokens' activations, as the tensor
+/// cores read them: eight words of BF16 pairs, sixteen values in order.
 pub(super) trait PairRows: Copy {
     /// Values `at .. at + 16`.
     ///
     /// # Safety
-    /// They are the weight's, and `at` a multiple of 16.
+    /// They are the operand's, and `at` a multiple of 16.
     unsafe fn sixteen(self, at: usize) -> [[u32; 4]; 2];
+    /// [`crate::cores::still_written`] of the operand.
+    fn still_written(self);
 }
 
-/// An F32 weight's vectors, each value rounded to BF16 as it is read.
+/// An F32 operand's vectors, each value rounded to BF16 as it is read.
 #[derive(Clone, Copy)]
 pub(super) struct F32Vecs<'a>(pub(super) &'a [F32x4]);
 
@@ -668,7 +430,7 @@ impl PairRows for F32Vecs<'_> {
     #[inline(always)]
     unsafe fn sixteen(self, at: usize) -> [[u32; 4]; 2] {
         // SAFETY: vectors at/4 .. at/4 + 4 hold values at .. at + 16, the
-        // weight's (this fn's contract).
+        // operand's (this fn's contract).
         let [a, b, c, d] = unsafe {
             [
                 self.0.get_unchecked(at / 4).0,
@@ -693,17 +455,21 @@ impl PairRows for F32Vecs<'_> {
             ],
         ]
     }
+    #[inline(always)]
+    fn still_written(self) {
+        crate::cores::still_written(self.0);
+    }
 }
 
-/// A BF16 weight's words, two values each, as vectors.
+/// A BF16 operand's words, two values each, as vectors.
 #[derive(Clone, Copy)]
-struct Bf16Vecs<'a>(&'a [U32x4]);
+pub(super) struct Bf16Vecs<'a>(pub(super) &'a [U32x4]);
 
 impl PairRows for Bf16Vecs<'_> {
     #[inline(always)]
     unsafe fn sixteen(self, at: usize) -> [[u32; 4]; 2] {
         // SAFETY: vectors at/8, at/8 + 1 hold values at .. at + 16, the
-        // weight's (this fn's contract).
+        // operand's (this fn's contract).
         unsafe {
             [
                 self.0.get_unchecked(at / 8).0,
@@ -711,14 +477,20 @@ impl PairRows for Bf16Vecs<'_> {
             ]
         }
     }
+    #[inline(always)]
+    fn still_written(self) {
+        crate::cores::still_written(self.0);
+    }
 }
 
-/// The gated router over pre-packed BF16 activation pairs on the tensor
-/// cores: block `b` computes its [`block_rows`] of `n + 1 = 32 · PER_LANE + 1`,
-/// its eight warps each an eighth of the `k` values, their partial sums added
-/// in warp order into `logits[c·(n + 1) + r]`, then [`publish_route_gated`].
+/// The gated router over BF16 activations on the tensor cores, pairs packed
+/// before the launch or F32 values rounded as they are read: block `b`
+/// computes its [`block_rows`] of `n + 1 = 32 · PER_LANE + 1`, its eight warps
+/// each an eighth of the `k` values, their partial sums added in warp order
+/// into `logits[c·(n + 1) + r]`, then [`publish_route_gated`].
 /// A logit is the tensor core's sum of products rounded to BF16, so a token's
-/// are the same bits at every token count and every grid. `EARLY`: the entry is one of
+/// are the same bits at every token count and every grid. `LOOK` of a warp's
+/// `k / 512` steps load together. `EARLY`: the entry is one of
 /// [`crate::overlap`]'s, set up while the launch before it runs.
 ///
 /// # Safety
@@ -727,9 +499,9 @@ impl PairRows for Bf16Vecs<'_> {
 /// [`block_rows`]', of [`FUSED_THREADS`](crate::route_softmax::FUSED_THREADS);
 /// `last` and `p` are 1 and `MAX_TOKENS · n` entries of the block's shared
 /// memory that nothing else touches; `1 <= m <= MAX_TOKENS`, `1 <= used <=
-/// 32`, `k` a positive multiple of 512; `w` holds `(n + 1)·k` values and `xv`
-/// `m·k / 8` vectors of pairs; the outputs sized as [`publish_route_gated`]
-/// takes them for `m` tokens, and `done[0]` zero before the launch.
+/// 32`, `k` a positive multiple of 512; `w` holds `(n + 1)·k` values and `x`
+/// `m·k`; the outputs sized as [`publish_route_gated`] takes them for `m`
+/// tokens, and `done[0]` zero before the launch.
 #[allow(
     clippy::too_many_arguments,
     reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
@@ -740,10 +512,11 @@ pub(super) unsafe fn gated_pairs_body<
     const LOOK: usize,
     const EARLY: bool,
     W: PairRows,
+    X: PairRows,
 >(
     form: impl RouteForm,
     w: W,
-    xv: &[U32x4],
+    xs: X,
     (k, m, used): (usize, usize, usize),
     last: *mut u32,
     p: *mut f32,
@@ -758,7 +531,7 @@ pub(super) unsafe fn gated_pairs_body<
     const { assert!(FUSED_WARPS * 128 <= MAX_TOKENS * 32 * PER_LANE) };
     if EARLY {
         crate::cores::next_may_start();
-        crate::cores::still_written(xv);
+        xs.still_written();
     }
     let rows = 32 * PER_LANE + 1;
     let per = block_rows(32 * PER_LANE);
@@ -786,7 +559,7 @@ pub(super) unsafe fn gated_pairs_body<
         for l in 0..LOOK {
             thread::__unroll_config::<0>();
             let al = if at + 64 * l < end { at + 64 * l } else { at };
-            // SAFETY: al + 16 <= k: ra, rb rows of w and col a column of xv, at
+            // SAFETY: al + 16 <= k: ra, rb rows of w and col a column of xs, at
             // a multiple of 16.
             unsafe {
                 a[l] = w.sixteen(ra * k + al);
@@ -805,12 +578,7 @@ pub(super) unsafe fn gated_pairs_body<
             thread::__unroll_config::<0>();
             let al = if at + 64 * l < end { at + 64 * l } else { at };
             // SAFETY: as above.
-            unsafe {
-                x[l] = [
-                    xv.get_unchecked((col * k + al) / 8).0,
-                    xv.get_unchecked((col * k + al) / 8 + 1).0,
-                ];
-            }
+            x[l] = unsafe { xs.sixteen(col * k + al) };
         }
         for l in 0..LOOK {
             thread::__unroll_config::<0>();
@@ -1743,10 +1511,10 @@ pub mod gated {
             // [`block_rows`]' grid of blocks of 256; the launch contract and
             // the launcher's checks are the body's.
             unsafe {
-                gated_pairs_body::<PER_LANE, 4, true, _>(
+                gated_pairs_body::<PER_LANE, 4, true, _, _>(
                     Shipped,
                     F32Vecs(wv),
-                    xv,
+                    Bf16Vecs(xv),
                     (k as usize, m_cols as usize, used as usize),
                     SharedArray::as_raw_mut_ptr(&raw mut LAST),
                     SharedArray::as_raw_mut_ptr(&raw mut P),
@@ -1811,10 +1579,10 @@ pub mod gated {
             // [`block_rows`]' grid of blocks of 256; the launch contract and
             // the launcher's checks are the body's.
             unsafe {
-                gated_pairs_body::<PER_LANE, 4, true, _>(
+                gated_pairs_body::<PER_LANE, 4, true, _, _>(
                     Shipped,
                     Bf16Vecs(wv),
-                    xv,
+                    Bf16Vecs(xv),
                     (k as usize, m_cols as usize, used as usize),
                     SharedArray::as_raw_mut_ptr(&raw mut LAST),
                     SharedArray::as_raw_mut_ptr(&raw mut P),
@@ -1880,10 +1648,10 @@ pub mod gated {
             // [`block_rows`]' grid of blocks of 256; the launch contract and
             // the launcher's checks are the body's.
             unsafe {
-                gated_pairs_body::<PER_LANE_WIDE, 4, true, _>(
+                gated_pairs_body::<PER_LANE_WIDE, 4, true, _, _>(
                     Shipped,
                     F32Vecs(wv),
-                    xv,
+                    Bf16Vecs(xv),
                     (k as usize, m_cols as usize, used as usize),
                     SharedArray::as_raw_mut_ptr(&raw mut LAST),
                     SharedArray::as_raw_mut_ptr(&raw mut P),
@@ -1948,10 +1716,10 @@ pub mod gated {
             // [`block_rows`]' grid of blocks of 256; the launch contract and
             // the launcher's checks are the body's.
             unsafe {
-                gated_pairs_body::<PER_LANE_WIDE, 4, true, _>(
+                gated_pairs_body::<PER_LANE_WIDE, 4, true, _, _>(
                     Shipped,
                     Bf16Vecs(wv),
-                    xv,
+                    Bf16Vecs(xv),
                     (k as usize, m_cols as usize, used as usize),
                     SharedArray::as_raw_mut_ptr(&raw mut LAST),
                     SharedArray::as_raw_mut_ptr(&raw mut P),
@@ -2067,8 +1835,7 @@ pub mod gated {
             static mut STAGE: SharedArray<u32, NARROW_WORDS, 16> = SharedArray::UNINIT;
             static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
             // SAFETY: STAGE and LAST are this block's own shared allocations;
-            // every thread arrives converged on [`block_rows`]' grid of blocks
-            // of 256.
+            // every thread arrives converged on ⌈ROWS / 16⌉ blocks of 256.
             unsafe {
                 gated_mma_fused_body::<PER_LANE>(
                     Shipped,
@@ -2304,8 +2071,8 @@ pub mod gated {
 
         /// `qwen35moe_router_fused_512_bf16` on the dense MMA tile's
         /// arithmetic, the entry a device launches whose ubatch logits run
-        /// `qwen35moe_router_logits_512_bf16_mma`: blocks of 256, each its
-        /// [`block_rows`] of every token
+        /// `qwen35moe_router_logits_512_bf16_mma`: grid `⌈ROWS_WIDE / 16⌉`
+        /// blocks of 256, block `b` the rows `16·b ..` of every token
         /// ([`gated_mma_fused_body`]), so each logit is that entry's bits for
         /// its token. `k` a positive multiple of 32, `w` and `x` 16-byte
         /// aligned (host-checked).
@@ -2350,7 +2117,7 @@ pub mod gated {
             // SAFETY: STAGE and LAST are this block's own shared allocations
             // (the raw form reaches each `static mut` without a reference),
             // STAGE 16-byte aligned; every thread arrives converged on the
-            // launcher's grid ([`block_rows`]) of blocks of 256; the launcher
+            // launcher's grid of ⌈ROWS_WIDE / 16⌉ blocks of 256; the launcher
             // checks k a positive multiple of 32 and both alignments, the
             // launch contract bounds m_cols, used and every slice, and
             // `done[0]` is zero before the launch.
@@ -2730,11 +2497,20 @@ pub mod gated {
         Ok((n_tok, grid))
     }
 
-    /// Weight rows a block of the narrow launches computes over `experts`
-    /// experts and their gate on a card of `sms` multiprocessors: the fewest, a
-    /// power of two up to [`NARROW_ROWS`], whose blocks have a multiprocessor
-    /// each. A block waits for its own rows' bytes alone, and the routing for
-    /// the last block.
+    /// Weight rows a block of a pairs launch computes over `experts` experts
+    /// and their gate on a card of `sms` multiprocessors: the fewest, a power of
+    /// two up to [`NARROW_ROWS`], whose blocks have a multiprocessor each.
+    ///
+    /// The routing waits for the last block, and what a block waits for says how
+    /// many rows it takes. The pairs block splits a row's `k` values over its
+    /// eight warps and waits for its rows' bytes, so fewer rows are less to wait
+    /// for until two blocks share a multiprocessor. The `_bf16_mma` fused block
+    /// runs a row's `k / 16` products one after another in one warp, as long a
+    /// chain for one row as for sixteen, so it keeps [`NARROW_ROWS`]: more
+    /// blocks would only draw more tickets. [measured, RTX 5090, 3 rows, us a
+    /// launch without the routing, `bench_picks --arm router_`]: 256 experts as
+    /// pairs 5.87 at 16 rows a block, 4.55, 4.37, 4.33 and 4.33 at 8, 4, 2 and 1;
+    /// 512 experts on the fused block 9.55, 9.60, 9.74, 10.71 and 19.42.
     fn rows_a_block(experts: usize, sms: usize) -> usize {
         let mut rows = NARROW_ROWS;
         while rows > 1 && experts / (rows / 2) < sms {
@@ -2753,7 +2529,6 @@ pub mod gated {
         row_prefetch: bool,
         /// [`crate::dense_mma`] of the context's device: a BF16 weight runs the
         /// `_bf16_mma` entries, every other weight runs the F32/BF16 entries.
-        /// and device the exact ones.
         mma: bool,
     }
 
@@ -2769,19 +2544,6 @@ pub mod gated {
                 row_prefetch: crate::row_prefetch(ctx)?,
                 mma: crate::dense_mma(ctx)?,
             })
-        }
-
-        /// The launch of the narrow entries over `out`'s experts, [`rows_a_block`]
-        /// rows a block.
-        fn narrow_launch(
-            &self,
-            what: &'static str,
-            out: &RouterOut,
-        ) -> Result<LaunchConfig1D, GpuError> {
-            let experts = out.dims().experts();
-            let grid = experts / rows_a_block(experts, self.sms) + 1;
-            let grid = launch_u32(what, "grid", grid)?;
-            Ok(LaunchConfig1D::new(grid, FUSED_THREADS_U32, 0))
         }
 
         /// [`RouterKernels::enqueue_fused`] over the tokens' activations as
@@ -2813,8 +2575,11 @@ pub mod gated {
                 ));
             }
             check_alignment::<U32x4, _>(what, "xb", xb)?;
+            let experts = out.dims().experts();
+            let grid = experts / rows_a_block(experts, self.sms) + 1;
+            let grid = launch_u32(what, "grid", grid)?;
             let (k, m) = (launch_u32(what, "k", k)?, launch_u32(what, "m", m)?);
-            let cfg = self.narrow_launch(what, out)?;
+            let cfg = LaunchConfig1D::new(grid, FUSED_THREADS_U32, 0);
             match (width, w) {
                 (Width::Narrow, RouterWeight::F32(w)) => {
                     check_alignment::<F32x4, _>(what, "router weight", w.buf())?;
@@ -2940,7 +2705,8 @@ pub mod gated {
                 (Width::Narrow, RouterWeight::Bf16 { w, .. }) if self.mma => {
                     check_alignment::<U32x4, _>(what, "router weight", w.buf())?;
                     check_alignment::<U32x4, _>(what, "x", x)?;
-                    let cfg = self.narrow_launch(what, out)?;
+                    let grid = launch_u32(what, "grid", out.dims().logits().div_ceil(NARROW_ROWS))?;
+                    let cfg = LaunchConfig1D::new(grid, FUSED_THREADS_U32, 0);
                     let prep = self.module.prepare_qwen35moe_router_fused_bf16_mma(cfg)?;
                     self.module.qwen35moe_router_fused_bf16_mma(
                         stream,
@@ -2997,7 +2763,8 @@ pub mod gated {
                 (Width::Wide, RouterWeight::Bf16 { w, .. }) if self.mma => {
                     check_alignment::<U32x4, _>(what, "router weight", w.buf())?;
                     check_alignment::<U32x4, _>(what, "x", x)?;
-                    let cfg = self.narrow_launch(what, out)?;
+                    let grid = launch_u32(what, "grid", out.dims().logits().div_ceil(NARROW_ROWS))?;
+                    let cfg = LaunchConfig1D::new(grid, FUSED_THREADS_U32, 0);
                     let prep = self
                         .module
                         .prepare_qwen35moe_router_fused_512_bf16_mma(cfg)?;
@@ -3438,11 +3205,11 @@ pub mod gated {
         use crate::route_softmax::RouterDims;
         use model::arch::models::shape::{MoeShape, rules};
 
-        /// Every block of a launch has a multiprocessor, or the block is the
-        /// fragment's sixteen rows: the 5090's 170, the 3090's 82, the GB10's
-        /// 48 and a small card's 10.
+        /// Every block of a pairs launch has a multiprocessor, or the block is
+        /// the fragment's sixteen rows: the 5090's 170, the 3090's 82, the
+        /// GB10's 48 and a small card's 10.
         #[test]
-        fn a_narrow_block_takes_the_fewest_rows_the_card_has_units_for() {
+        fn a_pairs_block_takes_the_fewest_rows_the_card_has_units_for() {
             for (sms, want) in [
                 (170, [1, 2, 4]),
                 (82, [2, 4, 8]),
@@ -3460,19 +3227,15 @@ pub mod gated {
             }
         }
 
-        /// The narrow entries' outputs are the same bits at every grid, one
-        /// row a block to sixteen: logits, probabilities, ids and weights of 1,
-        /// 3 and 8 tokens at 256 and 512 experts, over F32 and BF16 weights,
-        /// the cells the exact owner replays among them (a weight row in each
-        /// half of a fragment, the gate's, and a token, with an operand the
-        /// tensor cores refuse).
+        /// The pairs entries' outputs are the same bits at every grid, one row
+        /// a block to sixteen: logits, probabilities, ids and weights of 1, 3
+        /// and 8 tokens at 256 and 512 experts, over F32 and BF16 weights.
         ///
-        /// Mutants, each red at "8 rows a block: logits": the bodies' `row0`
-        /// by [`NARROW_ROWS`] instead of `per`; the store's `r < self.per`
-        /// (`gemm`'s `NarrowTile::store`) or `off < per` left out.
+        /// Mutants, each red at "8 rows a block: logits": the body's `row0` by
+        /// [`NARROW_ROWS`] instead of `per`; `off < per` left out.
         #[test]
         #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-        fn hw_a_narrow_router_is_its_bits_at_every_rows_a_block() {
+        fn hw_a_pairs_router_is_its_bits_at_every_rows_a_block() {
             let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
             let s = gpu.stream();
             let mut kernels = RouterKernels::load(gpu.context()).expect("the router");
@@ -3489,32 +3252,24 @@ pub mod gated {
                     })
                     .collect()
             };
-            // Below the least normal: an operand the exact owner takes.
-            let tiny = f32::from_bits(0x0040_0000);
-            let (mut launches, mut mma) = (0usize, 0usize);
+            let mut launches = 0usize;
             for (experts, used, k) in [(256usize, 8u32, 2048usize), (512, 10, 2560)] {
                 let (rows, tokens) = (experts + 1, MAX_TOKENS);
-                let mut w = noise(0x1234_5678, rows * k, 2.0e-5);
-                for r in [3, 14, 37, experts] {
-                    w[r * k + (5 * r + 1) % k] = tiny;
-                }
-                let mut x = noise(0x0bad_cafe, tokens * k, 5.0e-4);
-                x[2 * k + 77] = tiny;
+                let w = noise(0x1234_5678, rows * k, 2.0e-5);
+                let x = noise(0x0bad_cafe, tokens * k, 5.0e-4);
                 let wf = DeviceTensor::upload(s, &w, rows, k).expect("the f32 weight");
                 let wb = DeviceTensor::upload(s, &bf16(&w), rows, k / 2).expect("the bf16 weight");
                 let pairs: Vec<f32> = bf16(&x).into_iter().map(f32::from_bits).collect();
                 let pairs = DeviceBuffer::from_host(s, &pairs).expect("the pairs");
-                let x = DeviceBuffer::from_host(s, &x).expect("the activations");
                 let dims = RouterDims::of(MoeShape {
                     rule: rules::SOFTMAX_NORM_GATED,
                     experts: experts as u32,
                     top_k: used,
                 })
                 .expect("the router's shape");
-                for (entry, weight, packed) in [
-                    ("pairs f32", RouterWeight::F32(&wf), true),
-                    ("pairs bf16", RouterWeight::Bf16 { w: &wb }, true),
-                    ("fused bf16", RouterWeight::Bf16 { w: &wb }, false),
+                for (entry, weight) in [
+                    ("an f32 weight", RouterWeight::F32(&wf)),
+                    ("a bf16 weight", RouterWeight::Bf16 { w: &wb }),
                 ] {
                     for m in [1usize, 3, tokens] {
                         let mut want: Option<[Vec<u32>; 4]> = None;
@@ -3528,12 +3283,9 @@ pub mod gated {
                             assert_eq!(rows_a_block(experts, kernels.sms), per);
                             let mut out = RouterOut::with_tokens(s, dims, m).expect("the outputs");
                             let sink = gpu.unlabelled_sink();
-                            if packed {
-                                kernels.enqueue_pairs(s, weight, &pairs, m, sink, &mut out)
-                            } else {
-                                kernels.enqueue_fused(s, weight, &x, m, sink, &mut out)
-                            }
-                            .expect("a router launch");
+                            kernels
+                                .enqueue_pairs(s, weight, &pairs, m, sink, &mut out)
+                                .expect("a router launch");
                             s.synchronize().expect("synchronized");
                             let at = format!("{experts} {entry}, {m} tokens, {per} rows a block");
                             assert_eq!(gpu.take_fault().expect("the fault word"), None, "{at}");
@@ -3548,7 +3300,6 @@ pub mod gated {
                                 bits(&out.weights),
                             ];
                             launches += 1;
-                            mma += usize::from(packed || kernels.mma);
                             let Some(want) = &want else {
                                 assert!(
                                     got[0].iter().all(|&b| b << 1 != 0),
@@ -3568,7 +3319,7 @@ pub mod gated {
                     }
                 }
             }
-            println!("narrow router: {launches} launches, {mma} on the tensor cores");
+            println!("pairs router: {launches} launches");
         }
     }
 }

@@ -1671,8 +1671,7 @@ pub(crate) unsafe fn mma_tile_store<W: MmaRows, X: MmaCols>(
     }
 }
 
-/// Most rows a narrow MMA block computes ([`bf16_mma_narrow`]): one m16
-/// fragment.
+/// Rows of a narrow MMA block ([`bf16_mma_narrow`]): one m16 fragment.
 pub(crate) const NARROW_ROWS: usize = 16;
 /// Columns of a narrow MMA block: one n8 fragment.
 pub(crate) const NARROW_COLS: usize = 8;
@@ -1711,8 +1710,6 @@ const _: () = assert!(
 pub(crate) struct NarrowTile {
     values: [f32; 4],
     lane: usize,
-    /// Rows the block computes.
-    per: usize,
     /// Bit `i` (`16 + c`): row offset `i` (column `c`) held an operand
     /// [`mma_fits`] refuses. The same in every thread of the block.
     refused: u32,
@@ -1733,12 +1730,12 @@ impl NarrowTile {
         self.refused & (1 << r | ((1 << n) - 1) << 16) != 0
     }
 
-    /// Warp 0 stores the cells it keeps of the block's rows `row0 + r` below
-    /// `rows` and of the first `n` columns, at `y[c · rows + row0 + r]`.
+    /// Warp 0 stores the cells it keeps of the rows `row0 + r` below `rows`
+    /// and of the first `n` columns, at `y[c · rows + row0 + r]`.
     ///
     /// # Safety
     /// Warp 0 of the block calls it; `y` holds `rows · n` outputs, and no other
-    /// block writes the rows this one computes.
+    /// block writes rows `row0 .. row0 + NARROW_ROWS`.
     #[inline(always)]
     #[allow(
         clippy::needless_range_loop,
@@ -1753,7 +1750,7 @@ impl NarrowTile {
         for i in 0..4 {
             thread::__unroll_config::<0>();
             let (r, c) = fragment_cell((0, 0), self.lane, i);
-            if r < self.per && row0 + r < rows && c < n && !self.replays(r, c) {
+            if row0 + r < rows && c < n && !self.replays(r, c) {
                 // SAFETY: row row0 + r < rows and column c < n lie inside y;
                 // this lane holds the fragment's only copy of the cell.
                 unsafe { *y.get_unchecked_mut(c * rows + row0 + r) = self.values[i] };
@@ -1763,7 +1760,7 @@ impl NarrowTile {
 }
 
 /// The dense MMA tile's products ([`bf16_mma_tile`]) of a narrow block: rows
-/// `row0 .. row0 + per` of a BF16 weight's words against the first
+/// `row0 .. row0 + NARROW_ROWS` of a BF16 weight's words against the first
 /// `n` f32 columns of `x`, each output the tile's bits for its row and
 /// column. The operands are what the tile stages (the weight's words as they
 /// are, each activation rounded to BF16 by `cvt.rn`), and the fragment runs
@@ -1771,26 +1768,23 @@ impl NarrowTile {
 /// as each of the tile's fragments does. Every thread of the block copies
 /// one row piece and one column piece of each stage with `cp.async`,
 /// [`NARROW_STAGES`] deep, a row past the last copied as the last; warp 0
-/// reads the rows with `ldmatrix`, the fragment's rows past `per` the block's
-/// again, and its columns from their f32 lines, a column past the last read as
-/// the last. A fragment's row takes nothing from the others, so a cell is the
-/// same bits at every `per`. Returns warp 0's fragment and, in
+/// reads the rows with `ldmatrix` and its columns from their f32 lines, a
+/// column past the last read as the last. Returns warp 0's fragment and, in
 /// every thread, the rows and columns that held an operand [`mma_fits`]
 /// refuses.
 ///
 /// # Safety
 ///
-/// All 256 threads call converged. `rows >= 1`, `row0 < rows`, `per` a power
-/// of two up to [`NARROW_ROWS`], `1 <= n <= NARROW_COLS`, `k` a positive
-/// multiple of 32; `w` holds `rows · k / 2` words and `x` `n · k` values, both
-/// 16-byte aligned; `sh` is the block's own [`NARROW_WORDS`] shared words,
-/// 16-byte aligned.
+/// All 256 threads call converged. `rows >= 1`, `row0 < rows`, `1 <= n <=
+/// NARROW_COLS`, `k` a positive multiple of 32; `w` holds `rows · k / 2`
+/// words and `x` `n · k` values, both 16-byte aligned; `sh` is the block's
+/// own [`NARROW_WORDS`] shared words, 16-byte aligned.
 #[inline(always)]
 pub(crate) unsafe fn bf16_mma_narrow(
     w: &[u32],
     x: &[f32],
     (rows, k, n): (usize, usize, usize),
-    (row0, per): (usize, usize),
+    row0: usize,
     sh: *mut u32,
 ) -> NarrowTile {
     let tid = thread::threadIdx_x() as usize;
@@ -1812,7 +1806,7 @@ pub(crate) unsafe fn bf16_mma_narrow(
     let x_dst = NARROW_ROW_WORDS + xc * NARROW_COL_PITCH + xv;
     let copy = |s: usize| {
         let stage = sh.wrapping_add((s % NARROW_STAGES) * NARROW_STAGE_WORDS);
-        if rl < per && s * NARROW_CHUNKS + rc < chunks {
+        if s * NARROW_CHUNKS + rc < chunks {
             // SAFETY: the row's chunk lies inside w (a live chunk of a row
             // below rows), 16-byte aligned (k / 2 a multiple of 16 words, w
             // aligned); the destination is this thread's own aligned piece of
@@ -1849,7 +1843,7 @@ pub(crate) unsafe fn bf16_mma_narrow(
 
     let warp0 = tid < 32;
     let (g, t) = (lane / MMA_ROW_LANES, lane % MMA_ROW_LANES);
-    let a_lane = mma_piece_at((lane % 16) & (per - 1), lane / 16);
+    let a_lane = mma_piece_at(lane % 16, lane / 16);
     let col = g.min(n - 1);
     // SAFETY: sh is this block's shared allocation (this fn's contract).
     let shared = unsafe { cvta_generic_to_shared_u32(sh.cast_const().cast::<u8>()) };
@@ -1934,7 +1928,6 @@ pub(crate) unsafe fn bf16_mma_narrow(
     NarrowTile {
         values: acc,
         lane,
-        per,
         refused,
     }
 }

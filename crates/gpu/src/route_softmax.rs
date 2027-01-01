@@ -7,7 +7,8 @@
 //! norm-fused row body ([`norm_row_body`]) also serve the gated router that
 //! adds a shared expert's slot (the gated body's own module, `gpu/src/arch/`).
 //!
-//! Four entries share one warp-level routing body, [`route_warp`]:
+//! Four entries share one warp-level routing body,
+//! [`route_token`](crate::route_pick::route_token):
 //! `softmax_router_fused` — the router's logit gemv with the routing fused
 //! into it, one launch for up to [`MAX_TOKENS`] tokens; `softmax_router_norm`,
 //! the decode chain's at one token — the same launch with `fused::norm_quant`
@@ -67,7 +68,7 @@ use crate::gemm::{
 };
 use crate::q8_1_quant_vals;
 use crate::q8f32::{f32_lane_partial_1col_w32, f32_lane_partials, gemv_lane_sums};
-use crate::route_core::take;
+use crate::route_pick::{LIST_FROM, TokenRoute, route_token};
 use crate::routed_block::{RouteIn, RoutedRows, RouterEntry};
 use crate::tensor::{DeviceTensor, Q8Act};
 use crate::{Gpu, GpuError, launch_u32, short, store_cols};
@@ -93,8 +94,7 @@ pub(crate) const FUSED_THREADS: usize = 256;
 pub(crate) const FUSED_THREADS_U32: u32 = FUSED_THREADS as u32;
 pub(crate) const FUSED_WARPS: usize = FUSED_THREADS / 32;
 
-/// Probabilities each lane of the routing warp owns: experts `lane + 32 j`,
-/// four named scalars.
+/// Probabilities each lane of the routing warp owns: experts `lane + 32 j`.
 const PER_LANE: usize = 4;
 
 /// Experts the body routes over: the router weight's rows, and logits and
@@ -131,7 +131,7 @@ const _: () = assert!(NORM_K / 128 <= WIDTH && MAX_TOKENS * (NORM_K / 128) <= WI
 // The m-row entry's routing scratch is its shared row once the last gemv
 // has read it.
 const _: () = assert!(P_LEN <= NORM_K);
-// The routing warp's lanes hold four logits each, as named scalars.
+// The routing blocks read a lane's logits one by one.
 const _: () = assert!(PER_LANE == 4);
 // The routing block has a warp for every token.
 const _: () = assert!(MAX_TOKENS <= FUSED_WARPS);
@@ -142,174 +142,13 @@ const _: () = assert!(MAX_TOKENS == FUSED_WARPS);
 // and bound `used` by the lane picks.
 const _: () = assert!(WIDTH == 128 && MAX_TOKENS == 8 && shape::LANE_PICKS == 32);
 
-/// One token's routing by one warp, the module doc's contract: lane `L`
-/// brings the token's logits of experts `L + 32 j` in `v`; `p` is the
-/// token's [`WIDTH`] shared entries. Writes `probs[t·128 + e]` for every
-/// expert, then `ids[t·used + s]` and `weights[t·used + s]` in rank order.
-/// The selection runs `used` rounds of a butterfly argmax under
-/// [`take`]`::<false>` (the order the serial scan's strict `>` over
-/// ascending ids realizes, seed `(−inf, 0)`), the winning lane marking its
-/// entry taken; lane 0 writes each round's id. Every lane reads each round's
-/// winning probability and sums them in f64 in round order, and lane `s`
-/// keeps round `s`'s, so lane `s` writes slot `s`'s weight: the picks live
-/// one a lane, and nothing is sized by `used`.
-///
-/// A token with a non-finite logit (the module doc) raises
-/// [`FaultSite::Router`] on `fault`, gets NaN probabilities and weights, and
-/// keeps its ids; the warp returns before the softmax.
-///
-/// # Safety
-///
-/// All 32 lanes of the warp call it, converged, with the same `p`, `used`
-/// and `t`; `p` points to [`WIDTH`] entries of the block's shared memory
-/// that no other warp touches; `1 <= used <= 32`; `probs.len() >= (t +
-/// 1)·128`, and `ids.len()`, `weights.len() >= (t + 1)·used`, those slots
-/// written by this warp alone.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
-)]
-#[inline(always)]
-unsafe fn route_warp(
-    v: (f32, f32, f32, f32),
-    p: *mut f32,
-    used: usize,
-    t: usize,
-    probs: &mut DisjointSlice<f32>,
-    ids: &mut DisjointSlice<u32>,
-    weights: &mut DisjointSlice<f32>,
-    fault: FaultSink,
-) {
-    let lane = warp::lane_id() as usize;
-    let (v0, v1, v2, v3) = v;
-    let pb = t * WIDTH + lane;
-    // Warp-uniform: every lane leaves the ballot with the same mask.
-    if warp::ballot(!quad_finite([v0, v1, v2, v3])) != 0 {
-        // SAFETY: lane + 96 < WIDTH — the token's probs slots (this fn's
-        // contract); entries `lane + 32 j` are this lane's own.
-        unsafe {
-            *probs.get_unchecked_mut(pb) = f32::NAN;
-            *probs.get_unchecked_mut(pb + 32) = f32::NAN;
-            *probs.get_unchecked_mut(pb + 64) = f32::NAN;
-            *probs.get_unchecked_mut(pb + 96) = f32::NAN;
-        }
-        if lane == 0 {
-            fault.raise(FaultSite::Router);
-            let mut s = 0usize;
-            while s < used {
-                // SAFETY: s < used, inside the token's weights slots (this
-                // fn's contract); lane 0 is the only writer.
-                unsafe { *weights.get_unchecked_mut(t * used + s) = f32::NAN };
-                s += 1;
-            }
-        }
-        return;
-    }
-    let mut mx = f32::NEG_INFINITY.max(v0).max(v1).max(v2).max(v3);
-    let mut off = 16u32;
-    while off > 0 {
-        mx = mx.max(warp::shuffle_xor_f32(mx, off));
-        off >>= 1;
-    }
-    let (e0, e1, e2, e3) = (
-        (v0 - mx).exp(),
-        (v1 - mx).exp(),
-        (v2 - mx).exp(),
-        (v3 - mx).exp(),
-    );
-    let mut sum = f64::from(e0) + f64::from(e1) + f64::from(e2) + f64::from(e3);
-    let mut off = 16u32;
-    while off > 0 {
-        // Both lanes of a pair add the same two values, so every lane leaves
-        // with the same sum.
-        sum += warp::shuffle_xor_f64(sum, off);
-        off >>= 1;
-    }
-    let inv = sum as f32;
-    let (p0, p1, p2, p3) = (e0 / inv, e1 / inv, e2 / inv, e3 / inv);
-    // SAFETY: lane + 96 < WIDTH — inside the token's shared entries and its
-    // probs slots (this fn's contract); entries `lane + 32 j` are this
-    // lane's own.
-    unsafe {
-        *p.add(lane) = p0;
-        *p.add(lane + 32) = p1;
-        *p.add(lane + 64) = p2;
-        *p.add(lane + 96) = p3;
-        *probs.get_unchecked_mut(pb) = p0;
-        *probs.get_unchecked_mut(pb + 32) = p1;
-        *probs.get_unchecked_mut(pb + 64) = p2;
-        *probs.get_unchecked_mut(pb + 96) = p3;
-    }
-    // Every lane reads each round's winner, whichever lane wrote it.
-    warp::sync_mask(u32::MAX);
-
-    let mut taken = 0u32;
-    // The chosen probabilities' f64 sum in slot order (the same on every
-    // lane), and this lane's own slot's probability.
-    let mut chosen = 0.0f64;
-    let mut mine = 0.0f32;
-    let mut s = 0usize;
-    while s < used {
-        let mut bv = f32::NEG_INFINITY;
-        let mut bi = 0u32;
-        let mut j = 0usize;
-        while j < PER_LANE {
-            if (taken >> j) & 1 == 0 {
-                let ej = lane + 32 * j;
-                // SAFETY: ej < 32·PER_LANE = WIDTH, this lane's own entry.
-                let v = unsafe { *p.add(ej) };
-                if take::<false>(v, ej as u32, bv, bi) {
-                    bv = v;
-                    bi = ej as u32;
-                }
-            }
-            j += 1;
-        }
-        let mut off = 16u32;
-        while off > 0 {
-            let (ov, oi) = (warp::shuffle_xor_f32(bv, off), warp::shuffle_xor(bi, off));
-            if take::<false>(ov, oi, bv, bi) {
-                bv = ov;
-                bi = oi;
-            }
-            off >>= 1;
-        }
-        // Every lane leaves the butterfly with the same winner; its owner
-        // marks it taken.
-        if bi as usize % 32 == lane {
-            taken |= 1 << (bi as usize / 32);
-        }
-        // SAFETY: bi < WIDTH — inside the token's entries, published by the
-        // warp sync above and not written since. The probability is read
-        // from the winner's entry rather than from the comparison, so one no
-        // comparison won is carried through unchanged.
-        let pw = unsafe { *p.add(bi as usize) };
-        chosen += f64::from(pw);
-        if lane == s {
-            mine = pw;
-        }
-        if lane == 0 {
-            // SAFETY: s < used, inside the token's ids slots (this fn's
-            // contract); lane 0 is the only writer.
-            unsafe { *ids.get_unchecked_mut(t * used + s) = bi };
-        }
-        s += 1;
-    }
-    let chosen = chosen as f32;
-    if lane < used {
-        // SAFETY: lane < used, inside the token's weights slots (this fn's
-        // contract); lane `lane` is slot `lane`'s only writer.
-        unsafe { *weights.get_unchecked_mut(t * used + lane) = mine / chosen };
-    }
-}
-
 /// The fused entries' tail, after each block's rows are stored: every thread
 /// fences and the block meets at a barrier, so its rows are visible
 /// device-wide before thread 0 draws the block's ticket; the block that draws
 /// the last ticket returns the count to zero, and its warp `t < m` reads
 /// token `t`'s logits back (volatile loads: this block's L1 never held other
 /// blocks' rows, and a volatile load does not ask it) and runs
-/// [`route_warp`], which raises a refused token on `fault`.
+/// [`route_token`], which raises a refused token on `fault`.
 ///
 /// # Safety
 ///
@@ -368,20 +207,28 @@ unsafe fn publish_route(
     let base = wi * WIDTH;
     let lp = logits.as_mut_ptr();
     // SAFETY: base + lane + 96 < m·128 <= logits.len() (this fn's contract).
-    let v = unsafe {
-        (
+    let x = unsafe {
+        [
             core::ptr::read_volatile(lp.add(base + lane)),
             core::ptr::read_volatile(lp.add(base + lane + 32)),
             core::ptr::read_volatile(lp.add(base + lane + 64)),
             core::ptr::read_volatile(lp.add(base + lane + 96)),
-        )
+        ]
     };
     // SAFETY: wi < m <= MAX_TOKENS, so token wi's WIDTH entries are inside
     // `p` and no other warp's; the whole warp is here (`wi` is
     // warp-uniform), converged past the barrier; 1 <= used <= 32 and its
     // slots are inside probs, ids and weights (this fn's contract).
     unsafe {
-        route_warp(v, p.add(base), used, wi, probs, ids, weights, fault);
+        let mut out = TokenRoute {
+            t: wi,
+            n: WIDTH,
+            slots: used,
+            probs,
+            ids,
+            weights,
+        };
+        route_token::<PER_LANE, LIST_FROM>(x, None, p.add(base), used, &mut out, fault);
     }
 }
 
@@ -575,7 +422,7 @@ mod softmax_router_kernels {
     /// block that draws the last ticket returns the count to zero, and its
     /// warp `t < m_cols` reads token `t`'s logits back (volatile loads: this
     /// block's L1 never held other blocks' rows, and a volatile load does not
-    /// ask it) and runs [`route_warp`]; a token with a non-finite logit
+    /// ask it) and runs [`route_token`]; a token with a non-finite logit
     /// raises [`FaultSite::Router`] on `fault`.
     #[allow(
         clippy::too_many_arguments,
@@ -1182,7 +1029,7 @@ mod softmax_router_kernels {
 
     /// The routing of `n_tok` tokens from their logits (`n_tok · 128`, as
     /// `softmax_router_logits` writes them): warp `w` of block `b` routes
-    /// token `8·b + w` with [`route_warp`] at `used` experts a token and
+    /// token `8·b + w` with [`route_token`] at `used` experts a token and
     /// writes its probabilities, ids and weights where the fused launch
     /// writes a token's; a token with a non-finite logit raises
     /// [`FaultSite::Router`] on `fault`.
@@ -1220,13 +1067,13 @@ mod softmax_router_kernels {
         let base = t * WIDTH;
         // SAFETY: base + lane + 96 < (t + 1)·128 <= n_tok·128 <= logits.len()
         // (launch contract).
-        let v = unsafe {
-            (
+        let x = unsafe {
+            [
                 *logits.get_unchecked(base + lane),
                 *logits.get_unchecked(base + lane + 32),
                 *logits.get_unchecked(base + lane + 64),
                 *logits.get_unchecked(base + lane + 96),
-            )
+            ]
         };
         // SAFETY: P is this block's own shared allocation (the raw form
         // reaches the `static mut` without a reference); warp wi <
@@ -1236,14 +1083,20 @@ mod softmax_router_kernels {
         // probs, ids and weights by the launch contract, written by this warp
         // alone.
         unsafe {
-            route_warp(
-                v,
+            let mut out = TokenRoute {
+                t,
+                n: WIDTH,
+                slots: used as usize,
+                probs: &mut probs,
+                ids: &mut ids,
+                weights: &mut weights,
+            };
+            route_token::<PER_LANE, LIST_FROM>(
+                x,
+                None,
                 SharedArray::as_raw_mut_ptr(&raw mut P).add(wi * WIDTH),
                 used as usize,
-                t,
-                &mut probs,
-                &mut ids,
-                &mut weights,
+                &mut out,
                 fault,
             );
         }

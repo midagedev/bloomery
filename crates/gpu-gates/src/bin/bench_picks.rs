@@ -46,10 +46,11 @@
 //!   the launches that start once their norm has ended, `ahead` the ones with their weights on their way before that
 //!   (`runtime::hc_gated::MixForm`). The `_warm` rows read one weight copy over and over, out of L2: what a mix costs
 //!   without the way from memory. A `kcal hcmix` row gives the µs a mix and a pass that `ahead` saves.
-//! - `router_<model>_<part>_u<used>_m<m>`: the gated router's routing warp, its top-k pick and its softmax in every form, as
-//!   the routing launch alone (`route`) and inside the launch that computes the logits (`fused`), with inputs of its own a
-//!   launch; `fused` with its weight's rows spread over more blocks too. Its instrument and its rows (`kcal router`, `kcal
-//!   routed`, `kcal spread`: median and tenth percentile a launch) are `shared/route_arms.rs`'s.
+//! - `router_<model>_<part>_u<used>_m<m>`: what is open about the gated router, its pick's two forms, its weight's rows a
+//!   block and its logits split over the warps of a block, as the routing launch alone (`route`) and inside the launch that
+//!   computes the logits (`fused`), with inputs of its own a launch. Its instrument, its arms and its rows (`kcal router`,
+//!   `kcal routed`, `kcal spread`, `kcal distance`) are `shared/route_arms.rs`'s, and so is what its split arms, whose
+//!   logits are another order's sums, are held to.
 //!
 //! Every candidate of a configuration gives the same bits (checked on their first launch, a mismatch is a named error, an
 //! all-zero result too; a `fewrow` group's arms of unequal widths are held to the one-column oracle, non-finite bits and

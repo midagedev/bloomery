@@ -1,35 +1,39 @@
-//! The top-k pick of a routing warp, for the routers that softmax one token's experts in one warp:
-//! the gated router ([`crate::arch::qwen3moe::router`]) picks through [`top_picks`], and the plain
-//! one ([`crate::route_softmax`]) keeps the same scan in its own body.
+//! A routing warp: one token's softmax and top-k pick, for the routers that softmax a token's experts
+//! in one warp, the gated one ([`crate::arch::qwen3moe::router`]) and the plain one
+//! ([`crate::route_softmax`]): [`route_token`]. The routers that score an expert by its own logit
+//! ([`crate::route_body::select_ord_n`]) pick by the same rounds ([`best_entry`]).
 //!
 //! The probabilities stand in the token's `n = 32 · PER_LANE` shared entries, lane `L` owning
-//! entries `L + 32 j`. Slot `s` takes the `s`-th expert under [`take`]`::<false>`: the greater
-//! probability, and of two equal ones the smaller id. Its weight is its probability over the picks'
-//! sum, which is taken in f64 in slot order. Every form of the pick leaves the same bits:
+//! entries `L + 32 j`. Slot `s` takes the `s`-th expert under [`take`](crate::route_core::take)`::<false>`:
+//! the greater probability, and of two equal ones the smaller id. Its weight is its probability over
+//! the picks' sum, which is taken in f64 in slot order. The pick has two forms, the same bits:
 //!
-//! - [`SCAN`]: a round a slot, each a walk of the lane's entries out of shared memory and a
-//!   butterfly of five steps.
-//! - [`ROUNDS`]: a round a slot over entries that stay in registers, the winner found by two
-//!   `redux.sync`: the greatest probability, then the smallest id that has it.
-//! - [`LIST`]: no rounds. The `used`-th greatest of the 32 lanes' greatest probabilities bounds the
-//!   picks from below, since `used` lanes hold an entry at or above it. The entries at or above it
-//!   are listed in id order (11.6 on average for the top 10 of 512, in a model of independent
-//!   logits), and each lane counts the ones that come before its own. A list past a warp's 32 lanes
-//!   falls back to [`SCAN`].
+//! - [`round_picks`]: a round a slot over entries that stay in registers, the winner found by two
+//!   `redux.sync`: the greatest probability, then the smallest id that has it. Its time grows with
+//!   the picks.
+//! - [`list_picks`]: no rounds. The `used`-th greatest of the 32 lanes' greatest probabilities bounds
+//!   the picks from below, since `used` lanes hold an entry at or above it. The entries at or above
+//!   it are listed in id order (11.6 on average for the top 10 of 512, in a model of independent
+//!   logits), and each lane counts the ones that come before its own. Its time does not grow with the
+//!   picks; a list past a warp's 32 lanes is left to the rounds.
+//!
+//! [`LIST_FROM`] is the one place that says which form a pick count takes.
 //!
 //! A probability is finite and not negative, so its bits order as its value does, and they are at
 //! most `1.0`'s: one may be added to them.
 
 use crate::fault::{FaultSink, FaultSite};
-use crate::route_core::take;
-use cuda_device::{thread, warp};
+use crate::route_core::sigmoid;
+use cuda_device::{DisjointSlice, thread, warp};
 
-/// The forms of [`top_picks`].
-pub(crate) const SCAN: u32 = 0;
-pub(crate) const ROUNDS: u32 = 1;
-pub(crate) const LIST: u32 = 2;
+/// Picks a token from which a pick lists; a smaller count takes rounds. A round is 0.08 us at 256
+/// experts and 0.10 at 512, and the list as long as six to eight of them. [measured, RTX 5090, a fused
+/// launch of 1 to 4 rows, `bench_picks --arm router_`]: at 10 picks of 512 experts the list is 0.14 to
+/// 0.27 us ahead, at 8 of 256 the two are within 0.06 (with 8 rows the rounds are 0.41 ahead), at one
+/// pick the rounds are 0.26 to 0.46 ahead.
+pub(crate) const LIST_FROM: usize = 9;
 
-/// Entries [`LIST`] holds, a lane each.
+/// Entries [`list_picks`] holds, a lane each, and the most picks a token takes.
 const LISTED: u32 = 32;
 
 /// Where a routing warp leaves a token's routing.
@@ -55,22 +59,271 @@ pub(crate) trait RouteOut {
     }
 }
 
-/// `(v, i)` becomes the running best `(bv, bi)` when it beats it under
-/// [`take`]`::<false>`.
-#[inline(always)]
-fn keep(v: f32, i: u32, bv: &mut f32, bi: &mut u32) {
-    if take::<false>(v, i, *bv, *bi) {
-        *bv = v;
-        *bi = i;
+/// Token `t`'s slots of a router's outputs: `n` probabilities and `slots` ids
+/// and weights a token.
+pub(crate) struct TokenRoute<'a, 'p, 'i, 'w> {
+    pub(crate) t: usize,
+    pub(crate) n: usize,
+    pub(crate) slots: usize,
+    pub(crate) probs: &'a mut DisjointSlice<'p, f32>,
+    pub(crate) ids: &'a mut DisjointSlice<'i, u32>,
+    pub(crate) weights: &'a mut DisjointSlice<'w, f32>,
+}
+
+impl RouteOut for TokenRoute<'_, '_, '_, '_> {
+    #[inline(always)]
+    unsafe fn prob(&mut self, e: usize, v: f32) {
+        // SAFETY: inside token t's probabilities (`route_token`'s contract).
+        unsafe { *self.probs.get_unchecked_mut(self.t * self.n + e) = v };
+    }
+    #[inline(always)]
+    unsafe fn id(&mut self, s: usize, v: u32) {
+        // SAFETY: inside token t's ids (`route_token`'s contract).
+        unsafe { *self.ids.get_unchecked_mut(self.t * self.slots + s) = v };
+    }
+    #[inline(always)]
+    unsafe fn weight(&mut self, s: usize, v: f32) {
+        // SAFETY: inside token t's weights (`route_token`'s contract).
+        unsafe { *self.weights.get_unchecked_mut(self.t * self.slots + s) = v };
     }
 }
 
-/// A probability `p` as a rescan candidate: itself when its bit `free` is set,
-/// else `−inf`, which [`take`]`::<false>` never takes over the seed `(−inf, 0)`
-/// or a probability.
+/// One token's routing by one warp over `n = 32 · PER_LANE` experts: lane `L`
+/// brings the logits of experts `L + 32 j` in `x`, and every lane the same
+/// `gate`, the logit of a shared expert that takes a slot of its own. The
+/// warp leaves the softmax in `p` and in `out`, then per slot the id and the
+/// weight: slots `s < used` in rank order (the pick, in the form [`LIST_FROM`]
+/// says at `FROM`), and with a gate slot `used`, the shared expert's, `(n,
+/// sigmoid(gate))`. `p` is scratch afterwards.
+///
+/// The softmax is the contract of [`crate::route_softmax`], op for op, with a
+/// stage's `PER_LANE` entries in flight together: the finiteness and the
+/// maximum come from one walk, and the divisions by the common sum are
+/// [`quotient`]s. The f64 sum alone runs an entry at a time, since its order
+/// is part of its bits. A warp with an exp so small that [`quotient`] does not
+/// take it divides.
+///
+/// A token with a logit that is not finite, the gate among them, raises
+/// [`FaultSite::Router`] on `fault`, gets NaN probabilities and weights in
+/// every slot, and keeps its ids; the warp returns before the softmax.
+///
+/// # Safety
+///
+/// All 32 lanes of the warp call it, converged, with the same `gate`, `p` and
+/// `used`; `p` points to `32 · PER_LANE` entries of the block's shared memory
+/// that no other warp touches; `1 <= used <= 32`; `out`'s `32 · PER_LANE`
+/// probabilities, its `used` slots and a gate's are written by this warp
+/// alone; `PER_LANE` is 3 to 32.
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+)]
 #[inline(always)]
-fn untaken(free: u32, p: f32) -> f32 {
-    if free != 0 { p } else { f32::NEG_INFINITY }
+pub(crate) unsafe fn route_token<const PER_LANE: usize, const FROM: usize>(
+    x: [f32; PER_LANE],
+    gate: Option<f32>,
+    p: *mut f32,
+    used: usize,
+    out: &mut impl RouteOut,
+    fault: FaultSink,
+) {
+    // The softmax's divisor is at most n, [`quotient`]'s bound.
+    const { assert!(32 * PER_LANE <= 1024) };
+    let lane = warp::lane_id() as usize;
+    let mut finite = match gate {
+        Some(g) => g.is_finite(),
+        None => true,
+    };
+    let mut best = [f32::NEG_INFINITY; 4];
+    for j in 0..PER_LANE {
+        thread::__unroll_config::<0>();
+        // `&`, not `&&`: every test runs.
+        finite &= x[j].is_finite();
+        best[j % 4] = best[j % 4].max(x[j]);
+    }
+    // Warp-uniform: every lane leaves the ballot with the same mask.
+    if warp::ballot(!finite) != 0 {
+        let mut j = 0usize;
+        while j < PER_LANE {
+            // SAFETY: lane + 32 j < n — the token's probs slots (this fn's
+            // contract); entries `lane + 32 j` are this lane's own.
+            unsafe { out.prob(lane + 32 * j, f32::NAN) };
+            j += 1;
+        }
+        if lane == 0 {
+            out.raise(fault);
+            let slots = used + usize::from(gate.is_some());
+            let mut s = 0usize;
+            while s < slots {
+                // SAFETY: a slot of the token's (this fn's contract); lane 0
+                // is the only writer.
+                unsafe { out.weight(s, f32::NAN) };
+                s += 1;
+            }
+        }
+        return;
+    }
+    let mx = warp_max(best[0].max(best[1]).max(best[2].max(best[3])));
+    let mut e = [0.0f32; PER_LANE];
+    let mut small = false;
+    for j in 0..PER_LANE {
+        thread::__unroll_config::<0>();
+        e[j] = (x[j] - mx).exp();
+        small |= (e[j] != 0.0) & (e[j] < QUOTIENT_FLOOR);
+    }
+    let mut sum = 0.0f64;
+    for j in 0..PER_LANE {
+        thread::__unroll_config::<0>();
+        sum += f64::from(e[j]);
+    }
+    let inv = warp_sum(sum) as f32;
+    let r = 1.0 / inv;
+    // Warp-uniform, as above.
+    if warp::ballot(small) != 0 {
+        for j in 0..PER_LANE {
+            thread::__unroll_config::<0>();
+            e[j] /= inv;
+        }
+    } else {
+        for j in 0..PER_LANE {
+            thread::__unroll_config::<0>();
+            e[j] = quotient(e[j], inv, r);
+        }
+    }
+    for j in 0..PER_LANE {
+        thread::__unroll_config::<0>();
+        // SAFETY: lane + 32 j < n — inside the token's shared entries and its
+        // probs slots (this fn's contract), this lane's own.
+        unsafe {
+            *p.add(lane + 32 * j) = e[j];
+            out.prob(lane + 32 * j, e[j]);
+        }
+    }
+    // Every lane reads the others' probabilities.
+    warp::sync_mask(u32::MAX);
+    // SAFETY: `p` holds the token's probabilities, published above, each in 0
+    // to 1 (an exp of at most 0 over a sum of at least 1); the rest is this
+    // fn's contract. `list_picks` leaves `p` as it was where it says it made
+    // no picks.
+    unsafe {
+        if used < FROM || !list_picks::<PER_LANE>(p, used, out) {
+            round_picks::<PER_LANE>(p, used, out);
+        }
+    }
+    if let Some(g) = gate
+        && lane == 0
+    {
+        // SAFETY: slot `used` is the gate's (this fn's contract); lane 0 is
+        // its only writer.
+        unsafe {
+            out.id(used, 32 * PER_LANE as u32);
+            out.weight(used, sigmoid(g));
+        }
+    }
+}
+
+/// The greatest of the lanes' `v`, on every lane.
+#[inline(always)]
+fn warp_max(mut v: f32) -> f32 {
+    let mut off = 16u32;
+    while off > 0 {
+        v = v.max(warp::shuffle_xor_f32(v, off));
+        off >>= 1;
+    }
+    v
+}
+
+/// The lanes' `v` summed by a butterfly: both lanes of a pair add the same
+/// two values, so every lane leaves with the same sum.
+#[inline(always)]
+fn warp_sum(mut v: f64) -> f64 {
+    let mut off = 16u32;
+    while off > 0 {
+        v += warp::shuffle_xor_f64(v, off);
+        off >>= 1;
+    }
+    v
+}
+
+/// `v` as a key of [`best_entry`]'s that orders as
+/// [`take`](crate::route_core::take)`::<LARGER_ID>` orders the value: a greater
+/// key for a greater value, one key for both zeros, and 0, an entry that is not
+/// there, for what never beats `take`'s seed `(−inf, 0)`: a NaN, and −inf where
+/// the smaller id comes first.
+#[inline(always)]
+pub(crate) fn order_key<const LARGER_ID: bool>(v: f32) -> u32 {
+    let size = v.to_bits() & 0x7fff_ffff;
+    let key = if v.to_bits() >> 31 != 0 {
+        0x8000_0000 - size
+    } else {
+        0x8000_0000 + size
+    };
+    if v.is_nan() | (!LARGER_ID & (v == f32::NEG_INFINITY)) {
+        0
+    } else {
+        key
+    }
+}
+
+/// A round of a pick over the warp's keys, on every lane the greatest and the
+/// expert that holds it: lane `L`'s `v[j]` is expert `L + 32 j`'s for `j <
+/// per`, 0 where the expert is taken or not there. Of equal keys the smaller
+/// id comes first, the larger with `LARGER_ID`. The winner's key is 0
+/// afterwards. With no key left the greatest is 0 and the expert one of the
+/// entries'.
+///
+/// All 32 lanes call it, converged, with the same `per`.
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+)]
+#[inline(always)]
+pub(crate) fn best_entry<const N: usize, const LARGER_ID: bool>(
+    v: &mut [u32; N],
+    per: usize,
+) -> (u32, u32) {
+    const { assert!(N <= 32) };
+    let lane = warp::lane_id();
+    let mut best = [0u32; 4];
+    for j in 0..N {
+        thread::__unroll_config::<0>();
+        if j < per {
+            best[j % 4] = best[j % 4].max(v[j]);
+        }
+    }
+    let own = best[0].max(best[1]).max(best[2].max(best[3]));
+    let top = warp::redux_sync_max_u32(u32::MAX, own);
+    let mut hit = 0u32;
+    for j in 0..N {
+        thread::__unroll_config::<0>();
+        if j < per {
+            hit |= u32::from(v[j] == top) << j;
+        }
+    }
+    // A lane's ids ascend with `j`: its lowest hit is its smallest id, its highest the largest.
+    let id = if LARGER_ID {
+        let last = if hit != 0 {
+            lane + 32 * (31 - hit.leading_zeros()) + 1
+        } else {
+            0
+        };
+        // A lane holds `top`, so the greatest is at least 1.
+        warp::redux_sync_max_u32(u32::MAX, last) - 1
+    } else {
+        let first = if hit != 0 {
+            lane + 32 * hit.trailing_zeros()
+        } else {
+            u32::MAX
+        };
+        warp::redux_sync_min_u32(u32::MAX, first)
+    };
+    for j in 0..N {
+        thread::__unroll_config::<0>();
+        if j < per {
+            v[j] = if lane + 32 * j as u32 == id { 0 } else { v[j] };
+        }
+    }
+    (top, id)
 }
 
 /// 1 where entry `a` comes before entry `b`, each a probability's bits and its place, else 0: the
@@ -80,97 +333,45 @@ fn comes_first(a: (u32, u32), b: (u32, u32)) -> u32 {
     u32::from(a.0 + u32::from(a.1 < b.1) > b.0)
 }
 
-/// The top `used` of a token's `32 · PER_LANE` probabilities `p` into `out`'s slots `0 .. used`, ids
-/// and weights, in the form `PICK` (module doc). `p` is scratch afterwards.
+/// The top `used` of a token's `32 · PER_LANE` probabilities `p` into `out`'s
+/// slots `0 .. used`, ids and weights, a round a slot.
 ///
 /// # Safety
 ///
-/// All 32 lanes of the warp call it, converged, with the same `p` and `used`; `p` points to
-/// `32 · PER_LANE` probabilities (finite, 0 to 1) in the block's shared memory, published to the
-/// warp, that no other warp touches; `1 <= used <= 32`; `out`'s slots below `used` are this warp's.
+/// All 32 lanes of the warp call it, converged, with the same `p` and `used`;
+/// `p` points to `32 · PER_LANE` probabilities (finite, 0 to 1) in the block's
+/// shared memory, published to the warp, that no other warp touches; `1 <=
+/// used <= 32`; `out`'s slots below `used` are this warp's.
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+)]
 #[inline(always)]
-pub(crate) unsafe fn top_picks<const PER_LANE: usize, const PICK: u32>(
-    p: *mut f32,
-    used: usize,
-    out: &mut impl RouteOut,
-) {
-    const { assert!(PICK == SCAN || PICK == ROUNDS || PICK == LIST) };
-    // SAFETY: each form's contract is this fn's; `list_picks` leaves `p` as it was where it says it
-    // made no picks.
-    unsafe {
-        if PICK == ROUNDS {
-            round_picks::<PER_LANE>(p, used, out);
-        } else if PICK == SCAN || !list_picks::<PER_LANE>(p, used, out) {
-            scan_picks::<PER_LANE>(p, used, out);
-        }
-    }
-}
-
-/// [`SCAN`].
-///
-/// # Safety
-/// [`top_picks`]'s.
-#[inline(always)]
-unsafe fn scan_picks<const PER_LANE: usize>(p: *mut f32, used: usize, out: &mut impl RouteOut) {
-    // A lane's taken entries are the bits of one u32, walked four at a time.
-    const { assert!(PER_LANE.is_multiple_of(4) && PER_LANE <= 32) };
+unsafe fn round_picks<const PER_LANE: usize>(p: *mut f32, used: usize, out: &mut impl RouteOut) {
     let lane = warp::lane_id() as usize;
-    let mut taken = 0u32;
+    // An entry's bits plus one, so a probability of 0 is a key too.
+    let mut v = [0u32; PER_LANE];
+    for j in 0..PER_LANE {
+        thread::__unroll_config::<0>();
+        // SAFETY: lane + 32 j < 32·PER_LANE, this lane's own entry.
+        v[j] = unsafe { *p.add(lane + 32 * j) }.to_bits() + 1;
+    }
     // The chosen probabilities' f64 sum in slot order (the same on every
     // lane), and this lane's own slot's probability.
     let mut chosen = 0.0f64;
     let mut mine = 0.0f32;
     let mut s = 0usize;
     while s < used {
-        // Four running bests, one per entry `j` mod 4, merged after the walk:
-        // `take` is a total order, so the merge picks the entry one running
-        // best picks, on chains a quarter as long.
-        let (mut v0, mut i0) = (f32::NEG_INFINITY, 0u32);
-        let (mut v1, mut i1) = (f32::NEG_INFINITY, 0u32);
-        let (mut v2, mut i2) = (f32::NEG_INFINITY, 0u32);
-        let (mut v3, mut i3) = (f32::NEG_INFINITY, 0u32);
-        let mut j = 0usize;
-        while j < PER_LANE {
-            let e = lane + 32 * j;
-            // SAFETY: e + 96 < 32·PER_LANE (j + 3 < PER_LANE, a multiple of
-            // 4), this lane's own entries.
-            let (a, b, c, d) =
-                unsafe { (*p.add(e), *p.add(e + 32), *p.add(e + 64), *p.add(e + 96)) };
-            let free = !taken >> j;
-            keep(untaken(free & 1, a), e as u32, &mut v0, &mut i0);
-            keep(untaken(free & 2, b), (e + 32) as u32, &mut v1, &mut i1);
-            keep(untaken(free & 4, c), (e + 64) as u32, &mut v2, &mut i2);
-            keep(untaken(free & 8, d), (e + 96) as u32, &mut v3, &mut i3);
-            j += 4;
-        }
-        keep(v1, i1, &mut v0, &mut i0);
-        keep(v3, i3, &mut v2, &mut i2);
-        let (mut bv, mut bi) = (v0, i0);
-        keep(v2, i2, &mut bv, &mut bi);
-        let mut off = 16u32;
-        while off > 0 {
-            let (ov, oi) = (warp::shuffle_xor_f32(bv, off), warp::shuffle_xor(bi, off));
-            if take::<false>(ov, oi, bv, bi) {
-                bv = ov;
-                bi = oi;
-            }
-            off >>= 1;
-        }
-        // Every lane leaves the butterfly with the same winner; its owner
-        // marks it taken.
-        if bi as usize % 32 == lane {
-            taken |= 1 << (bi as usize / 32);
-        }
-        // SAFETY: bi < 32·PER_LANE — inside the token's entries, published to
-        // the warp and not written since (this fn's contract).
-        let pw = unsafe { *p.add(bi as usize) };
+        // At least 1: fewer than 32·PER_LANE entries are taken.
+        let (top, id) = best_entry::<PER_LANE, false>(&mut v, PER_LANE);
+        let pw = f32::from_bits(top - 1);
         chosen += f64::from(pw);
         if lane == s {
             mine = pw;
         }
         if lane == 0 {
             // SAFETY: s < used, and lane 0 is the slot's only writer.
-            unsafe { out.id(s, bi) };
+            unsafe { out.id(s, id) };
         }
         s += 1;
     }
@@ -181,76 +382,13 @@ unsafe fn scan_picks<const PER_LANE: usize>(p: *mut f32, used: usize, out: &mut 
     }
 }
 
-/// [`ROUNDS`].
+/// [`round_picks`]' slots from the entries at or above a bound, listed and
+/// ranked once: whether it made the picks. False, on every lane, where more
+/// than [`LISTED`] entries stand at or above the bound; `p` then holds the
+/// probabilities again.
 ///
 /// # Safety
-/// [`top_picks`]'s.
-#[allow(
-    clippy::needless_range_loop,
-    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
-)]
-#[inline(always)]
-unsafe fn round_picks<const PER_LANE: usize>(p: *mut f32, used: usize, out: &mut impl RouteOut) {
-    const { assert!(PER_LANE <= 32) };
-    let lane = warp::lane_id();
-    // An entry's bits plus one; 0 once it is taken.
-    let mut v = [0u32; PER_LANE];
-    for j in 0..PER_LANE {
-        thread::__unroll_config::<0>();
-        // SAFETY: lane + 32 j < 32·PER_LANE, this lane's own entry.
-        v[j] = unsafe { *p.add(lane as usize + 32 * j) }.to_bits() + 1;
-    }
-    let mut chosen = 0.0f64;
-    let mut mine = 0.0f32;
-    let mut s = 0usize;
-    while s < used {
-        let mut best = [0u32; 4];
-        for j in 0..PER_LANE {
-            thread::__unroll_config::<0>();
-            best[j % 4] = best[j % 4].max(v[j]);
-        }
-        let own = best[0].max(best[1]).max(best[2].max(best[3]));
-        // At least 1: fewer than 32·PER_LANE entries are taken.
-        let top = warp::redux_sync_max_u32(u32::MAX, own);
-        // A lane's ids ascend with `j`, so its lowest hit is its smallest id.
-        let mut hit = 0u32;
-        for j in 0..PER_LANE {
-            thread::__unroll_config::<0>();
-            hit |= u32::from(v[j] == top) << j;
-        }
-        let first = if hit != 0 {
-            lane + 32 * hit.trailing_zeros()
-        } else {
-            u32::MAX
-        };
-        let id = warp::redux_sync_min_u32(u32::MAX, first);
-        for j in 0..PER_LANE {
-            thread::__unroll_config::<0>();
-            v[j] = if lane + 32 * j as u32 == id { 0 } else { v[j] };
-        }
-        let pw = f32::from_bits(top - 1);
-        chosen += f64::from(pw);
-        if lane as usize == s {
-            mine = pw;
-        }
-        if lane == 0 {
-            // SAFETY: s < used, and lane 0 is the slot's only writer.
-            unsafe { out.id(s, id) };
-        }
-        s += 1;
-    }
-    let chosen = chosen as f32;
-    if (lane as usize) < used {
-        // SAFETY: lane < used, and lane `lane` is the slot's only writer.
-        unsafe { out.weight(lane as usize, mine / chosen) };
-    }
-}
-
-/// [`LIST`]: whether it made the picks. False, on every lane, where more than [`LISTED`] entries
-/// stand at or above the bound; `p` then holds the probabilities again.
-///
-/// # Safety
-/// [`top_picks`]'s.
+/// [`round_picks`]'.
 #[allow(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
@@ -304,6 +442,9 @@ unsafe fn list_picks<const PER_LANE: usize>(
             }
         }
     }
+    // Every lane's words of the list stand before a lane reads one, or puts its own entries back over
+    // them.
+    warp::sync_mask(u32::MAX);
     // Warp-uniform: `listed` is summed from ballots.
     if listed > LISTED {
         for j in 0..PER_LANE {
@@ -314,7 +455,6 @@ unsafe fn list_picks<const PER_LANE: usize>(
         warp::sync_mask(u32::MAX);
         return false;
     }
-    warp::sync_mask(u32::MAX);
     // Lane `L` ranks the list's entry `L`. The list stands in id order, so of two equal entries the
     // earlier one comes first. Past the list a word is an older one, which the count leaves out.
     // SAFETY: lane < 32 and 32 + lane < 64, inside the token's entries, published above.
