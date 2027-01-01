@@ -18,8 +18,8 @@
 //!   layer selecting; d2 at the file's own `top_k`), is bit-identical to an
 //!   eager run of it (the logits and every cache, compressed row, index key
 //!   and compressor state). And each
-//!   layer's host-leg shadow — the kernels between its go and its wait, read
-//!   in stream order off a capture of the engine's chain — holds exactly the
+//!   layer's host-leg shadow — the kernels after its go and not behind its
+//!   wait, read off a capture of the engine's chain — holds exactly the
 //!   MoE piece's own shadow work and, on the layer before each engram site,
 //!   that site's token-only work; none of that work runs outside a shadow.
 //!   And the engine refuses a step it cannot answer (`bloomery_gpu::fault`):
@@ -3218,12 +3218,13 @@ mod gate {
         let (ok_topo, ok_shadow, ok_arrival) = {
             let (gpu, w, body) = m.body_parts("structure")?;
             let graph = step_graph(gpu, w, body, head)?;
-            let ok_topo = hc_branch(&graph, &body.layers(), split)?;
+            let beside = body.hybrid().goes_beside();
+            let ok_topo = hc_branch(&graph, &body.layers(), split, beside)?;
             let prefetch = gpu.row_prefetch();
             let ok_arrival = rows_arrival(&graph, body, split, hp, prefetch)?;
             (
                 ok_topo,
-                shadow_sets(&graph.nodes, body, split, hp, prefetch)?,
+                shadow_sets(&graph, body, split, hp, prefetch)?,
                 ok_arrival,
             )
         };
@@ -3253,7 +3254,7 @@ mod gate {
         prefetch: bool,
     ) -> Result<bool, GateError> {
         let layers = body.layers();
-        let at = regions(&g.nodes, &layers);
+        let at = regions(g, &layers);
         let waits: Vec<usize> = (0..g.nodes.len())
             .filter(|&i| g.nodes[i] == StepNode::Memop(FLAG_WAIT_OPS))
             .collect();
@@ -3321,9 +3322,9 @@ mod gate {
     enum Region {
         /// Before the first layer's go.
         Head,
-        /// Between layer `l`'s go and its wait: the host leg's shadow.
+        /// After layer `l`'s go and not behind its wait: the host leg's shadow.
         Shadow(usize),
-        /// After layer `l`'s wait, before the next go (or the step's end).
+        /// Behind layer `l`'s wait, before the next go (or the step's end).
         After(usize),
         /// A go or a wait batch itself.
         Batch,
@@ -3363,13 +3364,15 @@ mod gate {
     /// for the first layer) and the layer's go is the attention's (the MoE
     /// sub-layer's opens the go's shadow). It has one dependency, which the
     /// body's first kernel shares and depends on alone, and one dependent, a
-    /// `ds41_hc_post` before the go with two dependencies. The step holds
-    /// exactly one such fork and one such join per layer and no node has
-    /// more than two edges on a side.
+    /// `ds41_hc_post` before the go with two dependencies. A layer's go and
+    /// its wait are the one other branch, on a load that runs them `beside`
+    /// its shadow ([`go_path`]). The step holds exactly those forks and as
+    /// many joins, and no node has more than two edges on a side.
     fn hc_branch(
         g: &Captured,
         layers: &std::ops::Range<usize>,
         split: &Split,
+        beside: bool,
     ) -> Result<bool, GateError> {
         const POST: &str = "ds41_hc_post";
         let mem: Vec<usize> = (0..g.nodes.len())
@@ -3383,13 +3386,18 @@ mod gate {
             );
             return Ok(false);
         }
+        let at = regions(g, layers);
         let mut ok = true;
         for (k, l) in layers.clone().enumerate() {
-            let start = if k == 0 { 0 } else { mem[2 * k - 1] + 1 };
+            let opens = match k {
+                0 => Region::Head,
+                _ => Region::After(l - 1),
+            };
             let pre = shadow::hc_pre_kernel(split, &names::hc_attn_fn(l))?;
-            let pres: Vec<usize> = (start..mem[2 * k])
-                .filter(|&i| g.kernel(i) == Some(pre))
+            let pres: Vec<usize> = (0..mem[2 * k])
+                .filter(|&i| at[i] == opens && g.kernel(i) == Some(pre))
                 .collect();
+            ok &= go_path(g, &at, (l, mem[2 * k], mem[2 * k + 1]), beside);
             let &[a] = pres.as_slice() else {
                 println!(
                     "topology layer={l}: {} {pre} between the previous wait and the go, want 1 \
@@ -3433,54 +3441,120 @@ mod gate {
             .chain(&g.dependents)
             .filter(|d| d.len() > 2)
             .count();
-        let ok_count = forks == layers.len() && joins == layers.len() && wide == 0;
+        // PIN(2027-01-01): was one a layer; a go and its wait beside the shadow are one fork and
+        // one join more a layer.
+        let want = layers.len() * (1 + usize::from(beside));
+        let ok_count = forks == want && joins == want && wide == 0;
         println!(
-            "topology: {} nodes, {forks} forks and {joins} joins (one each per attention \
-             sub-layer: {}), {wide} nodes with more than two edges on a side: {}",
+            "topology: {} nodes, {forks} forks and {joins} joins (want {want} each: one per \
+             attention sub-layer, one per go beside its shadow: {beside}), {wide} nodes with more \
+             than two edges on a side: {}",
             g.nodes.len(),
-            layers.len(),
             verdict(ok_count)
         );
         Ok(ok && ok_count)
     }
 
-    /// Each node's region: the host tier's batch `2i` is layer `layers[i]`'s
-    /// go and `2i + 1` its wait; the rows' flag wait is a batch that opens no
-    /// region.
-    fn regions(nodes: &[StepNode], layers: &std::ops::Range<usize>) -> Vec<Region> {
-        let mut seen = 0usize;
-        nodes
-            .iter()
-            .map(|n| {
-                if matches!(n, StepNode::Memop(_)) {
-                    seen += usize::from(host_batch(n));
-                    return Region::Batch;
-                }
-                match seen {
-                    0 => Region::Head,
-                    k if k % 2 == 1 => Region::Shadow(layers.start + k / 2),
-                    k => Region::After(layers.start + k / 2 - 1),
-                }
-            })
-            .collect()
+    /// Where layer `l`'s go (node `go`) and its wait sit against the layer's
+    /// shadow. `beside` it: the node ahead of the go has one other dependent,
+    /// the shadow's first node, which waits for that node alone; the wait
+    /// follows the go alone; and the one node behind the wait also depends on
+    /// the shadow's last. Else the go, the shadow and the wait are one path.
+    /// Prints a layer that is not so.
+    fn go_path(
+        g: &Captured,
+        at: &[Region],
+        (l, go, wait): (usize, usize, usize),
+        beside: bool,
+    ) -> bool {
+        let shadow = |i: usize| match at[i] {
+            Region::Shadow(s) => s == l,
+            // The rows' flag wait stands in a shadow.
+            Region::Batch => i != go && i != wait,
+            Region::Head | Region::After(_) => false,
+        };
+        let other = |ids: &[usize], own: usize| match *ids {
+            [a, b] if a == own => Some(b),
+            [a, b] if b == own => Some(a),
+            _ => None,
+        };
+        let ok = match (g.deps[go].as_slice(), g.dependents[wait].as_slice()) {
+            (&[from], &[sum]) if beside => {
+                let first = other(&g.dependents[from], go);
+                let last = other(&g.deps[sum], wait);
+                g.deps[wait] == [go]
+                    && first.is_some_and(|i| shadow(i) && g.deps[i] == [from])
+                    && last.is_some_and(shadow)
+            }
+            (&[from], &[sum]) => {
+                g.dependents[from] == [go]
+                    && g.deps[sum] == [wait]
+                    && g.deps[wait].len() == 1
+                    && shadow(g.deps[wait][0])
+            }
+            _ => false,
+        };
+        if !ok {
+            println!(
+                "topology layer={l} go (node {go}) depends on [{}], its wait (node {wait}) on \
+                 [{}] and is depended on by [{}]; beside the shadow: {beside}: FAIL",
+                labels(g, &g.deps[go]),
+                labels(g, &g.deps[wait]),
+                labels(g, &g.dependents[wait])
+            );
+        }
+        ok
     }
 
-    /// Q1: the kernels between each layer's go and its wait — the host leg's
-    /// shadow — are exactly the table's, in order: the MoE piece's own
+    /// Each node's region: the host tier's batch `2i` is layer `layers[i]`'s
+    /// go and `2i + 1` its wait; the rows' flag wait is a batch that opens no
+    /// region. A node enqueued after a layer's go is in its shadow when no
+    /// path leads to it from the layer's wait, wherever that wait was
+    /// enqueued: a go beside the card's work
+    /// ([`bloomery_gpu::host::HostTier::goes_beside`]) has its wait enqueued
+    /// with it, ahead of the shadow.
+    fn regions(g: &Captured, layers: &std::ops::Range<usize>) -> Vec<Region> {
+        let (mut goes, mut waits) = (0usize, 0usize);
+        // Per node, the waits up to the last one a path leads from.
+        let mut met = vec![0usize; g.nodes.len()];
+        let mut at = Vec::with_capacity(g.nodes.len());
+        for (i, n) in g.nodes.iter().enumerate() {
+            met[i] = g.deps[i].iter().map(|&d| met[d]).max().unwrap_or(0);
+            if matches!(n, StepNode::Memop(_)) {
+                if host_batch(n) && goes == waits {
+                    goes += 1;
+                } else if host_batch(n) {
+                    waits += 1;
+                    met[i] = waits;
+                }
+                at.push(Region::Batch);
+                continue;
+            }
+            at.push(match goes {
+                0 => Region::Head,
+                k if met[i] < k => Region::Shadow(layers.start + k - 1),
+                k => Region::After(layers.start + k - 1),
+            });
+        }
+        at
+    }
+
+    /// Q1: the kernels of each layer's host-leg shadow
+    /// ([`Region::Shadow`]) are exactly the table's, in order: the MoE piece's own
     /// ([`shadow::shadow_kernels`], with card experts or without) and, on
     /// the layer before each engram site, that site's token-only work
     /// ([`shadow::engram_kv_kernels`]), which reads the step image alone and is first read
     /// by the site layer's engram step. Also: no engram site's token-only
     /// work runs outside a shadow.
     fn shadow_sets(
-        nodes: &[StepNode],
+        g: &Captured,
         body: &Body,
         split: &Split,
         hp: &Hparams,
         prefetch: bool,
     ) -> Result<bool, GateError> {
         let layers = body.layers();
-        let at = regions(nodes, &layers);
+        let (nodes, at) = (&g.nodes, regions(g, &layers));
         let memops: Vec<u32> = nodes
             .iter()
             .filter_map(|n| match n {

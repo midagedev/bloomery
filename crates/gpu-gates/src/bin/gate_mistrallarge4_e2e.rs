@@ -40,9 +40,11 @@
 //!   card experts the card leg's four launches (its three slot launches named
 //!   by the stacks' types) and its sum; the head's norm, quantization,
 //!   projection, softcap and argmax. The memory operations are each routed
-//!   layer's go and wait, no host node; the span is the node count (the
-//!   chain is one path: no launch runs beside another). The embedding row is
-//!   the host's copy before the step, no node.
+//!   layer's go and wait, no host node; the span is the node count less the
+//!   two of each routed layer where the load runs them beside the shared
+//!   expert and the card's slots (`HostTier::goes_beside`; no launch runs
+//!   beside another). The embedding row is the host's copy before the step,
+//!   no node.
 //! - `eager_equals_replay`, `reset_rewinds`, `state_carries`
 //!   (self-consistency): as `gate_musespark_e2e`'s, over a 40-token walk —
 //!   past the fixture's top-k 16, so every step past position 16 selects;
@@ -1633,12 +1635,16 @@ mod gate {
 
     /// The captured step's kernel entries against the list the layers derive
     /// (the module doc's) and the file's types name, and the span: one path,
-    /// no node beside another.
+    /// with each routed layer's go and wait beside it or on it.
     fn structure(m: &mut Model, case: &Case) -> Result<bool, GateError> {
         let hp = &case.hp;
-        let (card, prefetch) = {
+        let (card, prefetch, beside) = {
             let (gpu, b) = body_of(m)?;
-            (b.card_layers().len(), gpu.row_prefetch())
+            (
+                b.card_layers().len(),
+                gpu.row_prefetch(),
+                b.hybrid().goes_beside(),
+            )
         };
         m.set_mode(StepMode::Graph);
         let nodes = m.capture_step()?;
@@ -1739,7 +1745,10 @@ mod gate {
         for (name, n) in &want {
             pass &= got(name) == *n;
         }
-        pass &= span == nodes;
+        // PIN(2027-01-01): was every node; a go and its wait beside the routed layer's shadow are
+        // two nodes off the one path, the shared expert's block alone being longer.
+        let aside = if beside { 2 * routed } else { 0 };
+        pass &= span + aside == nodes;
         let listed = want
             .iter()
             .filter(|(name, n)| *n != 0 || got(name) != 0)
@@ -1748,7 +1757,7 @@ mod gate {
                 format!("card_sel={card_sel}/{}", 3 * card),
                 format!("batch_mem_op={memop}/{}", 2 * routed),
                 format!("unlisted={}/0 [{}]", unlisted.len(), unlisted.join(" ")),
-                format!("span={span}/{nodes}"),
+                format!("span={span}/{nodes}-{aside}"),
             ])
             .collect::<Vec<_>>()
             .join(" ");

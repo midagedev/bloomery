@@ -15,7 +15,8 @@
 //! process's cpuset). A mask that cannot be read or widened is a named error
 //! and the body never runs. Every placed helper is listed ([`helpers`]) with
 //! what it asked for, where it runs and its mask's size, for the binaries'
-//! `helper` records.
+//! `helper` records. The cpus of the pinned ones that still run are kept beside that list, so a helper that asks for no
+//! cpu of its own but for one nobody has finds it ([`free_beside_caller`]).
 
 use std::sync::mpsc;
 use std::sync::{Mutex, PoisonError};
@@ -181,6 +182,31 @@ pub fn helpers() -> Vec<Helper> {
         .clone()
 }
 
+/// The cpus the pinned helpers that run now hold.
+static SEATED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// A pinned helper's cpus in [`SEATED`], held by its thread until its body has ended.
+struct Seat(Vec<usize>);
+
+impl Seat {
+    fn take(cpus: Vec<usize>) -> Seat {
+        let mut seated = SEATED.lock().unwrap_or_else(PoisonError::into_inner);
+        seated.extend(&cpus);
+        Seat(cpus)
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut seated = SEATED.lock().unwrap_or_else(PoisonError::into_inner);
+        for cpu in &self.0 {
+            if let Some(at) = seated.iter().position(|c| c == cpu) {
+                seated.swap_remove(at);
+            }
+        }
+    }
+}
+
 /// Spawn thread `name`, place it as `asked` (a pin the kernel refuses or a
 /// sibling the core lacks floats, off any one-cpu mask it inherited), then
 /// run `body` on it. Returns once the thread is placed: its handle and the
@@ -220,6 +246,7 @@ where
             };
             let placed = place(&cpus).and_then(|p| Ok((p, mask()?.len())));
             let ok = placed.is_ok();
+            let _seat = matches!(placed, Ok((Some(_), _))).then(|| Seat::take(cpus));
             if placed_tx.send(placed).is_ok() && ok {
                 body();
             }
@@ -261,6 +288,52 @@ pub fn float_caller() -> Result<(), HelperError> {
 #[must_use]
 pub fn caller_sibling() -> Option<usize> {
     sibling_of(sole_cpu().ok()??)
+}
+
+/// The cpu for a helper that works for the calling thread and may take none from another thread of the engine's: of the
+/// process's cpus, the nearest to the caller's that no worker of the pool, no planned link pump and no running pinned
+/// helper holds ([`nearest_free`]). Why there is none, in words, for a caller not pinned to one cpu, a pool whose workers
+/// float, or a process whose every cpu is held. Builds the pool.
+pub fn free_beside_caller() -> Result<usize, &'static str> {
+    let near = sole_cpu().ok().flatten().ok_or("its cpu is not pinned")?;
+    let pool = crate::pool();
+    if pool.pin_failed() {
+        return Err("the pool's workers are not pinned, so no cpu is known to be free");
+    }
+    let plan = pool.plan();
+    let planned = plan.pump.iter().flat_map(|p| &p.cpus);
+    let mut held: Vec<usize> = (plan.workers.iter().chain([&plan.caller]).chain(planned))
+        .map(|&c| c as usize)
+        .collect();
+    held.extend(SEATED.lock().unwrap_or_else(PoisonError::into_inner).iter());
+    nearest_free(near, pool.topology(), sibling_of, &held)
+        .ok_or("every cpu of the process has a thread of the engine's")
+}
+
+/// Of the cpus `groups` lists by L3, the nearest to `near` that is not in `held`: the other cpu of `near`'s own core, then
+/// one of its L3, then any, and of two as near the one whose core nobody of `held` is on.
+fn nearest_free(
+    near: usize,
+    groups: &[Vec<u32>],
+    sibling: impl Fn(usize) -> Option<usize>,
+    held: &[usize],
+) -> Option<usize> {
+    let (near_id, own) = (u32::try_from(near).ok()?, sibling(near));
+    let mut best = None;
+    for group in groups {
+        let far = !group.contains(&near_id);
+        for cpu in group.iter().map(|&c| c as usize) {
+            if cpu == near || held.contains(&cpu) {
+                continue;
+            }
+            let shared = sibling(cpu).is_some_and(|s| held.contains(&s));
+            let rank = (own != Some(cpu), far, shared);
+            if best.is_none_or(|(least, _)| rank < least) {
+                best = Some((rank, cpu));
+            }
+        }
+    }
+    best.map(|(_, cpu)| cpu)
 }
 
 /// The other logical cpu of `cpu`'s core
@@ -353,4 +426,65 @@ fn cpu_list(text: &str) -> impl Iterator<Item = usize> + '_ {
             None => part.parse::<usize>().ok().map(|c| c..=c),
         })
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PoisonError, SEATED, Seat, nearest_free};
+
+    /// Two L3 groups of four cores of two cpus each, core `c`'s other cpu `c + 8`.
+    fn machine() -> (Vec<Vec<u32>>, impl Fn(usize) -> Option<usize> + Copy) {
+        let groups = vec![
+            vec![0, 1, 2, 3, 8, 9, 10, 11],
+            vec![4, 5, 6, 7, 12, 13, 14, 15],
+        ];
+        (groups, |c| (c < 16).then_some(c ^ 8))
+    }
+
+    /// The caller on cpu 5 of a machine whose pool runs one thread a core: its own core's other cpu, and where a helper
+    /// has that, the other cpu of a core of its L3; a whole core the pool leaves there goes before a shared one; the other
+    /// L3 only once its own is full, and none where every cpu is held.
+    /// Mutants: a held cpu taken; the own core, the L3 or the whole core not preferred.
+    #[test]
+    fn a_helper_takes_the_nearest_cpu_nobody_holds() {
+        let (groups, sibling) = machine();
+        let take = |held: &[usize]| nearest_free(5, &groups, sibling, held);
+        let pool: Vec<usize> = (0..8).collect();
+        let with = |more: &[usize]| [&pool[..], more].concat();
+        assert_eq!(take(&pool), Some(13));
+        assert_eq!(take(&with(&[13])), Some(12));
+        assert_eq!(take(&with(&[12, 13, 14, 15])), Some(8));
+        assert_eq!(take(&with(&[8, 9, 10, 11, 12, 13, 14, 15])), None);
+        // Cores 3 and 6 are left by the pool, and core 4's thread sits on its second cpu.
+        let short = [0, 1, 2, 12, 5, 7, 13];
+        let with = |more: &[usize]| [&short[..], more].concat();
+        assert_eq!(take(&short), Some(6), "a whole core of its L3");
+        assert_eq!(take(&with(&[6, 14])), Some(4), "its L3, shared");
+        assert_eq!(
+            take(&with(&[6, 14, 4, 15])),
+            Some(3),
+            "a whole core of the other"
+        );
+        // A machine of one cpu a core has the cores the pool leaves, or none.
+        let single = |held: &[usize]| nearest_free(1, &[vec![0, 1, 2]], |_| None, held);
+        assert_eq!((single(&[0, 1]), single(&[0, 1, 2])), (Some(2), None));
+    }
+
+    /// A seat is held while its helper runs, and two on one cpu are two. Mutant: a drop that leaves the cpu, or takes
+    /// both.
+    #[test]
+    fn a_seat_is_given_back() {
+        // Past every cpu a machine has: other tests' helpers hold theirs meanwhile.
+        const CPU: usize = 1 << 20;
+        let held = || {
+            let seated = SEATED.lock().unwrap_or_else(PoisonError::into_inner);
+            seated.iter().filter(|&&c| c == CPU).count()
+        };
+        let (a, b) = (Seat::take(vec![CPU, CPU + 1]), Seat::take(vec![CPU]));
+        assert_eq!(held(), 2);
+        drop(a);
+        assert_eq!(held(), 1);
+        drop(b);
+        assert_eq!(held(), 0);
+    }
 }

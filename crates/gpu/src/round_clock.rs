@@ -73,19 +73,30 @@ impl Clock {
     }
 
     fn mark(&mut self, stream: &CudaStream, m: Mark) -> Result<(), GpuError> {
-        if self.begin.is_none() {
-            self.last = None;
-            return Ok(());
-        }
-        if m.on_card() {
+        self.event(stream, m)?;
+        self.read(m);
+        Ok(())
+    }
+
+    /// The card's part of a mark: an event behind what the stream holds, for a mark that is one.
+    fn event(&mut self, stream: &CudaStream, m: Mark) -> Result<(), GpuError> {
+        if self.begin.is_some() && m.on_card() {
             // Past its half's events a round keeps counting and is left out at its end.
             if self.used < CARD_MARKS {
                 self.events[self.half * CARD_MARKS + self.used].record(stream)?;
             }
             self.used += 1;
         }
-        self.marks.push((m, self.now()));
         Ok(())
+    }
+
+    /// The host's part of a mark: a reading of its clock.
+    fn read(&mut self, m: Mark) {
+        if self.begin.is_none() {
+            self.last = None;
+        } else {
+            self.marks.push((m, self.now()));
+        }
     }
 
     /// The round over: its split, `None` for a round left out. The verify's ids were read behind its last event, so
@@ -165,6 +176,22 @@ impl Gpu {
     pub fn round_mark(&self, m: Mark) -> Result<(), GpuError> {
         match self.round_clock() {
             Some(mut c) => c.mark(self.stream(), m),
+            None => Ok(()),
+        }
+    }
+
+    /// The host's part alone of [`Gpu::round_mark`], for a mark whose place on the stream is not reached yet:
+    /// [`Gpu::round_event`] records it there, before the next mark that is on the card.
+    pub(crate) fn round_read(&self, m: Mark) {
+        if let Some(mut c) = self.round_clock() {
+            c.read(m);
+        }
+    }
+
+    /// The card's part of a mark [`Gpu::round_read`] has read.
+    pub(crate) fn round_event(&self, m: Mark) -> Result<(), GpuError> {
+        match self.round_clock() {
+            Some(mut c) => c.event(self.stream(), m),
             None => Ok(()),
         }
     }

@@ -197,6 +197,7 @@ const SESSION: &str = "session";
 const ISA_OWNER: &str = "isa-owner";
 const Q4PAGE: &str = "q4page";
 const CACHE046: &str = "cache046";
+const BRIDGE: &str = "bridge";
 
 const OPS: &str = "crates/model/src/ops.rs";
 const METAL_STREAM: &str = "crates/metal/src/stream.rs";
@@ -206,6 +207,8 @@ const HYBRID: &str = "crates/gpu/src/hybrid.rs";
 const DECODE: &str = "crates/model/src/bin/bloomery-decode.rs";
 const QDOT: &str = "crates/qdot/src/lib.rs";
 const PAGE_HINT: &str = "crates/gpu/src/host/page_hint.rs";
+const LAUNCHER: &str = "crates/gpu/src/model/launcher.rs";
+const STEP_PORT: &str = "crates/gpu/src/host/step.rs";
 const SEQSTATE: &str = "crates/runtime/src/seqstate.rs";
 const CACHETAIL: &str = "crates/serve/src/cachetail.rs";
 
@@ -3293,19 +3296,52 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         doc: "Was the hybrid MoE's wait right after each layer's go instead of after the \
               card's experts and the shared expert.",
         site: Site::Retired {
-            why: "each hybrid layer's wait sits after the card's experts and the shared expert",
+            why: "each hybrid layer's sum follows its wait, the card's experts and the shared expert; where the wait \
+                  sits is BLOOMERY_GO_BESIDE's",
             left: &[],
+        },
+    },
+    LeverSpec {
+        name: "BLOOMERY_GO_BESIDE",
+        class: Class::A,
+        kind: Kind::Flag,
+        default: Unset::Means(
+            "`1`; `0` on an integrated card and where kernels add to the host page's words (`BLOOMERY_WORD_OPS`), \
+             neither measured",
+        ),
+        doc: "Where a hybrid layer's go to the host tier and the wait for its answer sit in the card's step: `1` puts \
+              both on a path of their own beside the card's experts, which then start behind the handoff and are met \
+              with the host's sum at the layer's end; `0` keeps them on the step's path, the go ahead of the card's \
+              experts and the wait behind them. The same launches over the same values either way. Captured steps \
+              alone: an eager one runs as `0`, and so do a chain of two or more goes in flight and a load with an \
+              expert tier. A chain's first capture says which on its `host goes of` line.",
+        site: Site::Direct {
+            at: &[InPlace {
+                file: STEP_PORT,
+                round: BRIDGE,
+            }],
+            phase: Phase::Load,
+            by: Readers::Every,
         },
     },
     LeverSpec {
         name: "BLOOMERY_LAUNCH_THREAD",
         class: Class::A,
         kind: Kind::Flag,
-        default: Unset::Means("the only path"),
-        doc: "Was `GpuModel`'s launch thread for each replay's `cuGraphLaunch`.",
-        site: Site::Retired {
-            why: "the decode thread issues every replay's launch",
-            left: &[],
+        default: Unset::Is("1"),
+        doc: "A captured step or verify whose layers a host tier serves: `1` issues its \
+              `cuGraphLaunch` from a thread of its own on the nearest cpu to the step thread's that \
+              no other thread of the engine holds, the SMT sibling first, so the first layer's \
+              service does not wait for the call to return; `0` issues it from the step's thread, \
+              as does a step thread that is not pinned or a process with no such cpu. No value depends on it. The load says which on its `graph launch:` \
+              line, and a drafted round's `host_launch_us` is then the hand-over alone.",
+        site: Site::Direct {
+            at: &[InPlace {
+                file: LAUNCHER,
+                round: BRIDGE,
+            }],
+            phase: Phase::Load,
+            by: Readers::Every,
         },
     },
     LeverSpec {

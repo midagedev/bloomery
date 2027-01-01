@@ -788,6 +788,8 @@ mod gate {
     /// down-projection, the copy and the hand-off with its go, the experts' two quantizers and two gemvs, the host's wait; on the branch the
     /// GDP mixer's four launches or the attention's eleven, then the boundary, the shared expert's two gemvs and its clamp.
     const ROUTED_NODES: usize = 10;
+    /// The go and the wait of those: beside the experts' four where the load runs them so ([`HostTier::goes_beside`]).
+    const GO_NODES: usize = 2;
     const GDP_NODES: usize = 8;
     const ATTENTION_NODES: usize = 15;
 
@@ -796,14 +798,24 @@ mod gate {
     /// one joined before its last launch, by name (904, both shown 2026-12-23).
     fn split_graph(ck: &mut Checks, model: &GpuModel<Body>, hp: &Hparams) -> Result<(), GateError> {
         let (nodes, span) = (model.step_graph_nodes()?.len(), model.step_graph_span()?);
+        // PIN(2027-01-01): was each block's shorter side alone; a go beside the experts leaves the routed side's own path
+        // two nodes shorter, and the two are beside the longest path whichever side that is.
+        let tier = model.body(NAME)?.host_tier();
+        let go = match tier.is_some_and(|t| t.goes_beside()) {
+            true => GO_NODES,
+            false => 0,
+        };
         let beside: usize = hp
             .layout
             .blocks()
             .iter()
             .filter(|b| b.ffn == Ffn::Moe)
-            .map(|b| match b.mixer {
-                Mixer::Gdp => GDP_NODES.min(ROUTED_NODES),
-                Mixer::Dsa => ATTENTION_NODES.min(ROUTED_NODES),
+            .map(|b| {
+                let mixer = match b.mixer {
+                    Mixer::Gdp => GDP_NODES,
+                    Mixer::Dsa => ATTENTION_NODES,
+                };
+                go + mixer.min(ROUTED_NODES - go)
             })
             .sum();
         ck.line(

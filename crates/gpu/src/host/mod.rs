@@ -157,7 +157,7 @@ use runtime::swaprule::KeptRows;
 use runtime::xsplit;
 use slots::{BatchSlots, MAX_TIERS, Slot, SlotMap};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use step::{Boundary, Chain, GO_DEADLINE, HandoffTarget, SERVE, StepPort, stream_idle, word};
 use tier::{Pass, TierCard, TierPage, TierTarget};
@@ -3187,13 +3187,27 @@ impl<H: HostExperts> HostTier<H> {
     pub fn begin_chain_of(&mut self, stream: &CudaStream, chain: Chain) -> Result<(), GpuError> {
         self.health.refuse_if_poisoned("Hybrid::begin_chain")?;
         self.step.begin(stream, chain)?;
-        self.note_capture();
+        self.note_opened();
         Ok(())
     }
 
-    /// A chain being captured records a new go order: the tier's graph of
-    /// that chain is captured again at its next replay.
-    fn note_capture(&mut self) {
+    /// Whether the replays of a chain of one go in flight run each go and its
+    /// wait beside the card's work between them ([`StepPort::beside`]): as
+    /// the load was told (`BLOOMERY_GO_BESIDE`), but never with an expert
+    /// tier, whose page enqueues its own waits.
+    #[must_use]
+    pub fn goes_beside(&self) -> bool {
+        self.step
+            .beside(Chain::Step, !self.tiers.is_empty())
+            .is_ok()
+    }
+
+    /// The chain just opened says where its goes run
+    /// ([`StepPort::open_goes`]). A chain being captured records
+    /// a new go order: the tier's graph of that chain is captured again at
+    /// its next replay.
+    fn note_opened(&mut self) {
+        self.step.open_goes(!self.tiers.is_empty());
         if self.step.is_capturing() {
             let chain = self.step.chain();
             for t in &mut self.tiers {
@@ -3214,7 +3228,7 @@ impl<H: HostExperts> HostTier<H> {
     ) -> Result<(), GpuError> {
         self.health.refuse_if_poisoned("Hybrid::begin_chain")?;
         self.step.open(stream, units, cols)?;
-        self.note_capture();
+        self.note_opened();
         Ok(())
     }
 
@@ -3251,6 +3265,18 @@ impl<H: HostExperts> HostTier<H> {
         } else {
             Ok(())
         }
+    }
+
+    /// Whether a replay of `chain` brings the tier a service.
+    pub(crate) fn serves(&self, chain: Chain) -> bool {
+        self.step.captured(chain, 0).is_some()
+    }
+
+    /// Replays are launched on a thread of their own from here on, which raises `failed` where a launch fails: a service
+    /// then stops waiting for the go that does not come. The first service of a replay then returns with the tier sound,
+    /// as a launch that failed ahead of it would leave it, and a later one poisons it ([`HostTier::serve`]).
+    pub(crate) fn watch_launch(&mut self, failed: &Arc<AtomicBool>) {
+        self.step.launch_failed = Some(Arc::clone(failed));
     }
 
     /// Serve every hybrid layer a replay of the captured one-token chain
@@ -3632,6 +3658,12 @@ impl<H: HostExperts> HostTier<H> {
     /// releases every pending wait first, so the stream drains instead of
     /// hanging a later synchronize, unless the tier link leaves a card's
     /// waits standing, which the error names ([`HostTier::release_all`]).
+    /// The one failure that neither releases nor poisons is the first service
+    /// of a replay whose launch failed with no go landed
+    /// ([`StepPort::launch_lost`]), on a load with no expert tier: nothing
+    /// of the pass ran and nothing waits. Past a go the card holds the
+    /// pass's caches half written and may stand at a wait; a tier's card was
+    /// given the whole pass ahead of the first go and waits for it.
     /// A planted refusal ([`HostTier::plant_refusal`]) is returned here, as
     /// the service's own refusal of this layer's input.
     fn serve(
@@ -3733,6 +3765,9 @@ impl<H: HostExperts> HostTier<H> {
                     }
                 }
                 Ok(())
+            }
+            Ok(Err(e)) if opens_replay && self.tiers.is_empty() && self.step.launch_lost() => {
+                Err(e)
             }
             Ok(Err(e)) => {
                 // The stage card waits at a tier layer the host has served
@@ -4075,6 +4110,86 @@ mod tests {
     use crate::GpuError;
     use crate::words::WordSide;
     use cuda_core::sys;
+
+    /// A replay whose launch failed: with no go landed its first service returns the error and the tier is sound — a reset
+    /// passes and the next replay is served; with its first go served, the service behind it poisons the tier for good and
+    /// leaves no wait on the stream. Mutants: the sound arm of [`super::HostTier::serve`] out (the first reset refuses), or
+    /// taken past the first service (no poison, and the reset passes over half a pass).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_launch_that_failed_ahead_of_its_goes_leaves_the_tier_sound() -> Result<(), GpuError> {
+        use super::{Boundary, HostExperts, HostTier, PoisonKind, SlotMap};
+        use crate::Gpu;
+        use crate::hybrid::BoundaryShape;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// No expert is asked of it: every id the handoff names is the card's.
+        struct Idle;
+        impl HostExperts for Idle {
+            fn experts_into(
+                &mut self,
+                _: usize,
+                _: &model::Tensor2,
+                experts: &[(u32, f32)],
+                out: &mut [f32],
+                _: u64,
+            ) -> Result<(), GpuError> {
+                assert!(experts.is_empty(), "the card's experts alone are routed");
+                out.fill(0.0);
+                Ok(())
+            }
+        }
+
+        const LAYERS: usize = 2;
+        let gpu = Gpu::new()?;
+        let stream = gpu.stream();
+        let shape = BoundaryShape {
+            hidden: 256,
+            n_used: 6,
+        };
+        let boundary = Boundary::new(gpu.context(), stream, shape)?;
+        let slots = SlotMap::prefix(0..LAYERS, 16, 8)?;
+        let mut tier = HostTier::new(boundary, slots, Idle, LAYERS)?;
+        let failed = Arc::new(AtomicBool::new(false));
+        tier.watch_launch(&failed);
+        let chain = gpu.capture(|s| {
+            tier.begin_chain(s)?;
+            for layer in 0..LAYERS {
+                tier.boundary().enqueue_out(s, layer)?;
+                tier.boundary().enqueue_back(s, layer)?;
+                tier.layer_enqueued(layer)?;
+            }
+            Ok(())
+        })?;
+        let first = gpu.capture(|s| {
+            tier.boundary().enqueue_out(s, 0)?;
+            tier.boundary().enqueue_back(s, 0)
+        })?;
+        for _ in 0..2 {
+            // No launch runs here: a failed one that gave the card nothing.
+            failed.store(true, Ordering::Release);
+            let e = tier.serve_captured().expect_err("no go comes");
+            assert!(e.to_string().contains("launch failed"), "{e}");
+            assert_eq!(tier.last_poison(), None);
+            tier.reset(stream)?;
+            failed.store(false, Ordering::Release);
+            chain.launch(stream)?;
+            tier.serve_captured()?;
+            stream.synchronize()?;
+            assert!(tier.words().at_rest(), "{}", tier.words());
+        }
+        failed.store(true, Ordering::Release);
+        first.launch(stream)?;
+        tier.serve_captured()
+            .expect_err("the second go does not come");
+        let kind = tier.last_poison().map(|p| p.mark().kind);
+        assert_eq!(kind, Some(PoisonKind::Failed));
+        stream.synchronize()?;
+        let e = tier.reset(stream).expect_err("only a reload clears it");
+        assert!(e.to_string().contains("reload the model"), "{e}");
+        Ok(())
+    }
 
     /// The probe's decision table: the add ran, the memory operations; the
     /// driver refused it as an invalid value, the kernel; any other answer

@@ -13,15 +13,15 @@ use super::route_trace::RouteTrace;
 use super::slots::{MAX_TIERS, Slot, SlotMap};
 use super::{Health, HostExperts, Refusal, nanos, non_finite, unknown_id};
 use crate::GpuError;
-use crate::graph::{MappedHost, capturing, op_add, op_barrier_sys, op_wait_geq, op_write};
+use crate::graph::{Aside, MappedHost, capturing, op_add, op_barrier_sys, op_wait_geq, op_write};
 use crate::kquant::sel::ARENA_PARTS;
 use crate::tensor::WindowMut;
-use crate::words::WordOps;
+use crate::words::{WordOps, WordSide};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, sys};
 use model::ops::DEFER_MAX_COLS;
 use model::{Tensor2, Tensor2View};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// What the counter is set to when a service fails: every wait still pending
@@ -175,6 +175,29 @@ pub struct Boundary {
     /// How the stage card adds to the page's words: the go's and the
     /// wait's, and a tier page's beside them ([`super::word_ops`]).
     words: WordOps,
+    /// Where a go and its wait run beside the card's work between them ([`GO_BESIDE`]), or why this load has no such
+    /// path: they run on the chain's stream, the go ahead of that work and the wait behind it.
+    aside: Result<Aside, &'static str>,
+    /// The chain being enqueued takes `aside` ([`Boundary::beside`]).
+    beside: bool,
+}
+
+/// The lever of [`Boundary::beside`].
+const GO_BESIDE: &str = "BLOOMERY_GO_BESIDE";
+
+/// [`Boundary`]'s `aside` as [`GO_BESIDE`] asks: unset, on where the card adds to the page's words by memory operations
+/// (`words`), and off where kernels do or the card shares the host's memory: the go and the wait would take the experts'
+/// place on the card or in that memory, and no such card was measured.
+fn aside(ctx: &Arc<CudaContext>, words: &WordOps) -> Result<Result<Aside, &'static str>, GpuError> {
+    let measured =
+        words.side() == WordSide::Memop && !crate::raw_device_integrated(ctx.cu_device())?;
+    match super::page_hint::parse_flag(GO_BESIDE, std::env::var(GO_BESIDE), measured) {
+        true => Aside::new(ctx).map(Ok),
+        false if measured => Ok(Err("BLOOMERY_GO_BESIDE is 0")),
+        false => Ok(Err(
+            "off on an integrated card, and where kernels add to the page's words",
+        )),
+    }
 }
 
 /// What a chain's own handoff launch reads and writes
@@ -296,8 +319,25 @@ impl Boundary {
             region,
             page,
             layout,
+            aside: aside(ctx, &word_ops)?,
             words: word_ops,
+            beside: false,
         })
+    }
+
+    /// Whether the chain enqueued from here on runs each go and its wait on a path of their own beside the card's work
+    /// between them (`BLOOMERY_GO_BESIDE`): that work then starts behind the handoff instead of behind the go, and the
+    /// layer's sum starts behind the later of the two instead of behind a wait that follows both. `may` is the chain's
+    /// own say: a capture, with one go in flight, whose wait is met before the next handoff reads the sequence word the
+    /// go adds to, and every wait enqueued by [`Boundary::enqueue_back_of`].
+    ///
+    /// An eager chain never does: its host answers a wait only once the chain has enqueued the layer's end, so one that
+    /// failed before that would leave a wait on the card that nobody answers.
+    fn beside(&mut self, may: bool) {
+        self.beside = may && self.aside.is_ok();
+        if let Ok(a) = &self.aside {
+            a.clear();
+        }
     }
 
     /// How the stage card adds to the page's words.
@@ -449,7 +489,13 @@ impl Boundary {
         let what = "Boundary::enqueue_go";
         let layer = u32::try_from(layer).map_err(|_| GpuError::shape(what, "layer passes u32"))?;
         self.page_of(row, what)?;
-        self.go_batch(stream, layer, row)
+        match &self.aside {
+            Ok(aside) if self.beside => aside.run(stream, |s| {
+                self.go_batch(s, layer, row)?;
+                self.enqueue_wait(s, row)
+            }),
+            _ => self.go_batch(stream, layer, row),
+        }
     }
 
     fn go_batch(&self, stream: &CudaStream, layer: u32, row: usize) -> Result<(), GpuError> {
@@ -487,7 +533,13 @@ impl Boundary {
         row: usize,
         layer: usize,
     ) -> Result<(), GpuError> {
-        self.enqueue_wait(stream, row)?;
+        let met = match &self.aside {
+            Ok(aside) => aside.meet(stream)?,
+            Err(_) => false,
+        };
+        if !met {
+            self.enqueue_wait(stream, row)?;
+        }
         match &self.arena {
             Some(leg) => leg.enqueue(stream, row, layer),
             None => Ok(()),
@@ -583,6 +635,8 @@ pub const UNIT_COLS: usize = DEFER_MAX_COLS / 2;
 /// one per column count up to `DEFER_MAX_COLS` and one per two rows' columns
 /// ([`Chain::index`]).
 const CHAINS: usize = 3 + DEFER_MAX_COLS + UNIT_COLS * UNIT_COLS;
+/// A bit a chain in [`StepPort`]'s `said`.
+const _: () = assert!(CHAINS <= u64::BITS as usize);
 
 impl Chain {
     /// The chain's capture record; a `Cols` chain is made only by
@@ -695,6 +749,9 @@ pub struct StepPort {
     pub(crate) boundary: Boundary,
     /// A local host tier needs the process-wide pool while this port waits.
     pub(super) parallel_wait: bool,
+    /// Raised where the launch that was to bring a service's go failed on its own thread
+    /// ([`crate::model::launcher`]): the wait for that go ends. `None` for a port whose replays this thread launches.
+    pub(super) launch_failed: Option<Arc<AtomicBool>>,
     /// The host's copy of a handoff's activation — one column, allocated at
     /// load.
     x: Tensor2,
@@ -713,6 +770,10 @@ pub struct StepPort {
     /// Per [`Chain`], the (layer, row) services its last capture recorded,
     /// in go order — what a replay of it asks the host to serve.
     captured: [Vec<(usize, usize)>; CHAINS],
+    /// Whether the chain being enqueued may run its goes beside the card's work, or why not ([`StepPort::beside`]), and
+    /// the chains ([`Chain::index`], a bit each) whose line said so.
+    goes: Result<(), &'static str>,
+    said: u64,
     /// The chain being enqueued, and whether it is a capture, not an eager
     /// step.
     chain: Chain,
@@ -832,6 +893,7 @@ impl StepPort {
         StepPort {
             boundary,
             parallel_wait: true,
+            launch_failed: None,
             x: Tensor2::zeros(h.hidden, 1),
             list: Vec::with_capacity(h.n_used),
             xs: if cols > 1 {
@@ -852,6 +914,8 @@ impl StepPort {
                 i if i <= cols + 1 => Vec::with_capacity(layers),
                 _ => Vec::new(),
             }),
+            goes: Ok(()),
+            said: 0,
             chain: Chain::Step,
             capturing: false,
             step_refusal: None,
@@ -972,11 +1036,38 @@ impl StepPort {
         self.begin(stream, chain)
     }
 
+    /// Whether the replays of `chain` run each go and its wait beside the card's work between them
+    /// ([`Boundary::beside`]), or why not; `tiers` on a load with an expert tier.
+    pub(super) fn beside(&self, chain: Chain, tiers: bool) -> Result<(), &'static str> {
+        match &self.boundary.aside {
+            Err(why) => Err(why),
+            Ok(_) if tiers => Err("an expert tier's page waits on that path"),
+            Ok(_) if chain.in_flight() > 1 => Err("more than one go in flight"),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// The chain [`StepPort::begin`] or [`StepPort::open`] opened runs its goes as [`StepPort::beside`] says, an eager
+    /// one on its stream. Once per opened chain, before its first go.
+    pub(super) fn open_goes(&mut self, tiers: bool) {
+        self.goes = self.beside(self.chain, tiers);
+        self.boundary.beside(self.capturing && self.goes.is_ok());
+    }
+
     /// Whether the chain being enqueued is a capture; if so, note that
     /// `(layer, row)` is enqueued, which a replay then asks the host for.
+    /// A chain's first capture with a service says where its goes run.
     pub(super) fn note(&mut self, layer: usize, row: usize) -> bool {
         if self.capturing {
-            self.captured[self.chain.index()].push((layer, row));
+            let (chain, at) = (self.chain, self.chain.index());
+            if self.said >> at & 1 == 0 {
+                self.said |= 1 << at;
+                match self.goes {
+                    Ok(()) => eprintln!("host goes of {chain:?}: beside the card's experts"),
+                    Err(why) => eprintln!("host goes of {chain:?}: on the card's path ({why})"),
+                }
+            }
+            self.captured[at].push((layer, row));
         }
         self.capturing
     }
@@ -1003,6 +1094,13 @@ impl StepPort {
         self.step_refusal = None;
         self.pair_row0 = None;
         self.release_holds();
+    }
+
+    /// Whether the replay's launch failed with none of its goes landed past the services done.
+    pub(super) fn launch_lost(&self) -> bool {
+        let failed = |w: &Arc<AtomicBool>| w.load(Ordering::Acquire);
+        self.launch_failed.as_ref().is_some_and(failed)
+            && word(&self.boundary.page, Word::Gen).load(Ordering::Acquire) == self.served
     }
 
     /// Wait for the go of layer `layer` of row `row` in `chain` and check
@@ -1036,6 +1134,7 @@ impl StepPort {
                 want,
                 entered,
                 entered + GO_DEADLINE,
+                self.launch_failed.as_deref(),
                 self.parallel_wait,
             )
         };
@@ -1054,7 +1153,10 @@ impl StepPort {
         // one past them means a wait is missing.
         let ahead = usize::try_from(seen.wrapping_sub(want)).unwrap_or(usize::MAX);
         if before(seen, want) || ahead >= chain.in_flight() {
-            let detail = if before(seen, want) {
+            let failed = |w: &Arc<AtomicBool>| w.load(Ordering::Acquire);
+            let detail = if before(seen, want) && self.launch_failed.as_ref().is_some_and(failed) {
+                format!("the replay's launch failed, so the go of layer {layer} does not come")
+            } else if before(seen, want) {
                 format!(
                     "the go of layer {layer} did not land in {GO_DEADLINE:?} (generation {seen}, want {want})"
                 )
@@ -1537,6 +1639,7 @@ fn wait_go(
     want: u32,
     base: Instant,
     deadline: Instant,
+    launch_failed: Option<&AtomicBool>,
     parallel: bool,
 ) -> (u32, u64) {
     let pool = threads::pool();
@@ -1546,7 +1649,10 @@ fn wait_go(
         let mut spins = 0u32;
         while before(generation.load(Ordering::Acquire), want) {
             spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(DEADLINE_POLL) && Instant::now() > deadline {
+            if spins.is_multiple_of(DEADLINE_POLL)
+                && (launch_failed.is_some_and(|w| w.load(Ordering::Acquire))
+                    || Instant::now() > deadline)
+            {
                 break;
             }
             std::hint::spin_loop();
@@ -1573,7 +1679,7 @@ mod tests {
     use super::{Boundary, BoundaryShape, CHAINS, Chain, Closed, GapSummary, UNIT_COLS, gap_span};
     use model::ops::DEFER_MAX_COLS;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     #[test]
     fn a_scalar_go_wait_leaves_the_pool_for_the_host_tier() {
@@ -1588,7 +1694,8 @@ mod tests {
                     go.store(1, Ordering::Release);
                 });
             });
-            let (seen, _) = super::wait_go(&go, 1, std::time::Instant::now(), deadline, false);
+            let (seen, _) =
+                super::wait_go(&go, 1, std::time::Instant::now(), deadline, None, false);
             assert_eq!(seen, 1);
         });
     }
@@ -1605,11 +1712,37 @@ mod tests {
         // Another test's dispatch may fall between the two reads: one quiet try is the proof.
         let alone = (0..200).any(|_| {
             let before = pool.stats().dispatches;
-            let (seen, _) = super::wait_go(&go, 1, std::time::Instant::now(), deadline(), true);
+            let (seen, _) =
+                super::wait_go(&go, 1, std::time::Instant::now(), deadline(), None, true);
             assert_eq!(seen, 1);
             pool.stats().dispatches == before
         });
         assert!(alone, "every wait under the guard was a pool job");
+    }
+
+    /// A wait for a go whose launch failed ends at the word that says so, not at its deadline. Mutant: a wait that reads
+    /// the deadline alone is still there ten seconds later.
+    #[test]
+    fn a_failed_launch_ends_the_wait_for_its_go() {
+        let (go, failed) = (AtomicU32::new(0), AtomicBool::new(false));
+        let entered = std::time::Instant::now();
+        let (seen, _) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                failed.store(true, Ordering::Release);
+            });
+            super::wait_go(
+                &go,
+                1,
+                entered,
+                entered + super::GO_DEADLINE,
+                Some(&failed),
+                false,
+            )
+        });
+        assert_eq!(seen, 0, "no go landed");
+        let waited = entered.elapsed();
+        assert!(waited < super::GO_DEADLINE / 2, "the wait took {waited:?}");
     }
 
     /// The staging window is closed while a service's guard lives and open
@@ -1751,6 +1884,176 @@ mod tests {
             );
         }
         assert_eq!([Chain::Pair.first_of(1), Chain::Quad.first_of(3)], [1, 3]);
+    }
+
+    /// Two hybrid layers captured with their goes and waits beside the card's work and without: the same nodes, the
+    /// card's work off the path that waits for the host (a layer's four nodes of five on the longest path), and every
+    /// replay the same to the host — each layer's handoff carries the sequence the go before it left, and the sum runs
+    /// behind the host's answer. Mutants: a back that enqueues its wait though the go carried one (two nodes more);
+    /// [`crate::graph::Aside::meet`] without its wait (the capture's end refuses the path left unjoined).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_go_beside_the_cards_work_is_the_same_to_the_host() -> Result<(), crate::GpuError> {
+        use crate::graph::Aside;
+        use crate::host::page::Word;
+        use crate::tensor::fill_u32_async;
+        use crate::{DeviceBufferRaw, Gpu};
+        use cuda_core::DeviceBuffer;
+        use std::time::{Duration, Instant};
+        let gpu = Gpu::new()?;
+        let stream = gpu.stream();
+        let shape = BoundaryShape {
+            hidden: 256,
+            n_used: 6,
+        };
+        for beside in [false, true] {
+            let mut b = Boundary::new(stream.context(), stream, shape)?;
+            b.aside = match beside {
+                true => Ok(Aside::new(stream.context())?),
+                false => Err("the other arm"),
+            };
+            b.beside(true);
+            let mut seqs = [
+                DeviceBuffer::<u32>::zeroed(stream, 1)?,
+                DeviceBuffer::<u32>::zeroed(stream, 1)?,
+            ];
+            let mut x = DeviceBuffer::<u32>::zeroed(stream, 64)?;
+            let graph = gpu.capture(|s| {
+                for (layer, seq) in seqs.iter_mut().enumerate() {
+                    seq.copy_from_device_raw(b.seq_word(), s)?;
+                    b.enqueue_go_of(s, layer, 0)?;
+                    fill_u32_async(s, &mut x, (0, 32), 1 + layer as u32)?;
+                    b.enqueue_back_of(s, 0, layer)?;
+                    fill_u32_async(s, &mut x, (16, 48), 11 + layer as u32)?;
+                }
+                Ok(())
+            })?;
+            let span = if beside { 8 } else { 10 };
+            assert_eq!(
+                (graph.node_count(), graph.span()?),
+                (10, span),
+                "beside: {beside}"
+            );
+            let (page, lyr) = (&b.page, Word::Lyr(0));
+            for replay in 0..3u32 {
+                graph.launch(stream)?;
+                for layer in 0..2u32 {
+                    let (want, from) = (2 * replay + layer + 1, Instant::now());
+                    while super::word(page, Word::Gen).load(Ordering::Acquire) != want {
+                        assert!(
+                            from.elapsed() < Duration::from_secs(5),
+                            "go {want} did not land"
+                        );
+                        std::hint::spin_loop();
+                    }
+                    assert_eq!(super::word(page, lyr).load(Ordering::Relaxed), layer);
+                    super::word(page, Word::Cnt(0)).fetch_add(1, Ordering::Release);
+                }
+                stream.synchronize()?;
+                let left = super::word(page, Word::Cnt(0)).load(Ordering::Acquire);
+                assert_eq!(left, 0, "every answer taken once");
+                let seen = [
+                    seqs[0].to_host_vec(stream)?[0],
+                    seqs[1].to_host_vec(stream)?[0],
+                ];
+                assert_eq!(seen, [2 * replay, 2 * replay + 1], "beside: {beside}");
+                let x = x.to_host_vec(stream)?;
+                assert_eq!((x[0], x[16], x[63]), (2, 12, 12), "beside: {beside}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `done` says so within two seconds.
+    fn soon(
+        mut done: impl FnMut() -> Result<bool, crate::GpuError>,
+    ) -> Result<bool, crate::GpuError> {
+        let from = std::time::Instant::now();
+        while !done()? {
+            if from.elapsed() > std::time::Duration::from_secs(2) {
+                return Ok(false);
+            }
+            std::hint::spin_loop();
+        }
+        Ok(true)
+    }
+
+    /// A walk whose launch between a go and its back fails leaves no wait the card stands at, eager or captured: both
+    /// streams drain, an eager go landed alone, and the chain's next capture replays with its goes beside. Mutant: an
+    /// eager chain's goes put on the path of their own (the walk ends at [`crate::graph::Aside::run`]'s refusal, and
+    /// without that refusal the second stream never drains).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_walk_that_fails_behind_its_go_leaves_no_wait() -> Result<(), crate::GpuError> {
+        use super::{StepPort, word};
+        use crate::graph::Aside;
+        use crate::host::page::Word;
+        use crate::{Gpu, GpuError};
+        use cuda_core::CudaStream;
+        let gpu = Gpu::new()?;
+        let stream = gpu.stream();
+        let shape = BoundaryShape {
+            hidden: 256,
+            n_used: 6,
+        };
+        let walk = |port: &mut StepPort, s: &CudaStream, fails: bool| {
+            port.begin(s, Chain::Step)?;
+            port.open_goes(false);
+            port.boundary.enqueue_go_of(s, 0, 0)?;
+            if fails {
+                return Err(GpuError::state("the planted launch", "one that runs"));
+            }
+            port.boundary.enqueue_back_of(s, 0, 0)?;
+            port.note(0, 0);
+            Ok(())
+        };
+        for eager in [true, false] {
+            let mut b = Boundary::new(stream.context(), stream, shape)?;
+            b.aside = Ok(Aside::new(stream.context())?);
+            let mut port = StepPort::new(b, 1);
+            let may = [
+                (Chain::Step, false),
+                (Chain::Cols(8), false),
+                (Chain::Pair, false),
+                (Chain::Step, true),
+            ]
+            .map(|(chain, tiers)| port.beside(chain, tiers).is_ok());
+            assert_eq!(may, [true, true, false, false]);
+            let failed = match eager {
+                true => walk(&mut port, stream, true).expect_err("planted"),
+                false => gpu
+                    .capture(|s| walk(&mut port, s, true))
+                    .err()
+                    .expect("planted"),
+            };
+            let aside = port.boundary.aside.as_ref().expect("the aside above");
+            let drained = [stream, aside.stream()].map(|s| soon(|| super::stream_idle(s)));
+            // A wait left on the card would hold the drop of the page, and this test with it.
+            port.boundary.release();
+            let [main, beside] = drained;
+            assert_eq!((main?, beside?), (true, true), "eager: {eager}");
+            assert!(
+                failed.to_string().contains("the planted launch"),
+                "{failed}"
+            );
+            stream.synchronize()?;
+            let page = |w: Word| word(&port.boundary.page, w);
+            page(Word::Cnt(0)).store(0, Ordering::Release);
+            let landed = page(Word::Gen).load(Ordering::Acquire);
+            assert_eq!(landed, u32::from(eager), "the go alone");
+            let graph = gpu.capture(|s| walk(&mut port, s, false))?;
+            let page = |w: Word| word(&port.boundary.page, w);
+            for replay in 1..3 {
+                graph.launch(stream)?;
+                let want = landed + replay;
+                let went = soon(|| Ok(page(Word::Gen).load(Ordering::Acquire) == want))?;
+                page(Word::Cnt(0)).fetch_add(1, Ordering::Release);
+                assert!(went, "go {want} did not land");
+                stream.synchronize()?;
+                assert_eq!(page(Word::Cnt(0)).load(Ordering::Acquire), 0);
+            }
+        }
+        Ok(())
     }
 
     /// A boundary gives back every context handle its windows took: the

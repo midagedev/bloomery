@@ -2889,6 +2889,9 @@ pub struct Gpu {
     card_pages_kept: Option<bool>,
     /// The clock of drafted rounds; empty until [`Gpu::clock_rounds`] starts it.
     rounds: OnceLock<Mutex<round_clock::Clock>>,
+    /// The thread that launches the replays a host serves; empty until [`Gpu::start_launcher`], then `None` where the
+    /// step's thread launches them itself.
+    launcher: OnceLock<Option<model::launcher::Launcher>>,
 }
 
 /// The sink over a `Gpu`'s fault allocation ([`Gpu::fault_word`]), for
@@ -3390,6 +3393,7 @@ impl Gpu {
             opened_free,
             card_pages_kept: None,
             rounds: OnceLock::new(),
+            launcher: OnceLock::new(),
         })
     }
 

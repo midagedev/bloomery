@@ -37,6 +37,7 @@
 //! floats.
 
 pub mod ahead;
+pub mod beside;
 pub mod helper;
 mod topology;
 

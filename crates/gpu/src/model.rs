@@ -28,6 +28,7 @@
 mod errors;
 pub(crate) mod fit;
 pub(crate) mod kernels;
+pub(crate) mod launcher;
 pub(crate) mod lookup;
 pub(crate) mod probe;
 pub(crate) mod slots;
@@ -82,6 +83,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 // -------------------------------------------------------------- chain body
@@ -277,14 +279,29 @@ pub trait ChainBody: Sized {
 
 /// A body whose chain holds host work: a host tier computes part of the
 /// captured step, and a replay of the chain is served on the calling thread
-/// right after its launch ([`GpuModel::step`], [`GpuModel::step_rows`],
-/// [`GpuModel::step_slots`]).
+/// beside its launch ([`GpuModel::step`], [`GpuModel::step_rows`],
+/// [`GpuModel::step_slots`]): under the launch call where the card has a
+/// launch thread ([`launcher::Launcher`]), behind it otherwise.
 pub trait HostServed {
     /// Serve the host's share of the chain `chain` a graph replay just
     /// submitted, in chain order, before anything else waits on the stream:
     /// [`Chain::Step`] for the one-token step, [`Rows::CHAIN`] for a
     /// multi-row pass, [`SlotRows::chain_of`] for a pass of several slots.
     fn serve_captured(&mut self, chain: Chain) -> Result<(), GpuError>;
+
+    /// Whether a replay of `chain` brings the host a service, which a launch on a thread of its own
+    /// ([`launcher::Launcher`]) does not hold back. The default has none: its replays are launched on the thread that
+    /// serves them.
+    fn serves(&self, chain: Chain) -> bool {
+        let _ = chain;
+        false
+    }
+
+    /// Take the word a failed launch on a thread of its own raises ([`launcher::Launcher::failed`]), for the waits of
+    /// the services it leaves without a go. A body whose [`HostServed::serves`] answers keeps it.
+    fn watch_launch(&mut self, failed: &Arc<AtomicBool>) {
+        let _ = failed;
+    }
 
     /// The refusal that failed the step's host service, once
     /// ([`crate::hybrid::Hybrid::take_step_refusal`]): what the step's
@@ -1643,6 +1660,7 @@ impl<B: ChainBody> GpuModel<B> {
         } = self;
         let head = heads.first_mut().ok_or(no_head(what))?;
         load_progress::step(Step::Graphs);
+        launch_beside(gpu, body.as_mut())?;
         try_card_room(
             body.as_mut(),
             what,
@@ -2794,6 +2812,11 @@ impl<B: ChainBody> GpuModel<B> {
 /// Before it, cuda-core's frees are held to the guarded call's end
 /// ([`Gpu::hold_frees_for_call`]): the replay's stage card waits on the
 /// host's stores while this thread still launches a tier's graph.
+///
+/// Where the host has a service in the chain the launch call runs on the
+/// card's launch thread ([`launcher::Launcher`]) and the service starts under
+/// it: the host's clock then reads the hand-over as the launch, and the
+/// stream's mark of the verify's end is recorded once the call has answered.
 fn launch_served<B: ChainBody>(
     graph: &Graph,
     body: &mut B,
@@ -2806,12 +2829,35 @@ fn launch_served<B: ChainBody>(
         host.at_boundary(gpu.stream(), BoundaryAt::Launch { reads })?;
     }
     gpu.round_mark(Mark::Launch)?;
-    graph.launch(gpu.stream())?;
-    gpu.round_mark(Mark::Launched)?;
-    if let Some(host) = body.host() {
-        host.serve_captured(chain)?;
+    match (gpu.launcher(), body.host()) {
+        (Some(thread), Some(host)) if host.serves(chain) => {
+            thread.beside(graph, || {
+                gpu.round_read(Mark::Launched);
+                host.serve_captured(chain)
+            })??;
+            gpu.round_event(Mark::Launched)?;
+        }
+        (_, host) => {
+            graph.launch(gpu.stream())?;
+            gpu.round_mark(Mark::Launched)?;
+            if let Some(host) = host {
+                host.serve_captured(chain)?;
+            }
+        }
     }
     gpu.round_mark(Mark::Served)
+}
+
+/// Have the replays of `body`'s chains launched on a thread of their own where its host serves them and the calling
+/// thread, the one that steps the model, leaves such a thread a place ([`Gpu::start_launcher`]). Run by every capture;
+/// the first starts the thread.
+fn launch_beside<B: ChainBody>(gpu: &Gpu, body: &mut B) -> Result<(), GpuError> {
+    if let Some(host) = body.host()
+        && let Some(thread) = gpu.start_launcher()?
+    {
+        host.watch_launch(thread.failed());
+    }
+    Ok(())
 }
 
 /// The pinned host memory `ctx`'s card maps ([`MappedHost::read_in_place`]:
@@ -3860,6 +3906,7 @@ impl<B: Rows> GpuModel<B> {
             ..
         } = self;
         let heads = pass_slice(heads, pass_heads, M, B::HEADS, what)?;
+        launch_beside(gpu, body.as_mut())?;
         try_card_room(
             body.as_mut(),
             what,

@@ -18,7 +18,7 @@ use cuda_core::{
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Map a driver result to `GpuError::Driver`, tagged with the driver entry
 /// point we called. `DriverError` carries the code and asks the driver for
@@ -213,6 +213,11 @@ impl Graph {
         // SAFETY: exec is a live instantiated graph; the stream belongs to the
         // same context.
         unsafe { launch_exec(self.exec, stream.cu_stream()) }
+    }
+
+    /// The instantiated graph, for a launch issued on another thread ([`crate::model::launcher`]).
+    pub(crate) fn exec(&self) -> sys::CUgraphExec {
+        self.exec
     }
 
     /// Number of nodes the capture recorded — kernel launches plus any memset
@@ -538,6 +543,56 @@ pub(crate) unsafe fn launch_exec(
     cu(unsafe { sys::cuGraphLaunch(exec, stream) }, "cuGraphLaunch")
 }
 
+/// Make `stream`'s next work wait for everything enqueued on `main` so far, by `at`, and inside a capture on `main` for
+/// that alone: what an earlier fork left on `stream` is no longer among its dependencies. That fork's work is waited for
+/// by its own join, which the caller enqueued on `main`, or will.
+fn follow(main: &CudaStream, at: &CudaEvent, stream: &CudaStream) -> Result<(), GpuError> {
+    at.record(main)?;
+    stream.wait(at)?;
+    // The wait adds the fork point to the branch's capture dependencies and keeps the branch's last node from an
+    // earlier fork of the same capture; set to main's, they are the fork point alone.
+    let mut status: sys::CUstreamCaptureStatus = 0;
+    let mut deps: *const sys::CUgraphNode = ptr::null();
+    let mut data: *const sys::CUgraphEdgeData = ptr::null();
+    let mut n = 0usize;
+    // SAFETY: `main` is a live stream and the four outputs are locals the
+    // call writes.
+    let rc = unsafe {
+        sys::cuStreamGetCaptureInfo_v3(
+            main.cu_stream(),
+            &mut status,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut deps,
+            &mut data,
+            &mut n,
+        )
+    };
+    cu(rc, "cuStreamGetCaptureInfo_v3")?;
+    match status {
+        sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_NONE => Ok(()),
+        sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_ACTIVE => {
+            // SAFETY: `deps` and `data` are the driver's arrays of `n`
+            // entries for `main`, valid until the next call on `main`;
+            // this call is on the branch and only reads them.
+            let rc = unsafe {
+                sys::cuStreamUpdateCaptureDependencies_v2(
+                    stream.cu_stream(),
+                    deps.cast_mut(),
+                    data,
+                    n,
+                    flag(sys::CUstreamUpdateCaptureDependencies_flags_enum_CU_STREAM_SET_CAPTURE_DEPENDENCIES),
+                )
+            };
+            cu(rc, "cuStreamUpdateCaptureDependencies_v2")
+        }
+        _ => Err(GpuError::state(
+            "graph::follow",
+            "the main stream's capture is invalidated",
+        )),
+    }
+}
+
 /// A second stream that work can run on beside one main stream, captured or
 /// eager alike: [`Branch::fork`] makes the branch wait for everything
 /// enqueued on the main stream so far, and [`Forked::join`] makes the main
@@ -601,55 +656,7 @@ impl Branch {
                 "an earlier fork is still open: rejoin it first",
             ));
         }
-        self.forked.record(&self.main)?;
-        self.stream.wait(&self.forked)?;
-        // The wait adds the fork point to the branch's capture dependencies
-        // and keeps the branch's last node from an earlier fork of the same
-        // capture. That fork was joined into this main stream before this
-        // fork point (its `Forked` held the branch until its join or drop),
-        // so setting the branch's set to main's drops no ordering.
-        let mut status: sys::CUstreamCaptureStatus = 0;
-        let mut deps: *const sys::CUgraphNode = ptr::null();
-        let mut data: *const sys::CUgraphEdgeData = ptr::null();
-        let mut n = 0usize;
-        // SAFETY: `main` is a live stream and the four outputs are locals the
-        // call writes.
-        let rc = unsafe {
-            sys::cuStreamGetCaptureInfo_v3(
-                self.main.cu_stream(),
-                &mut status,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut deps,
-                &mut data,
-                &mut n,
-            )
-        };
-        cu(rc, "cuStreamGetCaptureInfo_v3")?;
-        match status {
-            sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_NONE => {}
-            sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_ACTIVE => {
-                // SAFETY: `deps` and `data` are the driver's arrays of `n`
-                // entries for `main`, valid until the next call on `main`;
-                // this call is on the branch and only reads them.
-                let rc = unsafe {
-                    sys::cuStreamUpdateCaptureDependencies_v2(
-                        self.stream.cu_stream(),
-                        deps.cast_mut(),
-                        data,
-                        n,
-                        flag(sys::CUstreamUpdateCaptureDependencies_flags_enum_CU_STREAM_SET_CAPTURE_DEPENDENCIES),
-                    )
-                };
-                cu(rc, "cuStreamUpdateCaptureDependencies_v2")?;
-            }
-            _ => {
-                return Err(GpuError::state(
-                    "Branch::fork",
-                    "the main stream's capture is invalidated",
-                ));
-            }
-        }
+        follow(&self.main, &self.forked, &self.stream)?;
         Ok(Forked {
             branch: self,
             open: true,
@@ -677,6 +684,79 @@ impl Branch {
         self.joined.record(&self.stream)?;
         self.main.wait(&self.joined)?;
         Ok(())
+    }
+}
+
+/// A path of its own in a capture, for work between two calls, beside whatever the main stream is given meanwhile:
+/// [`Aside::run`] enqueues it behind everything on the main stream so far, [`Aside::meet`] makes the main stream wait
+/// for it. A [`Branch`]'s events and capture dependencies, of any main stream of the context and by shared reference: one
+/// piece of work at a time, and the two calls may sit in different owners.
+///
+/// Inside a capture alone: a walk that fails between the two calls then leaves nothing on the card, whatever the work
+/// waits for.
+pub(crate) struct Aside {
+    stream: Arc<CudaStream>,
+    from: CudaEvent,
+    done: CudaEvent,
+    /// Work is enqueued that no [`Aside::meet`] has waited for.
+    open: AtomicBool,
+}
+
+impl Aside {
+    /// An aside on a stream of `ctx`. Load-time only.
+    pub(crate) fn new(ctx: &Arc<CudaContext>) -> Result<Aside, GpuError> {
+        Ok(Aside {
+            stream: crate::role_stream(ctx, crate::StreamRole::Engine)?,
+            from: ctx.new_event_with_flags(None)?,
+            done: ctx.new_event_with_flags(None)?,
+            open: AtomicBool::new(false),
+        })
+    }
+
+    /// Enqueue `work` on the aside's stream, behind everything on `main` so far. Refused outside a capture on `main`, and
+    /// while earlier work is not met.
+    pub(crate) fn run(
+        &self,
+        main: &CudaStream,
+        work: impl FnOnce(&CudaStream) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        if self.open.load(Ordering::Relaxed) {
+            return Err(GpuError::state(
+                "Aside::run",
+                "earlier work is not met yet: meet it first",
+            ));
+        }
+        if !capturing(main)? {
+            return Err(GpuError::state(
+                "Aside::run",
+                "a capture on the main stream: eager work has no path of its own",
+            ));
+        }
+        follow(main, &self.from, &self.stream)?;
+        work(&self.stream)?;
+        self.done.record(&self.stream)?;
+        self.open.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Make `main` wait for the work [`Aside::run`] enqueued; `false` when there is none, and nothing is enqueued.
+    pub(crate) fn meet(&self, main: &CudaStream) -> Result<bool, GpuError> {
+        let open = self.open.swap(false, Ordering::Relaxed);
+        if open {
+            main.wait(&self.done)?;
+        }
+        Ok(open)
+    }
+
+    /// Forget work a walk that failed left unmet: its capture is gone, and the work with it.
+    pub(crate) fn clear(&self) {
+        self.open.store(false, Ordering::Relaxed);
+    }
+
+    /// The aside's stream.
+    #[cfg(test)]
+    pub(crate) fn stream(&self) -> &CudaStream {
+        &self.stream
     }
 }
 
