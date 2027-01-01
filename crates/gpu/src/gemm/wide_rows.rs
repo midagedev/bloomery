@@ -81,6 +81,8 @@ pub(super) trait WideRow {
     const MIN: Min;
     /// A unit's four words are consecutive.
     const RUN: bool;
+    /// A pair launch reads the raw words under a branch on the thread having a row (`pair.rs`, `ask`).
+    const PAIR_BRANCH: bool = false;
 
     /// The unit's raw words, zero past the ones the type reads.
     fn load(w: &[u32], x: u32, hh: u32, u: u32) -> [u32; 8];
@@ -231,6 +233,7 @@ impl WideRow for Q3k {
     const SUM: Sum = Sum::Plain;
     const MIN: Min = Min::None;
     const RUN: bool = false;
+    const PAIR_BRANCH: bool = true;
 
     #[inline(always)]
     fn load(w: &[u32], x: u32, hh: u32, u: u32) -> [u32; 8] {
@@ -868,6 +871,7 @@ impl WideRow for Iq3S {
     const SUM: Sum = Sum::By32;
     const MIN: Min = Min::None;
     const RUN: bool = true;
+    const PAIR_BRANCH: bool = true;
 
     #[inline(always)]
     fn load(w: &[u32], x: u32, hh: u32, u: u32) -> [u32; 8] {

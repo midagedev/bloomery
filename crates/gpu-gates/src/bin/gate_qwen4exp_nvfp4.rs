@@ -981,8 +981,8 @@ mod gate {
             "experts not held as three whole matrices"
         };
         let (gpu, w, body) = m.body_parts("(rs)")?;
-        let unset = body.arm_bulk(gpu, w, (None, None))?;
-        let on = (body.arm_bulk(gpu, w, (Some(true), None)).err())
+        let unset = body.arm_bulk(gpu, w, (None, [None; 2]))?;
+        let on = (body.arm_bulk(gpu, w, (Some(true), [None; 2])).err())
             .map_or_else(|| "accepted".to_owned(), |e| e.to_string());
         let ok = unset.starts_with("bulk_prompt=off (")
             && unset.contains(why)

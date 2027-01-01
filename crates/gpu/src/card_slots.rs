@@ -755,11 +755,21 @@ impl RowValues for &[u16] {
 /// place in `[n_card, HOST)` raises [`FaultSite::ExpertId`] (from the token's
 /// value 0) and the value is NaN.
 ///
+/// The places are read first, then every card slot's row value and weight,
+/// and only then the sum: no load waits for the product of the slot before
+/// it, so a warp keeps its `N` rows' reads in flight together. A sum that
+/// reads a slot and multiplies it at once holds one row's read a warp, and
+/// the launch then runs at the memory's latency and not at its rate.
+///
 /// SAFETY: `i < n · m` for an `m` with `down` holding `N · n · m` cells,
 /// `sel.len() >= N · m`, and `w.len() >= w_pitch · m` with `w_pitch >= N`.
 #[allow(
     clippy::too_many_arguments,
     reason = "device helper: the entries' arguments flat (rust-quality R8)"
+)]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
 #[inline(always)]
 pub(crate) unsafe fn card_acc_at<const N: usize>(
@@ -773,19 +783,32 @@ pub(crate) unsafe fn card_acc_at<const N: usize>(
     i: usize,
 ) -> f32 {
     let (t, d) = (i / n, i % n);
+    let mut place = [HOST; N];
+    for j in 0..N {
+        cuda_device::thread::__unroll_config::<0>();
+        // SAFETY: t < m and j < N put t·N + j below N·m <= sel.len() by this
+        // fn's contract.
+        place[j] = unsafe { *sel.get_unchecked(t * N + j) };
+    }
+    let (mut ws, mut ds) = ([0.0f32; N], [0.0f32; N]);
+    for j in 0..N {
+        cuda_device::thread::__unroll_config::<0>();
+        if place[j] < n_card {
+            // SAFETY: t < m and j < N <= w_pitch put t·w_pitch + j below
+            // w_pitch·m <= w.len(), and t·N + j < N·m and d < n put the cell
+            // below the N·n·m cells of down, by this fn's contract.
+            unsafe {
+                ds[j] = down.at((t * N + j) * n + d);
+                ws[j] = *w.get_unchecked(t * w_pitch + j);
+            }
+        }
+    }
     let mut acc = 0.0f32;
     for j in 0..N {
         cuda_device::thread::__unroll_config::<0>();
-        let s = t * N + j;
-        // SAFETY: s < N·m <= sel.len() by this fn's contract.
-        let place = unsafe { *sel.get_unchecked(s) };
-        if place < n_card {
-            // SAFETY: t < m and j < N <= w_pitch put t·w_pitch + j below
-            // w_pitch·m <= w.len(), and s < N·m and d < n put s·n + d below
-            // the N·n·m cells of down, by this fn's contract.
-            let (ws, ds) = unsafe { (*w.get_unchecked(t * w_pitch + j), down.at(s * n + d)) };
-            acc = ds.mul_add(ws, acc);
-        } else if place != HOST {
+        if place[j] < n_card {
+            acc = ds[j].mul_add(ws[j], acc);
+        } else if place[j] != HOST {
             if d == 0 {
                 fault.raise(FaultSite::ExpertId);
             }
@@ -1568,6 +1591,7 @@ mod tests {
     use super::*;
     use crate::Gpu;
     use runtime::combine::card_sum;
+    use std::cell::Cell;
 
     /// The host rule of value `d` of token `t` at `N` slots.
     fn rule<const N: usize>(
@@ -1580,6 +1604,61 @@ mod tests {
             std::array::from_fn(|j| w[t * w_pitch + j]),
             std::array::from_fn(|j| sel[t * N + j] < n_card),
         )
+    }
+
+    /// Down rows of `n` ones a slot that count the reads of each slot's row.
+    #[derive(Clone, Copy)]
+    struct CountedRows<'a> {
+        n: usize,
+        reads: &'a [Cell<u32>],
+    }
+
+    impl RowValues for CountedRows<'_> {
+        unsafe fn at(self, i: usize) -> f32 {
+            let row = &self.reads[i / self.n];
+            row.set(row.get() + 1);
+            1.0
+        }
+    }
+
+    /// The sum reads the rows of the card's slots alone, each once: the row of
+    /// a [`HOST`] place and of a place in `[n_card, HOST)` is not read. The
+    /// sum's value cannot tell, for it drops what such a row holds. Run on the
+    /// host at a token's value 1, where a stray place writes NaN and raises
+    /// nothing (value 0 raises, device code;
+    /// `hw_a_place_between_the_card_and_the_host_faults_the_sum` holds it).
+    /// Mutant: `card_acc_at`'s read without its `place[j] < n_card`, every
+    /// count 1.
+    #[test]
+    fn the_sum_reads_no_row_but_the_cards() {
+        const N: usize = 3;
+        const N_CARD: u32 = 5;
+        let hosted = [0, HOST, 4, HOST, HOST, 2];
+        let stray = [0, HOST, 4, N_CARD, HOST - 1, 2];
+        for (sel, strays) in [(hosted, false), (stray, true)] {
+            let reads = [const { Cell::new(0) }; SLOTS_6];
+            let down = CountedRows {
+                n: N,
+                reads: &reads,
+            };
+            // SAFETY: the word is never written: only a token's value 0 raises.
+            let fault = unsafe { FaultSink::new(std::ptr::null_mut(), 0) };
+            let w = [1.0; SLOTS_6];
+            // SAFETY: value 1 of one token of N values over SLOTS_6 rows,
+            // places and weights.
+            let acc =
+                unsafe { card_acc_at::<SLOTS_6>(down, &w, &sel, N, N_CARD, SLOTS_6, fault, 1) };
+            assert_eq!(
+                reads.each_ref().map(Cell::get),
+                [1, 0, 1, 0, 0, 1],
+                "{sel:?}"
+            );
+            if strays {
+                assert!(acc.is_nan(), "{sel:?}: {acc}");
+            } else {
+                assert_eq!(acc.to_bits(), 3.0f32.to_bits(), "{sel:?}: {acc}");
+            }
+        }
     }
 
     /// A load's down store is read from its whole map: stage and tier cards

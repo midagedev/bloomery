@@ -75,9 +75,10 @@ generate_ds41 gemm_q6k_bf16 692 72
 generate_ds41 gqa_flash_seg_k192_ring 0 0
 generate_ds41 gqa_prefill_flash_g7_q8 0 0
 # PIN(2026-12-09): hc_gated_up_mma_mix_4, _bf16 and _mxfp8 56 -> 0 B spill, 24 -> 0 B JIT local (BELOW since before v0.4.5: the pin is stale). The three call `hc_gated::up_mma_mix_body`, which 942b71302 (v0.4.2, 2026-12-04) rewrote to take the bottleneck rank at run time (`(hidden, rank, m)`, Qwen4's rank-256 instance beside Qwen3.8's 320); it is the only commit that touched crates/gpu/src/hc_gated.rs since the 2026-11-24 re-pin (git log 6fc6f6d42..85d1a3c19; callees in other files are not separated). [measured: the gate-ptx-spill scan of this table's arch at 85d1a3c19 on an RTX 5090, ptxas 13.3.73, driver 615.71.09, 0/0 for all three]. [measured 2026-12-09: the same scan at eae0d60f2, the parent of 942b71302, reads 56/24 for all three (653 of 653 entries held, violations=0), and at 942b71302 0/0, same cuda-oxide rev ab2b6738, ptxas 13.3.73, driver 615.71.09, RTX 5090: 942b71302 moved it.] A lower pin only tightens the ratchet.
-generate_ds41 hc_gated_up_mma_mix_4 0 0
-generate_ds41 hc_gated_up_mma_mix_4_bf16 0 0
-generate_ds41 hc_gated_up_mma_mix_4_mxfp8 0 0
+# PIN(2027-01-02): hc_gated_up_mma_mix_4 0/0 -> 64/32, _bf16 and _mxfp8 0/0 -> 80/40 B (spill, JIT local). Cause: the three kernels' launch bound went from one block a processor to two (`launch_bounds(256, 2)`, crates/gpu/src/hc_gated.rs), which leaves a thread 128 registers where the body held 246. [measured: this table's scan on the long-prompt branch, ptxas 13.3.73, driver 615.71.09, RTX 5090.] The bound pays for the bytes: over a 38,972-id prompt of Qwen3.8-Flash-Next a launch takes 210 us, against 264 (_4) and 358 (_mxfp8) before [measured: one nsys trace a build].
+generate_ds41 hc_gated_up_mma_mix_4 64 32
+generate_ds41 hc_gated_up_mma_mix_4_bf16 80 40
+generate_ds41 hc_gated_up_mma_mix_4_mxfp8 80 40
 generate_ds41 kq_gate_up_act_q4k_tiles 744 128
 generate_ds41 kq_gate_up_act_q5k_tiles 848 136
 # PIN(2026-12-17): mxfp8_w8a8_gemm and _bf16 JIT local 8 -> 0 B, spill 0: the tile takes its stages by cp.async, no bulk copy and no stage barrier. fp8_rows_w8a8_gemm and _bf16, new entries, the same tile with one scale a row: 0 and 0 (gate-ptx-spill, RTX 5090 driver 615.71.09).
@@ -428,6 +429,8 @@ generate_ds41 hc_gated_combine_4 0 0
 generate_ds41 hc_gated_combine_4w 0 0
 generate_ds41 hc_gated_down_4x320 0 0
 generate_ds41 hc_gated_down_bf16_4x320 0 0
+# PIN(2027-01-02): hc_gated_down_fine_4, by the gate-ptx-spill scan of tree e2a75edbb (ptxas 13.3.73, driver 615.71.09).
+generate_ds41 hc_gated_down_fine_4 0 0
 generate_ds41 hc_gated_down_mma_4 0 0
 generate_ds41 hc_gated_lo_4x320 0 0
 generate_ds41 hc_gated_mix_4 0 0
@@ -1302,9 +1305,59 @@ generate_ds41 hc_ahead_norm_4 0 0
 generate_ds41 hc_ahead_up_mix_bf16_4 0 0
 generate_ds41 hc_narrow_norm_ahead_4 0 0
 generate_ds41 hc_narrow_up_mix_ahead_4 0 0
+# PIN(2027-01-02): a long prompt's kernels, their first reading, by the gate-ptx-spill scan on this table's card (ptxas 13.3.73, driver 615.71.09): the MXFP8 copies of the dense matrices and of the routed stacks (gemm/twin), the route table made by blocks side by side (gemm_route_{count,scan,fill}), the selected flash's one-tile form and the tensor cores' block score. All 0/0.
+generate_ds41 fp8_twin_iq1m 0 0
+generate_ds41 fp8_twin_iq1s 0 0
+generate_ds41 fp8_twin_iq2s 0 0
+generate_ds41 fp8_twin_iq2xs 0 0
+generate_ds41 fp8_twin_iq2xxs 0 0
+generate_ds41 fp8_twin_iq3s 0 0
+generate_ds41 fp8_twin_iq3xxs 0 0
+generate_ds41 fp8_twin_iq4_nl 0 0
+generate_ds41 fp8_twin_iq4xs 0 0
+generate_ds41 fp8_twin_q2_0 0 0
+generate_ds41 fp8_twin_q2k 0 0
+generate_ds41 fp8_twin_q3k 0 0
+generate_ds41 fp8_twin_q4k 0 0
+generate_ds41 fp8_twin_q5k 0 0
+generate_ds41 fp8_twin_q6k 0 0
+generate_ds41 gemm_route_count 0 0
+generate_ds41 gemm_route_fill 0 0
+generate_ds41 gemm_route_scan 0 0
+generate_ds41 gqa_prefill_flash_256_p12_sel_gated_tiles 0 0
+generate_ds41 qsa_score_mma 0 0
+generate_ds41 stack_twin_iq2s 0 0
+generate_ds41 stack_twin_iq2xs 0 0
+generate_ds41 stack_twin_iq2xxs 0 0
+generate_ds41 stack_twin_iq3s 0 0
+generate_ds41 stack_twin_iq3xxs 0 0
+generate_ds41 stack_twin_iq4_nl 0 0
+generate_ds41 stack_twin_iq4xs 0 0
+generate_ds41 stack_twin_q2_0 0 0
+generate_ds41 stack_twin_q4k 0 0
+generate_ds41 stack_twin_q5k 0 0
+generate_ds41 stack_twin_q6k 0 0
 # PIN(2027-01-02): the gated router's pick alone, as the bench and the tests launch it (crates/gpu/src/arch/qwen3moe/route_probe.rs), its first reading: gate-ptx-spill, ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09: 0/0.
 generate_ds41 gated_route_probe_128 0 0
 generate_ds41 gated_route_probe_256 0 0
 generate_ds41 gated_route_probe_512 0 0
 generate_ds41 gated_route_probe_fused_512 0 0
 generate_ds41 gated_route_probe_pairs 0 0
+# PIN(2027-01-02): the routed gate and up over pairs of tiles (crates/gpu/src/gemm/pair.rs) and the down over them (pair_down.rs). A lane of a
+# 512-thread block has 128 registers, for its 32 cells, a step's rows and factors and the next step's raw words; what is over goes to local
+# memory, and docs/cards/xxspair.card counts what a step stores and loads of it. By the gate-ptx-spill scan of tree 7b56aea65 on this
+# table's card (ptxas 13.3.73, driver 615.71.09).
+generate_ds41 gate_up_iq1m_pair 16 8
+generate_ds41 gate_up_iq1s_pair 24 16
+generate_ds41 gate_up_iq2s_pair 332 112
+generate_ds41 gate_up_iq2xs_pair 332 104
+generate_ds41 gate_up_iq2xxs_pair 120 32
+generate_ds41 gate_up_iq3s_pair 196 56
+generate_ds41 gate_up_iq3xxs_pair 184 64
+generate_ds41 gate_up_iq4xs_pair 136 32
+generate_ds41 gate_up_q1_0_pair 96 16
+generate_ds41 gate_up_q2k_pair 160 48
+generate_ds41 gate_up_q3k_pair 224 80
+generate_ds41 gate_up_q6k_pair 748 216
+generate_ds41 gemm_iq4nl_bf16_pair 68 24
+generate_ds41 gemm_q2_0_bf16_pair 60 24

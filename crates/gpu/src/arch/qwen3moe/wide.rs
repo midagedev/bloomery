@@ -378,18 +378,18 @@ fn gemm(
     gemm_site((c.gpu, c.w, c.k), (ty, name), rows, x, (route, input), m, y)
 }
 
-/// The type a unit of `m` rows reads site `(ty, name)` as: NVFP4 where the
-/// unit is long enough for a twin and `twin` holds the site, else the file's.
+/// The type a unit of `m` rows reads site `(ty, name)` as: what `twin` makes of
+/// it now where the unit is long enough for one ([`Nvfp4Twin::reads_as`]), else
+/// the file's.
 fn read_ty(twin: Option<&Nvfp4Twin>, (ty, name): (SiteTy, &str), m: usize) -> SiteTy {
-    if m >= TWIN_ROWS && twin.is_some_and(|t| t.holds(name)) {
-        SiteTy::Nvfp4
-    } else {
-        ty
-    }
+    let made = twin
+        .filter(|_| m >= TWIN_ROWS)
+        .and_then(|t| t.reads_as(name));
+    made.unwrap_or(ty)
 }
 
 /// [`gemm`] of a dense site over its unit's one-expert table `dense`: over the
-/// planes `twin` writes for it first where the unit reads it as NVFP4
+/// planes `twin` writes for it first where the unit reads it as NVFP4 or MXFP8
 /// ([`read_ty`]), else over the file's values.
 #[allow(
     clippy::too_many_arguments,
@@ -406,11 +406,13 @@ fn gemm_read(
     y: &mut DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
     let table = (dense, GemmInput::PerSlot);
-    let Some(twin) = twin.as_mut().filter(|t| m >= TWIN_ROWS && t.holds(name)) else {
+    let made = (twin.as_mut().filter(|_| m >= TWIN_ROWS))
+        .and_then(|t| t.reads_as(name).map(|as_ty| (t, as_ty)));
+    let Some((twin, as_ty)) = made else {
         return gemm(c, (ty, name), rows, x, table, m, y);
     };
     twin.write(c.gpu, c.w, name)?;
-    let w = (SiteTy::Nvfp4, c.w, SiteWeight::of_twin(name, twin));
+    let w = (as_ty, c.w, SiteWeight::of_twin(name, twin));
     site::gemm(c.gpu, &wide_kernels(c.k), w, rows, x, table, m, y)
 }
 
@@ -1097,8 +1099,9 @@ pub(super) fn delta_in(
 /// normed input's forms [`delta_in`] wrote: `attn_gate` into `z`, then the
 /// norm of the delta output under the layer's SiLU gate (`tail`) into the
 /// arena's `attn`, in the forms `ssm_out` reads, through the shared site owner
-/// (`site::resident_gemm_norm_gate`); where the unit reads either site as
-/// NVFP4, the product, the norm and the rounding as three launches.
+/// (`site::resident_gemm_norm_gate`), which takes both as MXFP8 in one launch
+/// where the unit reads them so; where it reads either site as NVFP4, the
+/// product, the norm and the rounding as three launches.
 pub(super) fn delta_gate(
     c: &Ctx<'_>,
     d: &DeltaPlan,
@@ -1117,7 +1120,14 @@ pub(super) fn delta_gate(
     let gate = (d.gate_ty, d.gate.as_str());
     let out = (d.out_ty, d.ssm_out.as_str());
     let [gate_ty, out_ty] = [gate, out].map(|s| read_ty(twin.as_ref(), s, m));
-    if (gate_ty, out_ty) != (d.gate_ty, d.out_ty) {
+    let mut reads = site::Reads::from(c.w);
+    if let (Some(twin), SiteTy::Mxfp8, SiteTy::Mxfp8) = (twin.as_mut(), gate_ty, out_ty)
+        && twin.reads_as(gate.1).is_some()
+        && m >= TWIN_ROWS
+    {
+        twin.write(c.gpu, c.w, gate.1)?;
+        reads.fp8 = twin.late_fp8();
+    } else if (gate_ty, out_ty) != (d.gate_ty, d.out_ty) {
         // The norm of a long unit on a twin load: its own launch between the
         // two products, its rows then rounded into the form the output reads.
         let rows = c.w.resident(WHAT_GATE, &d.gate)?.rows();
@@ -1141,7 +1151,7 @@ pub(super) fn delta_gate(
     site::resident_gemm_norm_gate(
         c.gpu,
         &wide_kernels(c.k),
-        (c.w, &d.gate),
+        (reads, &d.gate),
         &act_hid.input(normed),
         dense,
         m,
@@ -1871,6 +1881,7 @@ mod tests {
     use crate::arch::qwen3moe::plan::fixtures::layer;
     use crate::arch::qwen3moe::plan::{LayerPlan, MixerPlan};
     use crate::flash_gqa::{HEAD, HEAD_256, partials_ms_len, partials_v_len, partials_v_len_256};
+    use crate::model::fit::mxfp8_col_bytes;
     use bloomery_levers::PassWeights;
     use model::placement::workstation::SCRATCH;
 
@@ -1992,6 +2003,14 @@ mod tests {
         assert_eq!(twin_need(fp4, &plans, &d), 2 * slot + 12 * 8);
         assert_eq!(twin_need(alone, &plans, &d), 3 * slot + 12 * 8);
         assert_eq!(twin_need(PassWeights::File, &plans, &d), 0);
+        // `fp8` is `fp4` and one slot of a byte and a 32nd a value, as large as the largest k or v, which alone of an
+        // attention layer's matrices a prompt past the twin's length leaves.
+        let (fp8, kv) = (PassWeights::Fp8, d.kv_len() * d.hidden);
+        assert_eq!(names(fp8), names(fp4));
+        assert_eq!(
+            twin_need(fp8, &plans, &d) - twin_need(fp4, &plans, &d),
+            kv + kv / 32
+        );
         let rows = 2 * TWIN_ROWS;
         let need = |w| arena_bytes(&d, rows, load_forms(w, &plans[..1], &d));
         let col = |k| act32_col_bytes(k) + fp4_col_bytes(k);
@@ -2018,6 +2037,11 @@ mod tests {
             4 * d.attn_len()
         };
         assert_eq!(
+            need(PassWeights::Fp8) - need(PassWeights::Fp4),
+            rows * mxfp8_col_bytes(d.hidden),
+            "the model-width rows' MXFP8 form, which k and v read, and not the attention-width rows'"
+        );
+        assert_eq!(
             need(PassWeights::Fp4) - need(PassWeights::File),
             rows * (col(d.hidden)
                 + col(d.attn_len())
@@ -2040,7 +2064,7 @@ mod tests {
     /// counts for the card (`arena_bytes`).
     #[test]
     fn fp8_attention_holds_the_mxfp8_form_its_wide_sites_read() {
-        use crate::model::fit::{act32_col_bytes, mxfp8_col_bytes};
+        use crate::model::fit::act32_col_bytes;
         let d = Dims {
             hidden: 5120,
             n_head: 32,

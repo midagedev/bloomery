@@ -1,0 +1,24 @@
+# walks: a long prompt in walks as wide as its price asks, the experts of each in one run, against walks of 16,384 rows in runs of 8,192, on Qwen3.8-Flash-Next (GSQ-RCO IQ3_XXS) and one RTX 5090; one binary, the levers alone.
+# [measured] the trace of a 38,987-id prompt, six runs of 4,096, 6,203 and 8,192 rows a layer: the expert products of a layer take 1,028 us a run whatever its rows and 738 us per 1,000 rows, so a run over 47 layers costs 48 ms before its rows.
+# [derived] runs of the experts a call: 9,535 ids 2 -> 1, 38,987 ids 6 -> 2 (two walks of 20,480 rows at most), 129,736 ids 16 -> 4 (four of 32,768). First token: -48 ms of 1.62 s, -193 ms of 5.84 s, -580 ms of 19.37 s: -3.0 %, -3.3 %, -3.0 %.
+#   One walk of 38,987 ids (BLOOMERY_BULK_WALK=40960) takes 48 ms more off the first token and borrows 3.2 GB more, whose way back costs the second token 130 ms.
+# [derived] the room beside the segments at 20,480 rows is 3.5 GB and at 32,768 5.6 GB, of the 10.4 GB the upper halves of 14,000 slots lend there. The way back is ahead of the second token, not the first.
+# The one term the derivation leaves open: whether a run of 20,000 rows costs its rows what one of 8,192 does (the L2's share of the slot-major products, the one block of `gemm_route_remap`).
+# The seat must arm both: the load line says `walk_rows=32768 route_rows=32768` and `walk_rows=16384 route_rows=8192`, and neither arm says `bulk prompt:`.
+#   BLOOMERY_STEP_STATS=1 on both arms: `stat bulk` must name all 38,987 ids, in 2 walks and in 3.
+# Beside it, not judged: 9,535 and 129,736 ids on both arms, BLOOMERY_BULK_WALK=16384 alone (one run a walk, -145 ms at 38,987 ids [derived]), BLOOMERY_BULK_WALK=40960, and the second token's time on each.
+#   The answers of the arms are the same words at temperature 0: no product depends on the run that holds its row.
+kind: ab
+question: how much shorter is a 38,987-id prompt in two walks of one run each than in three of two?
+term: first-token seconds @ 38,987 ids, ctx 131072, RTX 5090, BLOOMERY_KV_HOST=off; unset over BLOOMERY_BULK_WALK=16384 BLOOMERY_BULK_ROUTE=8192
+unit: %
+predict: -4.5..-2.0
+rounds: 5
+condition: one lease, the 5090 alone, the file read into memory before the first arm; the arms turn each round; `stat bulk` of the timed request
+  names all 38,987 ids in both arms; no major faults in one
+decide-in: the default stands; the next round takes the tile of eight-bit floats, whose run costs 61 ms and whose planes cost 115 ms a walk [derived]
+decide-below: a longer cut than predicted: time BLOOMERY_BULK_WALK=40960 as the default's candidate at 38,987 ids in the next sitting
+decide-above: a shorter cut: trace one walk of 20,480 rows by kernel; a cut under 1 % sets the most back to 16,384 rows, one run a walk
+# RESULT 2027-01-01 (RTX 5090, one binary, two servers an arm in the order old, unset, one walk, one walk, unset, old; not the five rounds above): first token at 38,987 ids 5.66, 5.67 s unset
+#   against 5.79, 5.84 in walks of 16,384 and runs of 8,192: -2.6 %, in the band, and the default stands. 9,535 ids 1.58, 1.58 against 1.62, 1.62; 129,776 ids 18.82, 19.05 against 19.32, 19.28.
+#   BLOOMERY_BULK_WALK=40960: 5.72, 5.72 s at 38,987 ids, 1.59, 1.59 and 18.93, 18.94 at the others. BLOOMERY_BULK_WALK=16384 alone and the second token's time: not run.

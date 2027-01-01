@@ -20,7 +20,7 @@ use bloomery_gpu::kv_format::KvQ8;
 use bloomery_gpu::model::StepMode;
 use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::generate::{stage_host_page, stage_page};
-use bloomery_levers::{HostCfg, KvHost};
+use bloomery_levers::{HostCfg, KvHost, PassWeights};
 use gguf::Split;
 use model::arch::models::headpick::HeadSet;
 use model::arch::qwen35moe::place::{
@@ -129,6 +129,17 @@ impl<'a> Open38<'a> {
     /// not `read`, so the chat surface's two coverage items are not refused here; the load
     /// refuses what `ALLOWED` does not name.
     pub fn plan(&self, file: impl Into<Model38>) -> Result<Planned38<'a>, GateError> {
+        self.plan_reading(file, PassWeights::File)
+    }
+
+    /// [`Open38::plan`] for a load whose prompts read the low-bit dense matrices as `read` names,
+    /// the word refused by name where the load cannot run it (`PlanInputs::settle_prompt_fp8`).
+    /// `plan` is the file's values at every length, whatever an unset `BLOOMERY_PASS_WEIGHTS` runs.
+    pub fn plan_reading(
+        &self,
+        file: impl Into<Model38>,
+        read: PassWeights,
+    ) -> Result<Planned38<'a>, GateError> {
         let file = file.into();
         let page = stage_page(self.card)?;
         let mut inputs = PlanInputs::describe(file.header())?;
@@ -153,6 +164,8 @@ impl<'a> Open38<'a> {
             page,
             self.kv_host,
         )?;
+        let on = (Some(read), bloomery_gpu::NATIVE_FP4, self.card.integrated);
+        inputs.settle_prompt_fp8(&mut machine, ub, on, |_| Ok(()))?;
         let (machine, ()) = widen_card_route(
             machine,
             ub,

@@ -393,6 +393,40 @@ pub const fn native_mxfp8_col_bytes(k: u64) -> u64 {
     }
 }
 
+/// The fewest rows a prompt unit reads a matrix made on the card at (`gemm::TWIN_ROWS`): making one costs about what
+/// its file's product costs over a hundred rows.
+pub const TWIN_ROWS: u64 = 128;
+
+/// Whether a build with the native FP8 product makes MXFP8 planes of a matrix of type `ty` on the card
+/// (`gemm/twin/fp8.rs`): the K- and I-quants, Q2_0 and IQ4_NL.
+#[must_use]
+pub const fn mxfp8_twin(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::Q2_K
+            | GgmlType::Q3_K
+            | GgmlType::Q4_K
+            | GgmlType::Q5_K
+            | GgmlType::Q6_K
+            | GgmlType::IQ1_S
+            | GgmlType::IQ1_M
+            | GgmlType::IQ2_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ3_S
+            | GgmlType::IQ4_XS
+            | GgmlType::Q2_0
+            | GgmlType::IQ4_NL
+    )
+}
+
+/// Card bytes of a slot of MXFP8 planes of `values` values: a byte a value and a scale byte a 32-value block.
+#[must_use]
+pub const fn mxfp8_slot_bytes(values: u64) -> u64 {
+    values + values / 32
+}
+
 /// The card bytes `cols` columns of `k` values hold in the quantized forms
 /// the wide dense sites of file types `tys` read ([`SiteEntry::reads_wide`]):
 /// the q8_1 blocks of 128 ([`q8_act_bytes`]) when one reads them, the q8

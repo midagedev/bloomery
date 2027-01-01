@@ -108,9 +108,14 @@
 //! `XN_BAND` plus BF16's unit roundoff of the rule, the glue's `mixed` the
 //! rule on those values; the down and up within the BF16 operand bands
 //! (`check_mma`), the inject rows in the down's product
-//! (`hc_gated_down_mma_4`, dots `[m][324]`) within the same band and its
-//! weights within the F32 band plus that bound through `2·σ(·/4)`, a
-//! subnormal column's down dots the F32 tile's bits over its widened `xn`,
+//! (`hc_gated_down_mma_4`, or the same bits in smaller blocks,
+//! `hc_gated_down_fine_4`; dots `[m][324]` of each part of the rows'
+//! values, `down_parts` of them summed in order) within the same band, the
+//! sums themselves within the tensor cores' own loss over their steps
+//! (`check_mma_sums`), as one whole product's are within its longer one, and
+//! the inject's weights within the F32 band plus that bound through `2·σ(·/4)`, a
+//! subnormal column's down dots the sum of the parts' F32 tiles over its
+//! widened `xn`, bit for bit,
 //! and in a range fixture each cell the MMA product when its row and column
 //! are in range and the exact replay when either is not. Maximum-finite BF16 up weights that overflow the up
 //! projection raise the site and leave NaN mixed outputs in both capped and
@@ -125,15 +130,17 @@ fn main() -> std::process::ExitCode {
 mod gate {
     use bloomery_gpu::gemm::{Gemm32Kernels, GemmAct32, GemmKernels, GemmRoute, MmaForm};
     use bloomery_gpu::hc_gated::{
-        Before, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels, HcWideScratch, MixArgs, SITE,
-        SiteWeights, Streams, WideMixArgs, check_types,
+        Before, DownArgs, DownForm, DownTile, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels,
+        HcWideScratch, MixArgs, SITE, SiteWeights, Streams, WideMixArgs, check_types, down_parts,
     };
     use bloomery_gpu::hc_narrow::{HcNarrowKernels, HcPairs};
     use bloomery_gpu::linear::{sigmoid, silu};
     use bloomery_gpu::q8f32::{GemvOut, Q8_0GemvMcolArgs, Q8F32Kernels};
     use bloomery_gpu::weights::q8_0_planes;
     use bloomery_gpu::{DeviceTensor, Fault, FaultSite, Gpu, GpuError, LAYER_NONE};
-    use bloomery_gpu_gates::rounding::{U_BF16, bf16_dot_rel, bf16_round, check_mma, q8_32_rel};
+    use bloomery_gpu_gates::rounding::{
+        U_BF16, bf16_dot_rel, bf16_round, check_mma, check_mma_sums, q8_32_rel,
+    };
     use bloomery_gpu_gates::{
         GateError, activations, bits_equal, max_rel_err, max_ulps, no_local_depot, verdict,
     };
@@ -619,6 +626,7 @@ mod gate {
             "hc_gated_up_mma_mix_4",
             "hc_gated_up_mma_mix_4_bf16",
             "hc_gated_down_mma_4",
+            "hc_gated_down_fine_4",
             "hc_ahead_norm_4",
             "hc_ahead_down_bf16_4",
             "hc_ahead_up_mix_bf16_4",
@@ -1786,6 +1794,9 @@ mod gate {
         std::f64::consts::SQRT_2 * wide_lo_band()
     }
 
+    /// Columns past one 128-column tile of the down's product.
+    const PAST_TILE: usize = 130;
+
     /// The wide arm's kernels and scratch.
     struct Wide {
         hcw: HcWideKernels,
@@ -1957,8 +1968,16 @@ mod gate {
         m: usize,
         (res, mixed, fault): (Vec<f32>, Vec<f32>, Option<Fault>),
     ) -> Result<WideOut, GateError> {
-        let st = c.gpu.stream();
         let z = c.geo.sizes(m);
+        // The BF16 words' dots stand in the up's rows, which the launches
+        // after them may write: taken again over the same words.
+        let parted = if xn_bf16(c, site)? {
+            let form = DownForm::of(c.geo, m);
+            Some(part_sum(&down_dots(c, w, &site.weights(inject), m, form)?))
+        } else {
+            None
+        };
+        let st = c.gpu.stream();
         if let Planes::Bf16 { up, .. } = &site.planes
             && m > MAX_COLS
         {
@@ -1983,7 +2002,10 @@ mod gate {
         if !pairs {
             return Err("HC bottleneck BF16 words differ from the F32 bottleneck".into());
         }
-        let dots = s.down.to_host_vec(st)?;
+        let dots = match parted {
+            Some(dots) => dots,
+            None => s.down.to_host_vec(st)?,
+        };
         let (down, inj) = if packs(c, site, inject)? {
             let cols = dots[..m * (R + S)].as_chunks::<{ R + S }>().0;
             (
@@ -1991,7 +2013,9 @@ mod gate {
                 cols.iter().flat_map(|dot| &dot[R..]).copied().collect(),
             )
         } else {
-            (dots[..z.lo].to_vec(), dots[z.lo..z.lo + z.wgt].to_vec())
+            // A site without an inject leaves no dots of one.
+            let inj = dots.get(z.lo..z.lo + z.wgt).unwrap_or(&[]).to_vec();
+            (dots[..z.lo].to_vec(), inj)
         };
         Ok(WideOut {
             res,
@@ -2013,9 +2037,82 @@ mod gate {
         Ok(matches!(site.planes, Planes::Bf16 { .. }) && bloomery_gpu::dense_mma(c.gpu.context())?)
     }
 
+    /// The wide down's dots over the scratch's BF16 `xn`, `[m][R + S]` with an
+    /// inject and `[m][R]` without, a product for each of `form`'s parts.
+    fn down_dots(
+        c: &Ctx,
+        w: &mut Wide,
+        weights: &SiteWeights<'_>,
+        m: usize,
+        form: DownForm,
+    ) -> Result<Vec<Vec<f32>>, GateError> {
+        let HcMatrix::Bf16(down) = weights.down else {
+            return Err("down_dots: the down is no BF16 matrix".into());
+        };
+        let st = c.gpu.stream();
+        let inject = weights.inject;
+        let cells = m * (R + if inject.is_some() { S } else { 0 });
+        let d = DownArgs {
+            down,
+            inject,
+            m,
+            form,
+        };
+        w.hcw.enqueue_down(st, d, &mut w.scratch)?;
+        let got = w.scratch.g.to_host_vec(st)?;
+        Ok(got
+            .chunks_exact(cells)
+            .take(form.parts)
+            .map(<[f32]>::to_vec)
+            .collect())
+    }
+
+    /// The parts' dots summed as the bottleneck's launch sums them: in the
+    /// parts' order, each addition rounded to f32.
+    fn part_sum(parts: &[Vec<f32>]) -> Vec<f32> {
+        let mut sum = parts[0].clone();
+        for part in &parts[1..] {
+            for (s, v) in sum.iter_mut().zip(part) {
+                *s += v;
+            }
+        }
+        sum
+    }
+
+    /// The F32 tile's dots of `rows` over the columns `xn` (`WIDE` values a
+    /// row and a column), a product for each of `parts` of the values:
+    /// `[m][rows]` each, what an exceptional operand's replay leaves.
+    fn tile_dots(
+        c: &Ctx,
+        w: &Wide,
+        rows: &[f32],
+        xn: &[f32],
+        parts: usize,
+    ) -> Result<Vec<Vec<f32>>, GateError> {
+        let st = c.gpu.stream();
+        let (n_rows, m, k) = (rows.len() / WIDE, xn.len() / WIDE, WIDE / parts);
+        let cut = |v: &[f32], p: usize| -> Vec<f32> {
+            v.as_chunks::<WIDE>()
+                .0
+                .iter()
+                .flat_map(|line| &line[p * k..(p + 1) * k])
+                .copied()
+                .collect()
+        };
+        (0..parts)
+            .map(|p| {
+                let rows_d = DeviceTensor::upload(st, &cut(rows, p), n_rows, k)?;
+                let xn_d = DeviceBuffer::from_host(st, &cut(xn, p))?;
+                let mut y = DeviceBuffer::from_host(st, &vec![f32::NAN; m * n_rows])?;
+                w.g32.enqueue_f32_tile(st, &rows_d, &xn_d, m, &mut y)?;
+                Ok(y.to_host_vec(st)?)
+            })
+            .collect()
+    }
+
     /// Whether the wide arm runs `site`'s down and inject as one product, its
-    /// dots `[m][R + S]` in the scratch's `down` (else `[m][R]`, then
-    /// `[m][S]`): a BF16 inject site on a compute capability 12 device.
+    /// dots `[m][R + S]` (else `[m][R]`, then `[m][S]`): a BF16 inject site on
+    /// a compute capability 12 device.
     fn packs(c: &Ctx, site: &Site, inject: bool) -> Result<bool, GateError> {
         Ok(inject && xn_bf16(c, site)?)
     }
@@ -2493,29 +2590,99 @@ mod gate {
                 .collect();
             ok &= check_mma("hc_inject", (&o.inj, &o.xn, WIDE), &inject);
 
+            // `check_mma`'s band is the operands' rounding to BF16, and both of the
+            // down's are BF16 values already: a part read twice or kept as BF16
+            // hides in it. The sums themselves lie within the tensor cores' own
+            // loss step by step, an eighth of the whole product's in eight parts.
+            // ATTRIBUTION(2027-01-01): `down_parts` cuts the down's rows; the dots'
+            // last bits move, and no band moves with them.
+            let parts = down_parts(c.geo);
+            let inject16: Vec<Vec<f32>> = inject.iter().map(|r| bf16_rounded(r)).collect();
+            ok &= check_mma_sums("hc_down", (&o.down, &o.xn, WIDE), &down, parts);
+            ok &= check_mma_sums("hc_inject", (&o.inj, &o.xn, WIDE), &inject16, parts);
+            let uncut = DownForm {
+                parts: 1,
+                tile: DownTile::Whole,
+            };
+            let whole = down_dots(c, &mut w, &site.weights(true), m, uncut)?;
+            let whole = part_sum(&whole);
+            let of_down: Vec<f32> = whole
+                .as_chunks::<{ R + S }>()
+                .0
+                .iter()
+                .flat_map(|dots| &dots[..R])
+                .copied()
+                .collect();
+            let cut = parts > 1;
+            ok &= cut;
+            println!(
+                "wide[down_parts] m={m} parts={parts} the row is cut={cut} {}",
+                verdict(cut)
+            );
+            ok &= check_mma_sums("hc_down_whole", (&of_down, &o.xn, WIDE), &down, 1);
+
+            // Past one tile of columns: the parts' grids lie one after another, and
+            // a column's dots are its own in whichever tile and part they stand, in
+            // whole blocks and in fine ones.
+            let st = c.gpu.stream();
+            let few = down_dots(c, &mut w, &site.weights(true), m, DownForm::of(c.geo, m))?;
+            let words = w.scratch.xn.to_host_vec(st)?;
+            let again: Vec<f32> = (words[..m * WIDE / 2].iter().cycle())
+                .take(PAST_TILE * WIDE / 2)
+                .copied()
+                .collect();
+            let mut big = HcWideScratch::new(st, c.geo, PAST_TILE, true)?;
+            big.xn.copy_from_host(st, &again)?;
+            for tile in [DownTile::Whole, DownTile::Fine] {
+                let form = DownForm { parts, tile };
+                let at_m = down_dots(c, &mut w, &site.weights(true), m, form)?;
+                std::mem::swap(&mut w.scratch, &mut big);
+                let many = down_dots(c, &mut w, &site.weights(true), PAST_TILE, form);
+                std::mem::swap(&mut w.scratch, &mut big);
+                let many = many?;
+                let same = few.len() == parts
+                    && at_m.len() == parts
+                    && many.len() == parts
+                    && at_m.iter().zip(&few).all(|(a, b)| bits_equal(a, b))
+                    && many.iter().zip(&few).all(|(many, few)| {
+                        (0..PAST_TILE)
+                            .all(|k| bits_equal(col(many, R + S, k), col(few, R + S, k % m)))
+                    });
+                ok &= same;
+                println!(
+                    "wide[down_tiles] tile={tile:?} m={m},{PAST_TILE} each column's dots its own \
+                     in every part bit_equal={same} {}",
+                    verdict(same)
+                );
+            }
+
             // A subnormal inject value is out of the MMA's range: its row's dots
             // replay on the exact owner, the F32 tile's bits over the card's `xn`.
             let st = c.gpu.stream();
             let mut odd = site.inject.clone();
             odd[0] = f32::from_bits(1);
             let odd_d = DeviceTensor::upload(st, &odd, S, WIDE)?;
-            let weights = SiteWeights {
+            let weights = || SiteWeights {
                 inject: Some(&odd_d),
                 ..site.weights(true)
             };
-            let (got, _) = wide_try(c, &mut w, weights, (m, m), None)?;
+            let (got, _) = wide_try(c, &mut w, weights(), (m, m), None)?;
             got?;
-            let st = c.gpu.stream();
-            let xn_d = DeviceBuffer::from_host(st, &wide_xn(c, site, &w.scratch, m)?)?;
-            let mut want = DeviceBuffer::from_host(st, &vec![f32::NAN; m * S])?;
-            w.g32.enqueue_f32_tile(st, &odd_d, &xn_d, m, &mut want)?;
-            let (dots, want) = (w.scratch.down.to_host_vec(st)?, want.to_host_vec(st)?);
-            let replayed = (0..m).all(|k| dots[k * (R + S) + R].to_bits() == want[k * S].to_bits());
-            ok &= replayed;
-            println!(
-                "wide[inject-range] m={m} the out-of-range row the F32 tile's bit_equal={replayed} {}",
-                verdict(replayed)
-            );
+            // The value lies in the first part, the only one whose row replays.
+            let xn = wide_xn(c, site, &w.scratch, m)?;
+            let want = tile_dots(c, &w, &odd, &xn, parts)?;
+            for tile in [DownTile::Whole, DownTile::Fine] {
+                let form = DownForm { parts, tile };
+                let dots = down_dots(c, &mut w, &weights(), m, form)?;
+                let replayed =
+                    (0..m).all(|k| dots[0][k * (R + S) + R].to_bits() == want[0][k * S].to_bits());
+                ok &= replayed;
+                println!(
+                    "wide[inject-range] tile={tile:?} m={m} the out-of-range row the F32 tile's \
+                     bit_equal={replayed} {}",
+                    verdict(replayed)
+                );
+            }
 
             // Power-of-two weights, with one bit below BF16 in every activation,
             // make each cell's path exact and visible: a cell in an in-range row
@@ -2729,14 +2896,10 @@ mod gate {
                 .all(|(k, &word)| word == u32::from(k == 2));
             // On a compute capability 12 device the column's normed values are BF16 subnormals, which the
             // down's tile refuses as their copies land: its dots are the F32
-            // tile's bits over the widened values.
+            // tile's bits over the widened values, part by part.
             let replayed = if xn_bf16(c, site)? {
-                let st = c.gpu.stream();
-                let rows = DeviceTensor::upload(st, &site.down, R, WIDE)?;
-                let xn_d = DeviceBuffer::from_host(st, &one.xn)?;
-                let mut want = DeviceBuffer::from_host(st, &vec![f32::NAN; R])?;
-                w.g32.enqueue_f32_tile(st, &rows, &xn_d, 1, &mut want)?;
-                bits_equal(col(&many.down, R, 2), &want.to_host_vec(st)?)
+                let want = tile_dots(c, &w, &site.down, &one.xn, down_parts(c.geo))?;
+                bits_equal(col(&many.down, R, 2), &part_sum(&want))
             } else {
                 true
             };

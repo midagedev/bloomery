@@ -93,9 +93,9 @@ pub const PASS_ROWS: usize = model::moe::UNION_MAX_COLS;
 /// What this file's refusals name.
 const PASS: &str = "hy4 placed pass";
 
-/// The most rows of a unit on a load whose card holds every routed expert: those whose slots fill
-/// one route table. No host union reads its rows.
-pub const WHOLE_ROWS: usize = GEMM_SLOT_CAP / N_USED;
+/// The most rows of a unit on a load whose card holds every routed expert, their slots in one route
+/// table. No host union reads its rows, and the unit's buffers are the load's.
+pub const WHOLE_ROWS: usize = 8_192;
 
 /// The pass a load with every routed expert on the card takes: a routed layer's experts are read
 /// once a unit, so the walk is one unit, and its attention chunks are the widest.
