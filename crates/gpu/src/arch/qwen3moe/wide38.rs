@@ -40,8 +40,8 @@
 //!   block's output with its gated rows added (`card_sum_join`),
 //!   no acc, no host sum and nothing left for the back; when every expert
 //!   of every layer runs on a card, the stage card's or the tier's, and no
-//!   host leg is kept, the down rows of every down type are BF16 (`Down38`,
-//!   `card_slots::DownStore`);
+//!   host leg is kept, and in a walk of whole layers, the down rows of every
+//!   down type are BF16 (`Down38`, `card_slots::DownStore`);
 //! - the selecting layer's rows the prefill flash while `qsa::scored` says a
 //!   row selects nothing (every key below its count), the selection and the
 //!   prefill flash over each row's list in runs of the arena's selection rows
@@ -951,25 +951,27 @@ pub(super) enum CardSum<'b> {
 /// card and that keeps no host leg, which the down product of every type
 /// stores (`enqueue_gemm32_bf16`) and the block's card sum
 /// (`card_sum_join_bf16`) and a tier layer's join (`q38_card_tier_acc_bf16`)
-/// read; F32 on any other load.
+/// read; F32 on any other load, where a walk of whole layers stores BF16 bits
+/// in the same memory ([`Card38::whole_down_store`]).
 enum Down38 {
     F32(DeviceBuffer<f32>),
     Bf16(DeviceBuffer<u16>),
 }
 
 impl Down38 {
-    /// Cells `off .. off + len` as a run's window.
-    ///
-    /// # Safety
-    ///
-    /// [`cells_view`]'s over the rows.
-    unsafe fn window(&self, off: usize, len: usize) -> DownWin {
-        match self {
-            // SAFETY: the caller's contract.
-            Self::F32(d) => DownWin::F32(unsafe { cells_view(d, off, len) }),
-            // SAFETY: the caller's contract.
-            Self::Bf16(d) => DownWin::Bf16(unsafe { cells_view(d, off, len) }),
-        }
+    /// Cells `off .. off + len` of the store `to` as a run's window, which lives
+    /// no longer than the rows; refused by name past them, and F32 cells of BF16
+    /// rows.
+    fn window(&self, to: DownStore, off: usize, len: usize) -> Result<DownWin, GpuError> {
+        let (name, at) = ("the run's down rows", Span { off, len });
+        Ok(match (self, to) {
+            (Self::F32(d), DownStore::F32) => DownWin::F32(rows_of(name, d, at)?),
+            (Self::F32(d), DownStore::Bf16) => DownWin::Bf16(window_of(name, d, at)?),
+            (Self::Bf16(d), DownStore::Bf16) => DownWin::Bf16(rows_of(name, d, at)?),
+            (Self::Bf16(_), DownStore::F32) => {
+                return Err(GpuError::state(WHAT, "F32 down rows of a BF16 store"));
+            }
+        })
     }
 
     fn rows(&self) -> DownRows<'_> {
@@ -1451,6 +1453,10 @@ impl CardRoute38 {
             ));
         }
         let ctx = gpu.context();
+        let store = match whole {
+            true => card.whole_down_store(),
+            false => card.down_store(),
+        };
         // `map` is where the stack pass finds the layer's experts.
         let mut run = |map: &DeviceBuffer<u32>,
                        half: Option<(&DeviceBuffer<u32>, &RouteBlock<'_>)>| {
@@ -1463,19 +1469,19 @@ impl CardRoute38 {
                 let at = if kept { c0 } else { 0 };
                 // SAFETY: tokens c0 .. c0 + n <= m of the unit's ids and
                 // weights (`m · pitch` each) and its `ffn_x` (`m · HIDDEN`);
-                // the places and the down rows hold ten slots a token of the
-                // unit when kept, else of the run, so at .. at + n lies inside
-                // them; every buffer stays in place for this run's launches.
-                let (ids_w, w_w, x_w, mut sel_w, mut down_w) = unsafe {
+                // the places hold ten slots a token of the unit when kept, else
+                // of the run, so at .. at + n lies inside them; every buffer
+                // stays in place for this run's launches.
+                let (ids_w, w_w, x_w, mut sel_w) = unsafe {
                     (
                         param_view::<u32>(ids, c0 * pitch, n * pitch),
                         cells_view(weights, c0 * pitch, n * pitch),
                         cells_view(ffn_x, c0 * g.hidden, n * g.hidden),
                         param_view::<u32>(&self.sel, at * g.n_used, n * g.n_used),
-                        self.down
-                            .window(at * g.n_used * g.hidden, n * g.n_used * g.hidden),
                     )
                 };
+                let cells = g.n_used * g.hidden;
+                let mut down_w = self.down.window(store, at * cells, n * cells)?;
                 let places = |map: &DeviceBuffer<u32>, out: &mut DeviceBuffer<u32>| {
                     c.k.handoff.enqueue_places_cols_used(
                         stream,

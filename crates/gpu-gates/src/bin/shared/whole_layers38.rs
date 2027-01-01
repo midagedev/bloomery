@@ -612,20 +612,6 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
     );
     ok &= narrow;
 
-    let wide = stood(m, ids, WIDE_WINDOW)?;
-    let body = m.body_parts(WHAT)?.2;
-    let (idle, went) = (body.take_bulk().is_none(), body.bulk_went());
-    let words = went.as_deref().unwrap_or_default();
-    let taps = idle
-        && wide.taps.len() == WIDE_WINDOW * m.draft_tap_width()
-        && words.contains("the draft reads");
-    println!(
-        "{WHAT} {WIDE_WINDOW} tapped rows, one past the taps': ubatches: {idle}, {} values, says {went:?} {}",
-        wide.taps.len(),
-        verdict(taps)
-    );
-    ok &= taps;
-
     for fails in [Fails::Lender, Fails::First, Fails::Last] {
         let (error, planted) = fails.prompt(m, ids)?;
         let back = said(m.rollback(u32::try_from(CHECKPOINT)?).map(|()| 0));
@@ -643,7 +629,13 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
             Fails::Lender => next.starts_with(NO_ERROR),
             Fails::First | Fails::Last => next.contains("reset"),
         };
-        let named = planted && error.contains(fails.names()) && goes_on && poison.is_none();
+        // A copy that fails ahead of the walk's launches leaves them the bytes that lay there, whose products
+        // may be no numbers: the error then names the card's fault too, and the reset clears both.
+        let clear = match fails {
+            Fails::First => poison.is_none() || error.contains("device fault"),
+            Fails::Lender | Fails::Last => poison.is_none(),
+        };
+        let named = planted && error.contains(fails.names()) && goes_on && clear;
         println!(
             "{WHAT} {fails:?} fails: {error}; the next call: {next}; poisoned by {poison:?} {}",
             verdict(named)
@@ -698,6 +690,21 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
     ok &= whole;
     ok &= Case::holds(m, "the slots back", held, (1, off_card))?;
     ok &= returned(m, &before, "behind the slots' way back")?;
+
+    // Why a call runs otherwise is said once until one walks as wide as it can again, as the last one did.
+    let wide = stood(m, ids, WIDE_WINDOW)?;
+    let body = m.body_parts(WHAT)?.2;
+    let (idle, went) = (body.take_bulk().is_none(), body.bulk_went());
+    let words = went.as_deref().unwrap_or_default();
+    let taps = idle
+        && wide.taps.len() == WIDE_WINDOW * m.draft_tap_width()
+        && words.contains("the draft reads");
+    println!(
+        "{WHAT} {WIDE_WINDOW} tapped rows, one past the taps': ubatches: {idle}, {} values, says {went:?} {}",
+        wide.taps.len(),
+        verdict(taps)
+    );
+    ok &= taps;
 
     ok &= neighbour(m, held, off_card)?;
 

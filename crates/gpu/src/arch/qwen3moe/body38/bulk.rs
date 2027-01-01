@@ -17,8 +17,9 @@
 //! own last layer, so that a tap, a checkpoint and the head find the arena as a ubatch leaves it.
 //!
 //! A row's bits are its own inputs' whatever unit holds it, and those of a load that holds every expert on
-//! the card; the ubatches' walk sums the host's experts with the host's kernels, so its rows differ from
-//! these by rounding.
+//! the card, whose stores the walk's are ([`Card38::whole_down_store`](super::super::card38::Card38)); the
+//! ubatches' walk sums the host's experts with the host's kernels and keeps its experts' outputs as F32
+//! values, so its rows differ from these by rounding.
 //!
 //! K/V rows on the host are read from the card copy the ubatches' walks read them from
 //! ([`RoomStage`]), lent here with the rest of the room, and brought there once a layer of a walk, not once a
