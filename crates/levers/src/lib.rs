@@ -848,6 +848,11 @@ pub enum PassWeights {
     File,
     /// Its NVFP4 rounding, made on the card a unit at a time, under FP4 rows.
     Fp4,
+    /// Its MXFP8 rounding under 8-bit rows at every site the load can read so; on a load that runs
+    /// [`PassWeights::Fp4`], at the sites that word leaves at the file's values alone.
+    Fp8,
+    /// That rounding at the shared expert's gate and up alone.
+    Fp8Shared,
     /// That rounding under 8-bit rows: what the weights' rounding alone moves.
     Fp4Weights,
     /// The file's values under rows rounded to FP4: what the rows' rounding alone moves.
@@ -855,21 +860,33 @@ pub enum PassWeights {
 }
 
 impl PassWeights {
+    /// What an unset `BLOOMERY_PASS_WEIGHTS` runs on a Flash-Next load that can run it: [`PassWeights::File`],
+    /// [`PassWeights::Fp8Shared`] or [`PassWeights::Fp8`]. The row's default and the plan read it.
+    pub const UNSET_QWEN38: PassWeights = PassWeights::Fp8Shared;
+
     /// The word as the row spells it.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             PassWeights::File => "file",
             PassWeights::Fp4 => "fp4",
+            PassWeights::Fp8 => "fp8",
+            PassWeights::Fp8Shared => "fp8-shared",
             PassWeights::Fp4Weights => "fp4-weights",
             PassWeights::Fp4Rows => "fp4-rows",
         }
     }
 
-    /// Whether a long unit reads NVFP4 made of the low-bit matrices.
+    /// Whether a long unit of a load that runs [`PassWeights::Fp4`] reads NVFP4 made of the low-bit matrices.
     #[must_use]
     pub fn encodes(self) -> bool {
-        matches!(self, PassWeights::Fp4 | PassWeights::Fp4Weights)
+        self.both_fp4() || self == PassWeights::Fp4Weights
+    }
+
+    /// Whether it reads them with FP4 rows, which the fused launches take.
+    #[must_use]
+    pub fn both_fp4(self) -> bool {
+        matches!(self, PassWeights::Fp4 | PassWeights::Fp8)
     }
 
     /// The word a load runs, and why an unset one is not `fp4`: `named` is the lever's word and stands as given, for the
@@ -2441,6 +2458,8 @@ impl Levers {
         self.word(PASS_WEIGHTS).map(|w| match w {
             "file" => PassWeights::File,
             "fp4" => PassWeights::Fp4,
+            "fp8" => PassWeights::Fp8,
+            "fp8-shared" => PassWeights::Fp8Shared,
             "fp4-weights" => PassWeights::Fp4Weights,
             "fp4-rows" => PassWeights::Fp4Rows,
             other => panic!("{PASS_WEIGHTS} holds {other:?}, a word its row does not take"),

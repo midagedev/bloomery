@@ -1034,15 +1034,17 @@ fn slot_rows_takes_its_two_words_and_refuses_the_rest() {
     }
 }
 
-/// `BLOOMERY_PASS_WEIGHTS` names no word unset, takes its four words, and refuses any other by name with
-/// the words the row takes.
+/// `BLOOMERY_PASS_WEIGHTS` names no word unset, takes its six words, and refuses any other by name with
+/// the words the row takes. The row's default names the word an unset lever runs on a Flash-Next load.
 #[test]
-fn pass_weights_takes_its_four_words_and_refuses_the_rest() {
+fn pass_weights_takes_its_six_words_and_refuses_the_rest() {
     let word = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.pass_weights());
     assert_eq!(word(&[]).unwrap(), None);
     for w in [
         PassWeights::File,
         PassWeights::Fp4,
+        PassWeights::Fp8,
+        PassWeights::Fp8Shared,
         PassWeights::Fp4Weights,
         PassWeights::Fp4Rows,
     ] {
@@ -1054,10 +1056,26 @@ fn pass_weights_takes_its_four_words_and_refuses_the_rest() {
         };
         let text = e.to_string();
         assert!(
-            text.contains(PASS_WEIGHTS) && text.contains("one of file, fp4, fp4-weights, fp4-rows"),
+            text.contains(PASS_WEIGHTS)
+                && text.contains("one of file, fp4, fp8, fp8-shared, fp4-weights, fp4-rows"),
             "{text}"
         );
     }
+    let unset = PassWeights::UNSET_QWEN38;
+    assert!(matches!(
+        unset,
+        PassWeights::File | PassWeights::Fp8 | PassWeights::Fp8Shared
+    ));
+    let row = (REGISTRY.iter().find(|r| r.name == PASS_WEIGHTS)).expect("the row");
+    let Unset::Means(said) = row.default else {
+        panic!("the row's default is words");
+    };
+    let flash_next = format!("`{}` where a Flash-Next load", unset.as_str());
+    assert_eq!(
+        said.contains(&flash_next),
+        unset != PassWeights::File,
+        "{said}"
+    );
 }
 
 /// [`PassWeights::settle`]: unset is `fp4` on a load nothing holds and the file's values, with the word why, on one that is
@@ -1070,6 +1088,8 @@ fn an_unset_pass_weights_is_fp4_where_nothing_holds_the_load() {
     for word in [
         PassWeights::File,
         PassWeights::Fp4,
+        PassWeights::Fp8,
+        PassWeights::Fp8Shared,
         PassWeights::Fp4Weights,
         PassWeights::Fp4Rows,
     ] {

@@ -88,8 +88,9 @@
 use crate::cols4::Q8Cols;
 use crate::dense_join::{Bf16Site, DenseJoinKernels, Q8Site};
 use crate::gemm::{
-    BlockOrder, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput,
-    GemmKernels, GemmRoute, GemmWeight, MmaForm, Nvfp4Twin, ProductOut, SwigluSlots, TwinPlanes,
+    BlockOrder, Fp8Sites, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs,
+    GemmInput, GemmKernels, GemmRoute, GemmWeight, MmaForm, Nvfp4Twin, ProductOut, SwigluSlots,
+    TWIN_ROWS, TwinPlanes,
 };
 use crate::host::bulk::Rooms;
 use crate::kquant::Act;
@@ -2048,6 +2049,10 @@ pub enum SiteWeight<'a> {
     /// The NVFP4 planes of the resident weight `name` in `twin`, which the caller wrote there
     /// ([`Nvfp4Twin::write`]): a site of type [`SiteTy::Nvfp4`], whatever the resident weight's.
     Twin { name: &'a str, twin: &'a Nvfp4Twin },
+    /// The MXFP8 planes of the resident weight `name` in `twin`, which the caller wrote there
+    /// ([`Fp8Sites::stand`]): a site of type [`SiteTy::Mxfp8`], whatever the resident weight's, whose one product is the
+    /// W8A8 tile over the MXFP8 form of its rows.
+    Fp8 { name: &'a str, twin: &'a Fp8Sites },
 }
 
 impl<'a> SiteWeight<'a> {
@@ -2057,7 +2062,8 @@ impl<'a> SiteWeight<'a> {
         match self {
             SiteWeight::Resident(name)
             | SiteWeight::Part { name, .. }
-            | SiteWeight::Twin { name, .. } => name,
+            | SiteWeight::Twin { name, .. }
+            | SiteWeight::Fp8 { name, .. } => name,
         }
     }
 
@@ -2076,6 +2082,10 @@ impl<'a> SiteWeight<'a> {
                 what,
                 format!("{name} as {ty}: a twin's planes are an nvfp4 site's"),
             )),
+            SiteWeight::Fp8 { name, .. } if ty != SiteTy::Mxfp8 => Err(GpuError::shape(
+                what,
+                format!("{name} as {ty}: an MXFP8 twin's planes are an mxfp8 site's"),
+            )),
             _ => Ok(()),
         }
     }
@@ -2084,18 +2094,24 @@ impl<'a> SiteWeight<'a> {
     /// them at `None`.
     fn rows(self) -> (&'a str, Part) {
         match self {
-            SiteWeight::Resident(name) | SiteWeight::Twin { name, .. } => (name, None),
+            SiteWeight::Resident(name)
+            | SiteWeight::Twin { name, .. }
+            | SiteWeight::Fp8 { name, .. } => (name, None),
             SiteWeight::Part { name, at, n } => (name, Some((at, n))),
         }
     }
 
-    /// The resident weight `name`, by its NVFP4 planes where `twin` holds it.
+    /// The resident weight `name`, by the planes `twin` makes of it now ([`Nvfp4Twin::reads_as`]): NVFP4, MXFP8, or the
+    /// file's own.
     #[must_use]
     pub fn of_twin(name: &'a str, twin: &'a Nvfp4Twin) -> SiteWeight<'a> {
         if twin.holds(name) {
             SiteWeight::Twin { name, twin }
         } else {
-            SiteWeight::Resident(name)
+            match twin.late_fp8().filter(|t| t.holds(name)) {
+                Some(twin) => SiteWeight::Fp8 { name, twin },
+                None => SiteWeight::Resident(name),
+            }
         }
     }
 
@@ -2109,12 +2125,78 @@ impl<'a> SiteWeight<'a> {
                 }
                 _ => Err(GpuError::tensor(what, name, "an NVFP4 weight")),
             },
+            SiteWeight::Fp8 { name, .. } => Err(GpuError::tensor(what, name, "an NVFP4 weight")),
             SiteWeight::Twin { name, twin } => twin.planes(what, name).map(Nvfp4Planes::Twin),
             SiteWeight::Part { name, .. } => Err(GpuError::shape(
                 what,
                 format!("{name}: rows of an NVFP4 weight, which its products read whole"),
             )),
         }
+    }
+}
+
+/// The resident weights as the dense sites of one unit read them: each in its resident form, or by the MXFP8 planes
+/// `fp8` makes of it. A unit whose rows are too few for planes made for it passes the weights alone.
+#[derive(Clone, Copy)]
+pub struct Reads<'a> {
+    pub w: &'a Weights,
+    pub fp8: Option<&'a Fp8Sites>,
+}
+
+impl<'a> From<&'a Weights> for Reads<'a> {
+    fn from(w: &'a Weights) -> Reads<'a> {
+        Reads { w, fp8: None }
+    }
+}
+
+impl<'a> Reads<'a> {
+    /// What a unit of `m` rows reads on a load that holds `fp8`: its planes from [`TWIN_ROWS`] rows on, the weights
+    /// alone under them.
+    #[must_use]
+    pub(crate) fn of_unit(w: &'a Weights, fp8: Option<&'a Fp8Sites>, m: usize) -> Reads<'a> {
+        Reads {
+            w,
+            fp8: fp8.filter(|_| m >= TWIN_ROWS),
+        }
+    }
+
+    /// The weight of site `name`.
+    fn src(self, name: &'a str) -> SiteWeight<'a> {
+        match self.fp8.filter(|t| t.holds(name)) {
+            Some(twin) => SiteWeight::Fp8 { name, twin },
+            None => SiteWeight::Resident(name),
+        }
+    }
+
+    /// Site `name` of a gated block ([`Gated`]): the type it reads and its weight.
+    pub(crate) fn site(
+        self,
+        what: &'static str,
+        name: &'a str,
+    ) -> Result<(SiteTy, SiteWeight<'a>), GpuError> {
+        let src = self.src(name);
+        let ty = match src {
+            SiteWeight::Fp8 { .. } => SiteTy::Mxfp8,
+            _ => resident_type(self.w, what, name)?,
+        };
+        Ok((ty, src))
+    }
+
+    /// The type site `name` reads, `None` for a weight that is not resident or that no site reads.
+    fn ty(self, name: &str) -> Option<SiteTy> {
+        let weight = self.w.get(name)?;
+        if self.fp8.is_some_and(|t| t.holds(name)) {
+            return Some(SiteTy::Mxfp8);
+        }
+        of_resident(weight)
+    }
+
+    /// Whether site `name` copies its input's `form` ([`copies_form`]).
+    fn copies(self, gpu: &Gpu, name: &str, form: MmaForm) -> bool {
+        if self.fp8.is_some_and(|t| t.holds(name)) {
+            return form == MmaForm::Mxfp8;
+        }
+        self.w.get(name).is_some_and(|w| copies_form(gpu, w, form))
     }
 }
 
@@ -2670,6 +2752,22 @@ fn gemm_into(
         }
     };
     src.check(WHAT, ty)?;
+    if let SiteWeight::Fp8 { twin, .. } = src {
+        dense()?;
+        let act = x.q32.ok_or_else(|| missing("the MXFP8 form of its rows"))?;
+        let f32_rows = x.f32.ok_or_else(|| missing("f32 rows"))?;
+        let planes = twin.planes(WHAT, name)?;
+        let w = planes.dense();
+        // No other tile reads the planes: rows without their form are a caller that quantized for the file's values.
+        if !crate::gemm::mxfp8_w8a8_reads(&w, act, f32_rows, m) {
+            return Err(missing("the MXFP8 form of its rows"));
+        }
+        let y = cells!(y);
+        return k
+            .g32(WHAT, "the 32-value kernels an MXFP8 twin's product runs on")?
+            .enqueue_mxfp8_w8a8(stream, w, f32_rows, act, m, y)
+            .map(|()| true);
+    }
     let launched = match ty {
         SiteTy::Nvfp4 | SiteTy::Q2_0 => {
             dense()?;
@@ -2865,36 +2963,39 @@ fn gemm_into(
 /// form ([`of_resident`]) on the unit's one-expert table `route`,
 /// filled for the first `m` slots, token-major: a body whose plan picks each
 /// dense site's type per tensor. A site reads the form its type reads from
-/// `x` ([`resident_quantize`] writes the q8 blocks of 32).
-pub fn resident_gemm(
+/// `x` ([`resident_quantize`] writes the q8 blocks of 32). A site its [`Reads`] names an MXFP8 twin of is the W8A8
+/// product over the planes that stand in the twin ([`Fp8Sites::stand`]).
+pub fn resident_gemm<'a>(
     gpu: &Gpu,
     k: &WideKernels<'_>,
-    (w, name): (&Weights, &str),
+    (w, name): (impl Into<Reads<'a>>, &'a str),
     x: &WideIn<'_>,
     route: &GemmRoute,
     m: usize,
     y: &mut DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
-    let rows = w.resident("site::resident_gemm", name)?.rows();
-    let src = SiteWeight::Resident(name);
-    wide_by_name(gpu, k, (w, src, rows), x, route, m, y.into()).map(drop)
+    let reads = w.into();
+    let rows = reads.w.resident("site::resident_gemm", name)?.rows();
+    let src = reads.src(name);
+    wide_by_name(gpu, k, (reads.w, src, rows), x, route, m, y.into()).map(drop)
 }
 
 /// [`resident_gemm`] storing each output as BF16 bits, the F32 output rounded
 /// to nearest even, where the site's product has a BF16 store
 /// ([`gemm_into`]): false, with nothing launched, where it has none.
-pub(crate) fn resident_gemm_bf16(
+pub(crate) fn resident_gemm_bf16<'a>(
     gpu: &Gpu,
     k: &WideKernels<'_>,
-    (w, name): (&Weights, &str),
+    (w, name): (impl Into<Reads<'a>>, &'a str),
     x: &WideIn<'_>,
     route: &GemmRoute,
     m: usize,
     y: &mut DeviceBuffer<u16>,
 ) -> Result<bool, GpuError> {
-    let rows = w.resident("site::resident_gemm_bf16", name)?.rows();
-    let src = SiteWeight::Resident(name);
-    wide_by_name(gpu, k, (w, src, rows), x, route, m, y.into())
+    let reads = w.into();
+    let rows = reads.w.resident("site::resident_gemm_bf16", name)?.rows();
+    let src = reads.src(name);
+    wide_by_name(gpu, k, (reads.w, src, rows), x, route, m, y.into())
 }
 
 /// A resident gate projection followed by the shared gated norm under the
@@ -2906,15 +3007,16 @@ pub(crate) fn resident_gemm_bf16(
 /// form in its own launch (`NormGateKernels::enqueue_norm_gate_into`). The
 /// MXFP8 epilogue also writes the output's MXFP8 form, so it runs only when
 /// that form is all the readers take from `out`'s q8 blocks of 32
-/// ([`only_form`]).
+/// ([`only_form`]). The projection and a reader are each what the [`Reads`]
+/// make of them: planes that stand in an MXFP8 twin take the same epilogue.
 #[allow(
     clippy::too_many_arguments,
     reason = "the projection's operands, its norm tail and the output's readers"
 )]
-pub(crate) fn resident_gemm_norm_gate(
+pub(crate) fn resident_gemm_norm_gate<'a>(
     gpu: &Gpu,
     k: &WideKernels<'_>,
-    (w, name): (&Weights, &str),
+    (w, name): (impl Into<Reads<'a>>, &'a str),
     x: &WideIn<'_>,
     route: &GemmRoute,
     m: usize,
@@ -2928,7 +3030,8 @@ pub(crate) fn resident_gemm_norm_gate(
     use crate::linear::norm_gate::{NormGateArgs, NormGateTail};
     let WideActsMut { q128, q32: mut out } = out;
     let what = "site::resident_gemm_norm_gate";
-    let weight = w.resident(what, name)?;
+    let w = w.into();
+    let weight = w.w.resident(what, name)?;
     let rows = weight.rows();
     let NormGateTail {
         o,
@@ -2947,9 +3050,14 @@ pub(crate) fn resident_gemm_norm_gate(
         y: &mut *y,
     };
     let epilogue = gpu.q8f32().dense_mma;
-    let mxfp8 = match weight {
-        DevWeight::Mxfp8 { .. } => Some(w.e4m3(what, name)?),
+    let twin = match w.src(name) {
+        SiteWeight::Fp8 { twin, .. } => Some(twin.planes(what, name)?),
         _ => None,
+    };
+    let mxfp8 = match (&twin, weight) {
+        (Some(planes), _) => Some(planes.dense()),
+        (None, DevWeight::Mxfp8 { .. }) => Some(w.w.e4m3(what, name)?),
+        (None, _) => None,
     };
     match (weight, mxfp8, x.q32, x.f32) {
         (DevWeight::Bf16 { w: packed, .. }, _, Some(act), Some(input))
@@ -3046,7 +3154,8 @@ pub fn resident_gemm_rows(
 }
 
 /// [`gemm_into`] of site `src`, `rows` rows, at the site type of its
-/// resident form, on the one-expert table `route` filled for `m` slots.
+/// resident form, or of the planes an MXFP8 twin holds, on the one-expert
+/// table `route` filled for `m` slots.
 fn wide_by_name(
     gpu: &Gpu,
     k: &WideKernels<'_>,
@@ -3056,7 +3165,10 @@ fn wide_by_name(
     m: usize,
     y: ProductOut<'_>,
 ) -> Result<bool, GpuError> {
-    let ty = resident_type(w, "site::resident_gemm", src.name())?;
+    let ty = match src {
+        SiteWeight::Fp8 { .. } => SiteTy::Mxfp8,
+        _ => resident_type(w, "site::resident_gemm", src.name())?,
+    };
     let table = (route, GemmInput::PerSlot);
     gemm_into(
         gpu.stream(),
@@ -3108,10 +3220,14 @@ pub(crate) fn tile_name(gpu: &Gpu, w: &DevWeight, held: &[MmaForm]) -> &'static 
 /// Whether a site of one of the resident weights `names` copies `form`
 /// ([`copies_form`]).
 #[must_use]
-pub(crate) fn reads_form(gpu: &Gpu, w: &Weights, names: &[&str], form: MmaForm) -> bool {
-    names
-        .iter()
-        .any(|n| w.get(n).is_some_and(|w| copies_form(gpu, w, form)))
+pub(crate) fn reads_form<'a>(
+    gpu: &Gpu,
+    w: impl Into<Reads<'a>>,
+    names: &[&str],
+    form: MmaForm,
+) -> bool {
+    let reads = w.into();
+    names.iter().any(|n| reads.copies(gpu, n, form))
 }
 
 /// The forms of the first `m` columns of the f32 rows `x` that a site of one
@@ -3122,10 +3238,10 @@ pub(crate) fn reads_form(gpu: &Gpu, w: &Weights, names: &[&str], form: MmaForm) 
 /// a site reads ([`reads_form`], [`write_forms`]). A form no site reads is
 /// left marked as another rows', so no later site reads it; q8_1 blocks a
 /// site reads that `q128` does not hold are refused by name.
-pub fn resident_quantize(
+pub fn resident_quantize<'a>(
     gpu: &Gpu,
     k: &WideKernels<'_>,
-    (w, names): (&Weights, &[&str]),
+    (w, names): (impl Into<Reads<'a>>, &[&str]),
     (x, m): (&DeviceBuffer<f32>, usize),
     (q128, q32): (Option<&mut GemmAct>, &mut GemmAct32),
     sink: FaultSink,
@@ -3134,7 +3250,7 @@ pub fn resident_quantize(
         q128,
         q32: Some(q32),
     };
-    quantize_readers(gpu, k, (w, names), (x, m), out, sink)
+    quantize_readers(gpu, k, (w.into(), names), (x, m), out, sink)
 }
 
 /// [`resident_quantize`] into the forms `out` holds: a reader's q8 form
@@ -3143,7 +3259,7 @@ pub fn resident_quantize(
 fn quantize_readers(
     gpu: &Gpu,
     k: &WideKernels<'_>,
-    (w, names): (&Weights, &[&str]),
+    (w, names): (Reads<'_>, &[&str]),
     (x, m): (&DeviceBuffer<f32>, usize),
     mut out: WideActsMut<'_>,
     sink: FaultSink,
@@ -3164,12 +3280,13 @@ fn quantize_readers(
 /// room for. An epilogue that writes this form beside its f32
 /// rows leaves the readers nothing to quantize.
 #[must_use]
-pub(crate) fn only_form(
+pub(crate) fn only_form<'a>(
     gpu: &Gpu,
-    w: &Weights,
+    w: impl Into<Reads<'a>>,
     readers: &[&str],
     act: &GemmAct32,
 ) -> Option<MmaForm> {
+    let w = w.into();
     let wants = resident_wants(w, readers);
     if wants.q128 || wants.q32 {
         return None;
@@ -3184,10 +3301,11 @@ pub(crate) fn only_form(
 /// The wide forms the sites of the resident weights `names` read
 /// ([`WideActs::wants`] of each resident type, [`of_resident`]).
 #[must_use]
-pub fn resident_wants(w: &Weights, names: &[&str]) -> WideForms {
+pub fn resident_wants<'a>(w: impl Into<Reads<'a>>, names: &[&str]) -> WideForms {
+    let reads = w.into();
     names
         .iter()
-        .filter_map(|n| w.get(n).and_then(of_resident))
+        .filter_map(|n| reads.ty(n))
         .fold(WideForms::NONE, |acc, ty| acc.union(WideActs::wants(ty)))
 }
 

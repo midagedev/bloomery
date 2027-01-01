@@ -159,6 +159,7 @@ use crate::draft::{
 };
 use crate::draft_taps::{CardTapsSink, DraftTaps, TapRowsSink};
 use crate::folder::{Folder, Model};
+use crate::gemm::Fp8Sites;
 use crate::head::{Head, HeadNorm};
 use crate::host::costs::ExpertShape;
 use crate::host::nvtier::NvTier;
@@ -201,7 +202,7 @@ use crate::{
     KvRoomBody, LENT_SITE, LentRoom, fit_rooms, free_for_card, give_back, give_back_at_reset,
     take_yield_first,
 };
-use bloomery_levers::{BonusPick, ChurnHosting, HostCfg, KvHost};
+use bloomery_levers::{BonusPick, ChurnHosting, HostCfg, KvHost, PassWeights};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, sys};
 use engram::Hash;
 use engram::hash::{History, Window};
@@ -1584,6 +1585,9 @@ pub struct Body38 {
     walk_room: WalkRoom38,
     /// The ubatch walk's dense sites by weight type and tile ([`WideForms::tiles`]).
     prompt_tiles: String,
+    /// What the ubatch walk's long units read of a low-bit matrix, and why an unset word is the
+    /// file's values there (`PlanInputs::prompt_file_why`).
+    pass_weights: (PassWeights, Option<&'static str>),
     /// The ubatch walk's timing, when a caller armed it
     /// ([`GpuModel::set_prompt38_stats`]); unarmed, the walk records and
     /// waits for nothing.
@@ -2600,7 +2604,43 @@ impl Body38 {
             model::arch::qwen35moe::place::act_forms_bytes(c, ub as u64)
                 .map_err(|e| GpuError::shape(WHAT, e.to_string()))
         })?;
-        let wide_forms = WideForms::of(gpu, w, &plans, forms > 0)?;
+        // The matrices the long units read as MXFP8 take the stage card's reserve for them, which a
+        // plan that reads the file's values at every length does not hold.
+        let (read, fp8_room, fp8_want) =
+            (plan.machine.cards.first()).map_or(Ok((PassWeights::File, 0, 0)), |c| {
+                let held = inputs.prompt_fp8_held(c, ub as u64);
+                held.map(|(read, room)| (read, room, inputs.prompt_fp8_bytes(c, ub as u64, read)))
+                    .map_err(|e| GpuError::shape(WHAT, e.to_string()))
+            })?;
+        let fp8 = (fp8_room > 0)
+            .then(|| {
+                let slots = inputs.prompt_fp8_slots(read);
+                let names: Vec<Vec<&str>> = (slots.iter())
+                    .map(|slot| slot.iter().map(|m| m.name.as_str()).collect())
+                    .collect();
+                Fp8Sites::new(gpu, w, &names)
+            })
+            .transpose()?;
+        let wide_forms = WideForms::of(gpu, w, &plans, forms > 0, fp8)?;
+        let fp8_bytes = wide_forms.fp8_bytes(ub) as u64;
+        if fp8_room > 0 && fp8_bytes != fp8_want {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "the long units' MXFP8 matrices take {fp8_bytes} card bytes at a ubatch of {ub}, \
+                     the plan counts {fp8_want}"
+                ),
+            ));
+        }
+        let prompt_tiles = wide_forms.tiles(gpu, w, &plans);
+        let why = match plan.machine.cards.first() {
+            Some(c) if read == PassWeights::File => {
+                let integrated = crate::device_integrated(gpu.context().ordinal())?;
+                inputs.prompt_file_why(c, ub as u64, (crate::NATIVE_FP4, integrated))
+            }
+            _ => None,
+        };
+        let pass_weights = (read, why);
         let mut walk_room = WalkRoom38::new(
             stream,
             ub,
@@ -2626,13 +2666,12 @@ impl Body38 {
             )?;
             let tiered = tier.is_some();
             let room = &mut walk_room;
-            let wide = Wide38::new(stream, room, g, ub, route_run, &card, tiered, &wide_forms)?;
+            let wide = Wide38::new(stream, room, g, ub, route_run, &card, tiered, wide_forms)?;
             (wa, wide)
         };
-        let prompt_tiles = wide_forms.tiles(gpu, w, &plans);
         let wide_bytes =
             (walk_room.with(wa.bytes() + wide.bytes()) + wr.bytes() + wide_hsum.num_bytes()) as u64;
-        let counted = counted + forms;
+        let counted = counted + forms + fp8_room;
         if wide_bytes > counted {
             return Err(GpuError::shape(
                 WHAT,
@@ -2798,6 +2837,7 @@ impl Body38 {
             wide,
             walk_room,
             prompt_tiles,
+            pass_weights,
             wide_timing: None,
             stream: PromptStream::default(),
             card_leg,
@@ -2874,6 +2914,13 @@ impl Body38 {
         body.start_residency(gpu)?;
         stream.synchronize()?;
         Ok(body)
+    }
+
+    /// What the prompts' units of 128 rows or more read of a low-bit dense matrix, its MXFP8
+    /// rounding or the file's values, and why an unset `BLOOMERY_PASS_WEIGHTS` is the latter here.
+    #[must_use]
+    pub fn pass_weights(&self) -> (PassWeights, Option<&'static str>) {
+        self.pass_weights
     }
 
     /// The prompt's dense sites by weight type and tile, counted, for the load's line.
@@ -3555,6 +3602,14 @@ impl Body38 {
     #[must_use]
     pub fn ubatch_last_rows(&self) -> usize {
         self.wide.last_rows()
+    }
+
+    /// The matrices the walk's units of 128 rows or more read as MXFP8 planes, and the writes their
+    /// slots have taken since the load ([`Fp8Sites::counts`]); `None` on a load that reads the
+    /// file's values. Gate use.
+    #[must_use]
+    pub fn prompt_planes(&self) -> Option<(usize, u64)> {
+        self.wide.fp8_counts()
     }
 
     /// The tokens one run of the ubatch walk's card route takes

@@ -1903,6 +1903,25 @@ before it were read with every matrix rounded, their cache stays as it is, and t
 can then differ from that of the same conversation sent at once to an empty slot. Set `BLOOMERY_PASS_WEIGHTS=file` where the two
 must agree.
 
+**Qwen3.8-Flash-Next reads 8-bit copies instead.** Its words are `file`, `fp8-shared` and `fp8`; the `fp4` words stop
+the start by name, because 4-bit copies move this model's answers too far. Both `fp8` words make an MXFP8 copy of a
+low-bit matrix on the card and run prompt units of 128 rows or more on it with 8-bit rows, at any prompt length:
+`fp8-shared` of the shared expert's gate and up alone, `fp8` of the mixers' projections too (the delta layers' three,
+the attention layers' four). Decode steps, shorter units, the routed experts and every other matrix read the file's
+values under every word. A prompt's pass writes each copy once, into room the layers take turns in. That room is the
+card's, so the plan puts fewer experts there: about 14 MB for `fp8-shared` and 107 MB for `fp8` at prompt units of 4,096
+rows. Unset, such a load runs `fp8-shared`, and `file` with the reason on the load line on a build without the native
+FP8 product (`no-fp8-product`), with `-ub` under 128 (`short-units`), on a file with no such matrix (`no-low-bit`), on
+an integrated card (`integrated-card`), on another model of its architecture (Qwen4-35B-A3B: `unscored-model`) and where
+the card lacks the room (`no-room`). A cache file belongs to the word whose prompts wrote it: a server on another word
+refuses it, and a restart onto another word starts with an empty cache. A file from a release without these words is
+`file`'s. Against `file`, `fp8-shared` stands at KLD <lead fills> and `fp8` at KLD <lead fills>. For the exact values
+set `BLOOMERY_PASS_WEIGHTS=file`.
+
+On a dense Qwen3.5 to Qwen3.8 file `fp8` is `fp4`, except that the matrices a prompt past position 16,384 leaves at the
+file's values are read as MXFP8 copies (KLD <lead fills>); no load runs it unset. Glimmer leaves no such matrix and refuses
+both words.
+
 Two more words measure the two roundings apart and
 are slower: `fp4-weights` reads the NVFP4 copies with 8-bit rows, `fp4-rows` the file's values with rows rounded to 4 bits. A
 cache in host memory holds what the running server's word wrote; no server of the two families writes one to a file.

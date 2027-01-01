@@ -8,7 +8,9 @@
 //! every `BLOOMERY_*` name under `tools/`, in the justfile and in `.cargo/` to
 //! a row.
 
-use crate::{Class, HostLanes, InPlace, Kind, LeverSpec, Phase, Readers, Setter, Site, Unset};
+use crate::{
+    Class, HostLanes, InPlace, Kind, LeverSpec, PassWeights, Phase, Readers, Setter, Site, Unset,
+};
 
 pub const THREADS: &str = "BLOOMERY_THREADS";
 pub const SPIN: &str = "BLOOMERY_SPIN";
@@ -2524,12 +2526,29 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     LeverSpec {
         name: PASS_WEIGHTS,
         class: Class::A,
-        kind: Kind::Words(&["file", "fp4", "fp4-weights", "fp4-rows"]),
-        default: Unset::Means(
-            "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, else `file`",
-        ),
+        kind: Kind::Words(&[
+            "file",
+            "fp4",
+            "fp8",
+            "fp8-shared",
+            "fp4-weights",
+            "fp4-rows",
+        ]),
+        default: Unset::Means(match PassWeights::UNSET_QWEN38 {
+            PassWeights::Fp8 => {
+                "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, `fp8` where a \
+                 Flash-Next load can run it, else `file`"
+            }
+            PassWeights::Fp8Shared => {
+                "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, `fp8-shared` \
+                 where a Flash-Next load can run it, else `file`"
+            }
+            _ => {
+                "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, else `file`"
+            }
+        }),
         doc: "What the matrix products of a long prompt unit read where a site is a low-bit K- or I-quant or \
-              Q2_0 (the Glimmer seat reads it, and a dense Qwen3.5 to Qwen3.8 load). `file` reads the file's \
+              Q2_0 (the Glimmer seat reads it, a dense Qwen3.5 to Qwen3.8 load and a Flash-Next one). `file` reads the file's \
               values, the exact option. `fp4` rounds each such matrix to NVFP4 on the card once a unit of 128 rows \
               or more, into a scratch the layers take turns in, and reads that with FP4 rows: faster, and an \
               accuracy lever, since a prompt's K/V then comes from rounded weights and rows. Steps, short \
@@ -2540,6 +2559,17 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               1.0097 +- 0.0050 (the worst two, technical documents, 0.0161 and 1.024). Against `file` up to 16,384 ids, its \
               IQ2_S file stands at 0.0097 and 1.0062 +- 0.0029, its Q4_K file at 0.0143 and 1.0037 +- 0.0046 (at 65,536, \
               0.0131 and 1.0042 +- 0.0079). \
+              `fp8` and `fp8-shared` round a matrix to MXFP8 instead, under 8-bit rows: slower than `fp4`'s product, faster \
+              than the file's, and closer to it. A Flash-Next load takes the two and refuses the `fp4` words, which move its \
+              answers too far (a mean KL divergence of 0.052 over the mixers alone). `fp8-shared` reads the shared expert's gate \
+              and up so, `fp8` the mixers' projections too, each in every unit of 128 rows or more at any prompt length; the \
+              other sites read the file. Against `file`: `fp8-shared` KLD <lead fills>, `fp8` KLD <lead fills>. At units of \
+              4,096 rows the first takes about 14 MB of the card and the second 107 MB, which the plan takes from the card's \
+              experts. Unset, such a load runs the row's default on a card with memory of its own and a build with the native \
+              FP8 product, in units of 128 rows or more, and `file` elsewhere or where the card lacks the room; Qwen4-35B-A3B, \
+              which runs the same layers and was not scored, keeps `file` unless a word is named. On a dense \
+              Qwen3.5 to Qwen3.8 load `fp8` is `fp4`, and the matrices a prompt past 16,384 ids leaves at the file's values are \
+              read as MXFP8: KLD <lead fills>. A Glimmer load leaves none and refuses both words. \
               Unset, a Glimmer load runs `fp4` where it can and `file` elsewhere: a build with no native FP4 \
               product, dense blocks that are NVFP4 as they are or of a type with no twin, a projection or a dense block of a \
               type finer than Q4_K (Q5_K, Q6_K; k and v at Q8_0 aside), an integrated card (GB10), a named \

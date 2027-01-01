@@ -1688,7 +1688,9 @@ mod cli {
     /// whose prompt calls stream (`levers` under the seat's rule, [`plans_ring`], with no
     /// residency `off` before the plan at `path`, [`residency38_off`]) reserves the lane's staging
     /// on the host (`workstation::reserve_stream_staging`) where its plan has host experts to
-    /// stream (`workstation::plan_streams`, of [`PlanInputs::plan_target`]).
+    /// stream (`workstation::plan_streams`, of [`PlanInputs::plan_target`]). The stage card sets
+    /// aside the room of the matrices long prompts read as MXFP8 where the load holds them
+    /// (`PlanInputs::settle_prompt_fp8`, of `levers`' `BLOOMERY_PASS_WEIGHTS`).
     fn machine38(
         (place, levers, path): (Place, &Levers, Prompt38),
         inputs: &PlanInputs,
@@ -1726,12 +1728,18 @@ mod cli {
             page,
             levers.kv_host(),
         )?;
+        let plan_levers = PlanLevers::from_levers(levers)?;
+        let integrated = place.card_specs()?[0].integrated;
+        let on = (levers.pass_weights(), bloomery_gpu::NATIVE_FP4, integrated);
+        inputs.settle_prompt_fp8(&mut machine, ub, on, |m| {
+            let plan = inputs.plan_target(m, (ctx, ub), &plan_levers, experts, mtp, slots);
+            plan.map(drop)
+        })?;
         if plans_ring(
             levers.xstream(),
             stage38(place),
             residency38_off(levers.residency(), residency_at38(place, levers, path)),
         ) {
-            let plan_levers = PlanLevers::from_levers(levers)?;
             let plan =
                 inputs.plan_target(&machine, (ctx, ub), &plan_levers, experts, mtp, slots)?;
             if workstation::plan_streams(&plan) {
@@ -3666,9 +3674,13 @@ mod cli {
         let narrow = levers.qwen38_narrow_bf16(trunk, false);
         m.set_narrow(narrow)?;
         println!(
-            "load dense={} prompt_tiles={}",
+            "load dense={} prompt_tiles={}{}",
             if narrow { "bf16" } else { "f32" },
-            m.body("generate_qwen3moe")?.prompt_tiles()
+            m.body("generate_qwen3moe")?.prompt_tiles(),
+            bloomery_gpu_gates::qwen_seat::pass_words(
+                m.body("generate_qwen3moe")?.pass_weights(),
+                levers.pass_weights()
+            )
         );
         Ok(())
     }

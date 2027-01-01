@@ -1064,11 +1064,13 @@ mod gate {
         let experts = experts38(levers)?;
         let ub = ubatch_for(CTX)?;
         let machine = route_machine(
+            levers,
             &inputs,
             stage,
             (u64::try_from(ub)?, u64::try_from(CTX)?),
             experts,
             (1, mtp),
+            |_| Ok(()),
         )?;
         // Under the draft the plan carries it (its granules, its store, its
         // row map and its program's arena beside the target's card terms),
@@ -5102,14 +5104,18 @@ mod gate {
     /// file's route form at ubatches of `ub`, and the room its `slots`
     /// sequences of a slot's `ctx` positions reserve (`drafted` the draft
     /// beside the target), rounded to the stage card's allocation granule as
-    /// the census read it. The seat's checkpoint reserves and its route
-    /// widening are its own.
+    /// the census read it, and the room of the matrices the long prompts read
+    /// as MXFP8 under `levers`, where `plan` takes the machine with it
+    /// (`PlanInputs::settle_prompt_fp8`). The seat's checkpoint reserves and
+    /// its route widening are its own.
     fn route_machine(
+        levers: &bloomery_levers::Levers,
         inputs: &PlanInputs,
         stage: CardSpec,
         (ub, ctx): (u64, u64),
         experts: Experts,
         (slots, drafted): (u64, bool),
+        plan: impl Fn(&model::placement::Machine) -> Result<(), PlaceError>,
     ) -> Result<model::placement::Machine, GateError> {
         let mut machine = machine_for_route(
             stage,
@@ -5124,6 +5130,9 @@ mod gate {
             stage.granule_bytes.get(),
             bloomery_levers::KvHost::Off,
         )?;
+        let native = bloomery_gpu::NATIVE_FP4;
+        let on = (levers.pass_weights(), native, stage.integrated);
+        inputs.settle_prompt_fp8(&mut machine, ub, on, plan)?;
         Ok(machine)
     }
 
@@ -5152,11 +5161,13 @@ mod gate {
         let experts = experts38(levers)?;
         let ub = u64::try_from(ubatch_for(ctx)?)?;
         let mut machine = route_machine(
+            levers,
             &inputs,
             stage,
             (ub, u64::try_from(ctx)?),
             experts,
             (u64::try_from(slots)?, false),
+            |_| Ok(()),
         )?;
         if let Some(bytes) = held {
             machine
@@ -6858,17 +6869,15 @@ mod gate {
         }
         let holds = |budget: u64, c: u64, drafted: bool| -> Result<bool, GateError> {
             let ub = u64::try_from(ubatch_for(usize::try_from(c)?)?)?;
-            let machine = route_machine(&inputs, card, (ub, c), experts, (1, drafted))?;
             let plan_levers = small_card_levers(budget);
+            let draft = drafted.then_some(&mtp);
+            let machine =
+                route_machine(levers, &inputs, card, (ub, c), experts, (1, drafted), |m| {
+                    let plan = inputs.plan_target(m, (c, ub), &plan_levers, experts, draft, 1);
+                    plan.map(drop)
+                })?;
             Ok(inputs
-                .plan_target(
-                    &machine,
-                    (c, ub),
-                    &plan_levers,
-                    experts,
-                    drafted.then_some(&mtp),
-                    1,
-                )
+                .plan_target(&machine, (c, ub), &plan_levers, experts, draft, 1)
                 .is_ok())
         };
         let free = card

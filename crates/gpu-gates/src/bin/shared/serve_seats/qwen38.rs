@@ -561,9 +561,9 @@ use bloomery_gpu_gates::residency38::{
 };
 use bloomery_gpu_gates::{GateError, gpu_census, ref_model_path, side_seat, vision_seat};
 use bloomery_levers::{
-    ChurnHosting, Draft38At, Draft38Off, DraftWord, Paged, Residency38At, ResidencyPick,
-    ResidencyWhy, draft38_unset, residency_word_least_fewest, residency38_least_fewest,
-    residency38_off, residency38_unset,
+    ChurnHosting, Draft38At, Draft38Off, DraftWord, Paged, PassWeights, Residency38At,
+    ResidencyPick, ResidencyWhy, draft38_unset, residency_word_least_fewest,
+    residency38_least_fewest, residency38_off, residency38_unset,
 };
 use gguf::Split;
 use model::arch::models::headpick::HeadSet;
@@ -757,6 +757,10 @@ pub(crate) struct Place38 {
     /// machine of the placement reserves on the host (`workstation::reserve_stream_staging`); 0
     /// for a load that streams nothing.
     stream: u64,
+    /// `BLOOMERY_PASS_WEIGHTS`' word, `None` unset: what the load's long prompts read of a low-bit
+    /// dense matrix, whose MXFP8 planes every machine of the placement reserves on the stage card
+    /// where the load holds them (`PlanInputs::settle_prompt_fp8`).
+    pass: Option<PassWeights>,
 }
 
 impl Place38 {
@@ -770,6 +774,7 @@ impl Place38 {
         media: false,
         reads: 0,
         stream: 0,
+        pass: None,
     };
 
     /// The seat's reading of a `--place` word: the shared grammar
@@ -810,6 +815,7 @@ impl Place38 {
             media: false,
             reads: 0,
             stream: 0,
+            pass: None,
         }
     }
 
@@ -856,7 +862,8 @@ impl Place38 {
     /// ([`POINT_ROWS_RESERVE`], one row a point, [`point_row_budget38`]), which the plan's host need, the NVMe tier's
     /// floor and its arena then count. The stage card carries the side model's reserve, the
     /// image encoder's when its tower sits there and, on a media load, a rotation table of `ctx`
-    /// rows for every slot ([`vision_seat::TABLES_RESERVE`]). Its card route is counted in the
+    /// rows for every slot ([`vision_seat::TABLES_RESERVE`]), and the room of the matrices its
+    /// long prompts read as MXFP8 where the load holds them. Its card route is counted in the
     /// form this build holds the file's in (`PlanInputs::route_form`) and runs the whole
     /// ubatch at once when the plan under `levers` keeps every card expert by it
     /// ([`widen_card_route`]).
@@ -936,6 +943,11 @@ impl Place38 {
                 .reserves
                 .push((POINT_ROWS_RESERVE.to_owned(), pinned(slots, bytes)));
         }
+        let on = (self.pass, bloomery_gpu::NATIVE_FP4, self.spec()?.integrated);
+        inputs.settle_prompt_fp8(&mut machine, ub, on, |m| {
+            let plan = inputs.plan_target(m, (ctx, ub), levers, experts, mtp, slots);
+            plan.map(drop)
+        })?;
         if self.stream > 0 {
             let plan = inputs.plan_target(&machine, (ctx, ub), levers, experts, mtp, slots)?;
             if workstation::plan_streams(&plan) {
@@ -2406,6 +2418,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         media: false,
         reads: 0,
         stream: 0,
+        pass: levers.pass_weights(),
     };
     // What the load captures past its card reading, ruled once the placement's kind is: every
     // plan below derives its graphs term from its own slots and draft, and the open captures by
@@ -2885,6 +2898,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         (inputs.spec.vocab as u64, ctx as u64),
         bloomery_gpu::arch::qwen3moe::STATE_FORM,
     )?;
+    // A state another word's prompts wrote is another model's: a load that asks for the file's values never continues a
+    // rounded one. The file's values add no word, as the files of a load with no such matrix.
+    let stage = machine.cards.first().ok_or("a plan with no stage card")?;
+    let identity = match inputs.prompt_fp8_held(stage, u64::try_from(ub)?)?.0 {
+        PassWeights::File => identity,
+        word => identity.with_config(&format!("pass_weights={}", word.as_str())),
+    };
     let props = EngineProps {
         cache_identity: Some(identity),
         model: Some(model),
@@ -3663,9 +3683,10 @@ impl Q38 {
             eprintln!("{line}");
         }
         eprintln!(
-            "load dense={} prompt_tiles={}",
+            "load dense={} prompt_tiles={}{}",
             if a.dense_bf16 { "bf16" } else { "f32" },
-            m.body(WHAT)?.prompt_tiles()
+            m.body(WHAT)?.prompt_tiles(),
+            bloomery_gpu_gates::qwen_seat::pass_words(m.body(WHAT)?.pass_weights(), a.place.pass)
         );
         bloomery_gpu_gates::start::stage("capture");
         let counts = m.body(WHAT)?.step_launches();

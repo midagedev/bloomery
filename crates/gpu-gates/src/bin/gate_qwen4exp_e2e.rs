@@ -171,6 +171,11 @@
 //!   within its F32 sums ([`narrow38::launches_hold`]), which tells a defect from rounding; its
 //!   graph steps, eager steps, passes and verifies one program's bits; its steps within
 //!   [`narrow_band`] of the f32 arm's and not its bits; turned off, the f32 arm's bits again.
+//! - (pw) the prompt's long units under each named `BLOOMERY_PASS_WEIGHTS`
+//!   ([`pass_planes`]): a walk writes each matrix's MXFP8 planes once, in one
+//!   unit or two, with the same bits; a unit of 127 rows is the file's; the
+//!   stores that move are those the word's matrices reach. Runs on a file with
+//!   such matrices (the fixture variants q38gsq, q38dense and q38v31).
 //! - (nwk) the narrow arm on the card plan, after (k): a verify of eight rows and one pass
 //!   of two slots' four rows each, bit for bit the steps' ([`narrow_card`]); then the same two
 //!   under the resident bonus ([`BONUS`]) on the f32 arm.
@@ -511,13 +516,13 @@ mod gate {
     use bloomery_gpu_gates::{
         Fnv1a64, GateError, RefManifest, checks_failed, prose_ids, ref_model_path, verdict,
     };
-    use bloomery_levers::{CARD_BUDGET, HostCfg, KvHost};
+    use bloomery_levers::{CARD_BUDGET, HostCfg, KvHost, PassWeights};
     use cuda_core::{DeviceBuffer, sys};
     use gguf::Split;
     use gguf::quant::{GgmlType, half_to_f32};
     use model::arch::dflash2::FeatureTap;
     use model::arch::qwen35moe::names;
-    use model::arch::qwen35moe::place::{Experts, PlanInputs, machine_for_experts};
+    use model::arch::qwen35moe::place::{Experts, PlanInputs, PromptFp8, machine_for_experts};
     use model::placement::{Device, PlanLevers};
     use refset::arch::qwen4exp::fixture;
     use refset::arch::qwen4exp::{BATCH, D1K, D3K, IK, MODEL, STEP4, STEP4_EVERY_NODE};
@@ -6478,6 +6483,170 @@ mod gate {
         Ok(prefill.to_vec())
     }
 
+    /// A walk of `ids` by ubatches, cut as `split` says, from [`fresh`]: its run, its units, and the
+    /// writes the slots of the long units' MXFP8 planes took in it.
+    fn planes_walk(
+        m: &mut Qwen38Model,
+        ids: &[u32],
+        split: SplitWalk,
+    ) -> Result<(Run, usize, u64), GateError> {
+        const WHAT: &str = "pass_planes";
+        m.body_parts(WHAT)?.2.set_split_walk(split)?;
+        fresh(m)?;
+        let written = |m: &Qwen38Model| -> Result<u64, GateError> {
+            Ok(m.body(WHAT)?.prompt_planes().map_or(0, |(_, n)| n))
+        };
+        let before = written(m)?;
+        let last = m.prompt38(ids, Prompt38::Gemm)?;
+        let (units, writes) = (m.body(WHAT)?.ubatch_units(), written(m)? - before);
+        let logits = m.logits()?;
+        let (stores, ple_ring) = stores(m)?;
+        let run = Run {
+            tokens: vec![last],
+            logits: vec![logits],
+            taps: Vec::new(),
+            routes: Vec::new(),
+            stores,
+            ple_ring,
+        };
+        Ok((run, units, writes))
+    }
+
+    /// (pw) What the prompt's long units read of the file's low-bit dense matrices under each
+    /// named `BLOOMERY_PASS_WEIGHTS`, on loads whose every layer keeps its host leg and so every row
+    /// of its units. `file` holds no planes. Under `fp8-shared` and `fp8`, on D3K's prefill:
+    /// - the load holds the planes of the plan's list (`PlanInputs::prompt_fp8_slots`);
+    /// - a unit of 127 rows writes none and is `file`'s, bit for bit;
+    /// - a walk of one unit writes each matrix once, and the same rows as two units
+    ///   ([`SplitWalk::Every`]) write again only the matrices that take turns in a slot, each once,
+    ///   and leave the one unit's last token, logits and every store bit for bit;
+    /// - the stores that differ from `file`'s are those of every layer from the first a matrix of
+    ///   the word reaches: its own for one that feeds its layer's store (the recurrent qkv, an
+    ///   attention layer's k and v), the next layer's for any other.
+    ///
+    /// A file with no such matrix, and a build without the native FP8 product, print that the clause
+    /// did not run.
+    ///
+    /// FAIL-first: `Fp8Sites::stand` writing whatever the slot holds writes each matrix twice in
+    /// two units; `Reads::of_unit` without its row count gives the 127 rows the planes, refused as
+    /// not written; `place::prompt_fp8_roles` listing every role for `fp8-shared` moves its first
+    /// layer to 0.
+    fn pass_planes() -> Result<bool, GateError> {
+        const WHAT: &str = "pass weights";
+        let inputs = PlanInputs::describe(&open_split()?)?;
+        let words = [PassWeights::Fp8Shared, PassWeights::Fp8]
+            .map(|word| (word, inputs.prompt_fp8_slots(word)));
+        if !bloomery_gpu::NATIVE_FP4 || words.iter().all(|(_, slots)| slots.is_empty()) {
+            println!(
+                "{WHAT}: NOT RUN: {}",
+                if bloomery_gpu::NATIVE_FP4 {
+                    "no dense matrix of this file has MXFP8 planes"
+                } else {
+                    "this build has no native FP8 product"
+                }
+            );
+            return Ok(true);
+        }
+        let levers = PlanLevers::default();
+        let open = |read: PassWeights| -> Result<Qwen38Model, GateError> {
+            let planned = Open38 {
+                card: card()?,
+                ctx: CTX,
+                ub: bloomery_gpu::arch::qwen3moe::ubatch::ubatch_for(CTX)?,
+                experts: Experts::Host,
+                slots: 1,
+                plan_levers: &levers,
+                host: cfg().host,
+                room: None,
+                residency: Residency::Off,
+                kv: KvQ8::F16,
+                kv_host: KvHost::Off,
+                mtp: None,
+            }
+            .plan_reading(open_split()?, read)?;
+            Ok(planned.open()?.model)
+        };
+        let prefill = prefill_of(D3K)?;
+        let short = prefill.get(..127).ok_or("D3K's prefill of 127 ids")?;
+        let mut m = open(PassWeights::File)?;
+        let held = m.body(WHAT)?.prompt_planes();
+        let (file, ..) = planes_walk(&mut m, &prefill, SplitWalk::Off)?;
+        let (file_short, ..) = planes_walk(&mut m, short, SplitWalk::Off)?;
+        drop(m);
+        println!(
+            "{WHAT} file: planes {held:?} (want None) {}",
+            verdict(held.is_none())
+        );
+        let mut ok = held.is_none();
+        for (word, slots) in words {
+            let name = word.as_str();
+            let Some(first) = first_store(&slots)? else {
+                println!("{WHAT} {name}: NOT RUN: no matrix of its sites has MXFP8 planes");
+                continue;
+            };
+            let sites: usize = slots.iter().map(Vec::len).sum();
+            let turns: usize = slots.iter().map(Vec::len).filter(|&n| n > 1).sum();
+            let mut m = open(word)?;
+            let (read, held) = (
+                m.body(WHAT)?.pass_weights().0,
+                m.body(WHAT)?.prompt_planes(),
+            );
+            let (few, _, few_writes) = planes_walk(&mut m, short, SplitWalk::Off)?;
+            let (one, units, writes) = planes_walk(&mut m, &prefill, SplitWalk::Off)?;
+            let (two, two_units, two_writes) = planes_walk(&mut m, &prefill, SplitWalk::Every)?;
+            drop(m);
+            let want = (sites as u64, turns as u64);
+            let counts = read == word
+                && held == Some((sites, 0))
+                && few_writes == 0
+                && (units, two_units) == (1, 2)
+                && (writes, two_writes) == want;
+            println!(
+                "{WHAT} {name}: the load reads {} with planes {held:?} (want ({sites}, 0)); writes: \
+                 127 rows {few_writes} (want 0), {} rows in {units} unit {writes} (want {}), in \
+                 {two_units} units {two_writes} (want {}) {}",
+                read.as_str(),
+                prefill.len(),
+                want.0,
+                want.1,
+                verdict(counts)
+            );
+            let (layers, ring) = store_diff(&one, &file);
+            let reach = layers.iter().copied().eq(first..n_layer()) && !same_last(&one, &file);
+            println!(
+                "{WHAT} {name}: stores differing from file's at layers {layers:?} (want {first}..{}), \
+                 PLE ring {ring} {}",
+                n_layer(),
+                verdict(reach)
+            );
+            ok &= counts && reach;
+            ok &= same_run(
+                &format!("{name}: 127 rows vs file"),
+                &few,
+                &file_short,
+                true,
+            );
+            ok &= same_run(&format!("{name}: two units vs one"), &two, &one, true);
+        }
+        Ok(ok)
+    }
+
+    /// The first layer whose store the MXFP8 planes of `slots` move: a matrix's own layer where its
+    /// product is stored, the next layer otherwise; `None` for no matrix.
+    fn first_store(slots: &[Vec<PromptFp8>]) -> Result<Option<usize>, GateError> {
+        let mut first = None;
+        for m in slots.iter().flatten() {
+            let mut parts = m.name.split('.').skip(1);
+            let (Some(layer), Some(site)) = (parts.next(), parts.next()) else {
+                return Err(format!("{}: not a layer's matrix", m.name).into());
+            };
+            let stored = matches!(site, "attn_qkv" | "attn_k" | "attn_v");
+            let at = layer.parse::<usize>()? + usize::from(!stored);
+            first = Some(first.map_or(at, |f: usize| f.min(at)));
+        }
+        Ok(first)
+    }
+
     /// The digest of the selected slot's whole resident state: every store
     /// and the PLE ring ([`stores`]) and the lane word — the state hash a
     /// slot's solo run and its interleaved run are read against each other
@@ -8210,6 +8379,10 @@ mod gate {
         )?;
         ok &= card_leg(&toks, &eager, &man)?;
         ok &= card_whole(&toks)?;
+        tier::sc(
+            "(pw) the long units' MXFP8 planes: written once a walk, which layers they reach",
+        )?;
+        ok &= pass_planes()?;
         tier::sc(
             "(nwk) the narrow arm on the card plan, then the resident bonus: a verify of eight rows, a \
              pass of two slots",

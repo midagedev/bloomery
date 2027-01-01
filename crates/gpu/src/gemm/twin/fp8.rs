@@ -49,25 +49,7 @@ impl Fp8Twin {
     /// Whether a matrix of type `ty` has a twin on this build.
     #[must_use]
     pub(crate) fn takes(ty: GgmlType) -> bool {
-        crate::NATIVE_FP4
-            && matches!(
-                ty,
-                GgmlType::Q2_K
-                    | GgmlType::Q3_K
-                    | GgmlType::Q4_K
-                    | GgmlType::Q5_K
-                    | GgmlType::Q6_K
-                    | GgmlType::IQ1_S
-                    | GgmlType::IQ1_M
-                    | GgmlType::IQ2_XXS
-                    | GgmlType::IQ2_XS
-                    | GgmlType::IQ2_S
-                    | GgmlType::IQ3_XXS
-                    | GgmlType::IQ3_S
-                    | GgmlType::IQ4_XS
-                    | GgmlType::Q2_0
-                    | GgmlType::IQ4_NL
-            )
+        crate::NATIVE_FP4 && model::placement::kernels::mxfp8_twin(ty)
     }
 
     /// A slot of each of `values` values. Load-time only. Refused by name: a build without the native FP8 product, and a
@@ -104,6 +86,13 @@ impl Fp8Twin {
             e: DeviceBuffer::zeroed(gpu.stream(), values / STEP)?,
             values,
         })
+    }
+
+    /// Device bytes of the slots.
+    #[must_use]
+    pub(crate) fn bytes(&self) -> usize {
+        let slots = self.slots.iter();
+        slots.map(|s| s.q.num_bytes() + s.e.num_bytes()).sum()
     }
 
     /// Write the planes of the first `values` values of `w`, a matrix of type `ty`, into slot `at`: one launch on the
@@ -177,12 +166,16 @@ mod round {
         [word(a[0]), word(a[1]), word(a[2]), word(a[3])]
     }
 
+    /// The least scale byte the MXFP8 tile's tensor cores take (`ue8m0_fits`, `gemm/nvfp4mma.rs`): a row with one under it
+    /// is replayed whole on the exact owner, 25 times the tile's time.
+    pub(super) const LEAST: u32 = 10;
+
     /// A block's scale byte for its largest magnitude, and the inverse scale: `ue8m0_block`'s (`gemm/nvfp4mma.rs`), which
-    /// a build without the native products has not.
+    /// a build without the native products has not, but never under [`LEAST`], a block of zeros' scale.
     #[inline(always)]
     pub(super) fn scale(amax: f32) -> (u32, f32) {
         let bits = (amax * (1.0 / 448.0)).to_bits();
-        let exp = ((bits >> 23) + u32::from(bits & 0x7f_ffff != 0)).clamp(10, 254);
+        let exp = ((bits >> 23) + u32::from(bits & 0x7f_ffff != 0)).clamp(LEAST, 254);
         (exp, f32::from_bits((254 - exp) << 23))
     }
 }
@@ -490,8 +483,8 @@ mod tests {
             let exp = (e[b / 4] >> (8 * (b % 4))) as i32 & 255;
             let s = 2f64.powi(exp - 127);
             let amax = want.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));
-            // A block of zeros has the least scale of the format.
-            let least = amax > 224.0 * s * 0.999_999 || (amax == 0.0 && exp == 10);
+            // A block of zeros has the least scale the tile takes.
+            let least = amax > 224.0 * s * 0.999_999 || (amax == 0.0 && exp == round::LEAST as i32);
             assert!(
                 amax <= 448.0 * s * 1.000_001 && least,
                 "{ty:?} block {b}: scale {s:e} for {amax:e}"
@@ -551,7 +544,7 @@ mod tests {
             (GgmlType::Q5_K, 176, &[0, 2], Some(planes::<Q5k>)),
             (GgmlType::Q6_K, 210, &[208], Some(planes::<Q6k>)),
             (GgmlType::IQ1_S, 50, &[0], None),
-            (GgmlType::IQ1_M, 56, &[0], None),
+            (GgmlType::IQ1_M, 56, &[54], None),
             (GgmlType::IQ2_XXS, 66, &[0], Some(planes::<Iq2Xxs>)),
             (GgmlType::IQ2_XS, 74, &[0], Some(planes::<Iq2Xs>)),
             (GgmlType::IQ2_S, 82, &[0], Some(planes::<Iq2S>)),
