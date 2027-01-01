@@ -554,6 +554,7 @@ mod tests {
         ("mtp_draft", &[bloomery_levers::MTP_DRAFT]),
         ("mtp_head_rows", &[bloomery_levers::MTP_HEAD_ROWS]),
         ("mtp_width", &[bloomery_levers::MTP_WIDTH]),
+        ("pass_weights", &[bloomery_levers::PASS_WEIGHTS]),
         ("pin_main", &[bloomery_levers::PIN_MAIN]),
         ("prefill", &[bloomery_levers::PREFILL]),
         ("prompt_yield", &[bloomery_levers::PROMPT_YIELD]),
