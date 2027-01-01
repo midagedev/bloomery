@@ -1301,3 +1301,9 @@ generate_ds41 hc_ahead_norm_4 0 0
 generate_ds41 hc_ahead_up_mix_bf16_4 0 0
 generate_ds41 hc_narrow_norm_ahead_4 0 0
 generate_ds41 hc_narrow_up_mix_ahead_4 0 0
+# PIN(2027-01-02): the gated router's pick alone, as the bench and the tests launch it (crates/gpu/src/arch/qwen3moe/route_probe.rs), its first reading: gate-ptx-spill, ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09: 0/0.
+generate_ds41 gated_route_probe_128 0 0
+generate_ds41 gated_route_probe_256 0 0
+generate_ds41 gated_route_probe_512 0 0
+generate_ds41 gated_route_probe_fused_512 0 0
+generate_ds41 gated_route_probe_pairs 0 0
