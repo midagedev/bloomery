@@ -1336,6 +1336,9 @@ pub(crate) struct Slot {
     /// running a request with this `cache_key`; erased automatically when that
     /// request ends.
     pending_release: Vec<Option<String>>,
+    /// Per slot: what its last request shared with it, and the ids its
+    /// requests fed again for want of a cut ([`Slot::marked_cuts`]).
+    shares: Vec<Shared>,
     /// The time the selected calls of a prompt that fed an image spent in the
     /// engine since it was last taken ([`Slot::take_media_ms`]).
     media_ms: f64,
@@ -1543,6 +1546,7 @@ impl Slot {
             from_named: vec![false; n],
             slot_keys: vec![None; n],
             pending_release: vec![None; n],
+            shares: vec![Shared::default(); n],
             media_ms: 0.0,
             clock: Instant::now,
             pace: None,
@@ -2507,6 +2511,7 @@ impl Slot {
         }
         self.held = held;
         self.held.truncate(k);
+        self.shares[self.cur].common = common;
         Ok(k)
     }
 
@@ -3359,29 +3364,39 @@ impl Slot {
     /// The marks of the prompt call `ids[from..to]`, the messages the prompt
     /// opens ([`Tokenizer::user_start`]): its first and its last three inside the
     /// range ([`message_starts`]), and the start and end of each image span of `media` inside it
-    /// ([`image_bounds`]); and where the engine cuts the call into calls among
-    /// them ([`Engine::prefill_splits`]). An answer not among those marks in
-    /// order is the engine's error.
+    /// ([`image_bounds`]); and where the engine cuts the call into calls
+    /// ([`Engine::prefill_splits`]) among those of them that are worth a call
+    /// ([`worth_a_cut`]). An answer not among those in order is the engine's
+    /// error.
+    ///
+    /// Called once a request, after [`Slot::reuse`] brought the slot to
+    /// `from`: the last message start the request shares with what the slot
+    /// held and could not keep adds its ids to the slot's count of ids fed
+    /// again, which a request that shares none ends.
     fn marked_cuts(
-        &self,
+        &mut self,
         ids: &[u32],
         media: &[MediaFeed],
         from: usize,
         to: usize,
     ) -> Result<Marks, EngineError> {
-        let mut marks = message_starts(&ids[..to], &self.vocab.user_start(), from);
-        marks.extend(image_bounds(media, from, to));
+        let starts = message_starts(&ids[..to], &self.vocab.user_start(), from);
+        let bounds: Vec<usize> = image_bounds(media, from, to).collect();
+        let shared = &mut self.shares[self.cur];
+        shared.again = last_shared(&starts, shared.common).map_or(0, |u| shared.again + (u - from));
+        let asked = worth_a_cut(from, &starts, &bounds, self.engine.least_run(), *shared);
+        let mut marks = [starts, bounds].concat();
         marks.sort_unstable();
         marks.dedup();
-        let cuts = if marks.is_empty() {
+        let cuts = if asked.is_empty() {
             Vec::new()
         } else {
-            self.engine.prefill_splits(from, to, &marks)
+            self.engine.prefill_splits(from, to, &asked)
         };
-        if !cuts.iter().all(|u| marks.contains(u)) || !cuts.windows(2).all(|w| w[0] < w[1]) {
+        if !cuts.iter().all(|u| asked.contains(u)) || !cuts.windows(2).all(|w| w[0] < w[1]) {
             return Err(EngineError(format!(
                 "the engine cut the prompt call {from}..{to} at {cuts:?}, not among its marks \
-                 {marks:?} in order"
+                 {asked:?} in order"
             )));
         }
         Ok(Marks { marks, cuts })
@@ -4209,8 +4224,8 @@ pub(crate) struct Evicted {
     pub why: &'static str,
 }
 
-/// The marks of a prompt call ([`Slot::marked_cuts`]): its message starts,
-/// ascending, and the engine's cuts among them.
+/// The marks of a prompt call ([`Slot::marked_cuts`]): its message starts and
+/// its images' ends, ascending, and the engine's cuts among them.
 struct Marks {
     marks: Vec<usize>,
     cuts: Vec<usize>,
@@ -4266,6 +4281,63 @@ fn image_bounds(media: &[MediaFeed], from: usize, to: usize) -> impl Iterator<It
         .iter()
         .flat_map(|f| [f.span().at, f.span().end()])
         .filter(move |&e| from < e && e < to)
+}
+
+/// What a slot's requests shared with it and fed again ([`Slot::marked_cuts`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Shared {
+    /// The positions the last request shared with what the slot held, kept or
+    /// not.
+    common: usize,
+    /// The ids up to a message start both hold that the requests in a row
+    /// that shared one fed again, for no state stood there.
+    again: usize,
+}
+
+/// The last of `starts` among the first `common` positions, those a request
+/// shares with the one before it.
+fn last_shared(starts: &[usize], common: usize) -> Option<usize> {
+    starts.iter().copied().rfind(|&u| u <= common)
+}
+
+/// The marks of a prompt call from `from` the engine is asked to cut at
+/// ([`Engine::prefill_splits`]), ascending: both ends of every image
+/// (`bounds`), and a message start (`starts`) whose run from the mark before
+/// it that is asked for, or from the call's start, holds at least `least` ids
+/// ([`Engine::least_run`]).
+///
+/// A cut costs the prompt one call more, and saves a later request that
+/// shares the text up to it and no more the run's ids: below `least` one such
+/// request saves less than the cut cost. The last start the request shares
+/// with the one before it is asked for all the same once the ids fed again for
+/// want of a state there (`shared`, this request's with them) reach `least`:
+/// however many requests in a row share a short head, they pay for about one
+/// cut in ids and one cut, and a head no other request opens with pays for
+/// none.
+///
+/// An image's bounds are asked for whatever they keep: a request that keeps
+/// the image does not encode it again, and each image runs as a call of its
+/// own whichever request feeds it.
+fn worth_a_cut(
+    from: usize,
+    starts: &[usize],
+    bounds: &[usize],
+    least: usize,
+    shared: Shared,
+) -> Vec<usize> {
+    let mut marks = [starts, bounds].concat();
+    marks.sort_unstable();
+    marks.dedup();
+    let again = last_shared(starts, shared.common).filter(|_| shared.again >= least);
+    let mut last = from;
+    marks.retain(|&u| {
+        let asked = u - last >= least || Some(u) == again || bounds.contains(&u);
+        if asked {
+            last = u;
+        }
+        asked
+    });
+    marks
 }
 
 /// Where a save to `path` is written before it is renamed there: a name no
@@ -5293,7 +5365,7 @@ impl Gen {
     /// [`Gen::prompt_whole`]'s do.
     pub(crate) fn plan(
         &mut self,
-        slot: &Slot,
+        slot: &mut Slot,
         mut ids: Vec<u32>,
         media: Vec<MediaFeed>,
         kept: Kept,
@@ -6155,7 +6227,9 @@ mod cache_tests {
 
     use std::sync::atomic::Ordering::SeqCst;
 
-    use super::{GenParams, NAMED_DROPPED, NAMED_KEPT, Outcome, Slot, Timings, generate};
+    use super::{
+        GenParams, NAMED_DROPPED, NAMED_KEPT, Outcome, Shared, Slot, Timings, generate, worth_a_cut,
+    };
     use crate::api::logprobs::Ask;
     use crate::engine::{
         CacheNote, Decoder, Engine, EngineError, Flight, Landed, Pending, SamplingParams,
@@ -6266,6 +6340,8 @@ mod cache_tests {
         off_mark: bool,
         /// Keep the marks [`Engine::prefill_marked`] hands it.
         marked: bool,
+        /// [`Engine::least_run`].
+        least: usize,
         /// Refuse every state it is handed back.
         refuse: bool,
         /// How long each snapshot sleeps.
@@ -6314,6 +6390,7 @@ mod cache_tests {
                 split,
                 off_mark: false,
                 marked: false,
+                least: 0,
                 refuse: false,
                 snapshot_takes: Duration::ZERO,
                 log: Arc::clone(log),
@@ -6430,6 +6507,9 @@ mod cache_tests {
             self.ctx.clone_from(&s.ctx);
             self.calls.clone_from(&s.calls);
             Ok(())
+        }
+        fn least_run(&self) -> usize {
+            self.least
         }
         fn prefill_splits(&self, _first: usize, _end: usize, marks: &[usize]) -> Vec<usize> {
             match (self.split, self.off_mark) {
@@ -6652,6 +6732,114 @@ mod cache_tests {
         assert_eq!(kept, u1, "the system prompt, where the second call starts");
         let (mut fresh, _) = Probe::slot(0, false);
         assert_eq!(run(&mut fresh, &b).1, tb);
+    }
+
+    /// A [`Probe`] that cuts where it is asked and names `least` ids as the
+    /// fewest a cut at a message start keeps.
+    fn least_slot(least: usize) -> (Slot, Arc<Mutex<Log>>) {
+        let log = Arc::new(Mutex::new(Log::default()));
+        let probe = Probe {
+            least,
+            ..Probe::new(0, true, &log)
+        };
+        (Slot::new(Box::new(probe)), log)
+    }
+
+    /// The first prompt call of each request `slot` ran: the log's calls
+    /// drained, all but the steps.
+    fn prompt_calls(log: &Mutex<Log>) -> Vec<usize> {
+        let mut log = log.lock().expect("log");
+        let calls = std::mem::take(&mut log.calls);
+        calls.into_iter().filter(|&n| n > 1).collect()
+    }
+
+    /// A head of fewer ids than the engine's least run is not cut: the prompt
+    /// runs as one call, a request that shares the head alone keeps nothing
+    /// and feeds it again in its own call, and its ids are a fresh slot's. A
+    /// head of just the least run is cut and kept. Mutants: every mark asked
+    /// for (the short head runs as two calls); the bound one higher (the long
+    /// head is not cut).
+    #[test]
+    fn a_head_shorter_than_the_least_run_is_not_cut() {
+        let system = enc("be brief and kind. ");
+        let h = system.len();
+        let ask = |text: &str| [system.clone(), enc("<｜User｜>"), enc(text)].concat();
+        let (a, b) = (ask("the cat sat on the mat"), ask("a dog ran and the "));
+        for (least, cut) in [(h + 1, false), (h, true)] {
+            let (mut slot, log) = least_slot(least);
+            run(&mut slot, &a);
+            let want = if cut {
+                vec![h, a.len() - 1 - h]
+            } else {
+                vec![a.len() - 1]
+            };
+            assert_eq!(prompt_calls(&log), want, "least {least}: the first prompt");
+            let (kept, tb) = run(&mut slot, &b);
+            assert_eq!(kept, if cut { h } else { 0 }, "least {least}");
+            assert_eq!(prompt_calls(&log), [b.len() - 1 - kept], "least {least}");
+            let (mut fresh, _) = Probe::slot(0, false);
+            assert_eq!(run(&mut fresh, &b).1, tb, "least {least}");
+        }
+    }
+
+    /// Requests in a row that share a short head feed it again until the ids
+    /// fed again reach the least run; the prompt that reaches it is cut there
+    /// and every request after keeps the head. One that shares no message
+    /// start between them begins the count again. Mutants: the count not
+    /// kept from request to request (never cut); not ended by the request
+    /// that shares none (cut two requests early after it).
+    #[test]
+    fn a_short_head_is_cut_once_its_ids_were_fed_again_as_often_as_a_cut_costs() {
+        let head = |text: &str| [enc(text), enc("<｜User｜>")].concat();
+        let (system, other) = (head("be brief and kind. "), head("say it in verse: "));
+        let h = system.len() - 1;
+        let ask = |head: &[u32], text: &str| [head, &enc(text)].concat();
+        let (mut slot, log) = least_slot(3 * h);
+        let mut kept = |p: &[u32]| {
+            let (kept, _) = run(&mut slot, p);
+            (kept, prompt_calls(&log).len())
+        };
+        assert_eq!(kept(&ask(&system, "a cat ")), (0, 1));
+        assert_eq!(kept(&ask(&system, "dogs ran ")), (0, 1), "{h} fed again");
+        assert_eq!(kept(&ask(&system, "one bird ")), (0, 1), "twice that");
+        assert_eq!(kept(&ask(&other, "one bird ")), (0, 1), "another head");
+        assert_eq!(
+            kept(&ask(&system, "the fish ")),
+            (0, 1),
+            "the count is at 0"
+        );
+        assert_eq!(kept(&ask(&system, "a mouse ")), (0, 1));
+        assert_eq!(kept(&ask(&system, "my horse ")), (0, 1));
+        assert_eq!(kept(&ask(&system, "his cow ")), (0, 2), "three times: cut");
+        assert_eq!(
+            kept(&ask(&system, "no sheep ")),
+            (h, 1),
+            "kept from here on"
+        );
+        assert_eq!(kept(&ask(&system, "every goat ")), (h, 1));
+    }
+
+    /// The marks worth a call: a message start a least run past the mark asked
+    /// for before it, both ends of an image whatever they keep, and the last
+    /// start the request before shared once its ids were fed again that often.
+    /// Mutants: an image's ends held to the least run (the cut that keeps the
+    /// image is gone); the run measured from the call's start alone (each
+    /// start past the first long one is cut at); every shared start asked for.
+    #[test]
+    fn the_marks_worth_a_call_are_long_runs_and_image_ends() {
+        let none = Shared::default();
+        let asked = |starts: &[usize], bounds: &[usize], least, shared| {
+            worth_a_cut(100, starts, bounds, least, shared)
+        };
+        assert_eq!(asked(&[113, 140, 700], &[], 0, none), [113, 140, 700]);
+        assert_eq!(asked(&[113, 140, 700], &[], 400, none), [700]);
+        assert_eq!(asked(&[500, 560, 900, 960], &[], 400, none), [500, 900]);
+        assert_eq!(asked(&[113, 420], &[120, 400], 400, none), [120, 400]);
+        assert_eq!(asked(&[113, 850], &[120, 400], 400, none), [120, 400, 850]);
+        let shared = |common, again| Shared { common, again };
+        assert_eq!(asked(&[113, 140, 300], &[], 400, shared(143, 400)), [140]);
+        assert_eq!(asked(&[113, 140, 300], &[], 400, shared(143, 399)), [0; 0]);
+        assert_eq!(asked(&[113, 140], &[], 400, shared(112, 400)), [0; 0]);
     }
 
     /// An engine that cuts nowhere and keeps the marks it is handed gets the
@@ -8376,6 +8564,8 @@ mod media_tests {
         inner: MockEngine,
         pos: usize,
         points: Vec<usize>,
+        /// [`Engine::least_run`].
+        least: usize,
     }
 
     impl Points {
@@ -8424,6 +8614,9 @@ mod media_tests {
             self.points.retain(|&p| p <= n);
             self.inner.cut(n)
         }
+        fn least_run(&self) -> usize {
+            self.least
+        }
         fn prefill_splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
             marks
                 .iter()
@@ -8445,15 +8638,25 @@ mod media_tests {
     /// is kept whole and not fed again, another image at the same place keeps
     /// the text before it and feeds only its own, and each reply is a fresh
     /// slot's. The image is fed as a call of its own; the text around it is
-    /// text calls. Mutants: `marked_cuts` without the image ends keeps 0 for the
-    /// same image and feeds it again; without the starts, another image keeps 0.
+    /// text calls. An engine whose least run is longer than the text and the
+    /// image cuts at both all the same. Mutants: `marked_cuts` without the image
+    /// ends keeps 0 for the same image and feeds it again; without the starts,
+    /// another image keeps 0; an image's ends held to the least run, both.
     #[test]
     fn an_image_start_and_end_are_marks_that_keep_the_text_and_the_image() {
+        for least in [0, 1000] {
+            image_ends_are_kept(least);
+        }
+    }
+
+    /// The clauses above of an engine whose least run is `least`.
+    fn image_ends_are_kept(least: usize) {
         let (mock, log) = MockEngine::new(4096).with_media();
         let engine = Points {
             inner: mock,
             pos: 0,
             points: Vec::new(),
+            least,
         };
         let mut slot = Slot::new(Box::new(engine));
         let image = |held: &Held, key: u8| MediaCall {

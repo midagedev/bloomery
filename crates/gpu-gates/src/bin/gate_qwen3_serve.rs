@@ -104,9 +104,16 @@
 //!   id, keeps the prompt call's end (`P + lead - 1`). FAIL-first: a run fed
 //!   with the body's marks on keeps its start, `P + lead`;
 //! - `shared_system_prompt_stays_in_the_slot`: two chats with the same system
-//!   message and different users keep at least the second message's start and
+//!   message, of at least [`LEAST_RUN_35`] ids, and different users keep at
+//!   least the second message's start and
 //!   answer the ids of a fresh run. FAIL-first: a recurrent seat without its
 //!   message-start marker keeps no checkpoint inside the shared prefix;
+//! - `short_system_prompt_is_one_call`, `short_system_prompt_bits_are_a_cut_calls`,
+//!   a `Body35` file (`serve_client::short_system_prompt`): under a shorter
+//!   system message each prompt runs as one call and keeps nothing of the
+//!   other's, and its ids and probabilities are bit for bit those of the same
+//!   prompt run as the two calls a cut at the message start makes. FAIL-first:
+//!   the seat's least run at 0 cuts both prompts;
 //! - `systemone_is_the_schema_path` (`shared/systemone_clause.rs`, the clause
 //!   `gate_qwen38_serve` holds too): the rows of `tools/ref/clef/suite.jsonl`
 //!   POSTed to `/v1/systemone`, answered by this model through the
@@ -679,7 +686,8 @@ mod gate {
     ];
 
     /// The chats `mtp_drafts_past_a_kept_prefix` sends in a row to one drafted server: a user turn
-    /// each after [`MTP_CHAT_SYSTEM`] under the file's template, so each after the first shares
+    /// each after [`MTP_CHAT_SYSTEM`], said over to [`LEAST_RUN_35`] ids so the head is cut after,
+    /// under the file's template, so each after the first shares
     /// the template's head and the system turn with the one before it and nothing past it.
     const MTP_CHATS: [&str; 3] = [
         "Name the three primary colors of light, and say in one sentence why a screen mixes them.",
@@ -707,6 +715,11 @@ mod gate {
     /// turn: the chat's prompt opens two messages.
     const SYSTEM_MSG: &str = "You answer in one short sentence, naming each item exactly as the \
                               question names it.";
+
+    /// The qwen35moe seat's least run in ids (`Body3::LEAST_RUN` in
+    /// `shared/serve_seats/qwen3.rs`): a system message past it is cut after,
+    /// one short of it is not.
+    const LEAST_RUN_35: usize = 400;
 
     /// The user turn the extension clause appends after the reply, as the
     /// template renders it past the reply's end.
@@ -3656,7 +3669,13 @@ mod gate {
             prefix35(&url, dir, ok)?;
             tool_call_is_parsed(&split, dir, ok)?;
         }
-        *ok &= serve_client::shared_system_prompt(&url, dir, SYSTEM_MSG, [EDIT_A, EDIT_B], N)?;
+        let users = [EDIT_A, EDIT_B];
+        let long = serve_client::system_of(&url, SYSTEM_MSG, LEAST_RUN_35)?;
+        *ok &= serve_client::shared_system_prompt(&url, dir, &long, users, N)?;
+        if body35(seat) {
+            let log = dir.join("server.err");
+            *ok &= serve_client::short_system_prompt(&url, (dir, &log), SYSTEM_MSG, users, N)?;
+        }
         *ok &= crate::systemone_clause::is_the_schema_path(&url, dir)?;
         println!("server stopped: {}", s.stop()?);
         let mut answers = vec![chat_ids, prose_ids];
@@ -5131,12 +5150,20 @@ mod gate {
         };
         let chats = |name: &str, env: &[(&str, &str)]| -> Option<Vec<(u64, Value)>> {
             let (mut s, addr) = mtp_server(utf8, dir, name, env)?;
-            let url = format!("http://{addr}/v1/chat/completions");
+            let at = |p: &str| format!("http://{addr}{p}");
+            let system = match serve_client::system_of(&at, MTP_CHAT_SYSTEM, LEAST_RUN_35) {
+                Ok(text) => text,
+                Err(e) => {
+                    println!("mtp {name} system message: {e}");
+                    return None;
+                }
+            };
+            let url = at("/v1/chat/completions");
             let mut answers = Vec::new();
             for (i, user) in MTP_CHATS.iter().enumerate() {
                 let mut body = greedy_chat(
                     &json!({ "messages": [
-                        { "role": "system", "content": MTP_CHAT_SYSTEM },
+                        { "role": "system", "content": system },
                         { "role": "user", "content": user },
                     ] }),
                     MTP_CHAT_N,

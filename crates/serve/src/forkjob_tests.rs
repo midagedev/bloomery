@@ -914,7 +914,7 @@ fn a_prompt_left_between_two_parts_leaves_no_length_of_the_one_before() {
             let mut walk = Gen::new(&slot, None, long.len(), &p);
             let kept = walk.open(&mut slot, &held, &p).expect("the slot opened");
             let mut plan = walk
-                .plan(&slot, long.clone(), Vec::new(), kept, pace, false)
+                .plan(&mut slot, long.clone(), Vec::new(), kept, pace, false)
                 .expect("a plan");
             for _ in 0..2 {
                 let more = walk.prompt_call(&mut slot, &mut plan, &mut |_| Ok(()));

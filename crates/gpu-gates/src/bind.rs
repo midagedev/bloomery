@@ -2309,6 +2309,13 @@ pub trait Seat: 'static {
     /// Where to cut a prompt call of `first .. end` (from where the model
     /// stands) so the `marks` stay keepable (`serve::Engine::prefill_splits`).
     fn splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize>;
+    /// The fewest ids a cut at a message start keeps for a later request
+    /// (`serve::Engine::least_run`), read once at the load: what one call more
+    /// costs the seat's prompt, in ids of a longer call. The default is 0:
+    /// [`Seat::splits`] is asked for every start.
+    fn least_run(&self) -> usize {
+        0
+    }
     /// Whether the seat's prompt calls are told their marks ([`Seat::marks`]), read once at the load. The
     /// default is no: the seat keeps a mark by a cut ([`Seat::splits`]) or keeps every position.
     fn takes_marks(&self) -> bool {
@@ -2474,6 +2481,8 @@ pub struct SeatEngine {
     quantum: Option<NonZeroUsize>,
     /// [`Seat::prompt_passes`], the opened seat's.
     passes: Option<NonZeroUsize>,
+    /// [`Seat::least_run`], the opened seat's.
+    least_run: usize,
     card: String,
     props: EngineProps,
     cache_ram: u64,
@@ -2546,7 +2555,7 @@ impl SeatEngine {
                     bool,
                     Option<SharedMediaModel>,
                     Option<String>,
-                    (Option<NonZeroUsize>, Option<NonZeroUsize>),
+                    (Option<NonZeroUsize>, Option<NonZeroUsize>, usize),
                     EngineProps,
                     (bool, bool, bool),
                 ),
@@ -2578,7 +2587,7 @@ impl SeatEngine {
                         g.step_stats() && g.slots() >= 2,
                         g.media_model(),
                         g.media_refusal(),
-                        (g.prompt_quantum(), g.prompt_passes()),
+                        (g.prompt_quantum(), g.prompt_passes(), g.least_run()),
                         g.props(props),
                         (
                             g.gave_back_bytes().is_some(),
@@ -2853,7 +2862,7 @@ impl SeatEngine {
                 }
             };
         let (has_giveback, takes_marks, takes_prompt_end) = more;
-        let (quantum, passes) = cuts;
+        let (quantum, passes, least_run) = cuts;
         // The seat counts its rounds and serves several slots: its `slots round` and `slot call`
         // records print from now on.
         if counts {
@@ -2880,6 +2889,7 @@ impl SeatEngine {
             media_refusal: refusal,
             quantum,
             passes,
+            least_run,
             card,
             props,
             cache_ram,
@@ -5021,6 +5031,11 @@ impl Engine for SeatEngine {
         }
     }
 
+    /// The seat's ([`Seat::least_run`]), read once at the load.
+    fn least_run(&self) -> usize {
+        self.least_run
+    }
+
     fn note(&self, note: &CacheNote) {
         (self.note)(note);
     }
@@ -7123,6 +7138,9 @@ mod tests {
             fn splits(&self, _: usize, _: usize, _: &[usize]) -> Vec<usize> {
                 Vec::new()
             }
+            fn least_run(&self) -> usize {
+                400
+            }
             fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
                 Err("this seat serves rounds alone".into())
             }
@@ -7136,6 +7154,14 @@ mod tests {
         /// The engine over [`Short`] with slot `short` out of pages, and its record.
         fn engine(short: usize) -> (SeatEngine, Arc<Mutex<Vec<Did>>>) {
             engine_of(short, true)
+        }
+
+        /// The fewest ids the seat asks of a cut reach the server's engine: the seat's own number, read
+        /// at its open. Mutant: [`SeatEngine`] left to the trait's 0, which cuts at every message start.
+        #[test]
+        fn the_seats_least_run_is_the_engines() {
+            let (e, _) = engine(1);
+            assert_eq!(Engine::least_run(&e), 400);
         }
 
         /// [`engine`] over a seat whose refused resume its reset clears, or not (`resets`).
