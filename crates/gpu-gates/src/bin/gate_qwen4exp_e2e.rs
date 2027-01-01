@@ -354,8 +354,10 @@
 //!   that lends its own experts' slots with every K/V plane on the host. The id, the last logits, every
 //!   store, the stores behind a cut to the checkpoint inside the call and a draft's tapped rows are those
 //!   of the ubatches of a load whose card holds every expert, bit for bit; the lent slots hold their
-//!   experts' bytes again; and a loan, a copy or a card that falls short is told by name
-//!   (`shared/whole_layers38.rs`, where the clause's parts are listed).
+//!   experts' bytes again; and a loan, a copy or a card that falls short is told by name. On a load whose
+//!   experts make way for the planes (`BLOOMERY_KV_HOST=experts`) the walk runs over the slots they left,
+//!   its id, last logits and rows the same (`shared/whole_layers38.rs`, where the clause's parts are
+//!   listed).
 //! - (r) refusals: `Prompt38::parse` takes `step`, `pass`, `gemm` and `auto`
 //!   and refuses any other name by name; the image placeholder
 //!   the header's image placeholder (`ple.image_token_id`) as a step, as a pass and as a ubatch is refused by name

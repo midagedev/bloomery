@@ -1826,6 +1826,15 @@ fn experts_make_room(why: &str) -> Result<(), GpuError> {
     ))
 }
 
+/// The positions a sequence that ends with its stores at `held` reached, the plan's `floor` at the least:
+/// stores that stand nowhere ([`LOST`]) hold no row a reset keeps pages for.
+fn reached(floor: usize, held: u32) -> usize {
+    match held {
+        LOST => floor,
+        held => floor.max(held as usize),
+    }
+}
+
 /// The last of the positions `from..to` that `holds` is true of, by bisection: it is true of `from`, and
 /// of none after the first it is false of.
 fn last_held(from: usize, to: usize, holds: impl Fn(usize) -> bool) -> usize {
@@ -8067,7 +8076,7 @@ impl Body38 {
             return Ok(within);
         }
         let floor = self.kv_floor.unwrap_or(0).min(self.ctx);
-        let reach = floor.max(self.held as usize);
+        let reach = reached(floor, self.held);
         let past = self.planes_past(reach);
         let free = self.card_free(self.kv_levers.keep)?;
         let spare = past + free.saturating_sub(self.kv_levers.keep.margin);
@@ -10026,6 +10035,26 @@ mod tests {
         for (lacks, unmade, want) in [(vec![0, 3], 0, 3), (vec![0, 3], 2, 19), (vec![], 1, 8)] {
             assert_eq!(floors_to_come(lacks.into_iter(), unmade, 8), want);
         }
+    }
+
+    /// The reset behind a walk that failed part-way gives the experts their room back like any other whose
+    /// sequence ran without it: its stores stand nowhere, which is no position past every one.
+    ///
+    /// FAIL-first: [`super::LOST`] read as a position reds the last row of the first check, and the room's
+    /// answer is then `u32::MAX` positions to keep the pages of.
+    #[test]
+    fn stores_that_stand_nowhere_reached_the_floor() {
+        use super::{LOST, LentRoom, reached};
+        use model::placement::elastic::LENT_STEPS;
+        for (held, want) in [(9_000, 9_000), (100, 4_096), (LOST, 4_096)] {
+            assert_eq!(reached(4_096, held), want, "the stores at {held}");
+        }
+        const PAGES: u64 = 64 << 21;
+        let mut lent = LentRoom::default();
+        lent.took(PAGES);
+        (0..LENT_STEPS).for_each(|_| lent.ran());
+        let keeps = lent.ended(reached(4_096, LOST) as u64, PAGES);
+        assert_eq!(keeps, Some(4_096));
     }
 
     /// The bisection stops at the last position its rule holds of: the first, one inside, the last.

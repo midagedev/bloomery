@@ -193,13 +193,20 @@
 //!   same top slots off every layer, and no byte of them on the host, where
 //!   the kvspill clause's load puts them. The squeeze let go, a clear leaves
 //!   that room the planes', and so do [`LENT_STEPS`] steps of a sequence
-//!   that does without it, none of which moves an expert; the clear after
-//!   them gives it back: no slot withdrawn, as many experts on the card in
-//!   every layer as the load put there, and a prompt call runs on them.
+//!   that does without it, none of which moves an expert; the model's reset
+//!   after them gives it back: no slot withdrawn, as many experts on the card
+//!   in every layer as the load put there, and every one it brought holds in
+//!   its slot the bytes a static load uploads for it (`transform`, the
+//!   experts of before the reset left out; read ahead of the clear, which
+//!   puts the seed back). The prompt and [`STREAM_STEPS`] greedy steps from a
+//!   clear then give the ids and the logits bits of the same run before the
+//!   squeeze: both start from the seed, and a history's bits are its seed's
+//!   (`c1`).
 //!   Mutants: `Body38::planes_yield` of 0, whose prompt call leaves the
 //!   planes on the host; `LentRoom::ended` answering at every clear, which
 //!   gives the room back at the first; `SwapMachine::refill` copying nothing,
-//!   which leaves the slots that came back empty.
+//!   which leaves the slots that came back empty; `SwapMachine::copy_into`'s
+//!   job naming the neighbour expert, whose bytes the read names.
 //! - `slots_drafted`: a drafted pass of two slots' verify rows folds each
 //!   slot's accepted rows — slot 0 keeping one of its three rows, slot 1
 //!   two of theirs — so the boundary that ends it reports 3 kept rows as
@@ -610,6 +617,41 @@ mod gate {
             .ok_or("the load has no residency source")?;
         let layers = crate::residency_clauses::layer_seeds(machine, b.hybrid().slots().layers())?;
         crate::residency_clauses::transform_check(m.gpu(), machine, source, &layers)
+    }
+
+    /// Each layer with a slot map and the experts live in its card slots.
+    fn live_on_card(s: &Session<Body38>) -> Result<Vec<(usize, Vec<u32>)>, GateError> {
+        let b = s.model().body(NAME)?;
+        let machine = b
+            .hybrid()
+            .swap()
+            .ok_or("the load runs no residency machine")?;
+        let live = |row: &[SlotState]| -> Vec<u32> {
+            (row.iter())
+                .filter_map(|st| match st {
+                    SlotState::Live(e) => Some(*e),
+                    _ => None,
+                })
+                .collect()
+        };
+        Ok((b.hybrid().slots().layers())
+            .map(|l| (l, machine.ledger().row(l).map_or_else(Vec::new, live)))
+            .collect())
+    }
+
+    /// `transform`'s read of the experts live now and not among `before`, each
+    /// layer's ([`live_on_card`]).
+    fn brought_read(s: &Session<Body38>, before: &[(usize, Vec<u32>)]) -> Result<Held, GateError> {
+        let m = s.model();
+        let b = m.body(NAME)?;
+        let machine = b
+            .hybrid()
+            .swap()
+            .ok_or("the load runs no residency machine")?;
+        let source = b
+            .residency_source()
+            .ok_or("the load has no residency source")?;
+        crate::residency_clauses::transform_check(m.gpu(), machine, source, before)
     }
 
     /// `transform`: each admitted expert's slot against its static bytes,
@@ -1622,7 +1664,7 @@ mod gate {
         Ok(ok)
     }
 
-    /// What one run of the `kvfloor` clause saw: the greedy ids, the prompt
+    /// What one run of the `kvfloor` and `kvexperts` clauses saw: the greedy ids, the prompt
     /// call's last logits row and each id's top-1 margin (the call's first),
     /// the device's free bytes after the clear, the most expert-stack bytes
     /// the boundaries' reports held withdrawn, and each machine layer's
@@ -1643,6 +1685,12 @@ mod gate {
                 tokens: &self.tokens,
                 margins: &self.margins,
             }
+        }
+
+        /// Whether the run gave `other`'s ids and its prompt's logits bits.
+        fn same_bits(&self, other: &FloorRun) -> bool {
+            let bits = |r: &FloorRun| r.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            self.tokens == other.tokens && bits(self) == bits(other)
         }
 
         /// The slots withdrawn from every layer, when it is the same count
@@ -1753,7 +1801,7 @@ mod gate {
         Ok(())
     }
 
-    /// One run of the `kvfloor` clause from a clear: with `tight`, the card
+    /// One run of the `kvfloor` and `kvexperts` clauses from a clear: with `tight`, the card
     /// squeezed until it refuses a page after the clear, the prompt call of
     /// `ids`, then [`STREAM_STEPS`] greedy steps; the squeeze let go at the
     /// end. An error is the named refusal of a call.
@@ -1913,14 +1961,7 @@ mod gate {
             verdict(restored_ok)
         );
         let again = floor_run(&mut s, &ids, false)?;
-        let same_ok = again.tokens == room.tokens
-            && again.withdrawn_bytes == room.withdrawn_bytes
-            && again.logits.len() == room.logits.len()
-            && again
-                .logits
-                .iter()
-                .zip(&room.logits)
-                .all(|(a, b)| a.to_bits() == b.to_bits());
+        let same_ok = again.same_bits(&room) && again.withdrawn_bytes == room.withdrawn_bytes;
         println!(
             "kvfloor: the third run, the card as the load left it (idle free {} B against {} B, \
              printed), is the first run's ids, logits bits and withdrawn bytes: {}",
@@ -1992,8 +2033,9 @@ mod gate {
     }
 
     /// `kvexperts` (module doc): the experts lend the planes card room before
-    /// the host takes a page of them, and have it back at the first clear
-    /// after the load has run [`LENT_STEPS`] steps without it.
+    /// the host takes a page of them, and have it back, each slot with its
+    /// expert's own bytes, at the first reset after the load has run
+    /// [`LENT_STEPS`] steps without it.
     fn kvexperts_clause(
         path: &Path,
         inputs: &mut PlanInputs,
@@ -2008,7 +2050,7 @@ mod gate {
         let ids = prose_ids("qwen4exp", FLOOR_PROMPT)?;
         // What the driver takes at a load's first launches is taken before the squeeze, and the
         // second clear of two gives the prompt's pages back.
-        s.prompt(&ids, Want::Argmax)?;
+        let first = floor_run(&mut s, &ids, false)?;
         s.clear()?;
         s.clear()?;
         let loaded = on_card(&s)?;
@@ -2038,7 +2080,9 @@ mod gate {
             next = s.step(next, Want::Argmax)?.argmax();
         }
         let still = withdrawn_slots(&s)? == taken;
-        s.clear()?;
+        // The model's reset alone: a clear's residency reset would move the experts it brings.
+        let before = live_on_card(&s)?;
+        s.model_mut().reset()?;
         let b = s.model_mut().body_parts(NAME)?.2;
         let (out, phases) = (b.kv_lent().bytes(), b.kv_giveback_phases());
         for e in &b.take_giveback_moves() {
@@ -2050,15 +2094,32 @@ mod gate {
         let back_ok = kept && still && back && filled && out == 0;
         println!(
             "kvexperts: the first clear left the room the planes' {kept}, and so did {LENT_STEPS} \
-             steps without it {still}; the clear after them: {out} B still lent (want 0), no slot \
+             steps without it {still}; the reset after them: {out} B still lent (want 0), no slot \
              withdrawn {back}, {} experts on the card of the load's {} {filled}: {}",
             now.iter().sum::<usize>(),
             loaded.iter().sum::<usize>(),
             verdict(back_ok)
         );
-        println!("kvexperts: that clear {}", phases.words());
-        s.prompt(&ids, Want::Argmax)?;
-        Ok(take_ok && back_ok)
+        println!("kvexperts: that reset {}", phases.words());
+        // A slot a withdrawn one at the least: a flip dropped in flight leaves one more to fill.
+        let brought = brought_read(&s, &before)?;
+        let least = k * taken.len();
+        let held_ok = held_verdict("the lent room's way back", &brought) && brought.0 >= least;
+        println!(
+            "kvexperts: {} experts brought to the slots that came back (want {least} or more): {}",
+            brought.0,
+            verdict(held_ok)
+        );
+        let again = floor_run(&mut s, &ids, false)?;
+        let same_ok = again.same_bits(&first);
+        let (dlogit, _, parted, _) = agree(&again.greedy(), &first.greedy());
+        println!(
+            "kvexperts: {} greedy ids and the prompt's logits bits behind it the first run's (the \
+             logits {dlogit} apart, the first id parted {parted:?}): {}",
+            again.tokens.len(),
+            verdict(same_ok)
+        );
+        Ok(take_ok && back_ok && held_ok && same_ok)
     }
 
     /// The `kvspill` clause's store context: at it a selecting store's plane
