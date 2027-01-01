@@ -1147,13 +1147,17 @@ fn lent_bytes(words: &str) -> Option<u64> {
 
 /// Clause (bk2) on the file at `path`, eight layers of the same experts a layer (`tools/ref/synth-qwen4.py
 /// --deep`), loaded under `host`: the walks a load arms by itself, whose two segments both lie in the experts'
-/// own slots, one layer's experts on their way while another's are read. The prompt leaves what it leaves on a
-/// whole card, as the load's own walks and as one walk and two of set sizes, and behind them every expert is
-/// back in its slot.
+/// own slots, one layer's experts on their way while another's are read. The load's line says so with every
+/// lever unset. The prompt leaves what it leaves on a whole card, as walks of the load's own segments and as one
+/// walk and two of set sizes, and behind them every expert is back in its slot.
 ///
-/// The room [derived]: an expert is 1,900,544 B and a segment 256 of them, so two are 973 MB; eight layers of
-/// 248 slots lend 1.8 GB, which leaves 0.8 GB for the rows, the route's run of [`CROSS_RUN`] and the K/V copy,
-/// 0.5 GB. Six layers would leave 0.4 GB.
+/// The load's own least is two ubatches of 4,096 rows whatever its link, past [`IDS`], so the walks that run set
+/// the least and the route's run and leave the segments to the load.
+///
+/// The room: an expert is 1,900,544 B and a segment 256 of them, so two are 973 MB. A plan that leaves any expert
+/// to the host leaves 454 there, its own buffers on the card in their place, and the 1,594 slots lend 1,485 MB
+/// [measured on an RTX 5090]. Two walks ask 1,479 MB with runs of [`CROSS_RUN`]; one walk 1,240 MB where each unit
+/// routes its own rows, and 1,557 MB, more than the slots lend, in runs of [`CROSS_RUN`].
 ///
 /// Mutants: a way back that stops behind the fourth lender, which no file of four layers shows; a load that
 /// arms one segment by itself.
@@ -1181,8 +1185,6 @@ pub fn two_segments(path: &Path, host: HostCfg) -> Result<bool, GateError> {
     let held = (&ids[..], &want);
     let (load, facts) = all.leaving(&whole, (FEW, KvHost::All))?;
     let mut m = load.open(Load::residency(&facts.n_l)?)?;
-    let before = slots(&mut m)?;
-
     let (gpu, w, body) = m.body_parts(WHAT)?;
     let one = body.arm_bulk_at(
         gpu,
@@ -1201,18 +1203,27 @@ pub fn two_segments(path: &Path, host: HostCfg) -> Result<bool, GateError> {
          {}",
         verdict(ok)
     );
+    let set = BulkArm38 {
+        least: Some(LEAST),
+        route: CROSS_RUN,
+        ..BulkArm38::lent()
+    };
+    let (gpu, w, body) = m.body_parts(WHAT)?;
+    body.arm_bulk_at(gpu, w, set)?;
+    // Read through the armed walks' owner, so behind the line that says whether one is armed.
+    let before = slots(&mut m)?;
     let got = stood(&mut m, &ids, WINDOW)?;
     let body = m.body_parts(WHAT)?.2;
     let (took, went) = (body.take_bulk().unwrap_or_default(), body.bulk_went());
     let parts = got.parted(&want);
-    // One walk over the experts of all its rows asks 0.76 to 0.80 GB beside the segments [derived], of the 0.84
-    // the slots lend: where the card maps less, the prompt is two walks and says so.
+    // Both widths such an arm tries hold the whole prompt, so it is one walk: in runs of the route, and where the
+    // slots lend too little for those, with each unit's experts on their own, which it says.
     let narrower = went
         .as_ref()
-        .is_none_or(|why| took.walks == 2 && why.contains("rows at a time"));
-    let walked = took.ids == IDS && (1..=2).contains(&took.walks) && narrower && parts.is_empty();
+        .is_none_or(|why| why.contains("each unit's experts on their own"));
+    let walked = took.ids == IDS && took.walks == 1 && narrower && parts.is_empty();
     println!(
-        "{WHAT} the load's own walks: {} ids in {} walks of whole layers (want {IDS} in one or two), {} experts \
+        "{WHAT} walks of the load's own segments: {} ids in {} walks of whole layers (want {IDS} in one), {} experts \
          copied, said {went:?}; apart from the whole card's ubatches: {parts:?} {}",
         took.ids,
         took.walks,
@@ -1220,13 +1231,14 @@ pub fn two_segments(path: &Path, host: HostCfg) -> Result<bool, GateError> {
         verdict(walked)
     );
     ok &= walked;
-    ok &= returned(&mut m, &before, "behind the load's own walks")?;
-    for (name, most, walks) in [
-        ("two segments lent, one walk", WIDE, 1),
-        ("two segments lent, two walks", NARROW, 2),
+    ok &= returned(&mut m, &before, "behind walks of the load's own segments")?;
+    for (name, (most, route), walks) in [
+        ("two segments lent, one walk", (WIDE, UNIT_RUN), 1),
+        ("two segments lent, two walks", (NARROW, CROSS_RUN), 2),
     ] {
         let case = Case {
             segments: 2,
+            route,
             ..lent(name, most, walks)
         };
         ok &= case.run(&mut m, held, facts.host_experts)?;

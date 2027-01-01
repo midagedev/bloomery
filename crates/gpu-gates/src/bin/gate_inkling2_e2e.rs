@@ -116,6 +116,8 @@ mod gate {
     use gguf::Split;
     use model::arch::Arch;
     use model::arch::inkling2::hparams::{Dialect, Hparams};
+    use model::arch::names;
+    use model::placement::kernels::{self, SiteAct};
     use refset::arch::inkling2;
     use refset::arch::prompt_tables::{self, Greedy, Top};
     use refset::family::Family;
@@ -630,16 +632,44 @@ mod gate {
         Ok(pass)
     }
 
+    /// The sites of the file whose own launch quantizes their input to q8_1 rows first, read off the
+    /// file's types and not off the body that launches them.
+    pub(super) struct Q8x128Sites {
+        /// The output projection, a stored layer each.
+        outputs: Vec<bool>,
+        /// The head.
+        head: bool,
+    }
+
+    impl Q8x128Sites {
+        fn read(split: &Split, layers: usize) -> Result<Q8x128Sites, GateError> {
+            let reads = |name: String| -> Result<bool, GateError> {
+                let (_, t) = split
+                    .find(&name)
+                    .ok_or_else(|| format!("{NAME}: the file holds no {name}"))?;
+                Ok(kernels::dense(t.ty).is_some_and(|site| site.reads() == SiteAct::Q8x128))
+            };
+            Ok(Q8x128Sites {
+                outputs: (0..layers)
+                    .map(|l| reads(names::attn_output(l)))
+                    .collect::<Result<_, _>>()?,
+                head: reads(names::output())?,
+            })
+        }
+    }
+
     /// The nodes one captured step holds, derived from the walk (`arch/inkling2/body.rs`) term by
     /// term at one row, and the terms. A mix is the step mix's launch pair (scores, output). A
     /// visit: its attention mix (a layer past the first), the input norms (one on a windowed visit
-    /// without messages, else three), six projections plus a windowless visit's two conv taps —
+    /// without messages, else three; each writes the q8_1 form its input's sites read, so a K-quant
+    /// or i-quant projection adds none), six projections plus a windowless visit's two conv taps —
     /// one launch for them all on a layer `norm_proj` names (the body's `norm_proj`) — the
     /// epilogue (one launch with the k and v convs inside), the attention's two launches
     /// (segments, merge), the output gate, the output projection — one launch with the post conv
     /// and the join's add where the projection is Q8_0 (the body's `o_tail`), a block's first
     /// visit then adding nothing but copying the stream to its bank; else the projection, its
-    /// post conv and the join (a copy or an add); the feed-forward's mix, then its norm and the
+    /// post conv and the join (a copy or an add), and before them the gated rows' quantization
+    /// where the file's projection reads q8_1 rows (`q8_1`); the feed-forward's mix, then its norm and the
     /// router (one launch with the card leg's q8_1 quantize inside where the router is the
     /// 128-expert one, the body's `route_norm` and `leg_prequant`: else the norm, the router and
     /// the leg's quantize, three), the card leg's other four launches and its sum (one launch
@@ -647,13 +677,15 @@ mod gate {
     /// mix's pair and adds two controller launch pairs. A pass edge copies the stream (pass 0) or
     /// the bank, its last row and the prelude back (a bank of no row copies nothing). The step
     /// opens with the embedding's lookup and norm and closes with the head's mix, norm,
-    /// projection, softcap, padded-column copy and argmax. LoopCD-Hidden on, with the reference
+    /// projection, softcap, padded-column copy and argmax, one launch more where the file's head
+    /// reads q8_1 rows. LoopCD-Hidden on, with the reference
     /// pass `loopcd` (its index from 1): one copy more at that pass's edge and one launch before
     /// the coda's first visit.
     pub(super) fn derived_nodes(
         hp: &Hparams,
         table: &[(u32, u32)],
         (norm_proj, o_tail): (&[bool], &[bool]),
+        q8_1: &Q8x128Sites,
         (route_norm, leg_prequant): (bool, bool),
         loopcd: Option<u32>,
     ) -> (usize, String) {
@@ -676,6 +708,7 @@ mod gate {
         let leg = if leg_prequant { 4 } else { 5 };
         const EMBED: usize = 2;
         const HEAD: usize = MIX + 5;
+        let head = HEAD + usize::from(q8_1.head);
         let core = hp.loop_.filter(|lp| lp.passes > 1);
         let block = hp.block;
         let (mut visit, mut edges, mut pushed, mut prelude, mut boundary) =
@@ -709,6 +742,7 @@ mod gate {
             // launch, else two launches.
             let join = if o_tail[l] { usize::from(banks) } else { 2 };
             visit += VISIT
+                + usize::from(q8_1.outputs[l])
                 + ffn
                 + leg
                 + front
@@ -719,10 +753,10 @@ mod gate {
                 pushed += 1;
             }
         }
-        let total = EMBED + visit + edges + boundary + HEAD;
+        let total = EMBED + visit + edges + boundary + head;
         (
             total,
-            format!("embed={EMBED} visits={visit} edges={edges} boundary={boundary} head={HEAD}"),
+            format!("embed={EMBED} visits={visit} edges={edges} boundary={boundary} head={head}"),
         )
     }
 
@@ -750,7 +784,11 @@ mod gate {
     /// the file asks for it (a 128-expert router over a width `takes_width` takes: `route_norm`
     /// and, whole-card, `leg_prequant`), and the captured step's node count is [`derived_nodes`],
     /// LoopCD-Hidden off and on (on: the reference pass's copy and the boundary's launch alone).
-    fn graph_nodes_are_the_walks(m: &mut GpuModel<Body>, hp: &Hparams) -> Result<bool, GateError> {
+    fn graph_nodes_are_the_walks(
+        m: &mut GpuModel<Body>,
+        hp: &Hparams,
+        q8_1: &Q8x128Sites,
+    ) -> Result<bool, GateError> {
         if !tier::run_clause("graph_nodes_are_the_walks", Tag::SelfConsistency)? {
             return Ok(true);
         }
@@ -772,10 +810,10 @@ mod gate {
         let fused = hp.n_expert == 128 && takes_width(hp.n_embd);
         let front = route == (fused, fused);
         let flags = (&norm_proj[..], &o_tail[..]);
-        let (want, terms) = derived_nodes(hp, &table, flags, route, None);
+        let (want, terms) = derived_nodes(hp, &table, flags, q8_1, route, None);
         let (nodes, entries) = captured_entries(m)?;
         m.set_loopcd(LOOPCD_OMEGA, LOOPCD_REF)?;
-        let (want_on, terms_on) = derived_nodes(hp, &table, flags, route, Some(LOOPCD_REF));
+        let (want_on, terms_on) = derived_nodes(hp, &table, flags, q8_1, route, Some(LOOPCD_REF));
         let (nodes_on, entries_on) = captured_entries(m)?;
         m.set_loopcd(0.0, LOOPCD_REF)?;
         m.set_mode(StepMode::Eager);
@@ -1577,7 +1615,8 @@ mod gate {
         let split = open_split(Arch::Inkling2, RECIPE)?;
         let first = ref_model_path()?;
         let hp = Hparams::read(&split).map_err(|e| format!("{NAME}: the file's header: {e}"))?;
-        let (family, names) = sets_of(tier);
+        let q8_1 = Q8x128Sites::read(&split, hp.n_layer)?;
+        let (family, sets) = sets_of(tier);
         let visits = match tier {
             Tier::Fixture => FIXTURE_WALK.0,
             Tier::Real => REAL_WALK.0,
@@ -1589,7 +1628,7 @@ mod gate {
         );
         let n = hp.n_embd;
         let widths = [q, kv, kv, r, q, n, n, n, n, n];
-        let sets: Vec<Set> = names
+        let sets: Vec<Set> = sets
             .iter()
             .map(|&n| open_set(tier, family, n, (visits, &widths)))
             .collect::<Result<_, _>>()?;
@@ -1624,7 +1663,7 @@ mod gate {
         }
         m.body_parts(NAME)?.2.disarm_taps();
         ok &= loop_proven(&mut m, &sets[0])?;
-        ok &= graph_nodes_are_the_walks(&mut m, &hp)?;
+        ok &= graph_nodes_are_the_walks(&mut m, &hp, &q8_1)?;
         ok &= graph_is_eager(&mut m, &sets[0])?;
         let longest = sets
             .iter()

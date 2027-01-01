@@ -2336,10 +2336,11 @@ gate-gpu-qwen4exp-narrow:
 # layers ahead in the card's own expert slots. A layer lends the upper half of its slots, so the fixture's four layers
 # hold no such loan: the file is tools/ref/synth-qwen4.py's `--deep`, eight layers of noise (5.0 GB, its SHA-256 pinned in
 # the script, made under $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4 when absent). A load whose card holds every expert is the
-# reference, and the file carries no fixture key, so the recipe names it under the real tier.
+# reference, and the file carries no fixture key, so the recipe names it under the real tier, without the card budget
+# tools/box.sh exports for the family's own fixture.
 [group('solo-real')]
 gate-gpu-qwen4exp-two-segments:
-    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py --deep "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_e2e && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth8.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_e2e --two-segments "$S/qwen4exp-synth8.gguf"'
+    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py --deep "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_e2e && unset BLOOMERY_CARD_BUDGET && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth8.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_e2e --two-segments "$S/qwen4exp-synth8.gguf"'
 
 # Qwen3.8 UD-Q3_K_XL's i-quant routed experts (IQ3_XXS and IQ4_XS gate/up, IQ4_NL down) through the threaded host leg
 # on the 3090's plan (either card, shared/gate_card.rs): the leg's per-expert gate, up, combine and down and its union
@@ -5354,10 +5355,11 @@ gate-gpu-inkling2-draft:
 # official folder (the profile's DSPARK_HF), both on one target load in its shadow. The GGUF's keys state the folder's draft and its
 # tensors are the folder's (F32/BF16 bit for bit, Q8_0 within half a code and the scale's rounding); the first proposed id agrees with the
 # folder draft's at 98 % or more; per corpus its τ is within 15 % of the reference's. Real tier only: the files and the prompts
-# ($BLOOMERY_DATA/inkling2-draft-prompts) are gate-gpu-inkling2-draft's. Wall [derived: the load under a minute, about thirteen thousand
-# one-id target steps, twice as many appends and two proposals a step].
-gate-gpu-inkling2-draft-gguf:
-    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-inkling2-draft-gguf && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,dspark-hf --release --bin gate_inkling2_draft_gguf && . tools/ref/ref-paths.sh && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_draft_gguf --draft "$DSPARK_HF" --prompts "$BLOOMERY_DATA/inkling2-draft-prompts"'
+# ($BLOOMERY_DATA/inkling2-draft-prompts) are gate-gpu-inkling2-draft's. GGUF names another file of the draft to hold in the same clauses, by
+# its full path on the box: the one llama.cpp's converter writes with its tables ready, which a K-quant target takes. Wall [derived: the load
+# under a minute, about thirteen thousand one-id target steps, twice as many appends and two proposals a step].
+gate-gpu-inkling2-draft-gguf GGUF='':
+    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-inkling2-draft-gguf && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,dspark-hf --release --bin gate_inkling2_draft_gguf && . tools/ref/ref-paths.sh && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_draft_gguf --draft "$DSPARK_HF" --prompts "$BLOOMERY_DATA/inkling2-draft-prompts" {{ if GGUF == "" { "" } else { "--gguf " + GGUF } }}'
 
 # The recall draft on the Inkling 2 seat of bloomery-serve over the Mini's real file (crates/gpu-gates/src/bin/gate_inkling2_recall.rs): one server
 # under BLOOMERY_DRAFT=off and one under recall answer three prompts at temperature 0 from an empty cache; the repeating prompt's answer carries

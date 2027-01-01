@@ -42,7 +42,8 @@
 //! Off, nothing of it launches.
 //!
 //! A layer of other site types, and a step under the imatrix collector (which reads each site's
-//! normed input), runs the input norms and the projections a launch each. Every mix of the step
+//! normed input), runs a launch an input (the norm, and the q8_1 form its K-quant and i-quant sites
+//! share: [`StepSites`]) and a launch a projection. Every mix of the step
 //! is the step mix's launch pair. A prompt runs as the rows pass ([`pass`]): the same walk over
 //! up to [`place::PASS_ROWS`] rows a launch, the stores left where that many steps leave them.
 
@@ -50,6 +51,7 @@ use super::route::{self, N_USED, Route, RouteOut};
 use super::seat::Media;
 use super::state::{self, StepIn, VisitStore, WORD_POS, WORD_RING, WORD_TOKEN};
 use crate::arch::hybrid::{Acts, DecodeInput, GqaCx, Site};
+use crate::arch::site_rows::{SiteOut, SiteRows, StepSites};
 use crate::attn_res::{AttnResKernels, AttnResNormedArgs, MAX_NQ, MAX_VECS};
 use crate::attn_res_step::{AttnResStepKernels, MixStepScratch};
 use crate::card_leg::{CardLeg, LegBufs, LegRun, LegShape, LegStacks, QuantRun};
@@ -57,6 +59,7 @@ use crate::checkpoint::{self, Checkpoints};
 use crate::draft_taps::DraftTaps;
 use crate::flash_gqa::{FlashGqaKernels, window_segments};
 use crate::folder::Model;
+use crate::fused::FusedKernels;
 use crate::gemm::Gemm32Kernels;
 use crate::head::Head;
 use crate::host::StepLeg;
@@ -79,7 +82,7 @@ use crate::qk_clip::{CONV_TAPS, QkClipArgs, QkClipConv, QkClipKernels};
 use crate::rel_bias::{REL, RelBiasArgs, RelBiasKernels};
 use crate::route_norm::{self, RouteNormArgs, RouteNormKernels, RouteNormOut};
 use crate::routed_block::RouteIn;
-use crate::site::{self, KGemvKernels, SiteTy};
+use crate::site::{self, ByNameKernels, SiteTy};
 use crate::tensor::{PartedBuffer, Q8Act, Window, WindowMut, copy_row};
 use crate::weights::Weights;
 use crate::{Gpu, GpuError};
@@ -336,8 +339,12 @@ struct Dims {
 
 /// The kernels the step launches beside the `Gpu`'s own.
 struct Kernels {
-    kgemv: KGemvKernels,
+    /// A dense site's gemv by its type: a step's row, and a verify's rows ([`site::ByName`]).
+    by: ByNameKernels,
     g32: Gemm32Kernels,
+    /// An input's norm and its q8_1 form in one launch, for a layer whose projections run a site at a
+    /// time ([`StepSites`]).
+    fused: FusedKernels,
     flash: FlashGqaKernels,
     q38: Q38Kernels,
     mix: AttnResKernels,
@@ -368,8 +375,9 @@ impl Kernels {
         let ctx = gpu.context();
         let router = Route::load(ctx, n_expert)?;
         Ok(Kernels {
-            kgemv: KGemvKernels::load(gpu)?,
+            by: ByNameKernels::load(gpu)?,
             g32: Gemm32Kernels::load(ctx)?,
+            fused: FusedKernels::load(ctx)?,
             flash: FlashGqaKernels::load(ctx)?,
             q38: Q38Kernels::load(ctx)?,
             mix: AttnResKernels::load(ctx)?,
@@ -1556,7 +1564,12 @@ impl Body {
                     (&pass::shape_of(&hp, file)?, place::pass_rows(ctx)),
                     &layers,
                 )?),
-                Some(pass::rows::VerifyBufs::new(stream, &d, downs)?),
+                Some(pass::rows::VerifyBufs::new(
+                    gpu,
+                    w,
+                    (&d, downs),
+                    layers.iter().flat_map(Layer::sites),
+                )?),
             )
         };
         Ok(Body {
@@ -2090,7 +2103,7 @@ impl Body {
             + self.placed.as_ref().map_or(0, Placed::device_bytes)
             + self.acts.bytes()
             + self.step_in.bytes()
-            + self.k.kgemv.device_bytes()
+            + self.k.by.device_bytes()
             + self.taps.as_ref().map_or(0, DeviceBuffer::num_bytes)
             + self.draft.as_ref().map_or(0, DraftTaps::bytes)
             + self
@@ -2124,7 +2137,7 @@ impl Body {
             what: STEP,
             gpu,
             w,
-            kgemv: &k.kgemv,
+            kgemv: k.by.kgemv(),
             g32: &k.g32,
             flash: &k.flash,
             mma: false,
@@ -2525,8 +2538,6 @@ impl<'a> Walk<'a> {
             3
         };
         let fused = layer.norm_proj && crate::imatrix::collector().is_none();
-        // The fused launch norms its own inputs.
-        let norms = if fused { 0 } else { n_in };
         {
             let Scratch {
                 mix,
@@ -2534,7 +2545,6 @@ impl<'a> Walk<'a> {
                 x,
                 ctl,
                 h,
-                xn,
                 ..
             } = &mut *self.s;
             if let Some(c) = ctrl {
@@ -2561,27 +2571,11 @@ impl<'a> Walk<'a> {
                     [c0, c1, c2],
                 )?;
             }
-            for (j, out) in xn.iter_mut().enumerate().take(norms) {
-                let src = if ctrl.is_some() {
-                    &ctl[j]
-                } else {
-                    attn_input((mix, x), layer, j)
-                };
-                gpu.elem().enqueue_rms_norm(
-                    stream,
-                    src,
-                    w.f32_buf(STEP, &layer.norms[j])?,
-                    self.eps,
-                    n,
-                    1,
-                    out,
-                )?;
-            }
         }
-        // The projections of the normed inputs: q, the relative rows, the sinks and the gate read
+        // The inputs' norms and their projections: q, the relative rows, the sinks and the gate read
         // the q input, k and its taps the k input, v and its taps the v input.
-        let (ik, iv) = if n_in == 1 { (0, 0) } else { (1, 2) };
         if fused {
+            let (ik, iv) = if n_in == 1 { (0, 0) } else { (1, 2) };
             let Scratch {
                 mix,
                 x,
@@ -2668,16 +2662,54 @@ impl<'a> Walk<'a> {
                 )?;
             }
         } else {
-            let (cx, acts, s) = (&self.cx, &mut *self.acts, &mut *self.s);
-            layer.q.project(cx, acts, slot, &s.xn[0], &mut s.q)?;
-            layer.k.project(cx, acts, slot, &s.xn[ik], &mut s.k_raw)?;
-            layer.v.project(cx, acts, slot, &s.xn[iv], &mut s.v_raw)?;
-            layer.rel.project(cx, acts, slot, &s.xn[0], &mut s.r)?;
-            layer.sink.project(cx, acts, slot, &s.xn[0], &mut s.sinks)?;
-            layer.gate.project(cx, acts, slot, &s.xn[0], &mut s.gate)?;
+            // A site at a time: an input is normed and quantized in one launch where a site reads its
+            // q8_1 form, which every such site of the input then reads.
+            let Scratch {
+                mix,
+                x,
+                ctl,
+                xn,
+                q,
+                k_raw,
+                v_raw,
+                r,
+                sinks,
+                gate,
+                k_taps,
+                v_taps,
+                ..
+            } = &mut *self.s;
+            let (mix, x, ctl) = (&*mix, &*x, &*ctl);
+            let (qw, kvw, tw) = (d.n_head * HEAD, d.n_kv * HEAD, d.n_kv * d.taps);
+            let mut qs: Vec<SiteOut<'_, '_>> = vec![
+                (&layer.q, qw, q),
+                (&layer.rel, d.n_head * REL, r),
+                (&layer.sink, d.n_head, sinks),
+                (&layer.gate, qw, gate),
+            ];
+            let mut ks: Vec<SiteOut<'_, '_>> = vec![(&layer.k, kvw, k_raw)];
+            let mut vs: Vec<SiteOut<'_, '_>> = vec![(&layer.v, kvw, v_raw)];
             if let Some([tk, tv]) = &layer.taps {
-                tk.project(cx, acts, slot, &s.xn[ik], &mut s.k_taps)?;
-                tv.project(cx, acts, slot, &s.xn[iv], &mut s.v_taps)?;
+                ks.push((tk, tw, k_taps));
+                vs.push((tv, tw, v_taps));
+            }
+            if n_in == 1 {
+                qs.append(&mut ks);
+                qs.append(&mut vs);
+            }
+            let mut rows = StepSites {
+                cx: self.cx,
+                acts: &mut *self.acts,
+                fused: &self.k.fused,
+            };
+            let inputs = xn.iter_mut().zip([&mut qs, &mut ks, &mut vs]);
+            for (j, (y, sites)) in inputs.enumerate().take(n_in) {
+                let src = if ctrl.is_some() {
+                    &ctl[j]
+                } else {
+                    attn_input((mix, x), layer, j)
+                };
+                rows.normed((slot, 1), src, &layer.norms[j], y, sites)?;
             }
         }
         // The k and v short convs on the visit's ring run inside the epilogue's launch, which

@@ -675,11 +675,13 @@ generate_ds41 q8_1_quantize_ord 0 0
 generate_ds41 q8_1_quantize_sel 0 0
 generate_ds41 qk_rms_append 0 0
 generate_ds41 qk_rms_append_ring 0 0
+generate_ds41 qsa_heads 0 0
 generate_ds41 qsa_key_append 0 0
 generate_ds41 qsa_key_append_seqs 0 0
 generate_ds41 qsa_pool 0 0
 generate_ds41 qsa_pool_seqs 0 0
 generate_ds41 qsa_score 0 0
+generate_ds41 qsa_score_live 0 0
 generate_ds41 qsa_score_seqs 0 0
 generate_ds41 qsa_topk 0 0
 generate_ds41 qsa_topk_high 0 0

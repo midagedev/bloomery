@@ -3,8 +3,9 @@
 //! kernel at every node: the mixes as the step's launch pair over the rows ([`MixAt::mix_step`], a
 //! query a job), the controllers as the step's launch pair at the rows (a block one row's), the
 //! input norms and projections as the step's `norm_proj` launch over the rows (its rows entry) or,
-//! for a layer the step projects a site at a time, the norms and the step's gemvs over the rows, the
-//! convs on the visit's conv ring (a row reads the rows before it, this call's too), the
+//! for a layer the step projects a site at a time, the norms and each site's own gemv over the rows
+//! by its resident type ([`ByName`]: its weights read once, an input's sites over one quantization of
+//! it), the convs on the visit's conv ring (a row reads the rows before it, this call's too), the
 //! epilogue's append of every row's keys before the step's rel-bias flash reads each row's live
 //! keys, the router's rows, the routed rows on the step's card leg (a run's slots naming one
 //! expert read it once) and the head once over every row ([`RowHeads::One`]). Each row is the
@@ -25,6 +26,7 @@
 use super::super::route::N_USED;
 use super::super::{Body, DOWN_ROLE, Dims, GATE_UP_ROLE, HEAD, Layer, MIX_EPS, head_logits};
 use super::{Bufs, MixAt, RowWalk, Tail, copy_span};
+use crate::arch::hybrid::Site;
 use crate::attn_res::AttnResNormedArgs;
 use crate::attn_res_step::MixStepScratch;
 use crate::card_leg::{LegBufs, LegRun, LegShape, LegStacks, LegSum};
@@ -32,6 +34,7 @@ use crate::flash_gqa::window_segments;
 use crate::head::Head;
 use crate::hybrid::Chain;
 use crate::model::{GpuModel, MAX_PASS_ROWS, RowHeads, Rows, WideRows};
+use crate::site::{ByName, Form};
 use crate::tensor::Window;
 use crate::weights::Weights;
 use crate::{Gpu, GpuError, launch_u32};
@@ -49,24 +52,29 @@ pub(in crate::arch::inkling2) const VERIFY_ROWS: usize = MAX_PASS_ROWS;
 const _: () = assert!(VERIFY_ROWS == 8);
 
 /// A verify's own buffers beside the prompt pass's, whose rows it walks: the step's flash
-/// partials and card leg at [`VERIFY_ROWS`] rows, and its mixes' statistics and tickets at as many
-/// (at the small pass's rows when those are more: the pass's mixes run the step's pair on them too).
+/// partials and card leg at [`VERIFY_ROWS`] rows, the quantized forms its projections read of them,
+/// and its mixes' statistics and tickets at as many (at the small pass's rows when those are more:
+/// the pass's mixes run the step's pair on them too).
 pub(in crate::arch::inkling2) struct VerifyBufs {
     pub(super) part_v: DeviceBuffer<f32>,
     pub(super) part_ms: DeviceBuffer<f32>,
     pub(super) mix: MixStepScratch,
+    /// The output projections of every layer, and the others of a layer `norm_proj` does not run.
+    pub(super) by: ByName,
     leg: LegBufs,
 }
 
 impl VerifyBufs {
     /// The buffers of a load of dims `d`, its card leg's holding the slots' columns in each form
-    /// of `downs` (the forms the load's down stacks read, `super::super::leg_down_forms`). Load-time
-    /// only.
-    pub(in crate::arch::inkling2) fn new(
-        stream: &CudaStream,
-        d: &Dims,
-        downs: DownForms,
+    /// of `downs` (the forms the load's down stacks read, `super::super::leg_down_forms`), its
+    /// projections' the forms of those of `sites` that read q8_1 rows. Load-time only.
+    pub(in crate::arch::inkling2) fn new<'s>(
+        gpu: &Gpu,
+        w: &Weights,
+        (d, downs): (&Dims, DownForms),
+        sites: impl Iterator<Item = &'s Site>,
     ) -> Result<VerifyBufs, GpuError> {
+        let stream = gpu.stream();
         let segs = window_segments(d.window).max(window_segments(0));
         let z = |len: usize| -> Result<DeviceBuffer<f32>, GpuError> {
             Ok(DeviceBuffer::zeroed(stream, len)?)
@@ -81,13 +89,23 @@ impl VerifyBufs {
             part_v: z(VERIFY_ROWS * d.n_head * segs * HEAD)?,
             part_ms: z(VERIFY_ROWS * d.n_head * segs * 2)?,
             mix: MixStepScratch::rows(stream, (d.n, VERIFY_ROWS.max(super::SMALL_ROWS)))?,
+            by: ByName::for_sites(
+                gpu,
+                w,
+                sites.filter(|s| s.reads() == Form::Q8x128).map(Site::name),
+                VERIFY_ROWS,
+            )?,
             leg: LegBufs::for_downs(stream, shape, downs)?,
         })
     }
 
     /// Device bytes the buffers take.
     pub(in crate::arch::inkling2) fn bytes(&self) -> usize {
-        self.part_v.num_bytes() + self.part_ms.num_bytes() + self.mix.bytes() + self.leg.bytes()
+        self.part_v.num_bytes()
+            + self.part_ms.num_bytes()
+            + self.mix.bytes()
+            + self.by.bytes()
+            + self.leg.bytes()
     }
 }
 

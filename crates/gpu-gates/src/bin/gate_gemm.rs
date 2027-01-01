@@ -2105,7 +2105,9 @@ mod gate {
         let ids = DeviceBuffer::from_host(stream, &ids)?;
         let mut ok = true;
         for (ty, word) in GEMM_TYPES {
-            let words = bytes_to_words(&synthetic(ty, ROWS * K / 256, 0xf0f));
+            // Three super-blocks of some types are no whole words: the rows stand end to end and the stack's end is padded.
+            let mut words = bytes_to_words(&synthetic(ty, ROWS * K / 256, 0xf0f));
+            words.resize(words.len().next_multiple_of(ROWS), 0);
             let w = DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS)?;
             for table in ["dense", "range", "remap"] {
                 let mut x = activations(K, T, 0xd0f);
