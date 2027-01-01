@@ -54,6 +54,11 @@
 //! - `placemap_places`, `placemap_route`: what a route of 8,192 rows of ten slots over 512 experts pays to read where its
 //!   experts lie, in `ds41_ffn_places` and in `gemm_route_remap`: the places in mapped host memory, where a whole-layer walk
 //!   leaves them (`host`), against the same words in the card's (`card`). Every launch reads another row of places.
+//! - `cardjoin_m<m>`: the block output of `m` rows of 2,560 values from their ten card slots and the shared expert's gated
+//!   row, `card_sum_join`: BF16 down rows at a prompt route's 8,192, F32 ones at a decode step's one. `serial` reads and
+//!   multiplies a slot at a time (`shared/serial_join.rs`), `ahead` is the engine's launch, every slot's row read first.
+//! - `longroute_s<slots>`: the remapped route table over 512 experts at a prompt walk's slots, in one block (`block`) and
+//!   over blocks (`blocks`, the engine's past 40,960 slots). Every launch reads another row of places, all on the card.
 //!
 //! Every candidate of a configuration gives the same bits (checked on their first launch, a mismatch is a named error, an
 //! all-zero result too; a `fewrow` group's arms of unequal widths are held to the one-column oracle, non-finite bits and
@@ -72,6 +77,8 @@
 mod bench_arm;
 #[path = "shared/head_scan.rs"]
 mod head_scan;
+#[path = "shared/serial_join.rs"]
+mod serial_join;
 
 fn main() -> std::process::ExitCode {
     bloomery_gpu_gates::exit_with("bench_picks", picks::run())
@@ -82,14 +89,15 @@ mod picks {
         GREPS, N, ROUNDS, burst, fill_pattern, fill_pattern_f32, print_arm, replay,
     };
     use crate::head_scan::{self, HeadScan};
+    use crate::serial_join::{SLOTS, SerialJoin};
     use bloomery_gpu::arch::qwen3moe::experts::{ExpertKernels, GateUpArgs};
     use bloomery_gpu::autotune::Mcol;
-    use bloomery_gpu::card_slots::{CardSlotKernels, Places};
+    use bloomery_gpu::card_slots::{CardJoin, CardSlotKernels, DownRows, Places, SharedJoin};
     use bloomery_gpu::cols4::{self, Cols4Kernels, Q8Cols};
     use bloomery_gpu::fused::readback_q8act;
     use bloomery_gpu::gemm::{
         GEMM_BN, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmKernels,
-        GemmRoute, Q8_0pEntry,
+        GemmRoute, Q8_0pEntry, RouteForm,
     };
     use bloomery_gpu::hc_gated::{
         Before, HcGatedKernels, HcMatrix, HcScratch, MixArgs, STREAMS, SiteWeights,
@@ -545,6 +553,10 @@ mod picks {
             "score"
         } else if cfg.family == "placemap" {
             "places"
+        } else if cfg.family == "cardjoin" {
+            "join"
+        } else if cfg.family == "longroute" {
+            "route"
         } else if cands.len() == 1 {
             "single"
         } else {
@@ -2713,6 +2725,162 @@ mod picks {
         Ok(())
     }
 
+    /// The join's widths: a prompt route's rows, and a decode step's one.
+    const JOIN_ROWS: [usize; 2] = [8_192, 1];
+    /// Values of a block output, and the experts its slots' places name.
+    const JOIN_N: usize = 2_560;
+    const JOIN_EXPERTS: usize = 512;
+
+    /// The card sum's join, its slots one after another against all of their reads first (module doc).
+    fn cardjoin(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
+        let label = |m: usize| format!("cardjoin_m{m}");
+        if !JOIN_ROWS.iter().any(|&m| o.keeps(&label(m))) {
+            return Ok(());
+        }
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let (k, serial) = (
+            CardSlotKernels::load(gpu.context())?,
+            SerialJoin::load(gpu)?,
+        );
+        for m in JOIN_ROWS {
+            if !o.keeps(&label(m)) {
+                continue;
+            }
+            let (nm, bf16) = (JOIN_N * m, m > 1);
+            // Down cells of [2^-3, 2^-2), and a half of them in BF16 where the engine stores the rows so.
+            let cells = fill_pattern(SLOTS * nm / if bf16 { 2 } else { 1 });
+            let (wide, half) = if bf16 {
+                let bits = |w: u32| [0x3E00 | (w & 0x7F) as u16, 0x3E00 | (w >> 16 & 0x7F) as u16];
+                let half: Vec<u16> = cells.into_iter().flat_map(bits).collect();
+                (None, Some(DeviceBuffer::from_host(stream, &half)?))
+            } else {
+                let v: Vec<f32> = cells
+                    .into_iter()
+                    .map(|w| f32::from_bits(0x3E00_0000 | (w & 0x007F_FFFF)))
+                    .collect();
+                (Some(DeviceBuffer::from_host(stream, &v)?), None)
+            };
+            let sel = DeviceBuffer::from_host(stream, &route_ids(m, SLOTS, JOIN_EXPERTS))?;
+            let unit = |w: u32| f32::from_bits(0x3E00_0000 | (w & 0x007F_FFFF));
+            let weights: Vec<f32> = (fill_pattern((SLOTS + 1) * m).into_iter().map(unit)).collect();
+            let shared: Vec<f32> = fill_pattern(nm).into_iter().map(unit).collect();
+            let w = DeviceBuffer::from_host(stream, &weights)?;
+            let sh = DeviceBuffer::from_host(stream, &shared)?;
+            let args = || CardJoin {
+                down: match (&wide, &half) {
+                    (Some(d), _) => DownRows::F32(d),
+                    (None, Some(d)) => DownRows::Bf16(d),
+                    (None, None) => unreachable!("one of the two forms is made above"),
+                },
+                w: &w,
+                sel: &sel,
+                n: JOIN_N,
+                m,
+                n_card: JOIN_EXPERTS,
+                n_used: SLOTS,
+                w_pitch: SLOTS + 1,
+                shared: SharedJoin {
+                    sh: &sh,
+                    gate: Some(SLOTS),
+                },
+                fault: sink,
+            };
+            let (k, serial, args) = (&k, &serial, &args);
+            let cands = [
+                Cand::new(
+                    "serial",
+                    Layout::Col,
+                    Box::new(move |s, _, y| serial.enqueue(s, &args(), y)),
+                ),
+                Cand::new(
+                    "ahead",
+                    Layout::Col,
+                    Box::new(move |s, _, y| k.enqueue_card_join(s, &args(), y)),
+                ),
+            ];
+            let cfg = Cfg {
+                label: label(m),
+                family: "cardjoin",
+                fields: format!("slots={SLOTS} down={}", if bf16 { "bf16" } else { "f32" }),
+                rows: JOIN_N,
+                m,
+                copies: 1,
+                bytes: (nm * (SLOTS * if bf16 { 2 } else { 4 } + 8)) as u64,
+                rule: "ahead",
+            };
+            run_cfg(gpu, o, &cfg, &cands)?;
+            if let Some(f) = gpu.take_fault()? {
+                return Err(format!("bench_picks: {}: a launch raised {f:?}", cfg.label).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows of a walk's route: the prompt the host-map trace was taken at, half of a 38,964-id prompt and a quarter
+    /// of a 129,600-id one.
+    const ROUTE_ROWS: [usize; 3] = [8_192, 19_482, 32_400];
+
+    /// The remapped route table in one block against the fill over blocks (module doc).
+    fn longroute(gpu: &Gpu, o: &Opts, g32: &Gemm32Kernels) -> Result<(), GateError> {
+        let label = |rows: usize| format!("longroute_s{}", rows * MAP_TOP_K);
+        if !ROUTE_ROWS.iter().any(|&r| o.keeps(&label(r))) {
+            return Ok(());
+        }
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let maps = (0..MAP_ROWS)
+            .map(|r| {
+                // An odd factor keeps a row's places one to one.
+                let row: Vec<u32> = (0..MAP_EXPERTS)
+                    .map(|e| ((e * 167 + r * 31) % MAP_EXPERTS) as u32)
+                    .collect();
+                DeviceBuffer::from_host(stream, &row)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for rows in ROUTE_ROWS {
+            if !o.keeps(&label(rows)) {
+                continue;
+            }
+            let slots = rows * MAP_TOP_K;
+            let ids = DeviceBuffer::from_host(stream, &route_ids(rows, MAP_TOP_K, MAP_EXPERTS))?;
+            let (ids, maps) = (&ids, &maps);
+            let mut cands = Vec::new();
+            for (name, form) in [
+                ("block", RouteForm::OneBlock),
+                ("blocks", RouteForm::Blocks),
+            ] {
+                let route = GemmRoute::new(stream, slots, MAP_EXPERTS)?;
+                let route = std::rc::Rc::new(RefCell::new(route));
+                let to = std::rc::Rc::clone(&route);
+                let enq: Enq<'_> = Box::new(move |s, c, _| {
+                    let to = &mut to.borrow_mut();
+                    g32.enqueue_route_remap_by(form, s, ids, &maps[c], slots, to, sink)
+                });
+                let mut cand = Cand::new(name, Layout::Col, enq);
+                cand.readback = Some(Box::new(move |s, _| {
+                    let (cols, tiles) = route.borrow().read_back(s)?;
+                    let tiles = tiles.iter().flat_map(|t| [t.expert, t.start, t.len]);
+                    Ok(cols.into_iter().chain(tiles).map(f32::from_bits).collect())
+                }));
+                cands.push(cand);
+            }
+            let cfg = Cfg {
+                label: label(rows),
+                family: "longroute",
+                fields: format!("tokens={rows} top_k={MAP_TOP_K} experts={MAP_EXPERTS}"),
+                rows: 1,
+                m: 1,
+                copies: MAP_ROWS,
+                bytes: (slots * size_of::<u32>()) as u64,
+                rule: "blocks",
+            };
+            run_cfg(gpu, o, &cfg, &cands)?;
+            if let Some(f) = gpu.take_fault()? {
+                return Err(format!("bench_picks: {}: a launch raised {f:?}", cfg.label).into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let o = opts()?;
         let gpu = Gpu::new()?;
@@ -2730,6 +2898,8 @@ mod picks {
         headscan(&gpu, &o)?;
         qsascore(&gpu, &o)?;
         placemap(&gpu, &o, &g32)?;
+        cardjoin(&gpu, &o)?;
+        longroute(&gpu, &o, &g32)?;
         Ok(())
     }
 }

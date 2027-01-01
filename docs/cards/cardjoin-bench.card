@@ -1,0 +1,24 @@
+# The block output of a routed layer is ten card slots' BF16 rows and the shared expert's row summed a value a thread
+# (card_sum_join_bf16). A 39k prompt of Qwen3.8-Flash-Next spends 109 ms in it.
+# [measured, trace fnext-p39k-u29, RTX 5090] 476.8 us at 8,192 rows (141 launches), 240.9 at 4,096, 362.9 at 6,203: 58.2 ns a row.
+# [derived] a row moves 10 x 2,560 x 2 B of slots, 10,240 B of the shared row and 10,240 B of output: 71,680 B, 40.0 ns at
+# 1.79 TB/s, 328 us a launch. The launch runs at 1.23 TB/s: a warp reads one slot's 64 B, waits, multiplies, and only then
+# reads the next slot's, so 1,360 resident blocks of 8 warps hold 0.70 MB in flight, which at 1.23 TB/s is a read of 0.57 us.
+# With the ten slots' reads issued first they hold 7 MB, five times what the full rate needs at that latency, for about 130
+# issued instructions a warp: 6.4 ns a row [derived], under the memory's 40. Strata's combine, whose reads also go first, moves
+# the same bytes at 43.2 ns a row [measured, its own trace].
+# [derived] the prompt: 15 ns x rows x 48 layers: 7 ms at 9.5k ids, 28 at 39k, 93 at 130k. Its window is 98 % card compute
+# [measured, same trace: 6,055 of 6,182 ms], so a kernel's ms are the prompt's.
+# The run: 2 shapes, 3 graphs of 64, about 60 replays a graph of up to 31 ms: under 8 s with the uploads.
+kind: profile
+question: does the card sum's join run at the memory's rate once every slot's row is read before the first product?
+term: ahead_us_mean in `kcal join label=cardjoin_m8192`, RTX 5090 (just bench-picks --arm cardjoin_)
+unit: us
+predict: 330..390
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and both sides give
+  the same bits (a mismatch ends the run)
+decide-in: the form stays, and the 39k prompt and a decode step are timed on it (cardjoin_m1 in the same run is the step's shape)
+decide-below: as inside the band, and the tier joins that still read a slot at a time (q38_card_tier_acc_bf16, the
+  ds41_ffn_card_acc tier entries) take the same order
+decide-above: just sass-scan of card_sum_join_bf16 says how many reads go out before the first wait; fewer than 30 is the
+  compiler's order and is fixed there, 30 and still over asks for four values a thread on paper
