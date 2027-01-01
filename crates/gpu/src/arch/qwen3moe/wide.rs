@@ -1780,8 +1780,8 @@ impl GpuModel<Body35> {
     /// Run layer `l`'s FFN half alone eagerly at the rows of `ffn_inp` (past
     /// [`GEMV_COLS`] rows, at most the ubatch arena's: the wide arm) on the
     /// ubatch arena, the unit's one-expert table first, and read back what it
-    /// left: the router's logits, ids and weights and the output residual.
-    /// Synchronizes; gate use.
+    /// left: the router's logits, ids and weights, none on a dense trunk, and
+    /// the output residual. Synchronizes; gate use.
     pub fn ffn_rows_wide(&mut self, l: usize, ffn_inp: &[f32]) -> Result<Ffn35Run, GpuError> {
         const WHAT: &str = "qwen35moe::ffn_rows_wide";
         let hidden = self.body(WHAT)?.hidden();
@@ -1832,22 +1832,32 @@ impl GpuModel<Body35> {
             tail: Tail::Pass,
         }
         .alone(slot, walk::ffn)?;
-        let Route::Gated(r) = &b.u.route else {
-            return Err(GpuError::state(WHAT, "the gated router's buffers"));
-        };
-        let slots = b.u.dims.slots();
         let head = |v: &DeviceBuffer<f32>, n: usize| -> Result<Vec<f32>, GpuError> {
             let mut v = v.to_host_vec(stream)?;
             v.truncate(n);
             Ok(v)
         };
+        let l_out = head(&b.u.x, m * hidden)?;
+        let r = match &b.u.route {
+            Route::Gated(r) => r,
+            Route::Dense(_) => {
+                return Ok(Ffn35Run {
+                    logits: Vec::new(),
+                    ids: Vec::new(),
+                    weights: Vec::new(),
+                    l_out,
+                });
+            }
+            Route::Plain(_) => return Err(GpuError::state(WHAT, "the gated router's buffers")),
+        };
+        let slots = b.u.dims.slots();
         let mut ids = r.ids.to_host_vec(stream)?;
         ids.truncate(m * slots);
         Ok(Ffn35Run {
             logits: head(&r.logits, m * r.dims().logits())?,
             ids,
             weights: head(&r.weights, m * slots)?,
-            l_out: head(&b.u.x, m * hidden)?,
+            l_out,
         })
     }
 }
