@@ -1480,8 +1480,8 @@ thread_local! {
 }
 
 /// How long one wait for cuda-core's retirement thread may run before it is a hang: each marker
-/// of [`try_settle_retirements`] and the count [`settled_handles`] waits for. Tests and gate
-/// bins only: the product's one wait on that thread, a guarded call's frees gate, has its own
+/// of [`try_settle_retirements`] and the count [`settled_handles`] waits for. Tests, gate
+/// bins and a load that rewrites its weights (`Weights::owe`); a guarded call's frees gate has its own
 /// bound ([`crate::capsync`]'s `FREES_ENTRY`), which this derivation does not cover. The thread is the
 /// process's one and runs the ready cleanups in order, each a `cuMemFree` that waits for every
 /// stream of the device ([`crate::capsync`]'s module doc), so a wait is as long as the frees
