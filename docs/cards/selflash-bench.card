@@ -1,0 +1,26 @@
+# Qwen3.8-Flash-Next's selecting rows read 2,048 to 2,051 listed cache rows each through gqa_prefill_flash_256_p12_sel_gated, a block a (row, key head).
+# [measured] the 38,987-id trace (prof/t39-rt-8k1, RTX 5090): 2,808 launches of 304 blocks, 151.2 us each, 425 ms. Two waves of one block an SM: 75.6 us a block.
+# [derived] a block must move 2,050 keys x 2 planes x 512 B = 2.10 MB from L2 (a layer's planes at 39k are 80 MB, under the card's 96 MB) and do 13 us of an SM's
+#   tensor cores: 27.8 KB a us an SM today, 4.2 TB/s over the card (4.7 in a full wave). What holds it there is the block's shape: eight warps run the same softmax on the
+#   same scores (about 5,600 of its 8,800 warp instructions a tile), and one block an SM meets three times a tile with one tile on its way.
+#   The ring: four warps, each score's weight once, two blocks an SM, three parts on their way behind the one read: about 460 instructions a warp a tile, so that
+#   L2's rate is what is left. The rate seen on this card: a FP4 product of 713 TMAC/s by 128 x 128 tiles reads 6.3 TB/s of operands, 7.4 with its scale sectors.
+#   168 rows are 336 blocks, one wave of the 340 the SMs hold: 705 MB at 6.3 to 7.4 TB/s is 95 to 112 us against 151 by tiles.
+# The prompt [derived]: 2,640 runs of 168 rows at 38,987 ids, 399 ms by tiles, 251 to 296 by the ring. 9,535 ids: 81 to 51..60. 129,736 ids: 1,377 to 870..1,020
+#   where L2 serves as it does at 39k; n129536 says whether it does (the layer's planes are 266 MB there).
+# Resources: the card's SMs and L2 alone. The run: 4 shapes, 3 graphs of 64 launches, about 60 replays a graph of under 11 ms: under 15 s with the uploads (300 MB).
+kind: profile
+question: does a block half as large, two an SM, read its listed keys at the rate L2 gives?
+term: ring_us_mean in `kcal flash label=selflash_n38912`, RTX 5090 (just bench-picks --arm selflash_)
+unit: us
+predict: 92..118
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and both forms hold the same bits
+  (a mismatch ends the run)
+decide-in: the ring stays the prompt's walk, the tiles' gated f16 entry is removed, and the 39k prompt is timed
+decide-below: L2 gives more than the FP4 product showed: a ring of five places is next on paper (the block has 15 KB of its half SM left)
+decide-above: under 140 us it still goes in; then, or at the tiles' time, L2's rate under gathered rows is the bound: ncu's lts__t_sectors of both forms, and
+  the next lever is fewer bytes (rows that share listed keys staged once), not another schedule
+# RESULT 2027-01-01 (RTX 5090, tree 8bfd61cc8, lease held, both forms hold the same bits): ring_us_mean 119.3 at 38,912 cache rows against 146.5 by tiles (0.815); 119.9 against 147.9 at 4,096,
+#   122.2 against 146.9 at 20,480, 151.3 against 167.6 at 129,536. Over the band by 1.3 us and under 140: the ring is the prompt's walk. In the traces of a 38,972-id prompt the launches take
+#   356.6 ms where they took 409.6. The sectors L2 gives under gathered rows were not counted: not run. The tiles' f16 entry stays: it is what the ring is held to, bit for bit, in
+#   flash_gqa_prefill's hw_ring_is_the_tiles_listed_walk and gate_qwen35moe_attn's clause 22.

@@ -203,8 +203,8 @@ use crate::fault::{FaultSink, LAYER_HEAD};
 use crate::flash_gqa::GqaListArgs;
 use crate::flash_gqa_prefill::QueryNorm;
 use crate::gemm::{
-    DownW, DownWin, GateUp, GemmAct, GemmAct32, GemmInput, GemmRoute, MmaForm, RouteSet,
-    enqueue_gemm_batch,
+    DownW, DownWin, Fp8Sites, GateUp, GemmAct, GemmAct32, GemmInput, GemmRoute, MmaForm, RouteSet,
+    TWIN_ROWS, enqueue_gemm_batch,
 };
 use crate::hc_gated::{Before, HcMatrix, HcWideScratch, SiteWeights, Streams, WideMixArgs};
 use crate::head::Head;
@@ -217,6 +217,7 @@ use crate::host::xstream::{GROUP_WALK_ORDER, LandBatch, RingLayer};
 use crate::kquant::Act;
 use crate::linear::conv::{ConvArgs, ConvRows};
 use crate::linear::seqs::{GdnCall, GdnRun, enqueue_gdn};
+use crate::model::fit::mxfp8_col_bytes;
 use crate::model::lookup::{f32_gain, f32_tensor};
 use crate::ple::{PleConvArgs, PleGateArgs};
 use crate::prompt_timing::Mark;
@@ -224,7 +225,7 @@ use crate::q38::{CardSharedAddArgs, CardTierAccArgs, EmbedIo, SharedAddArgs};
 use crate::qsa::{self, KeyAppendArgs, PoolArgs, SelectArgs};
 use crate::room::Roomed;
 use crate::room::kv_stage::RoomStage;
-use crate::site::{self, DenseActs, Gated, GatedIo, SiteWeight, SwigluRows, WideKernels};
+use crate::site::{self, DenseActs, Gated, GatedIo, Reads, SwigluRows, WideKernels};
 use crate::tensor::{DeviceTensor, Window, WindowMut};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer};
 use gguf::quant::GgmlType;
@@ -1244,12 +1245,12 @@ struct RingRoute38 {
 }
 
 impl RingRoute38 {
-    /// For runs of `slots` slots over a segment of `experts`. Load-time only.
-    fn new(stream: &CudaStream, slots: usize, experts: usize) -> Result<RingRoute38, GpuError> {
+    /// For runs of `slots` slots over a segment of `experts`, from `cells`.
+    fn cut(cells: &mut Cells<'_>, slots: usize, experts: usize) -> Result<RingRoute38, GpuError> {
         Ok(RingRoute38 {
-            route: GemmRoute::new(stream, slots, experts)?,
-            sel: DeviceBuffer::zeroed(stream, slots)?,
-            union: DeviceBuffer::zeroed(stream, slots)?,
+            route: GemmRoute::cut(cells, slots, experts)?,
+            sel: cells.take(slots)?,
+            union: cells.take(slots)?,
         })
     }
 
@@ -1260,14 +1261,41 @@ impl RingRoute38 {
 
 /// The ring pass over a whole layer's segment. Every run of a GEMM leaves each
 /// expert's last tile part empty, so the walks of whole layers may take wider
-/// runs than the route's own: their tables are the load's, their rows a call's.
+/// runs than the route's own.
 struct WholeRoute38 {
+    /// The pass at the route's own run.
     ring: RingRoute38,
-    /// The tables over the card's stacks at the wider runs.
-    wide: Option<RouteSet>,
-    /// The rows of the wider runs while a call lends them room
-    /// ([`CardRoute38::open_runs`]); the route's own run without.
-    rows: Option<RunRows38>,
+    /// The wider runs while a call lends them room
+    /// ([`CardRoute38::open_runs`]); the route's own without.
+    wide: Option<WideRuns38>,
+}
+
+/// What the wider runs of a walk of whole layers write and read back: all of it
+/// a call's, so a load holds nothing for the widest walk it may take.
+struct WideRuns38 {
+    rows: RunRows38,
+    /// The tables over the card's stacks.
+    routes: RouteSet,
+    ring: RingRoute38,
+}
+
+impl WideRuns38 {
+    /// Runs of `run` tokens from `room`, over `card`'s card experts and a whole layer's segment.
+    fn lent(
+        stream: &CudaStream,
+        room: &mut Rooms,
+        (geo, run): (Geo38, usize),
+        card: &Card38,
+    ) -> Result<WideRuns38, GpuError> {
+        let slots = run * geo.n_used;
+        let rows = RunRows38::lent(stream, room, (geo, run), card)?;
+        let cells = &mut Cells::of(stream, room);
+        Ok(WideRuns38 {
+            rows,
+            routes: RouteSet::cut(cells, slots, card.card_counts())?,
+            ring: RingRoute38::cut(cells, slots, geo.experts)?,
+        })
+    }
 }
 
 /// The ring pass's gate and up GEMMs and down weight over the half `blk` of
@@ -1497,29 +1525,24 @@ impl CardRoute38 {
             ));
         }
         let slots = self.own.run * self.geo.n_used;
-        self.ring = Some(RingRoute38::new(stream, slots, half_slots)?);
+        self.ring = Some(RingRoute38::cut(
+            &mut Cells::own(stream),
+            slots,
+            half_slots,
+        )?);
         Ok(())
     }
 
     /// The ring pass's buffers for a segment of a whole layer's experts
-    /// ([`crate::host::bulk_layers`]), beside the expert stream's, for runs of
-    /// up to `run` tokens, `card`'s the load's leg. Runs wider than the
-    /// route's own take their rows from the room of a call
+    /// ([`crate::host::bulk_layers`]), beside the expert stream's, at the
+    /// route's own run. A wider one takes its buffers from the room of a call
     /// ([`CardRoute38::open_runs`]). Load-time only; a second arming takes the
     /// first's place.
-    pub(super) fn arm_whole(
-        &mut self,
-        stream: &CudaStream,
-        card: &Card38,
-        run: usize,
-    ) -> Result<(), GpuError> {
-        let slots = run.max(self.own.run) * self.geo.n_used;
+    pub(super) fn arm_whole(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        let slots = self.own.run * self.geo.n_used;
         self.whole = Some(WholeRoute38 {
-            ring: RingRoute38::new(stream, slots, self.geo.experts)?,
-            wide: (run > self.own.run)
-                .then(|| RouteSet::new(stream, slots, card.card_counts()))
-                .transpose()?,
-            rows: None,
+            ring: RingRoute38::cut(&mut Cells::own(stream), slots, self.geo.experts)?,
+            wide: None,
         });
         Ok(())
     }
@@ -1535,7 +1558,7 @@ impl CardRoute38 {
         Some(run.min(rows)).filter(|&n| n > self.own.run)
     }
 
-    /// The bytes of a room the rows of runs of `run` tokens take. Asks the card for nothing and waits for
+    /// The bytes of a room runs of `run` tokens take, their tables with them. Asks the card for nothing and waits for
     /// nothing: every long call sizes its room, on a card with none free too.
     pub(super) fn run_bytes(
         &self,
@@ -1543,17 +1566,17 @@ impl CardRoute38 {
         card: &Card38,
         run: usize,
     ) -> Result<usize, GpuError> {
-        // SAFETY: the rows are dropped with no launch enqueued over them, and [`RunRows38::clear`] not called.
+        // SAFETY: the runs are dropped with no launch enqueued over them, and [`RunRows38::clear`] not called.
         unsafe {
             Rooms::bytes_of(stream.context(), |room| {
-                RunRows38::lent(stream, room, (self.geo, run), card)
+                WideRuns38::lent(stream, room, (self.geo, run), card)
             })
         }
     }
 
     /// The walks of whole layers of a call take runs of `run` tokens from here
-    /// on, their rows cut from `room`, until [`CardRoute38::close_runs`].
-    /// Refused by name past the runs armed.
+    /// on, cut from `room`, until [`CardRoute38::close_runs`]. Refused by name
+    /// on a route armed for no such walk.
     pub(super) fn open_runs(
         &mut self,
         stream: &CudaStream,
@@ -1562,20 +1585,20 @@ impl CardRoute38 {
         run: usize,
     ) -> Result<(), GpuError> {
         let geo = self.geo;
-        let whole = (self.whole.as_mut().filter(|w| w.wide.is_some())).ok_or(GpuError::state(
+        let whole = self.whole.as_mut().ok_or(GpuError::state(
             WHAT,
-            "a card route armed for a walk's wider runs",
+            "a card route armed for the walks of whole layers",
         ))?;
-        let mut rows = RunRows38::lent(stream, room, (geo, run), card)?;
-        rows.clear(stream)?;
-        whole.rows = Some(rows);
+        let mut wide = WideRuns38::lent(stream, room, (geo, run), card)?;
+        wide.rows.clear(stream)?;
+        whole.wide = Some(wide);
         Ok(())
     }
 
     /// The route's own runs again: no view of a call's room is left.
     pub(super) fn close_runs(&mut self) {
         if let Some(whole) = self.whole.as_mut() {
-            whole.rows = None;
+            whole.wide = None;
         }
     }
 
@@ -1593,9 +1616,7 @@ impl CardRoute38 {
             + self.routes.bytes()
             + self.ids_map.num_bytes()
             + self.ring.as_ref().map_or(0, RingRoute38::bytes)
-            + (self.whole.as_ref()).map_or(0, |w| {
-                w.ring.bytes() + w.wide.as_ref().map_or(0, RouteSet::bytes)
-            })
+            + self.whole.as_ref().map_or(0, |w| w.ring.bytes())
     }
 
     /// Enqueue layer `l`'s card route over the unit's `m` tokens (module
@@ -1745,9 +1766,9 @@ impl CardRoute38 {
         // The run's rows, the tables over the stacks at its width, and the pass
         // over the layer's stream.
         let (rows, routes, mut pass) = match (whole, layer_pass) {
-            (true, Some(WholeRoute38 { ring, wide, rows })) => match (rows, wide) {
-                (Some(rows), Some(wide)) => (rows, wide, Some(ring)),
-                _ => (own, routes, Some(ring)),
+            (true, Some(WholeRoute38 { ring, wide })) => match wide {
+                Some(w) => (&mut w.rows, &mut w.routes, Some(&mut w.ring)),
+                None => (own, routes, Some(ring)),
             },
             _ => (own, routes, stream_pass.as_mut()),
         };
@@ -2048,6 +2069,12 @@ pub(super) struct Wide38 {
     act_hid: DenseActs,
     act_attn: DenseActs,
     act_ff: DenseActs,
+    /// The MXFP8 planes the units of [`TWIN_ROWS`] rows or more read in place
+    /// of a low-bit matrix's file values ([`reads`]): the slots hold a layer's
+    /// matrices beside each other, and a walk's units run a layer one after
+    /// another, so a walk writes each matrix once ([`Fp8Sites::stand`]). `None`
+    /// on a load whose plan set no room aside for them.
+    fp8: Option<Fp8Sites>,
     hc: HcWideScratch,
     /// Every token's `N_USED + 1` slots: the routed ids and weights the
     /// download reads, the shared expert's weight the gated sum reads.
@@ -2084,10 +2111,16 @@ pub(super) struct Wide38 {
 /// mix (each layer's two and the head's) has a BF16 down on a dense MMA card,
 /// so the wide mixes norm their streams into BF16 words alone
 /// ([`HcWideScratch::new`]).
+///
+/// The MXFP8 planes of a long unit's matrices (`fp8`) read the MXFP8 form of
+/// their rows, held on every card: `made` counts the values a row holds in it
+/// for them alone.
 pub(super) struct WideForms {
     hid: Vec<MmaForm>,
     attn: Vec<MmaForm>,
     ff: Vec<MmaForm>,
+    fp8: Option<Fp8Sites>,
+    made: Vec<usize>,
     /// The quantized forms the sites of the model-width, attention-width and
     /// SwiGLU rows read ([`site::resident_wants`]).
     wants: [site::WideForms; 3],
@@ -2095,13 +2128,15 @@ pub(super) struct WideForms {
 }
 
 impl WideForms {
-    /// The forms the sites of `plans` read in `w`, none unless `reserved`,
+    /// The forms the sites of `plans` read in `w`, none unless `reserved`
+    /// but the MXFP8 one of the rows a matrix of `fp8` multiplies,
     /// and whether the HC mixes norm into BF16 words alone on `gpu`'s card.
     pub(super) fn of(
         gpu: &crate::Gpu,
         w: &crate::weights::Weights,
         plans: &[Layer38],
         reserved: bool,
+        fp8: Option<Fp8Sites>,
     ) -> Result<WideForms, GpuError> {
         let read = |sites: &[&str], forms: &[MmaForm]| -> Vec<MmaForm> {
             let read = |f: &MmaForm| reserved && site::reads_form(gpu, w, sites, *f);
@@ -2110,6 +2145,24 @@ impl WideForms {
         let hid: Vec<&str> = plans.iter().flat_map(Layer38::hidden_sites).collect();
         let attn: Vec<&str> = plans.iter().map(Layer38::attn_site).collect();
         let ff: Vec<&str> = plans.iter().map(|p| &*p.ffn.down_sh).collect();
+        let mut made = Vec::new();
+        let mut held = |sites: &[&str], forms: &[MmaForm]| -> Result<Vec<MmaForm>, GpuError> {
+            let mut held = read(sites, forms);
+            let site = sites
+                .iter()
+                .find(|s| fp8.as_ref().is_some_and(|t| t.holds(s)));
+            if let Some(name) = site
+                && !held.contains(&MmaForm::Mxfp8)
+            {
+                held.push(MmaForm::Mxfp8);
+                made.push(w.resident(WHAT, name)?.k());
+            }
+            Ok(held)
+        };
+        let (hid_forms, attn_forms) = (
+            held(&hid, &[MmaForm::Bf16, MmaForm::Mxfp8])?,
+            held(&attn, &[MmaForm::Mxfp8])?,
+        );
         let head = head_site();
         let bf16_down =
             |s: &HcSite| matches!(HcMatrix::of(w, WHAT, &s.down), Ok(HcMatrix::Bf16(_)));
@@ -2119,16 +2172,27 @@ impl WideForms {
                 .iter()
                 .all(|p| bf16_down(&p.attn_hc) && bf16_down(&p.ffn_hc));
         Ok(WideForms {
-            hid: read(&hid, &[MmaForm::Bf16, MmaForm::Mxfp8]),
-            attn: read(&attn, &[MmaForm::Mxfp8]),
+            hid: hid_forms,
+            attn: attn_forms,
             ff: read(&ff, &[MmaForm::Mxfp8]),
+            fp8,
+            made,
             wants: [&hid, &attn, &ff].map(|sites| site::resident_wants(w, sites)),
             hc_bf16,
         })
     }
 
+    /// The card bytes the long units' MXFP8 planes and their rows' form take
+    /// at units of up to `rows` rows, which the plan set aside
+    /// (`PlanInputs::prompt_fp8_bytes`).
+    pub(super) fn fp8_bytes(&self, rows: usize) -> usize {
+        let form: usize = self.made.iter().map(|&k| mxfp8_col_bytes(k)).sum();
+        self.fp8.as_ref().map_or(0, Fp8Sites::bytes) + rows * form
+    }
+
     /// The dense sites of `plans` by weight type and tile ([`site::tile_name`]), counted:
-    /// `mxfp8:w8a8=190,q8_0:own=1`. A load prints it, so a slower tile is never taken unsaid.
+    /// `mxfp8:w8a8=190,q8_0:own=1`; `iq4_xs:fp8=32` for the matrices a long unit reads as MXFP8
+    /// planes, a shorter one on its type's own tile. A load prints it, so a slower tile is never taken unsaid.
     pub(super) fn tiles(
         &self,
         gpu: &crate::Gpu,
@@ -2140,7 +2204,11 @@ impl WideForms {
             let Some(weight) = w.get(name) else { return };
             let ty = site::of_resident(weight)
                 .map_or("other".to_string(), |t| format!("{t:?}").to_lowercase());
-            let tile = site::tile_name(gpu, weight, held);
+            let tile = if self.fp8.as_ref().is_some_and(|t| t.holds(name)) {
+                "fp8"
+            } else {
+                site::tile_name(gpu, weight, held)
+            };
             *count.entry(format!("{ty}:{tile}")).or_default() += 1;
         };
         for p in plans {
@@ -2177,7 +2245,7 @@ impl Wide38 {
         route_run: usize,
         card: &Card38,
         tiered: bool,
-        forms: &WideForms,
+        forms: WideForms,
     ) -> Result<Wide38, GpuError> {
         let geometry = Geometry::new(geo::STREAMS as u32, geo.rank as u32, geo.hidden as u32)
             .map_err(|e| GpuError::shape(WHAT, e.to_string()))?;
@@ -2211,6 +2279,7 @@ impl Wide38 {
             act_hid: DenseActs::new(stream, forms.wants[0], (rows, geo.hidden), &forms.hid)?,
             act_attn: DenseActs::new(stream, forms.wants[1], (rows, geo.attn()), &forms.attn)?,
             act_ff: DenseActs::new(stream, forms.wants[2], (rows, geo.ff), &forms.ff)?,
+            fp8: forms.fp8,
             hc,
             ids: DeviceBuffer::zeroed(stream, rows * slots)?,
             weights: DeviceBuffer::zeroed(stream, rows * slots)?,
@@ -2256,6 +2325,11 @@ impl Wide38 {
         self.units.clear();
     }
 
+    /// What the long units' MXFP8 planes count ([`Fp8Sites::counts`]).
+    pub(super) fn fp8_counts(&self) -> Option<(usize, u64)> {
+        self.fp8.as_ref().map(Fp8Sites::counts)
+    }
+
     /// The rows the last walk's last layer ran past its mixer's store
     /// writes, over its units ([`WideParts::kept`]); 0 before a walk.
     pub(super) fn last_rows(&self) -> usize {
@@ -2294,6 +2368,7 @@ impl Wide38 {
             + self.act_hid.bytes()
             + self.act_attn.bytes()
             + self.act_ff.bytes()
+            + self.fp8.as_ref().map_or(0, Fp8Sites::bytes)
             + self.hc.bytes()
             + self.ids.num_bytes()
             + self.weights.num_bytes()
@@ -2378,23 +2453,42 @@ fn dense_kernels<'a>(c: &Ctx38<'a>) -> WideKernels<'a> {
     }
 }
 
+/// What the dense sites of a unit of `m` rows read: `fp8`'s planes of the
+/// matrices it holds where the unit is long enough for them ([`TWIN_ROWS`]),
+/// else the file's values alone.
+fn reads<'a>(c: &Ctx38<'a>, fp8: Option<&'a Fp8Sites>, m: usize) -> Reads<'a> {
+    Reads::of_unit(c.w, fp8, m)
+}
+
+/// [`reads`] with the planes of those of `names` the unit reads so standing in
+/// their slots behind this call ([`Fp8Sites::stand`]).
+fn stand<'a>(
+    c: &Ctx38<'a>,
+    fp8: &'a mut Option<Fp8Sites>,
+    names: &[&str],
+    m: usize,
+) -> Result<Reads<'a>, GpuError> {
+    if let Some(fp8) = fp8.as_mut().filter(|_| m >= TWIN_ROWS) {
+        for name in names {
+            if fp8.holds(name) {
+                fp8.stand(c.gpu, c.w, name)?;
+            }
+        }
+    }
+    Ok(reads(c, fp8.as_ref(), m))
+}
+
 /// The forms of the first `m` columns of the f32 rows `rows` that any of
-/// `names` reads into `act` ([`site::resident_quantize`]).
+/// `names` reads, as `r` gives it its weight, into `act`
+/// ([`site::resident_quantize`]).
 fn quantize_for(
     c: &Ctx38<'_>,
-    names: &[&str],
+    (r, names): (Reads<'_>, &[&str]),
     rows: (&DeviceBuffer<f32>, usize),
     act: &mut DenseActs,
     sink: FaultSink,
 ) -> Result<(), GpuError> {
-    site::resident_quantize(
-        c.gpu,
-        &dense_kernels(c),
-        (c.w, names),
-        rows,
-        act.out(),
-        sink,
-    )
+    site::resident_quantize(c.gpu, &dense_kernels(c), (r, names), rows, act.out(), sink)
 }
 
 /// [`quantize_for`] unless `act` already holds the one form `names` read of
@@ -2402,36 +2496,36 @@ fn quantize_for(
 /// the rows writes that form beside them or marks it no rows' ([`mix`]).
 fn quantize_unheld(
     c: &Ctx38<'_>,
-    names: &[&str],
+    (r, names): (Reads<'_>, &[&str]),
     (rows, m): (&DeviceBuffer<f32>, usize),
     act: &mut DenseActs,
     sink: FaultSink,
 ) -> Result<(), GpuError> {
     let q32 = &act.q32;
-    if site::only_form(c.gpu, c.w, names, q32).is_some_and(|f| q32.holds(f, rows, m)) {
+    if site::only_form(c.gpu, r, names, q32).is_some_and(|f| q32.holds(f, rows, m)) {
         return Ok(());
     }
-    quantize_for(c, names, (rows, m), act, sink)
+    quantize_for(c, (r, names), (rows, m), act, sink)
 }
 
 /// `y = W · rows` for the dense weight `name` over the first `m` columns by
-/// its resident form's wide GEMM, token-major, on the walk's one-expert table
-/// `dense` ([`site::resident_gemm`]), over the forms of `rows` in `act`
+/// the wide GEMM of what `r` reads it as, token-major, on the walk's one-expert
+/// table `dense` ([`site::resident_gemm`]), over the forms of `rows` in `act`
 /// ([`quantize_for`]).
 fn dense_gemm(
     c: &Ctx38<'_>,
-    name: &str,
+    (r, name): (Reads<'_>, &str),
     (rows, act, m): (&DeviceBuffer<f32>, &DenseActs, usize),
     dense: &GemmRoute,
     y: &mut DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
     let x = act.input(rows);
-    site::resident_gemm(c.gpu, &dense_kernels(c), (c.w, name), &x, dense, m, y)
+    site::resident_gemm(c.gpu, &dense_kernels(c), (r, name), &x, dense, m, y)
 }
 
 /// The wide mix of `site` over `m` columns of `res`, after `before`, into
 /// `mixed`, the scratch's combine weights on the unit's rows `wgt`
-/// ([`UnitHc`]). When the sites `readers` read one form of `mixed` alone
+/// ([`UnitHc`]). When the sites `readers`, each as `r` gives it its weight, read one form of `mixed` alone
 /// ([`site::only_form`]), the mix writes it into `act` or marks it no rows'
 /// ([`quantize_unheld`]).
 #[allow(
@@ -2446,9 +2540,9 @@ fn mix(
     m: usize,
     fault: FaultSink,
     (scratch, wgt, dense): (&mut HcWideScratch, Span, &GemmRoute),
-    (mixed, readers, act): (&mut DeviceBuffer<f32>, &[&str], &mut GemmAct32),
+    (mixed, (r, readers), act): (&mut DeviceBuffer<f32>, (Reads<'_>, &[&str]), &mut GemmAct32),
 ) -> Result<(), GpuError> {
-    let form = site::only_form(c.gpu, c.w, readers, act);
+    let form = site::only_form(c.gpu, r, readers, act);
     let hc = UnitHc::on(scratch, wgt)?;
     let w = c.w;
     let inject = match &site.inject {
@@ -2628,7 +2722,11 @@ impl WideParts<'_> {
                 m,
                 sink,
                 (&mut x.hc, u.wgt, &x.dense[u.route]),
-                (&mut s.mixed, readers, &mut x.act_hid.q32),
+                (
+                    &mut s.mixed,
+                    (reads(c, x.fp8.as_ref(), m), readers),
+                    &mut x.act_hid.q32,
+                ),
             )?;
         } else if let Some(pp) = &p.ple {
             if let Some(rows_in) = self.ple_rows.take() {
@@ -2651,11 +2749,12 @@ impl WideParts<'_> {
             let w = c.w;
             let pl = &mut s.ple;
             let e = (&*u.ple_e, m);
-            quantize_for(c, &pp.input_sites(), e, &mut x.act_hid, sink)?;
+            let r = Reads::from(w);
+            quantize_for(c, (r, &pp.input_sites()), e, &mut x.act_hid, sink)?;
             let dense = &x.dense[u.route];
             let act = (&*u.ple_e, &x.act_hid, m);
-            dense_gemm(c, &pp.key, act, dense, &mut pl.key)?;
-            dense_gemm(c, &pp.value, act, dense, &mut pl.value)?;
+            dense_gemm(c, (r, &pp.key), act, dense, &mut pl.key)?;
+            dense_gemm(c, (r, &pp.value), act, dense, &mut pl.value)?;
             // The site reads the combined streams as F32 values and writes
             // the walk's BF16 streams.
             let xs = &*u.fin;
@@ -2704,7 +2803,11 @@ impl WideParts<'_> {
                 m,
                 sink,
                 (&mut x.hc, u.wgt, dense),
-                (&mut s.mixed, readers, &mut x.act_hid.q32),
+                (
+                    &mut s.mixed,
+                    (reads(c, x.fp8.as_ref(), m), readers),
+                    &mut x.act_hid.q32,
+                ),
             )?;
         } else {
             mix(
@@ -2715,7 +2818,11 @@ impl WideParts<'_> {
                 m,
                 sink,
                 (&mut x.hc, u.wgt, &x.dense[u.route]),
-                (&mut s.mixed, readers, &mut x.act_hid.q32),
+                (
+                    &mut s.mixed,
+                    (reads(c, x.fp8.as_ref(), m), readers),
+                    &mut x.act_hid.q32,
+                ),
             )?;
             let entering = (l, FeatureTap::LayerInput);
             if let Some((dt, slot, part)) =
@@ -2771,6 +2878,7 @@ impl WideParts<'_> {
         let p = plan_of(self.plans, l)?;
         let sink = self.c.gpu.layer_sink(l)?;
         let x = &mut *self.x;
+        let r = reads(&self.c, x.fp8.as_ref(), u.m);
         mix(
             &self.c,
             &p.ffn_hc,
@@ -2779,7 +2887,11 @@ impl WideParts<'_> {
             u.m,
             sink,
             (&mut x.hc, u.wgt, &x.dense[u.route]),
-            (&mut u.ffn_x, &p.ffn.shared_inputs(), &mut x.act_hid.q32),
+            (
+                &mut u.ffn_x,
+                (r, &p.ffn.shared_inputs()),
+                &mut x.act_hid.q32,
+            ),
         )
     }
 
@@ -2881,18 +2993,18 @@ impl WideParts<'_> {
 
     /// Layer `l`'s shared expert over unit `u`'s `ffn_x` into its `sh_y`:
     /// gate and up, the SwiGLU into the form the down reads, down, each at
-    /// its resident type ([`site::gated`]).
+    /// its resident type, or the gate and the up by their MXFP8 planes in a
+    /// long unit ([`site::gated`]).
     fn shared(&mut self, u: &mut UnitRows38, l: usize) -> Result<(), GpuError> {
         let p = plan_of(self.plans, l)?;
         let sink = self.c.gpu.layer_sink(l)?;
         let (c, m) = (&self.c, u.m);
         let (s, x) = (&mut *self.s, &mut *self.x);
         let f = &p.ffn;
-        quantize_unheld(c, &f.shared_inputs(), (&*u.ffn_x, m), &mut x.act_hid, sink)?;
-        let site = |name| -> Result<_, GpuError> {
-            let ty = site::resident_type(c.w, "qwen38::wide shared", name)?;
-            Ok((ty, SiteWeight::Resident(name)))
-        };
+        let inputs = f.shared_inputs();
+        let r = stand(c, &mut x.fp8, &inputs, m)?;
+        quantize_unheld(c, (r, &inputs), (&*u.ffn_x, m), &mut x.act_hid, sink)?;
+        let site = |name| r.site("qwen38::wide shared", name);
         let block = Gated {
             w: c.w,
             route: &x.dense[u.route],
@@ -3123,23 +3235,24 @@ fn gdn(
     sink: FaultSink,
 ) -> Result<(), GpuError> {
     let (w, stream, m) = (c.w, c.gpu.stream(), u.m);
+    let r8 = stand(c, &mut x.fp8, &[&gp.qkv, &gp.z, &gp.ssm_out], m)?;
     let Arena38 {
         mixed,
         gdn: g,
         attn,
         ..
     } = s;
-    quantize_unheld(c, &gp.input_sites(), (mixed, m), &mut x.act_hid, sink)?;
+    quantize_unheld(c, (r8, &gp.input_sites()), (mixed, m), &mut x.act_hid, sink)?;
     let dense = &x.dense[u.route];
     let act = (&*mixed, &x.act_hid, m);
     let (k, x_in) = (dense_kernels(c), x.act_hid.input(mixed));
     let gdn_shape = c.geo.gdn();
     let bf16 = {
         let mut half = WindowMut::<u16>::of_mut(&mut g.x, 0, m * gdn_shape.channels())?;
-        site::resident_gemm_bf16(c.gpu, &k, (c.w, &gp.qkv), &x_in, dense, m, &mut half)?
+        site::resident_gemm_bf16(c.gpu, &k, (r8, &gp.qkv), &x_in, dense, m, &mut half)?
     };
     if !bf16 {
-        dense_gemm(c, &gp.qkv, act, dense, &mut g.x)?;
+        dense_gemm(c, (r8, &gp.qkv), act, dense, &mut g.x)?;
     }
     // The joined stack is `2·nv` rows (`plan38::plans` refuses another shape
     // at load), β's rows first and α's next: one product, each row's β then
@@ -3201,7 +3314,7 @@ fn gdn(
     site::resident_gemm_norm_gate(
         c.gpu,
         &k,
-        (w, &gp.z),
+        (r8, &gp.z),
         &x_in,
         dense,
         m,
@@ -3220,7 +3333,7 @@ fn gdn(
         (&[&gp.ssm_out], x.act_attn.views_mut()),
     )?;
     let act = (&*attn, &x.act_attn, m);
-    dense_gemm(c, &gp.ssm_out, act, dense, &mut u.y)
+    dense_gemm(c, (r8, &gp.ssm_out), act, dense, &mut u.y)
 }
 
 /// A selecting attention layer's mixer over unit `u`'s rows and its store
@@ -3257,13 +3370,14 @@ fn qsa(
         attn,
         ..
     } = s;
-    quantize_unheld(c, &qp.input_sites(), (mixed, m), &mut x.act_hid, sink)?;
+    let r8 = stand(c, &mut x.fp8, &[&qp.q, &qp.k, &qp.v], m)?;
+    quantize_unheld(c, (r8, &qp.input_sites()), (mixed, m), &mut x.act_hid, sink)?;
     let table = &x.dense[u.route];
     let act = (&*mixed, &x.act_hid, m);
-    dense_gemm(c, &qp.q, act, table, &mut q.qg)?;
-    dense_gemm(c, &qp.k, act, table, &mut q.k)?;
-    dense_gemm(c, &qp.v, act, table, &mut q.v)?;
-    dense_gemm(c, &qp.idx_k, act, table, &mut q.kr)?;
+    dense_gemm(c, (r8, &qp.q), act, table, &mut q.qg)?;
+    dense_gemm(c, (r8, &qp.k), act, table, &mut q.k)?;
+    dense_gemm(c, (r8, &qp.v), act, table, &mut q.v)?;
+    dense_gemm(c, (r8, &qp.idx_k), act, table, &mut q.kr)?;
     c.k.qsa.enqueue_pool(
         stream,
         PoolArgs {
@@ -3290,7 +3404,7 @@ fn qsa(
             ring: &mut *ring,
         },
     )?;
-    dense_gemm(c, &qp.idx_q, act, table, &mut q.qi)?;
+    dense_gemm(c, (r8, &qp.idx_q), act, table, &mut q.qi)?;
     // The append over the key heads alone: the flashes norm and turn the
     // query heads they read (`QueryNorm`).
     // SAFETY: the per-sequence embedding supplies distinct cache-valid positions.
@@ -3432,9 +3546,12 @@ fn qsa(
         )?;
         r += n;
     }
-    quantize_for(c, &[&qp.out], (attn, m), &mut x.act_attn, sink)?;
+    // The cut unit's rows, which may be too few for the planes the whole unit's sites read.
+    let r8 = stand(c, &mut x.fp8, &[&qp.out], m)?;
+    quantize_for(c, (r8, &[&qp.out]), (attn, m), &mut x.act_attn, sink)?;
     let table = &x.dense[u.route];
-    dense_gemm(c, &qp.out, (attn, &x.act_attn, m), table, &mut u.y)?;
+    let act = (&*attn, &x.act_attn, m);
+    dense_gemm(c, (r8, &qp.out), act, table, &mut u.y)?;
     Ok(split)
 }
 
@@ -3735,7 +3852,7 @@ impl<'a> Gemm38<'a> {
             m,
             fault,
             (hc, u.wgt, &dense[u.route]),
-            (&mut s.mixed, &[], &mut act_hid.q32),
+            (&mut s.mixed, (self.p.c.w.into(), &[]), &mut act_hid.q32),
         )?;
         // Row m − 1 of `mixed` (1 <= m <= rows, the walk refused anything
         // else).

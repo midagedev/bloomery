@@ -25,7 +25,7 @@
 //! K-quant one accumulates in another order over the same quantized input, a Q8_0 one also reads
 //! its input as signed bytes where the step's gemv keeps the f32 values.
 //!
-//! A unit's expert slots are at most [`GEMM_SLOT_CAP`], so [`Cfg::ffn_rows`] is at most 8,192 at the
+//! A unit's expert slots are at most [`GEMM_SLOT_CAP`], so [`Cfg::ffn_rows`] is at most 25,600 at the
 //! top 16. A walk over a tier's experts (the host union, the expert stream) is the tier's port on this
 //! walk's routed block, which this file does not carry.
 
@@ -114,6 +114,8 @@ const MCOL: usize = 8;
 
 /// The router's picks a token and its experts.
 const N_USED: usize = <Router as RouterEntry>::N_USED;
+/// The most rows a feed-forward unit takes: its experts' slots fill [`GEMM_SLOT_CAP`].
+pub const FFN_MAX: usize = GEMM_SLOT_CAP / N_USED;
 const N_EXPERT: usize = <Router as RouterEntry>::N_EXPERT;
 
 fn shape(detail: impl Into<String>) -> GpuError {
@@ -159,7 +161,7 @@ impl Cfg {
                 "{self:?}: an attention chunk holds at most {Q_MAX} rows (the index ring's)"
             )));
         }
-        if ffn_rows * N_USED > GEMM_SLOT_CAP {
+        if ffn_rows > FFN_MAX {
             return Err(shape(format!(
                 "{self:?}: {ffn_rows} rows of {N_USED} slots pass the GEMM's {GEMM_SLOT_CAP}"
             )));

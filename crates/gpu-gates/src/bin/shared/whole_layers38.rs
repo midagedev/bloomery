@@ -43,6 +43,9 @@
 //! half of its slots, so four layers lend two layers' experts at the most and leave nothing for the rows.
 //! [`two_segments`] is its clause, on a generated file of eight.
 //!
+//! [`far`] walks a longer prompt, whose one walk routes more slots at once than 8,192 rows of sixteen: as one
+//! walk, as five and as the whole card's ubatches, bit for bit.
+//!
 //! A card that shares the host's memory arms no walk, by name, and nothing else runs there.
 
 use std::collections::BTreeMap;
@@ -106,6 +109,12 @@ const _: () = assert!(!CROSS_RUN.is_multiple_of(UB) && CROSS_RUN < IDS / 2);
 const LEAST: usize = 2_500;
 const SHORT: usize = 2_400;
 const _: () = assert!(IDS >= 2 * LEAST && IDS > NARROW && SHORT < LEAST);
+
+/// A prompt whose walk takes more than 131,072 slots in one run, at the eight a row of Qwen4 and the ten of
+/// Flash-Next: 147,456 and 184,320.
+const FAR: usize = 18 * UB;
+const FAR_CTX: usize = 32_768;
+const _: () = assert!(FAR * 8 > 131_072 && FAR < FAR_CTX);
 
 /// Where the second of two calls starts, at a unit's start ahead of the checkpoint. Each call is under the
 /// least of the load's own rule with its K/V on the card, two ubatches of 4,096 rows, and over the least
@@ -386,6 +395,7 @@ fn said(ran: Result<u32, GpuError>) -> String {
 /// The values a load of the clause is made from, its experts on the card.
 struct Load<'a> {
     path: &'a Path,
+    ctx: usize,
     host: HostCfg,
     levers: PlanLevers,
     kv_host: KvHost,
@@ -399,6 +409,7 @@ impl<'a> Load<'a> {
     fn whole(path: &'a Path, host: HostCfg) -> Load<'a> {
         Load {
             path,
+            ctx: CTX,
             host,
             levers: PlanLevers::default(),
             kv_host: KvHost::Off,
@@ -429,7 +440,7 @@ impl<'a> Load<'a> {
     fn args(&self, experts: Experts, residency: Residency) -> Result<Open38<'_>, GateError> {
         Ok(Open38 {
             card: tier::card(crate::gate_card::card)?,
-            ctx: CTX,
+            ctx: self.ctx,
             ub: UB,
             experts,
             slots: self.slots,
@@ -545,7 +556,7 @@ impl Case {
             seats: self.seats,
             segments: self.segments,
             least: self.least,
-            most: self.most,
+            most: Some(self.most),
             route: self.route,
             ..BulkArm38::lent()
         };
@@ -642,9 +653,9 @@ impl Case {
 fn halves(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<bool, GateError> {
     let (ids, want) = held;
     let (gpu, w, body) = m.body_parts(WHAT)?;
-    let unset = body.arm_bulk(gpu, w, (None, None))?;
+    let unset = body.arm_bulk(gpu, w, (None, [None; 2]))?;
     let on = body
-        .arm_bulk(gpu, w, (Some(true), None))
+        .arm_bulk(gpu, w, (Some(true), [None; 2]))
         .err()
         .map_or_else(|| "accepted".to_owned(), |e| e.to_string());
     let short = "a long prompt borrows";
@@ -1194,7 +1205,7 @@ pub fn two_segments(path: &Path, host: HostCfg) -> Result<bool, GateError> {
             ..BulkArm38::lent()
         },
     )?;
-    let own = body.arm_bulk(gpu, w, (None, None))?;
+    let own = body.arm_bulk(gpu, w, (None, [None; 2]))?;
     let pair = (lent_bytes(&one), lent_bytes(&own));
     let mut ok = own.starts_with("bulk_prompt=on (default) ")
         && matches!(pair, (Some(one), Some(two)) if one > 0 && two == 2 * one);
@@ -1203,8 +1214,9 @@ pub fn two_segments(path: &Path, host: HostCfg) -> Result<bool, GateError> {
          {}",
         verdict(ok)
     );
+    // The price cuts this file's walks at two ubatches, so the least is under that.
     let set = BulkArm38 {
-        least: Some(LEAST),
+        least: Some(UB),
         route: CROSS_RUN,
         ..BulkArm38::lent()
     };
@@ -1216,15 +1228,21 @@ pub fn two_segments(path: &Path, host: HostCfg) -> Result<bool, GateError> {
     let body = m.body_parts(WHAT)?.2;
     let (took, went) = (body.take_bulk().unwrap_or_default(), body.bulk_went());
     let parts = got.parted(&want);
-    // Both widths such an arm tries hold the whole prompt, so it is one walk: in runs of the route, and where the
-    // slots lend too little for those, with each unit's experts on their own, which it says.
-    let narrower = went
-        .as_ref()
-        .is_none_or(|why| why.contains("each unit's experts on their own"));
-    let walked = took.ids == IDS && took.walks == 1 && narrower && parts.is_empty();
+    // The walks are as the width the call's price asks first cuts its units: three of 2,048 rows, a run of four
+    // layers' experts at 4 ms and a row's way back at 7 us [derived]. Where the slots lend too
+    // little for it in runs of the route, each unit's experts go on their own, or the prompt walks at another of the
+    // widths; it says which.
+    let widths = body.bulk_widths(IDS);
+    let cut = |width: &usize| IDS.div_ceil(UB).div_ceil(width / UB);
+    let asked = match &went {
+        None => widths.first().map(cut) == Some(took.walks),
+        Some(why) => widths.iter().any(|w| cut(w) == took.walks) && why.contains("rows at a time"),
+    };
+    let walked = took.ids == IDS && asked && parts.is_empty();
     println!(
-        "{WHAT} walks of the load's own segments: {} ids in {} walks of whole layers (want {IDS} in one), {} experts \
-         copied, said {went:?}; apart from the whole card's ubatches: {parts:?} {}",
+        "{WHAT} the load's own walks: {} ids in {} walks of whole layers (want {IDS} as one of the widths \
+         {widths:?} cuts them, the first unless it says why), {} experts copied, said {went:?}; apart from the \
+         whole card's ubatches: {parts:?} {}",
         took.ids,
         took.walks,
         took.lane.experts,
@@ -1253,8 +1271,8 @@ pub fn two_segments(path: &Path, host: HostCfg) -> Result<bool, GateError> {
 fn refused(all: &Load<'_>) -> Result<bool, GateError> {
     let mut m = all.open(Residency::Off)?;
     let (gpu, w, body) = m.body_parts(WHAT)?;
-    let unset = body.arm_bulk(gpu, w, (None, None))?;
-    let on = (body.arm_bulk(gpu, w, (Some(true), None)).err())
+    let unset = body.arm_bulk(gpu, w, (None, [None; 2]))?;
+    let on = (body.arm_bulk(gpu, w, (Some(true), [None; 2])).err())
         .map_or_else(|| "accepted".to_owned(), |e| e.to_string());
     let why = "the card shares the host's memory";
     let ok = unset.starts_with("bulk_prompt=off (")
@@ -1272,6 +1290,53 @@ fn refused(all: &Load<'_>) -> Result<bool, GateError> {
 fn prompt_ids() -> Result<Vec<u32>, GateError> {
     let prose = prose_ids("qwen4exp", PROSE)?;
     Ok((0..IDS).map(|i| prose[i % PROSE]).collect())
+}
+
+/// [`FAR`] ids on loads of the file at `path`: one walk, its experts routed in one run, leaves what five walks
+/// and the ubatches of a card that holds every expert leave, bit for bit.
+///
+/// Mutant: the slots a block of the route's fill walks ended at 131,072 (`gemm/remap.rs`, `block_chunk`'s `end`) list
+/// none of the last rows' and the one walk's logits and last stores part from both.
+fn far(path: &Path, host: HostCfg) -> Result<bool, GateError> {
+    let prose = prose_ids("qwen4exp", PROSE)?;
+    let ids: Vec<u32> = (0..FAR).map(|i| prose[i % PROSE]).collect();
+    let all = Load {
+        ctx: FAR_CTX,
+        ..Load::whole(path, host)
+    };
+    let whole = all.facts(Experts::Card)?;
+    let want = stood(&mut all.open(Residency::Off)?, &ids, WINDOW)?;
+    let (load, facts) = all.leaving(&whole, (whole.card_experts / 2, KvHost::Off))?;
+    let mut m = load.open(Load::residency(&facts.n_l)?)?;
+    let mut ok = true;
+    for (name, most, walks) in [
+        ("a long prompt, one walk", FAR, 1),
+        ("a long prompt, five walks", NARROW, 5),
+    ] {
+        let case = Case {
+            name,
+            seats: Seats::Own { past: PAST },
+            segments: 2,
+            least: Some(LEAST),
+            most,
+            walks,
+            route: most,
+        };
+        case.arm(&mut m)?;
+        let got = stood(&mut m, &ids, WINDOW).map_err(|e| format!("{WHAT} {name}: {e}"))?;
+        let parts = got.parted(&want);
+        let took = m.body_parts(WHAT)?.2.take_bulk().unwrap_or_default();
+        let held = parts.is_empty() && (took.ids, took.walks) == (FAR, walks);
+        println!(
+            "{WHAT} {name}: {} ids in {} walks of whole layers (want {FAR} in {walks}); apart from the whole \
+             card's ubatches: {parts:?} {}",
+            took.ids,
+            took.walks,
+            verdict(held)
+        );
+        ok &= held;
+    }
+    Ok(ok)
 }
 
 /// Clause (bk) (the module header) on the file at `path`, loaded under `host`.
@@ -1297,7 +1362,7 @@ pub fn clause(path: &Path, host: HostCfg) -> Result<bool, GateError> {
         let held = Load::residency(&whole.n_l)?;
         let mut m = all.open(held)?;
         let (gpu, w, body) = m.body_parts(WHAT)?;
-        let unset = body.arm_bulk(gpu, w, (None, None))?;
+        let unset = body.arm_bulk(gpu, w, (None, [None; 2]))?;
         let want = format!(
             "bulk_prompt=off (layer {} holds no expert on the card)",
             whole.host_only[0]
@@ -1320,7 +1385,7 @@ pub fn clause(path: &Path, host: HostCfg) -> Result<bool, GateError> {
     let (want, mean, width, mut ok) = {
         let mut m = all.open(Residency::Off)?;
         let (gpu, w, body) = m.body_parts(WHAT)?;
-        let unset = body.arm_bulk(gpu, w, (None, None))?;
+        let unset = body.arm_bulk(gpu, w, (None, [None; 2]))?;
         let ok = unset.starts_with("bulk_prompt=off (no residency machine");
         println!("{WHAT} every expert on the card: {unset:?} {}", verdict(ok));
         let want = routed(&mut m, &ids, WINDOW)?;
@@ -1365,6 +1430,7 @@ pub fn clause(path: &Path, host: HostCfg) -> Result<bool, GateError> {
         ok &= run(&mut m, held, facts.host_experts)?;
     }
     ok &= whole_draft38::clause(&all, &ids)?;
+    ok &= far(path, host)?;
     println!("{CLAUSE} {}", verdict(ok));
     Ok(ok)
 }

@@ -67,9 +67,11 @@
 //! `hc_gated_norm_4w16_bf16`), and the
 //! down, its inject rows and the mix read those values. The down and an
 //! inject site's inject rows are one product (`hc_gated_down_mma_4`,
-//! [`HcDownRows`]; `gemm/f32tile/fine.rs` says why in small blocks): the
-//! inject rows below the down's, rounded to BF16 as they are staged, so `xn`
-//! is read once;
+//! [`HcDownRows`]; `hc_gated_down_fine_4` in smaller blocks): the inject
+//! rows below the down's, rounded to BF16 as they are staged, so `xn` is
+//! read once, and the row's values are cut into [`down_parts`] products
+//! whose dots the glue sums in order, so its blocks fill the card
+//! ([`DownForm`]);
 //! two glue entries finish the rule —
 //! `hc_gated_lo_4x320` (`silu(·/4)` of each down row, `2·σ(·/4)` of each
 //! inject row) and `hc_gated_mix_4` (`(xn_0·σ(g_0), fma for the rest)·¼`,
@@ -87,8 +89,9 @@ use crate::gemm::{
     Bf16Cols, Bf16Out, Bf16Rows, Bf16WordCols, F32Cols, F32Rows, Gemm32Args, Gemm32Kernels,
     Gemm32Weight, GemmAct32, GemmInput, GemmRoute, HcUpMixArgs, MMA_COLS, MMA_ROWS, MMA_THREADS,
     MMA_WARP_COLS, MMA_WARP_ROWS, MMA_WARP_SCRATCH, MmaCols, MmaForm, MmaRows, MmaTile, OutForm,
-    STAGE_FLOATS, STAGES, TileRows, bf16_mma_fine_body, bf16_mma_launch, bf16_mma_tile,
-    fine_launch_words, form_col, land_values, mma_tile_origin, store_refused,
+    STAGE_FLOATS, STAGES, TileRows, bf16_mma_body, bf16_mma_fine_body, bf16_mma_launch,
+    bf16_mma_tile, fine_grid, form_col, land_values, mma_grid, mma_launch_words, mma_tile_origin,
+    store_refused,
 };
 use crate::host::bulk::Cells;
 use crate::linear::{sigmoid, silu};
@@ -2429,34 +2432,31 @@ fn hc_stream_row(hidden: usize, row: usize) -> usize {
 struct HcUpRows<'a> {
     words: &'a [u32],
     hidden: usize,
-    rank: usize,
-}
-
-impl HcUpRows<'_> {
-    /// The stored value of logical value `at`: logical rows interleave the streams.
-    #[inline(always)]
-    fn stored_at(self, at: usize) -> usize {
-        hc_stream_row(self.hidden, at / self.rank) * self.rank + at % self.rank
-    }
 }
 
 impl TileRows for HcUpRows<'_> {
     #[inline(always)]
     unsafe fn stage(self, dst: *mut f32, at: usize) {
-        // SAFETY: the logical row is live, and RANK preserves the aligned
-        // four-value piece. The permutation stays inside the checked weight.
-        unsafe { Bf16Rows(self.words).stage(dst, self.stored_at(at)) };
+        // SAFETY: `at` counts from `line_at`'s start of a live row, so the
+        // aligned four-value piece lies inside the checked weight.
+        unsafe { Bf16Rows(self.words).stage(dst, at) };
+    }
+
+    /// Logical rows interleave the streams: row `line` is stored row
+    /// [`hc_stream_row`].
+    #[inline(always)]
+    fn line_at(self, line: usize, k: usize) -> usize {
+        hc_stream_row(self.hidden, line) * k
     }
 }
 
 impl MmaRows for HcUpRows<'_> {
     type Piece = ();
-    const REPLAY_ROWS: usize = 2;
 
     #[inline(always)]
     unsafe fn fetch(self, dst: *mut u32, at: usize) {
-        // SAFETY: as in `stage`, RANK preserves the aligned eight-value piece.
-        unsafe { Bf16Rows(self.words).fetch(dst, self.stored_at(at)) };
+        // SAFETY: as in `stage`, an aligned eight-value piece of a live row.
+        unsafe { Bf16Rows(self.words).fetch(dst, at) };
     }
 }
 
@@ -2465,12 +2465,78 @@ impl MmaRows for HcUpRows<'_> {
 /// past `split` (the down's values) the inject's value `at - split`. The
 /// MMA tile stages an inject piece rounded to BF16 ([`land_values`]) as it
 /// fetches it, so a thread holds no inject values across an MMA step; the
-/// exact replay stages its F32 values.
+/// exact replay stages its F32 values. A block multiplies one part of every
+/// row, `at` values from `part` ([`down_parts`]), over the same part of the
+/// columns ([`HcDownCols`]); `tile` is its tile of the part's product.
 #[derive(Clone, Copy)]
 struct HcDownRows<'a> {
     down: &'a [u32],
     inject: &'a [f32],
     split: usize,
+    wide: usize,
+    part: usize,
+    tile: usize,
+}
+
+/// The normed streams' BF16 words under [`HcDownRows`]: values `part ..` of
+/// each column of `wide`.
+#[derive(Clone, Copy)]
+struct HcDownCols<'a> {
+    words: &'a [u32],
+    wide: usize,
+    part: usize,
+}
+
+impl TileRows for HcDownCols<'_> {
+    #[inline(always)]
+    unsafe fn stage(self, dst: *mut f32, at: usize) {
+        // SAFETY: this fn's contract is the words' own over the same offsets.
+        unsafe { Bf16Rows(self.words).stage(dst, at) };
+    }
+
+    #[inline(always)]
+    fn line_at(self, line: usize, _: usize) -> usize {
+        line * self.wide + self.part
+    }
+}
+
+impl<'a> MmaCols for HcDownCols<'a> {
+    type Piece = ();
+    type Exact = HcDownCols<'a>;
+
+    #[inline(always)]
+    fn exact(&self) -> HcDownCols<'a> {
+        *self
+    }
+
+    #[inline(always)]
+    fn col_at(self, c: usize, k: usize) -> usize {
+        self.line_at(c, k)
+    }
+
+    #[inline(always)]
+    unsafe fn refused(self, c: usize) -> bool {
+        // SAFETY: this fn's contract.
+        unsafe { Bf16WordCols(self.words).refused(c) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch(self, dst: *mut u32, at: usize) {
+        // SAFETY: this fn's contract is the words' own over the same offsets.
+        unsafe { MmaCols::fetch(Bf16WordCols(self.words), dst, at) };
+    }
+
+    #[inline(always)]
+    unsafe fn land(piece: (), dst: *mut u32) -> bool {
+        // SAFETY: this fn's contract.
+        unsafe { <Bf16WordCols<'_> as MmaCols>::land(piece, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn landed_fits(dst: *const u32) -> bool {
+        // SAFETY: this fn's contract.
+        unsafe { <Bf16WordCols<'_> as MmaCols>::landed_fits(dst) }
+    }
 }
 
 impl TileRows for HcDownRows<'_> {
@@ -2486,12 +2552,24 @@ impl TileRows for HcDownRows<'_> {
             unsafe { F32Rows(self.inject).stage(dst, at - self.split) };
         }
     }
+
+    #[inline(always)]
+    fn line_at(self, line: usize, _: usize) -> usize {
+        line * self.wide + self.part
+    }
 }
 
 impl MmaRows for HcDownRows<'_> {
     /// Whether an inject piece's values pass `mma_fits`; true for a down
     /// piece, copied as its words.
     type Piece = bool;
+    /// 320 + 4 rows fill 68 of the last row tile's 128.
+    const SKIPS_DEAD: bool = true;
+
+    #[inline(always)]
+    fn tile(self) -> usize {
+        self.tile
+    }
 
     #[inline(always)]
     unsafe fn fetch(self, dst: *mut u32, at: usize) -> bool {
@@ -2580,17 +2658,21 @@ fn mix_slot(row: usize, col: usize) -> usize {
     line * 32 + (((row % 2) * MIX_COLS + col) ^ swap)
 }
 
-/// Mixes the tile's gates: each pass stores the gates of [`MIX_COLS`] of the
-/// warp's columns in its scratch ([`mix_slot`]), and each lane then mixes the
-/// streams of one hidden index of the warp's rows for every
+/// Mixes the tile's gates: each pass stores [`MIX_COLS`] of the warp's
+/// columns of up values in its scratch ([`mix_slot`]), and each lane then
+/// mixes the streams of one hidden index of the warp's rows for every
 /// [`MIX_STEP_COLS`]-th column, so a lane-wide step reads and writes sixteen
-/// consecutive values of two columns.
+/// consecutive values of two columns. The lane that mixes a value takes its
+/// gate: while the warp still holds the other pass's values, a thread holds
+/// two columns' streams beside them and no more, which keeps the kernel at
+/// two blocks an SM.
 ///
 /// # Safety
 /// All 256 threads call converged. The tile and spans come from the checked
 /// HC launch, `xn` the normed streams' BF16 words, and `scratch` is the
-/// warp's [`MmaTile::warp_scratch`] after `needs_replay`. If FROM_G, replay
-/// completed before this call; otherwise the completed MMA values are used.
+/// warp's [`MmaTile::warp_scratch`] after `needs_replay`. If FROM_G, the
+/// tile's store and replay completed before a barrier ahead of this call and
+/// `g` holds its values; otherwise the completed MMA values are used.
 #[inline(always)]
 #[allow(
     clippy::too_many_arguments,
@@ -2599,7 +2681,7 @@ fn mix_slot(row: usize, col: usize) -> usize {
 unsafe fn mma_mix<const FROM_G: bool>(
     tile: &MmaTile,
     xn: &[u32],
-    g: &mut DisjointSlice<f32>,
+    g: *const f32,
     hid: usize,
     m: u32,
     fault: FaultSink,
@@ -2614,47 +2696,44 @@ unsafe fn mma_mix<const FROM_G: bool>(
     for pass in 0..MMA_WARP_COLS / MIX_COLS {
         thread::__unroll_config::<0>();
         let first = c0 + pass * MIX_COLS;
-        for mi in 0..MMA_WARP_ROWS / 16 {
-            thread::__unroll_config::<0>();
-            for half in 0..MIX_COLS / 8 {
+        if !FROM_G {
+            for mi in 0..MMA_WARP_ROWS / 16 {
                 thread::__unroll_config::<0>();
-                for i in 0..4 {
+                for half in 0..MIX_COLS / 8 {
                     thread::__unroll_config::<0>();
-                    let cell = mi * 16 + (pass * MIX_COLS / 8 + half) * 4 + i;
-                    let (r, c) = tile.coordinates(cell);
-                    let value = if FROM_G {
-                        if r < wide && c < m as usize {
-                            // SAFETY: replay completed and this thread owns the live cell.
-                            unsafe { *g.get_unchecked_mut(c * wide + r) }
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        tile.value(cell)
-                    };
-                    // SAFETY: the cell's row lies in the warp's rows and its
-                    // column in this pass's, so the slot is inside the
-                    // scratch, this lane's alone.
-                    unsafe { *scratch.add(mix_slot(r - r0, c - first)) = gate_value(value) };
+                    for i in 0..4 {
+                        thread::__unroll_config::<0>();
+                        let cell = mi * 16 + (pass * MIX_COLS / 8 + half) * 4 + i;
+                        let (r, c) = tile.coordinates(cell);
+                        // SAFETY: the cell's row lies in the warp's rows and its
+                        // column in this pass's, so the slot is inside the
+                        // scratch, this lane's alone.
+                        unsafe { *scratch.add(mix_slot(r - r0, c - first)) = tile.value(cell) };
+                    }
                 }
             }
+            warp::sync_mask(u32::MAX);
         }
-        warp::sync_mask(u32::MAX);
         for t in 0..MIX_COLS / MIX_STEP_COLS {
-            thread::__unroll_config::<0>();
+            thread::__unroll_config::<2>();
             let pc = step_col + t * MIX_STEP_COLS;
             let col = first + pc;
             if h < hid && col < m as usize {
                 let mut acc = 0.0f32;
                 for s in 0..STREAMS {
                     thread::__unroll_config::<0>();
-                    // SAFETY: row STREAMS·q + s, column `pc` of the scratch,
-                    // published by the warp sync above.
-                    let sg = unsafe { *scratch.add(mix_slot(STREAMS * q + s, pc)) };
-                    let at = col * wide + hc_stream_row(hid, h * STREAMS + s);
+                    let value = if FROM_G {
+                        // SAFETY: the tile's stored live cell of logical row
+                        // STREAMS·h + s and column col, published by the barrier.
+                        unsafe { *g.add(col * wide + STREAMS * h + s) }
+                    } else {
+                        // SAFETY: row STREAMS·q + s, column `pc` of the scratch,
+                        // published by the warp sync above.
+                        unsafe { *scratch.add(mix_slot(STREAMS * q + s, pc)) }
+                    };
                     // SAFETY: this live column/hidden pair addresses its stream in xn.
-                    let x = unsafe { Bf16Words(xn).at(at) };
-                    acc = mix_step(acc, x, sg, s);
+                    let x = unsafe { Bf16Words(xn).at(col * wide + s * hid + h) };
+                    acc = mix_step(acc, x, gate_value(value), s);
                 }
                 // SAFETY: only this lane stores this hidden value and column.
                 unsafe { store_mix(acc, col * hid + h, fault, mixed) };
@@ -2699,9 +2778,8 @@ pub(crate) unsafe fn up_mma_mix_body<F: OutForm>(
     let rows = HcUpRows {
         words: w,
         hidden: hid,
-        rank: r,
     };
-    let origin = mma_tile_origin::<HcUpRows<'_>>(wide, m as usize);
+    let origin = mma_tile_origin(rows, wide, m as usize);
     // Ask L2 for the tile's XN_LINES spans of xn, thread `tid` spans `tid`
     // and `tid + MMA_THREADS`, so the mix after the MMA finds them there.
     // A hint: it reads nothing into registers and changes no value.
@@ -2738,10 +2816,13 @@ pub(crate) unsafe fn up_mma_mix_body<F: OutForm>(
         thread::sync_threads();
         // SAFETY: stores are published and the exact owner uses the same spans.
         unsafe { tile.replay(rows, F32Rows(lo), (wide, r, m as usize), g, sh) };
-        // SAFETY: replay finished; g, xn and mixed cover this tile.
+        let g = g.as_mut_ptr().cast_const();
+        // SAFETY: replay ended in a barrier; g, xn and mixed cover this tile.
         unsafe { mma_mix::<true>(&tile, xn, g, hid, m, fault, mixed, scratch) };
     } else {
-        // SAFETY: no replay is needed; the checked live cells remain in registers.
+        let g = core::ptr::null();
+        // SAFETY: no replay is needed; the checked live cells remain in
+        // registers, and g is not read.
         unsafe { mma_mix::<false>(&tile, xn, g, hid, m, fault, mixed, scratch) };
     }
     if F::WRITES
@@ -2772,7 +2853,7 @@ mod hc_wide_kernels {
     /// Interleave four streams in MMA rows and mix g through shared memory,
     /// unstored, with the normed streams' BF16 words `xn`.
     #[kernel]
-    #[launch_bounds(256)]
+    #[launch_bounds(256, 2)]
     #[launch_contract(
         domain = 1,
         block = (256, 1, 1),
@@ -2816,7 +2897,7 @@ mod hc_wide_kernels {
     /// [`hc_gated_up_mma_mix_4`], also writing `mixed`'s BF16 form: its
     /// words and each column's refusal word, zero before the launch.
     #[kernel]
-    #[launch_bounds(256)]
+    #[launch_bounds(256, 2)]
     #[launch_contract(
         domain = 1,
         block = (256, 1, 1),
@@ -3087,7 +3168,9 @@ mod hc_wide_kernels {
     /// One warp per column writes the F32 bottleneck, its BF16 words and
     /// tensor-core refusal, and the inject's combine weights. Dots are
     /// `[m][rank]`, then `[m][4]` with `inject`; with `packed` they are
-    /// `[m][rank + 4]`, a column's inject dots after its down dots.
+    /// `[m][rank + 4]`, a column's inject dots after its down dots. `parts`
+    /// such products of `m` columns lie back to back, and a dot is their sum
+    /// in the parts' order ([`down_parts`]).
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(
@@ -3097,8 +3180,9 @@ mod hc_wide_kernels {
             rank > 0,
             inject <= 1,
             packed <= 16 * inject,
+            parts > 0,
             dots.len() >= m * (rank + 4 * inject),
-            dots.len() >= m * (rank + packed),
+            dots.len() >= parts * m * (rank + packed),
             lo.len() >= m * rank,
             2 * lo_words.len() >= m * rank,
             lo_refused.len() >= m,
@@ -3119,6 +3203,7 @@ mod hc_wide_kernels {
         m: u32,
         inject: u32,
         packed: u32,
+        parts: u32,
         fault: FaultSink,
         mut lo: DisjointSlice<f32>,
         mut lo_words: DisjointSlice<u32>,
@@ -3129,6 +3214,8 @@ mod hc_wide_kernels {
         let lane = warp::lane_id() as usize;
         let r = rank as usize;
         let stride = r + packed as usize;
+        // From one part's product to the next.
+        let span = m as usize * stride;
         let mut fits = true;
         if c < m as usize {
             let mut piece = lane;
@@ -3139,6 +3226,18 @@ mod hc_wide_kernels {
                 // a multiple of 32).
                 let mut v =
                     unsafe { F32Cols(dots).fetch(core::ptr::null_mut(), c * stride + 8 * piece) };
+                let mut part = 1usize;
+                while part < parts as usize {
+                    let at = part * span + c * stride + 8 * piece;
+                    // SAFETY: the same piece of a later part's product, inside
+                    // the checked span.
+                    let p = unsafe { F32Cols(dots).fetch(core::ptr::null_mut(), at) };
+                    for j in 0..8 {
+                        thread::__unroll_config::<8>();
+                        v[j] += p[j];
+                    }
+                    part += 1;
+                }
                 for j in 0..8 {
                     thread::__unroll_config::<8>();
                     let d = v[j];
@@ -3172,7 +3271,14 @@ mod hc_wide_kernels {
             m as usize * r + j
         };
         // SAFETY: this live column's inject dot lies in the checked span.
-        let v = unsafe { *dots.get_unchecked(at) };
+        let mut v = unsafe { *dots.get_unchecked(at) };
+        let mut part = 1usize;
+        while part < parts as usize {
+            // SAFETY: the same dot of a later part's product (`packed`: the
+            // parts are whole products), inside the checked span.
+            v += unsafe { *dots.get_unchecked(part * span + at) };
+            part += 1;
+        }
         let w = if v.is_finite() {
             2.0 * sigmoid(v * INV)
         } else {
@@ -3239,11 +3345,14 @@ mod hc_wide_kernels {
     }
 
     /// The down over the normed streams' BF16 words as one BF16 tensor-core
-    /// product ([`HcDownRows`], `bf16_mma_fine_body`), with an inject site's
+    /// product ([`HcDownRows`], `bf16_mma_body`), with an inject site's
     /// (`inject` 1) inject rows below the down's: `y[c·(rank + 4·inject) +
     /// r]`, row `r < rank` the down's dot of column `c` and row `rank + s` the
     /// inject's, each cell of an out-of-range operand replayed on the exact
-    /// F32 owner over the widened words.
+    /// F32 owner over the widened words. The grid runs the product's tiles
+    /// `parts` times, pass `p` over values `p·K .. (p + 1)·K` of every row and
+    /// column (`K = 4·hidden / parts`, a multiple of 64) into the `p`-th
+    /// `m·(rank + 4·inject)` cells of `y`.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(
@@ -3254,10 +3363,11 @@ mod hc_wide_kernels {
             rank > 0,
             m > 0,
             inject <= 1,
+            parts > 0,
             2 * down.len() >= rank * 4 * hidden,
             inj.len() >= inject * 16 * hidden,
             2 * xn.len() >= m * 4 * hidden,
-            y.len() >= m * (rank + 4 * inject)
+            y.len() >= parts * m * (rank + 4 * inject)
         )
     )]
     #[allow(
@@ -3272,33 +3382,244 @@ mod hc_wide_kernels {
         rank: u32,
         m: u32,
         inject: u32,
+        parts: u32,
         mut y: DisjointSlice<f32>,
     ) {
         static mut STAGE: SharedArray<f32, { STAGES * STAGE_FLOATS }, 16> = SharedArray::UNINIT;
         // SAFETY: this block's aligned shared allocation, without a reference.
         let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) };
-        let wide = STREAMS * hidden as usize;
-        let r = rank as usize;
-        let rows = HcDownRows {
-            down,
-            inject: inj,
-            split: r * wide,
-        };
-        let n_rows = r + STREAMS * inject as usize;
-        // SAFETY: the checked launch supplies 256 converged threads, the fine
-        // grid, the aligned normed streams' words and weights and the output
-        // spans of the contract: `rank` BF16 rows, with an inject 4 F32 rows
-        // below them, of 4·hidden values.
-        unsafe {
-            bf16_mma_fine_body(
-                rows,
-                Bf16WordCols(xn),
-                (n_rows as u32, wide as u32, m),
-                &mut y,
-                sh,
-            )
-        };
+        let of = (hidden, rank, m);
+        // SAFETY: the launch contract above, its grid the parts' whole
+        // tiles, and this block's own stages.
+        unsafe { down_part_body::<false>((down, inj, xn), of, (inject, parts), &mut y, sh) };
     }
+
+    /// [`hc_gated_down_mma_4`] in the blocks of `bf16_mma_fine_body`, bit for
+    /// bit.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            hidden > 0,
+            rank > 0,
+            m > 0,
+            inject <= 1,
+            parts > 0,
+            2 * down.len() >= rank * 4 * hidden,
+            inj.len() >= inject * 16 * hidden,
+            2 * xn.len() >= m * 4 * hidden,
+            y.len() >= parts * m * (rank + 4 * inject)
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    pub fn hc_gated_down_fine_4(
+        down: &[u32],
+        inj: &[f32],
+        xn: &[u32],
+        hidden: u32,
+        rank: u32,
+        m: u32,
+        inject: u32,
+        parts: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut STAGE: SharedArray<f32, { STAGES * STAGE_FLOATS }, 16> = SharedArray::UNINIT;
+        // SAFETY: this block's aligned shared allocation, without a reference.
+        let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) };
+        let of = (hidden, rank, m);
+        // SAFETY: the launch contract above, its grid the parts' fine
+        // tiles, and this block's own stages.
+        unsafe { down_part_body::<true>((down, inj, xn), of, (inject, parts), &mut y, sh) };
+    }
+}
+
+/// A block of a wide BF16 down: its tile, whole or `FINE`, of its part of the
+/// rows' values ([`DownForm`]).
+///
+/// # Safety
+/// All 256 threads of the block call converged, under `hc_gated_down_mma_4`'s
+/// launch contract over a grid of the parts' tiles, with `sh` the block's own
+/// aligned `STAGES * STAGE_FLOATS` shared values.
+#[inline(always)]
+unsafe fn down_part_body<const FINE: bool>(
+    (down, inj, xn): (&[u32], &[f32], &[u32]),
+    (hidden, rank, m): (u32, u32, u32),
+    (inject, parts): (u32, u32),
+    y: &mut DisjointSlice<f32>,
+    sh: *mut f32,
+) {
+    let wide = STREAMS * hidden as usize;
+    let r = rank as usize;
+    let n_rows = r + STREAMS * inject as usize;
+    let tiles = if FINE {
+        fine_grid(n_rows, m as usize)
+    } else {
+        mma_grid(n_rows, m as usize)
+    };
+    let block = thread::blockIdx_x() as usize;
+    let (p, tile) = (block / tiles, block % tiles);
+    if p >= parts as usize {
+        return; // block-uniform, before the first barrier
+    }
+    let k = wide / parts as usize;
+    let part = p * k;
+    let rows = HcDownRows {
+        down,
+        inject: inj,
+        split: r * wide,
+        wide,
+        part,
+        tile,
+    };
+    let cols = HcDownCols {
+        words: xn,
+        wide,
+        part,
+    };
+    let cells = m as usize * n_rows;
+    // SAFETY: part p's cells lie inside y (this fn's contract), and no
+    // block of another part writes them.
+    let mut y = unsafe { DisjointSlice::from_raw_parts(y.as_mut_ptr().add(p * cells), cells) };
+    // SAFETY: the checked launch supplies 256 converged threads, the tile's
+    // grid of every part, the aligned normed streams' words and weights and
+    // the output spans of the contract: `rank` BF16 rows, with an inject 4
+    // F32 rows below them, of 4·hidden values, whose part p the row and
+    // column starts keep inside each.
+    unsafe {
+        if FINE {
+            bf16_mma_fine_body(rows, cols, (n_rows as u32, k as u32, m), &mut y, sh);
+        } else {
+            bf16_mma_body(rows, cols, n_rows as u32, k as u32, m, &mut y, sh);
+        }
+    }
+}
+
+/// Parts a wide BF16 down cuts its rows' `wide` values into ([`DownForm`]):
+/// one product a part, their dots summed in the parts' order. They fix the
+/// down's bits, so they are a function of the row alone and a column's values
+/// stay a function of the column: not of the columns beside it nor of the
+/// card. One part where a part would be no multiple of the tile's 64 values,
+/// or the parts' dots would not fit the up's rows they stand in.
+pub fn down_parts(geo: Geometry) -> usize {
+    let wide = geo.wide();
+    if wide.is_multiple_of(DOWN_PARTS * 64) && DOWN_PARTS * (geo.r() + STREAMS) <= wide {
+        DOWN_PARTS
+    } else {
+        1
+    }
+}
+
+/// [`down_parts`] of a row it cuts.
+const DOWN_PARTS: usize = 8;
+
+/// The blocks a wide BF16 down's parts run in. Either gives a cell one chain
+/// of `m16n8k16` from zero over its part's values in increasing order, and the
+/// exact owner the same cells, so they are equal bit for bit
+/// (`hw_the_wide_down_is_the_whole_tiles`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownTile {
+    /// 128 rows by 128 columns (`hc_gated_down_mma_4`).
+    Whole,
+    /// 32 rows by 64 columns (`hc_gated_down_fine_4`).
+    Fine,
+}
+
+/// The form of a wide BF16 down's launch ([`HcWideKernels::enqueue_down`]).
+///
+/// Its bits are the parts' alone: each part's dots are the whole tile's over
+/// that part of the row, and the glue (`hc_gated_lo_4x320`) adds them in the
+/// parts' order. A dot is held to the exact dot of its BF16 operands, within
+/// the steps' own loss over one part after another (`mma_sums` in
+/// `gate_hc_gated` and the bench); the eight parts' rms error is a fifteenth
+/// of the uncut row's [measured].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownForm {
+    pub parts: usize,
+    pub tile: DownTile,
+}
+
+impl DownForm {
+    /// The engine's form over `m` columns: [`down_parts`] of the row, in the
+    /// whole tile past [`FINE_MOST`] columns where the row is cut, in the
+    /// fine one elsewhere.
+    ///
+    /// Why two tiles: on an RTX 5090, with Flash-Next's 324 rows of 10,240
+    /// values, a mix takes less time by 34 us up to 64 columns with its down in
+    /// the fine tile, by 27 at 256, 14 at 512 and 8 at 1,024, and more by 24 at
+    /// 1,536, 19 at 2,107 and 72 at 4,096 [measured, `docs/cards/hcdown-tile.card`].
+    /// - While a launch has fewer blocks than the card has multiprocessors it
+    ///   lasts as long as one block: 40 stages of about a microsecond in the
+    ///   whole tile, 20 of about 0.3 in the fine one [derived].
+    /// - Past that a launch costs what its blocks read and multiply, and the
+    ///   fine tile reads each row again for every 64 columns and each column
+    ///   for every 32 rows.
+    ///
+    /// A row that is not cut keeps the fine tile at every width: uncut, the
+    /// whole one is level with it at 4,096 columns and behind below
+    /// [measured].
+    #[must_use]
+    pub fn of(geo: Geometry, m: usize) -> DownForm {
+        let parts = down_parts(geo);
+        let tile = if parts > 1 && m > FINE_MOST {
+            DownTile::Whole
+        } else {
+            DownTile::Fine
+        };
+        DownForm { parts, tile }
+    }
+}
+
+/// The most columns at which a cut row's parts run in the fine tile: the widest
+/// measured at which it takes less time than the whole one ([`DownForm::of`]),
+/// on an RTX 5090. A card of fewer multiprocessors crosses over at fewer
+/// columns [derived]; none is measured.
+const FINE_MOST: usize = 1_024;
+
+/// [`HcWideKernels::enqueue_down`]'s arguments: the BF16 down
+/// `[rank][4·hidden]`, the inject rows below it, the columns, and the form
+/// ([`DownForm::of`] in a mix).
+#[derive(Clone, Copy)]
+pub struct DownArgs<'a> {
+    pub down: &'a DeviceTensor<u32>,
+    pub inject: Option<&'a DeviceTensor<f32>>,
+    pub m: usize,
+    pub form: DownForm,
+}
+
+/// The grid of [`DownArgs`]' launch over `scratch`, its spans checked.
+fn down_grid(
+    what: &'static str,
+    geo: Geometry,
+    d: &DownArgs<'_>,
+    scratch: &HcWideScratch,
+) -> Result<u32, GpuError> {
+    let wide = geo.wide();
+    let rows = geo.r() + if d.inject.is_some() { STREAMS } else { 0 };
+    let parts = d.form.parts;
+    let tiles = match d.form.tile {
+        DownTile::Whole => mma_grid,
+        DownTile::Fine => fine_grid,
+    };
+    let t = mma_launch_words(what, rows, wide, &scratch.xn, d.m, &scratch.g, tiles)?;
+    if parts == 0 || !wide.is_multiple_of(64 * parts) || parts * rows > wide {
+        return Err(GpuError::shape(
+            what,
+            format!(
+                "{parts} parts of a {wide}-value row of {rows} dots: a part is a multiple of 64 \
+                 values and the parts' dots stand in the up's {wide} a column"
+            ),
+        ));
+    }
+    check_alignment::<U32x4, _>(what, "down", d.down.buf())?;
+    if let Some(inj) = d.inject {
+        check_alignment::<F32x4, _>(what, "inject", inj.buf())?;
+    }
+    launch_u32(what, "grid", parts * t.grid as usize)
 }
 
 /// The intermediates of a wide mix, allocated once for up to `cols` columns
@@ -3313,9 +3634,9 @@ pub struct HcWideScratch {
     pub xn: DeviceBuffer<f32>,
     pub xq: GemmAct32,
     /// The down rows' and the inject rows' dots: `[m][RANK]`, then
-    /// `[m][streams]` at an inject site; `[m][RANK + streams]`, a column's
-    /// inject dots after its down dots, where one product packs both
-    /// (`hc_gated_down_mma_4`).
+    /// `[m][streams]` at an inject site. Where one product packs both
+    /// ([`HcWideKernels::enqueue_down`]) they stand in `g` instead, a column's
+    /// inject dots after its down dots, a part of the row after another.
     pub down: DeviceBuffer<f32>,
     /// `[m][RANK]`: the bottleneck after its silu.
     pub lo: DeviceBuffer<f32>,
@@ -3323,7 +3644,8 @@ pub struct HcWideScratch {
     pub lo_words: DeviceBuffer<u32>,
     pub lo_refused: DeviceBuffer<u32>,
     pub loq: GemmAct32,
-    /// `[m][streams·hidden]`: the up's rows.
+    /// `[m][streams·hidden]`: the up's rows; before them a packed down's
+    /// dots, which the bottleneck's launch has read when the up starts.
     pub g: DeviceBuffer<f32>,
     /// `[m][streams]`: the last inject site's combine weights.
     pub wgt: DeviceBuffer<f32>,
@@ -3474,6 +3796,19 @@ impl HcWideKernels {
     /// without room for its form of `mixed` are refused by name before any
     /// launch. Asynchronous, allocation-free.
     pub fn enqueue_mix(&self, stream: &CudaStream, a: WideMixArgs<'_>) -> Result<(), GpuError> {
+        let form = DownForm::of(a.scratch.geo, a.m);
+        self.enqueue_mix_down(stream, form, a)
+    }
+
+    /// [`HcWideKernels::enqueue_mix`] with its BF16 down in `form`, for the
+    /// bench that prices the forms; a down that is not one BF16 tensor-core
+    /// product ignores it.
+    pub fn enqueue_mix_down(
+        &self,
+        stream: &CudaStream,
+        form: DownForm,
+        a: WideMixArgs<'_>,
+    ) -> Result<(), GpuError> {
         let what = "hc_gated::enqueue_mix_wide";
         let geo = a.scratch.geo;
         let m = a.m;
@@ -3506,16 +3841,16 @@ impl HcWideKernels {
         let mu = launch_u32(what, "m", m)?;
         let inject = u32::from(a.w.inject.is_some());
         // The BF16 down's product over the normed streams' BF16 words, the
-        // inject rows (if any) below the down's.
+        // inject rows (if any) below the down's: checked before any launch.
         let words = match a.w.down {
             HcMatrix::Bf16(down) if a.q8f32.dense_mma => {
-                let rows = r + geo.s() * inject as usize;
-                let t = fine_launch_words(what, rows, wide, &a.scratch.xn, m, &a.scratch.down)?;
-                check_alignment::<U32x4, _>(what, "down", down.buf())?;
-                if let Some(inj) = a.w.inject {
-                    check_alignment::<F32x4, _>(what, "inject", inj.buf())?;
-                }
-                Some((down, t))
+                let d = DownArgs {
+                    down,
+                    inject: a.w.inject,
+                    m,
+                    form,
+                };
+                Some((d, down_grid(what, geo, &d, a.scratch)?))
             }
             _ => None,
         };
@@ -3589,30 +3924,13 @@ impl HcWideKernels {
                 )?;
             }
         }
-        // The normed streams' BF16 words, two values a word.
-        let xw = match words {
-            Some(_) => Some(Window::<u32>::of(&s.xn, 0, z.xn / 2)?),
-            None => None,
-        };
-        let (packed, dots_in_g) = if let (Some((down, t)), Some(xw)) = (words, &xw) {
-            let prep = self
-                .module
-                .prepare_hc_gated_down_mma_4(LaunchConfig1D::new(t.grid, MMA_THREADS, 0))?;
-            // Without an inject the launch reads no inject rows: `γ` stands in.
-            let inj = a.w.inject.map_or(a.w.gamma, |inj| inj.buf());
-            self.module.hc_gated_down_mma_4(
-                stream,
-                &prep,
-                down.buf(),
-                inj,
-                xw,
-                hidden,
-                rank,
-                mu,
-                inject,
-                &mut s.down,
-            )?;
-            (if inject != 0 { STREAMS as u32 } else { 0 }, false)
+        let (packed, dots_in_g, parts) = if let Some((d, grid)) = words {
+            self.launch_down(stream, geo, d, grid, s)?;
+            (
+                if inject != 0 { STREAMS as u32 } else { 0 },
+                true,
+                form.parts,
+            )
         } else {
             let mut packed_q8 = 0u32;
             let mut in_g = false;
@@ -3649,7 +3967,12 @@ impl HcWideKernels {
                 let mut dots = WindowMut::of_mut(&mut s.down, size_of::<f32>() * z.lo, z.wgt)?;
                 a.gemm.enqueue_f32_tile(stream, inj, &s.xn, m, &mut dots)?;
             }
-            (packed_q8, in_g)
+            (packed_q8, in_g, 1)
+        };
+        // The normed streams' BF16 words, two values a word.
+        let xw = match words {
+            Some(_) => Some(Window::<u32>::of(&s.xn, 0, z.xn / 2)?),
+            None => None,
         };
         let prep = self.module.prepare_hc_gated_lo_4x320(LaunchConfig1D::new(
             launch_u32(what, "lo grid", m.div_ceil(GLUE_THREADS as usize / 32))?,
@@ -3666,6 +3989,7 @@ impl HcWideKernels {
             mu,
             inject,
             packed,
+            launch_u32(what, "parts", parts)?,
             a.fault,
             &mut s.lo,
             &mut s.lo_words,
@@ -3781,6 +4105,60 @@ impl HcWideKernels {
         Ok(())
     }
 
+    /// The down's dots alone, as [`HcWideKernels::enqueue_mix`] launches
+    /// them over the BF16 words the scratch's `xn` holds, into its `g`:
+    /// `[parts][m][rank + 4]` with an inject, `[parts][m][rank]` without. A
+    /// named `Shape` error for spans that do not hold them. Asynchronous,
+    /// allocation-free.
+    pub fn enqueue_down(
+        &self,
+        stream: &CudaStream,
+        d: DownArgs<'_>,
+        scratch: &mut HcWideScratch,
+    ) -> Result<(), GpuError> {
+        let geo = scratch.geo;
+        let grid = down_grid("hc_gated::enqueue_down", geo, &d, scratch)?;
+        self.launch_down(stream, geo, d, grid, scratch)
+    }
+
+    /// [`HcWideKernels::enqueue_down`] after [`down_grid`] gave `grid`.
+    fn launch_down(
+        &self,
+        stream: &CudaStream,
+        geo: Geometry,
+        d: DownArgs<'_>,
+        grid: u32,
+        scratch: &mut HcWideScratch,
+    ) -> Result<(), GpuError> {
+        let what = "hc_gated::enqueue_down";
+        let xn = Window::<u32>::of(&scratch.xn, 0, geo.sizes(d.m).xn / 2)?;
+        let cfg = LaunchConfig1D::new(grid, MMA_THREADS, 0);
+        // Without an inject the launch reads no inject rows: the bottleneck
+        // stands in.
+        let inj = d.inject.map_or(&scratch.lo, |inj| inj.buf());
+        let (down, y) = (d.down.buf(), &mut scratch.g);
+        let hidden = launch_u32(what, "hidden", geo.d())?;
+        let rank = launch_u32(what, "rank", geo.r())?;
+        let m = launch_u32(what, "m", d.m)?;
+        let inject = u32::from(d.inject.is_some());
+        let parts = launch_u32(what, "parts", d.form.parts)?;
+        match d.form.tile {
+            DownTile::Whole => {
+                let prep = self.module.prepare_hc_gated_down_mma_4(cfg)?;
+                self.module.hc_gated_down_mma_4(
+                    stream, &prep, down, inj, &xn, hidden, rank, m, inject, parts, y,
+                )?;
+            }
+            DownTile::Fine => {
+                let prep = self.module.prepare_hc_gated_down_fine_4(cfg)?;
+                self.module.hc_gated_down_fine_4(
+                    stream, &prep, down, inj, &xn, hidden, rank, m, inject, parts, y,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Enqueue the combine alone over `m` columns with the wide scratch's
     /// weights (the last inject site's), from BF16 streams into F32 ones:
     /// `res = streams + wgt · y` per stream, each value of `streams` widened
@@ -3838,11 +4216,13 @@ impl HcWideKernels {
 mod tests {
     use super::*;
 
-    /// The wide down with its inject rows holds the values of the whole tile (`bf16_mma_gemm`, over one weight of the
-    /// same rows), bit for bit: at column counts around both tiles' edges, with and without the inject rows, over noise
-    /// and with operands the tensor cores do not take (a subnormal, one past 2^47 and an infinity, in a weight row, an
-    /// inject row and a column), whose cells are the exact owner's. Mutants: the flags of `bf16_mma_fine_body`'s second
-    /// column line left zero; its second column line staged as the first.
+    /// The wide down with its inject rows, in the whole tile and in the fine one, uncut and cut in parts, holds in each part
+    /// the values of the whole tile's owner (`bf16_mma_gemm`, over one weight of the same rows' values of that part), bit
+    /// for bit: at column counts around both tiles' edges, with and without the inject rows, over noise and with operands
+    /// the tensor cores do not take (a subnormal, one past 2^47 and an infinity, in a weight row, an inject row and a
+    /// column, in the first part and in later ones), whose cells are the exact owner's. Mutants: the flags of
+    /// `bf16_mma_fine_body`'s second column line left zero; its second column line staged as the first; its tile taken from
+    /// the block's index; a row's or a column's start (`line_at`) without its part.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_the_wide_down_is_the_whole_tiles() {
@@ -3873,11 +4253,11 @@ mod tests {
                 .map(f32::from_bits)
                 .collect()
         };
-        for (rank, hidden) in [(320usize, 2560usize), (256, 2048), (70, 48)] {
+        for (rank, hidden, cut) in [(320usize, 2560usize, 8usize), (256, 2048, 8), (70, 48, 3)] {
             // Words of a row or a column of 4·hidden values.
             let (all, line) = (rank + STREAMS, STREAMS * hidden / 2);
             let noise_x = words(MOST * line, 23, 124);
-            for odd in [false, true] {
+            for (odd, parts) in [(false, 1), (false, cut), (true, 1), (true, cut)] {
                 // The down's rows, then the inject's.
                 let mut w = words(all * line, 5, 119);
                 if odd {
@@ -3885,71 +4265,134 @@ mod tests {
                     w[33 * line + line - 1] = 0x3c00_5780; // past 2^47
                     w[(rank + 2) * line + 2] = 0x7f80_3c00; // an infinity
                 }
+                // Part p of every line of `v`.
+                let piece = line / parts;
+                let part_of = |v: &[u32], p: usize| -> Vec<u32> {
+                    v.chunks_exact(line)
+                        .flat_map(|l| &l[p * piece..(p + 1) * piece])
+                        .copied()
+                        .collect()
+                };
+                let joined: Vec<_> = (0..parts)
+                    .map(|p| {
+                        DeviceTensor::upload(stream, &part_of(&w, p), all, piece)
+                            .expect("a part of the joined weight")
+                    })
+                    .collect();
                 let (down, inj) = w.split_at(rank * line);
                 let down = DeviceBuffer::from_host(stream, down).expect("the down");
                 let inj = DeviceBuffer::from_host(stream, &widened(inj)).expect("the inject");
-                let w = DeviceTensor::upload(stream, &w, all, line).expect("the joined weight");
                 for m in [1usize, 9, 32, 33, 41, 64, 65, MOST] {
                     let mut x = noise_x[..m * line].to_vec();
                     if odd {
                         x[(m - 1) * line + 3] = 0x8001_3f80;
                         if m > 40 {
-                            x[40 * line + 11] = 0x7f80_3f80;
+                            x[40 * line + line / 2 + 11] = 0x7f80_3f80;
                         }
                     }
-                    let wide_x = DeviceBuffer::from_host(stream, &widened(&x)).expect("as f32");
+                    let want: Vec<Vec<f32>> = joined
+                        .iter()
+                        .enumerate()
+                        .map(|(p, w)| {
+                            let x = DeviceBuffer::from_host(stream, &widened(&part_of(&x, p)))
+                                .expect("the part as f32");
+                            let mut y = DeviceBuffer::from_host(stream, &vec![7.0f32; all * m])
+                                .expect("a product");
+                            gpu.q8f32()
+                                .enqueue_bf16_mma(stream, w, &x, m, &mut y)
+                                .expect("the whole tile's owner");
+                            y.to_host_vec(stream).expect("a readback")
+                        })
+                        .collect();
                     let bits: Vec<f32> = x.iter().map(|&w| f32::from_bits(w)).collect();
                     let x = DeviceBuffer::from_host(stream, &bits).expect("the streams");
                     let xw = Window::<u32>::of(&x, 0, m * line).expect("their words");
-                    let mut whole =
-                        DeviceBuffer::from_host(stream, &vec![7.0f32; all * m]).expect("a product");
-                    gpu.q8f32()
-                        .enqueue_bf16_mma(stream, &w, &wide_x, m, &mut whole)
-                        .expect("the whole tile");
-                    let whole = whole.to_host_vec(stream).expect("a readback");
-                    for inject in [0u32, 1] {
+                    for (inject, tile) in [
+                        (0u32, DownTile::Whole),
+                        (1, DownTile::Whole),
+                        (0, DownTile::Fine),
+                        (1, DownTile::Fine),
+                    ] {
                         let rows = rank + STREAMS * inject as usize;
-                        let mut y = DeviceBuffer::from_host(stream, &vec![9.0f32; rows * m])
-                            .expect("a product");
-                        let t = fine_launch_words("the wide down", rows, 2 * line, &x, m, &y)
+                        let cells = rows * m;
+                        let mut y = DeviceBuffer::from_host(stream, &vec![9.0f32; parts * cells])
+                            .expect("the parts' products");
+                        let grid = match tile {
+                            DownTile::Whole => mma_grid,
+                            DownTile::Fine => fine_grid,
+                        };
+                        let t = mma_launch_words("the down", rows, 2 * line, &x, m, &y, grid)
                             .expect("its spans");
-                        let prep = k
-                            .prepare_hc_gated_down_mma_4(LaunchConfig1D::new(
-                                t.grid,
-                                MMA_THREADS,
-                                0,
-                            ))
-                            .expect("the down");
-                        k.hc_gated_down_mma_4(
-                            stream,
-                            &prep,
-                            &down,
-                            &inj,
-                            &xw,
-                            hidden as u32,
-                            rank as u32,
-                            t.n,
-                            inject,
-                            &mut y,
-                        )
-                        .expect("its launch");
+                        let cfg = LaunchConfig1D::new(parts as u32 * t.grid, MMA_THREADS, 0);
+                        let (h, r, cuts) = (hidden as u32, rank as u32, parts as u32);
+                        match tile {
+                            DownTile::Whole => {
+                                let prep = k.prepare_hc_gated_down_mma_4(cfg).expect("the down");
+                                k.hc_gated_down_mma_4(
+                                    stream, &prep, &down, &inj, &xw, h, r, t.n, inject, cuts,
+                                    &mut y,
+                                )
+                                .expect("its launch");
+                            }
+                            DownTile::Fine => {
+                                let prep = k.prepare_hc_gated_down_fine_4(cfg).expect("the down");
+                                k.hc_gated_down_fine_4(
+                                    stream, &prep, &down, &inj, &xw, h, r, t.n, inject, cuts,
+                                    &mut y,
+                                )
+                                .expect("its launch");
+                            }
+                        }
                         let y = y.to_host_vec(stream).expect("a readback");
-                        let case = format!("{rank}x{hidden} odd={odd} m={m} inject={inject}");
+                        let case = format!(
+                            "{rank}x{hidden} odd={odd} m={m} inject={inject} parts={parts} {tile:?}"
+                        );
                         if !odd {
                             assert!(y.iter().all(|v| v.is_finite()), "{case}");
                         }
-                        let parts = (0..rows * m).find_map(|i| {
-                            let (c, r) = (i / rows, i % rows);
-                            let (want, got) = (whole[c * all + r], y[i]);
+                        let off = (0..parts * cells).find_map(|i| {
+                            let (p, c, r) = (i / cells, i % cells / rows, i % rows);
+                            let (want, got) = (want[p][c * all + r], y[i]);
                             let same =
                                 want.to_bits() == got.to_bits() || want.is_nan() && got.is_nan();
-                            (!same).then_some((c, r, want, got))
+                            (!same).then_some((p, c, r, want, got))
                         });
-                        assert_eq!(parts, None, "{case}: column, row, whole tile's, down's");
+                        assert_eq!(
+                            off, None,
+                            "{case}: part, column, row, the owner's, the down's"
+                        );
                     }
                 }
             }
         }
+    }
+
+    /// The form's parts, which fix the bits, hold at every width; the tile changes past [`FINE_MOST`] columns of a cut row
+    /// alone.
+    #[test]
+    fn the_downs_tile_follows_the_columns_and_its_parts_do_not() {
+        let of = |rank, hidden, m| DownForm::of(Geometry::new(4, rank, hidden).unwrap(), m);
+        for m in [1, 8, 17, 256, FINE_MOST, FINE_MOST + 1, 2107, 4096] {
+            let form = of(320, 2560, m);
+            assert_eq!(form.parts, 8, "m={m}");
+            let whole = m > FINE_MOST;
+            assert_eq!(form.tile == DownTile::Whole, whole, "m={m}");
+            // A row that is not cut stays in the fine tile.
+            let uncut = DownForm {
+                parts: 1,
+                tile: DownTile::Fine,
+            };
+            assert_eq!(of(320, 512, m), uncut, "m={m}");
+        }
+    }
+
+    #[test]
+    fn down_parts_cut_a_row_whose_dots_fit_the_up_rows() {
+        let parts = |rank, hidden| down_parts(Geometry::new(4, rank, hidden).unwrap());
+        assert_eq!(parts(320, 2560), 8);
+        assert_eq!(parts(256, 2048), 8);
+        // Eight products of 324 dots do not stand in 2,048 values.
+        assert_eq!(parts(320, 512), 1);
     }
 
     #[test]

@@ -3,9 +3,12 @@
 //!
 //! The ubatches' walk reads each layer's host experts once a ubatch: the host sums most of them, and the
 //! card's share crosses the link again for every ubatch. A walk here copies every host expert of a layer
-//! once for as many ubatches as it holds ([`BULK_WALK_ROWS`] rows), and the host sums nothing. So a call of
+//! once for as many ubatches as it holds (up to [`BULK_WALK_ROWS`] rows), and the host sums nothing. So a call of
 //! [`bulk_least`] ids a walk or more runs as such walks alone, as few and as even as its units cut
 //! ([`even_walks`]), and any other as ubatches.
+//!
+//! How wide a walk is follows from the call and the load ([`walk_widths`]): a wider one runs the experts fewer
+//! times, and borrows more of the card's for the call.
 //!
 //! The order is layer by layer, and in a layer unit by unit: the units are the ubatches the call would run
 //! ([`GpuModel::feed38`](crate::model::GpuModel)), each layer of one the ubatch walk's own launches over its
@@ -16,10 +19,9 @@
 //! card, and from there to the host under the launches behind it ([`CopyStage`]). A walk's first unit brings every unit's layers but the last, and each unit its
 //! own last layer, so that a tap, a checkpoint and the head find the arena as a ubatch leaves it.
 //!
-//! The experts run behind a layer's last unit, over the rows of all of them at once ([`Routed38`]), in runs
-//! of [`BULK_ROUTE_ROWS`] rows, four times what a ubatch's route takes: an expert's slots go through its
-//! products in tiles of 64, and each run leaves every expert's last tile part empty. The runs' buffers are
-//! lent with the rest. Where the card's experts cannot lend them, each unit routes its own rows as a ubatch
+//! The experts run behind a layer's last unit, over the rows of all of them in one run ([`Routed38`]): an
+//! expert's slots go through its products in tiles of 64, and each run leaves every expert's last tile part
+//! empty. The run's buffers are lent with the rest. Where the card's experts cannot lend them, each unit routes its own rows as a ubatch
 //! does.
 //!
 //! A row's bits are its own inputs' whatever unit or run holds it, and those of a load that holds every expert on
@@ -46,10 +48,12 @@ use cuda_core::{CudaStream, DeviceBuffer};
 use engram::hash::History;
 use model::arch::names::routed_stacks;
 use model::arch::qwen35moe::bulk::{
-    BULK_ROUTE_ROWS, BULK_SEGMENTS, BULK_STAGE_GROUP, BULK_STAGE_GROUPS, BULK_WALK_ROWS, bulk_asks,
-    bulk_least, bulk_least_in_place,
+    BULK_SEGMENTS, BULK_STAGE_GROUP, BULK_STAGE_GROUPS, BULK_WALK_ROWS, bulk_asks, bulk_least,
+    bulk_least_in_place, walk_price,
 };
-use runtime::bulk::{beside, even_walks};
+use runtime::bulk::{
+    WalkPrice, beside, even_walks, least_words, walk_widths, widest_lent, widest_walk,
+};
 use runtime::reseat::{Policy, TOKENS};
 
 use super::{Body38, Plant, TargetRows, Unit38, WHAT, WalkRows38, dense_rows, geo, planted};
@@ -58,6 +62,7 @@ use crate::arch::qwen3moe::scratch38::final_res;
 use crate::arch::qwen3moe::wide38::{Carried38, KeepIds, RouteBy};
 use crate::checkpoint::Pending;
 use crate::checkpoint::stage::CopyStage;
+use crate::gemm::GEMM_SLOT_CAP;
 use crate::head::Head;
 use crate::host::bulk::{BulkCfg, HeldFailure, LoanLayer, LoanStep, Rooms};
 use crate::host::bulk_layers::{BulkCall, BulkLayers, LayersCfg, Seats};
@@ -70,6 +75,13 @@ use crate::room::kv_stage::RoomStage;
 use crate::weights::Weights;
 use crate::{Gpu, GpuError, launch_u32};
 
+const _: () = assert!(BULK_WALK_ROWS as u64 == bloomery_levers::BULK_WALK_MAX);
+// A walk's slots fit one route table ([`crate::gemm::GEMM_SLOT_CAP`]).
+const _: () = assert!(BULK_WALK_ROWS * MOST_USED <= GEMM_SLOT_CAP);
+
+/// The routed experts a row of any file here uses at the most: Flash-Next's ten, Qwen4's eight.
+const MOST_USED: usize = 10;
+
 /// A call of walks on a load that armed none.
 const NONE: GpuError = GpuError::State {
     what: WHAT,
@@ -77,7 +89,7 @@ const NONE: GpuError = GpuError::State {
 };
 
 /// Where the copies of whole layers land, in how many segments, from how many ids a walk a call streams them,
-/// how many rows a walk holds at most, and how many of them its card route takes a run.
+/// how many rows a walk holds, and how many of them its card route takes a run.
 #[derive(Clone, Copy, Debug)]
 pub struct BulkArm38 {
     pub seats: Seats,
@@ -85,8 +97,11 @@ pub struct BulkArm38 {
     /// The ids a walk of a call holds at the least, on the average, whatever its ubatches would read;
     /// `None` for what the bytes the load's walks copy and its link's rate ask ([`bulk_least`]).
     pub least: Option<usize>,
-    pub most: usize,
-    /// No more than the ubatches' route takes a run: each unit routes its own rows, in that route's buffers.
+    /// The most rows of a walk, and half as many where the card lends too little; `None` for the widths each
+    /// call's price asks ([`walk_widths`]), within the widest the load has room for.
+    pub most: Option<usize>,
+    /// The most rows of a run. No more than the ubatches' route takes: each unit routes its own rows, in that
+    /// route's buffers.
     pub route: usize,
     pub lane: BulkCfg,
 }
@@ -99,8 +114,8 @@ impl BulkArm38 {
             seats: Seats::Lent,
             segments: BULK_SEGMENTS,
             least: None,
-            most: BULK_WALK_ROWS,
-            route: BULK_ROUTE_ROWS,
+            most: None,
+            route: BULK_WALK_ROWS,
             lane: BulkCfg {
                 group: BULK_STAGE_GROUP,
                 groups: BULK_STAGE_GROUPS,
@@ -129,11 +144,30 @@ impl Least {
     }
 }
 
+/// How wide a load's walks are.
+#[derive(Clone, Copy, Debug)]
+struct Widths {
+    /// The most rows of any.
+    most: usize,
+    /// The rows of a unit and what a call's walks cost; `None` where a lever or a gate set the most.
+    price: Option<(usize, WalkPrice)>,
+}
+
+impl Widths {
+    /// The widths to try for a call of `n` ids, first to last.
+    fn of(&self, n: usize) -> Vec<usize> {
+        match &self.price {
+            Some((unit, price)) => walk_widths(n, (*unit, self.most), price),
+            None => vec![self.most, self.most / 2],
+        }
+    }
+}
+
 /// The owner of a load's walks of whole layers. Held for the load's life.
 pub(super) struct Bulk38 {
     layers: BulkLayers,
     least: Least,
-    most: usize,
+    widths: Widths,
     route: usize,
     /// The picks of a call's last rows, a plane a layer.
     tail: RowTail,
@@ -177,6 +211,9 @@ struct Beside {
     /// What a checkpoint copies of one layer ([`CopyStage`]).
     marks: usize,
 }
+
+/// The rows a run of a walk's route takes, `None` where each unit routes its own, and what the walk borrows.
+type Shape = (Option<usize>, Beside);
 
 impl Beside {
     /// The bytes of all, each at the room's alignment.
@@ -231,8 +268,10 @@ struct At<'a> {
 
 impl Body38 {
     /// Whether long prompts stream whole layers of experts, as `set` asks (`BLOOMERY_BULK_PROMPT`): unset,
-    /// wherever the load can, its walks' route in runs of `route` rows ([`BulkArm38::route`],
-    /// `BLOOMERY_BULK_ROUTE`), unset [`BULK_ROUTE_ROWS`]. The load line's words. Load-time only, once every other buffer is made.
+    /// wherever the load can; its walks of up to `walk` rows ([`BulkArm38::most`], `BLOOMERY_BULK_WALK`),
+    /// unset as wide as each call's price asks, and their route in runs of up to `route`
+    /// ([`BulkArm38::route`], `BLOOMERY_BULK_ROUTE`), unset a whole walk's. The load line's words. Load-time
+    /// only, once every other buffer is made.
     ///
     /// # Errors
     /// By name: `on` where the load cannot. Unset there, or where making the buffers fails (the line names
@@ -241,12 +280,13 @@ impl Body38 {
         &mut self,
         gpu: &Gpu,
         w: &Weights,
-        (set, route): (Option<bool>, Option<usize>),
+        (set, [walk, route]): (Option<bool>, [Option<usize>; 2]),
     ) -> Result<String, GpuError> {
         self.settle_bulk()?;
         self.bulk = None;
         let arm = BulkArm38 {
-            route: route.unwrap_or(BULK_ROUTE_ROWS),
+            most: walk,
+            route: route.unwrap_or(BULK_WALK_ROWS),
             ..BulkArm38::lent()
         };
         arm_words(WHAT, set, || self.fit_bulk(gpu, w, arm))
@@ -298,7 +338,12 @@ impl Body38 {
             return no("every routed expert is on the card");
         }
         let stage = self.kv_stage.as_ref().map_or(0, RoomStage::whole);
-        let (route, beside) = self.beside(gpu.stream(), (arm.most, arm.route), stage)?;
+        let rate = self.link_rate(gpu)?;
+        let widths = match arm.most {
+            Some(most) => Widths { most, price: None },
+            None => self.priced(gpu.stream(), (host_bytes, rate), arm.route)?,
+        };
+        let asked = self.beside(gpu.stream(), (widths.most, arm.route), stage)?;
         let lenders: Vec<LoanLayer> = (0..layers)
             .map(|layer| LoanLayer {
                 layer,
@@ -312,37 +357,37 @@ impl Body38 {
             segments: arm.segments,
             lane: arm.lane,
         };
-        let owner = match BulkLayers::with_beside(gpu, w, source, &lenders, (cfg, beside.bytes()))?
-        {
+        let most_beside = asked.1.bytes();
+        let owner = match BulkLayers::with_beside(gpu, w, source, &lenders, (cfg, most_beside))? {
             Ok(owner) => owner,
             Err(why) => return Ok(Err(why)),
         };
         let least = match arm.least {
             Some(ids) => Least { ids, copies: None },
-            None => {
-                let rate = self.link_rate(gpu)?;
-                Least {
-                    ids: bulk_least(host_bytes, rate),
-                    copies: Some((host_bytes, rate)),
-                }
-            }
+            None => Least {
+                ids: bulk_least(host_bytes, rate),
+                copies: Some((host_bytes, rate)),
+            },
         };
+        let (rows, (route, beside), narrower) =
+            self.lent_now(gpu.stream(), &owner, (widths, asked), (arm.route, stage))?;
         let said = match least.copies {
-            Some((_, rate)) if least.ids > arm.most => {
-                format!("least=none link_gbs={:.2}", rate as f64 / 1e6)
-            }
-            Some((_, rate)) => format!("least={} link_gbs={:.2}", least.ids, rate as f64 / 1e6),
+            Some((_, rate)) => least_words(
+                (least.ids, rate),
+                (widths.most, BULK_WALK_ROWS),
+                arm.most.map(|_| bloomery_levers::BULK_WALK),
+            ),
             None => format!("least={} (set)", least.ids),
         };
         let Some(card) = self.wide.card.as_mut() else {
             return no("the ubatches' walk has no card route");
         };
-        card.arm_whole(gpu.stream(), &self.card, arm.route)?;
+        card.arm_whole(gpu.stream())?;
         let need = owner.need();
         self.bulk = Some(Box::new(Bulk38 {
             layers: owner,
             least,
-            most: arm.most,
+            widths,
             route: arm.route,
             tail: RowTail::new(gpu, layers, self.geo.n_used)?,
             asked: None,
@@ -353,14 +398,77 @@ impl Body38 {
             did: None,
         }));
         Ok(Ok(format!(
-            "lent_bytes={need} wide_bytes={} kv_bytes={} route_bytes={} mark_bytes={} walk_rows={} route_rows={} {said}",
+            "lent_bytes={need} wide_bytes={} kv_bytes={} route_bytes={} mark_bytes={} walk_rows={rows} route_rows={} {said}{narrower}",
             beside.carry,
             beside.stage,
             beside.route,
             beside.marks,
-            arm.most,
             route.map_or_else(|| "own".to_owned(), |run| run.to_string())
         )))
+    }
+
+    /// The widths of a load whose walks copy `host_bytes` at `rate` bytes a ms and route up to `run` rows a
+    /// run, each call's by its price: the most is the widest a prompt of the load's context asks first.
+    fn priced(
+        &self,
+        stream: &CudaStream,
+        (host_bytes, rate): (u64, u64),
+        run: usize,
+    ) -> Result<Widths, GpuError> {
+        let unit = self.ubatch_rows();
+        // What does not grow with the rows, the K/V's copy and a checkpoint's stores, no width saves.
+        let (_, wide) = self.beside(stream, (BULK_WALK_ROWS, run), 0)?;
+        let row_bytes = (wide.carry + wide.route).div_ceil(BULK_WALK_ROWS) as u64;
+        let of = (self.plans.len(), self.geo.experts);
+        let price = walk_price((host_bytes, rate), of, (run, row_bytes));
+        let most = widest_walk(self.ctx(), (unit, BULK_WALK_ROWS), &price).unwrap_or(unit);
+        Ok(Widths {
+            most,
+            price: Some((unit, price)),
+        })
+    }
+
+    /// The rows, the run and the room of the widest walk the card's slots lend for now, `asked` those of the
+    /// widest of `widths`, and the line's words where that is a narrower one. A set width is the line's as it
+    /// is set: its calls say what they find.
+    fn lent_now(
+        &self,
+        stream: &CudaStream,
+        owner: &BulkLayers,
+        (widths, asked): (Widths, Shape),
+        (run, stage): (usize, usize),
+    ) -> Result<(usize, Shape, String), GpuError> {
+        let most = widths.most;
+        let as_asked = (most, asked, String::new());
+        let Some((unit, _)) = widths.price else {
+            return Ok(as_asked);
+        };
+        let machine = self.hybrid.swap().ok_or(NONE)?;
+        let Some(lends) = owner.lends_beside(machine) else {
+            return Ok(as_asked);
+        };
+        let shape = |rows| self.beside(stream, (rows, run), stage);
+        let fits = widest_lent((unit, most), lends, |rows| {
+            shape(rows).map(|(_, beside)| beside.bytes())
+        })?;
+        Ok(match fits {
+            Some(rows) if rows == most => as_asked,
+            Some(rows) => {
+                let why = format!(
+                    " (not walk_rows={most}: it borrows {} B beside the segments, and the card's expert slots \
+                     lend {lends})",
+                    asked.1.bytes()
+                );
+                (rows, shape(rows)?, why)
+            }
+            None => {
+                let why = format!(
+                    " (the card's expert slots lend {lends} B beside the segments, too few for a unit's {unit} \
+                     rows)"
+                );
+                (most, asked, why)
+            }
+        })
     }
 
     /// The rate the experts cross the link at, in bytes a ms: what the expert stream prices its copies at,
@@ -394,7 +502,7 @@ impl Body38 {
         stream: &CudaStream,
         (rows, run): (usize, usize),
         stage: usize,
-    ) -> Result<(Option<usize>, Beside), GpuError> {
+    ) -> Result<Shape, GpuError> {
         let card = self.wide.card.as_ref();
         let run = card.and_then(|c| c.wide_run(run, rows));
         let route = match (card, run) {
@@ -432,6 +540,19 @@ impl Body38 {
     #[must_use]
     pub fn bulk_least(&self) -> Option<usize> {
         Some(self.bulk.as_deref()?.least.ids)
+    }
+
+    /// The widths a call of `n` ids that begins a sequence tries, first to last ([`Widths::of`]), those
+    /// whose walks pay; none where no walk is armed.
+    #[must_use]
+    pub fn bulk_widths(&self, n: usize) -> Vec<usize> {
+        let Some(bulk) = self.bulk.as_deref() else {
+            return Vec::new();
+        };
+        let least = bulk.least.of(self.reads_in_place(n));
+        let mut widths = bulk.widths.of(n);
+        widths.retain(|&most| bulk_asks(n, least, most));
+        widths
     }
 
     /// What the walks of whole layers since the last reading took; `None` where none ran.
@@ -513,7 +634,7 @@ impl Body38 {
     /// Whether a ubatch call of `n` ids asks for walks of whole layers wherever its K/V lies.
     pub(super) fn asks_whole(&self, n: usize) -> bool {
         let bulk = self.bulk.as_deref();
-        bulk.is_some_and(|b| bulk_asks(n, b.least.ids, b.most))
+        bulk.is_some_and(|b| bulk_asks(n, b.least.ids, b.widths.most))
     }
 
     /// Whether the call being fed runs as walks of whole layers ([`Body38::begin_whole`]).
@@ -524,10 +645,10 @@ impl Body38 {
     /// Whether the ubatch call of `n` ids from `start`, its stores grown, runs as walks of whole layers, which
     /// its units then find ([`Body38::runs_whole`]): one that asks for them ([`bulk_asks`]), a shorter one
     /// too where its ubatches would read the host's K/V in place ([`Least::of`]), that nothing
-    /// reads by another rule, and whose room the card's experts lend: for the widest walks or half as wide
-    /// ones, and where for neither, for those of them whose units each route their own rows. Why one that
-    /// asks does not is said once ([`Body38::bulk_went`]). `begins`: it begins a sequence; `tapped`: a sink
-    /// reads its units.
+    /// reads by another rule, and whose room the card's experts lend: for walks of the width its price asks
+    /// first or the next one down ([`Widths::of`]), and where for none, for those of them whose units each
+    /// route their own rows. Why one that asks does not run as its first is said once
+    /// ([`Body38::bulk_went`]). `begins`: it begins a sequence; `tapped`: a sink reads its units.
     pub(super) fn begin_whole(
         &mut self,
         stream: &CudaStream,
@@ -541,9 +662,8 @@ impl Body38 {
             return Ok(false);
         };
         bulk.asked = None;
-        let (least, widths) = (bulk.least.of(reads), [bulk.most, bulk.most / 2]);
-        let route = bulk.route;
-        if !bulk_asks(n, least, bulk.most) {
+        let (least, widths, run) = (bulk.least.of(reads), bulk.widths, bulk.route);
+        if !bulk_asks(n, least, widths.most) {
             return Ok(false);
         }
         let refused = self.no_whole(start..end, tapped);
@@ -556,51 +676,48 @@ impl Body38 {
             Some(stage) if self.on_host && !stage.is_open() => stage.whole(),
             _ => 0,
         };
-        // The route's runs save on every row, wider walks on the copies alone.
-        let mut shapes = Vec::with_capacity(2 * widths.len());
-        for route in [route, 0] {
-            for most in widths {
-                let (run, beside) = self.beside(stream, (n.min(most), route), stage)?;
-                if route > 0 && run.is_none() {
-                    continue;
-                }
-                shapes.push((most, run, beside));
-            }
-        }
         let tap_from = self.tap_from;
-        let bulk = self.bulk.as_deref_mut().ok_or(NONE)?;
+        // A run over a walk's rows saves on every one of them, so the narrowest such walk goes ahead of the
+        // widest whose units route their own.
+        let widths = match refused {
+            Some(_) => Vec::new(),
+            None => widths.of(n),
+        };
+        let shapes = [run, 0].into_iter();
+        let shapes = shapes.flat_map(|run| widths.iter().map(move |&most| (most, run)));
         let mut went = refused;
-        if went.is_none() {
-            let machine = self.hybrid.swap().ok_or(NONE)?;
-            for (most, route, beside) in shapes {
-                if !bulk_asks(n, least, most) {
-                    continue;
-                }
-                let short = bulk.layers.short_beside(machine, stream, beside.bytes())?;
-                let Some(why) = short else {
-                    let runs = route.map_or_else(
-                        || "each unit's experts on their own".to_owned(),
-                        |run| format!("the experts of {run} at once"),
-                    );
-                    let narrow =
-                        |why| format!("long prompts walk {most} rows at a time, {runs}: {why}");
-                    bulk.went.note(went.map(narrow));
-                    if begins {
-                        bulk.tail.open(start..end)?;
-                    }
-                    bulk.asked = Some(Asked {
-                        from: start,
-                        most,
-                        route,
-                        beside,
-                        begins,
-                        tap_from,
-                    });
-                    return Ok(true);
-                };
-                went = Some(why);
+        for (most, run) in shapes.filter(|&(most, _)| bulk_asks(n, least, most)) {
+            let (route, beside) = self.beside(stream, (n.min(most), run), stage)?;
+            if run > 0 && route.is_none() {
+                continue;
             }
+            let bulk = self.bulk.as_deref_mut().ok_or(NONE)?;
+            let machine = self.hybrid.swap().ok_or(NONE)?;
+            let short = bulk.layers.short_beside(machine, stream, beside.bytes())?;
+            let Some(why) = short else {
+                let runs = route.map_or_else(
+                    || "each unit's experts on their own".to_owned(),
+                    |run| format!("the experts of {run} at once"),
+                );
+                let narrow =
+                    |why| format!("long prompts walk {most} rows at a time, {runs}: {why}");
+                bulk.went.note(went.map(narrow));
+                if begins {
+                    bulk.tail.open(start..end)?;
+                }
+                bulk.asked = Some(Asked {
+                    from: start,
+                    most,
+                    route,
+                    beside,
+                    begins,
+                    tap_from,
+                });
+                return Ok(true);
+            };
+            went = Some(why);
         }
+        let bulk = self.bulk.as_deref_mut().ok_or(NONE)?;
         let units = |why| format!("long prompts share the experts with the host: {why}");
         bulk.went.note(went.map(units));
         Ok(false)

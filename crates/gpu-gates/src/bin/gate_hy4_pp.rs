@@ -231,7 +231,7 @@ mod gate {
     use bloomery_gpu_gates::{GateError, RefManifest, checks_failed, open_split, verdict};
     use bloomery_gpu_gates::{hy4_pass, hy4_rows};
     use bloomery_gpu_hy4::batch::{
-        Cfg, HeldAttention, KeyRows, Prompt, Q_MAX, WalkTaps, stage_width,
+        Cfg, FFN_MAX, HeldAttention, KeyRows, Prompt, Q_MAX, WalkTaps, stage_width,
     };
     use bloomery_gpu_hy4::{
         Body, BulkArm, LiveStores, PASS_ROWS, PassShape, SHAPES, TAP_STAGES, WHOLE_SHAPE,
@@ -278,8 +278,8 @@ mod gate {
     /// The ids of the placed pass's census prompt: three walks of the pass's rows (512, 512, 76).
     const PLACED_IDS: usize = 1_100;
     /// The card-whole passes, each with its ids and its load's positions: one walk of
-    /// [`WHOLE_SHAPE`], short of its unit; and a full walk of [`WIDE_SHAPE`], whose slots fill a
-    /// route table, with a short one after it.
+    /// [`WHOLE_SHAPE`], short of its unit; and a full walk of [`WIDE_SHAPE`]
+    /// with a short one after it.
     const WHOLES: [(PassShape, usize, u64); 2] = [
         (WHOLE_SHAPE, 3_000, PLACED_CTX),
         (WIDE_SHAPE, WIDE_SHAPE.rows + 904, 3 * PLACED_CTX),
@@ -1052,7 +1052,7 @@ mod gate {
         check(
             "a feed-forward unit past the GEMM's slots",
             try_cfg(Cfg {
-                ffn_rows: WIDE_SHAPE.rows + 1,
+                ffn_rows: FFN_MAX + 1,
                 ..SMALL
             }),
             "slots",

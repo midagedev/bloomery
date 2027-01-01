@@ -1,0 +1,22 @@
+# The routed gate and up over pairs of tiles (gemm/pair.rs) with a thread's place in the stages held as five 32-bit words, beside the same launch before it
+#   (gate_gemm --bench-kernels --bench-arm gate_up_pair_<type>_walk, RTX 5090). The same bytes (gate_gemm --case gate_up_pairs), so only the time is asked.
+# Before [measured, ptxas 13.3.73, one launch of the walk arm, us]: IQ2_XXS 3,102, IQ3_XXS 3,810, IQ3_S 4,648, IQ2_S 4,808, IQ2_XS 4,987; static spill 96, 280, 512, 616, 688 B.
+# A full step's local words a lane, stored + loaded, by ptxas 13.3.73 over two pipelines that stand in for the compiler's [measured on that PTX, not on the shipped one]:
+#   IQ2_XXS 12 and 22 to 3 and 4; IQ3_XXS 18 and 22 to 4 and 3; IQ3_S 27 and 20 to 2 and 2; IQ2_XS 28 and 11 to 24 and 22; IQ2_S 36 and 20 to 30 and 26.
+#   Raw words stored to local memory, so waited for before the barrier: IQ3_S 5 of 9 in both, IQ3_XXS 1 of 7 in both, IQ2_XXS 3 of 5 and IQ2_S 3 of 7 in one; then none, but for 2 of IQ2_S's 7 in one.
+# What a word costs [derived]: 16 warps' accesses of 128 B, 16 clocks an SM where the L1 holds them, 32 where they run to the L2. A step is 6,400 (IQ2_XXS) to 10,300 clocks (IQ2_XS) at 2.6 GHz. A wait is a part of a weight
+#   line's latency a step, 600 to 1,200 clocks.
+# Predicted [derived], launch time after over before: IQ3_S 0.84..0.96, IQ3_XXS 0.85..0.965, IQ2_XXS 0.88..0.97, IQ2_S and IQ2_XS 0.97..1.00. The last two are the control: their sixteen factors a lane keep them over the
+#   registers, so they tell what a spilled word costs from what a step's other work does.
+# For the 38,972-id prompt [derived]: 14 to 66 ms of 4,630 ms of kernels.
+kind: profile
+question: does a gate and up launch over pairs of tiles whose step moves no cells and no raw words through local memory run faster than the one that does?
+term: gate_up_pair_iq3s_walk's pairs row, its mean time after the change over before it, both builds in one sitting
+unit: ratio
+predict: 0.84..0.96
+condition: the timing lease, no other compute process on the card, 7 bursts of 64 after a warm-up burst, the tiles row of the two builds within 1 % of each other, no fault raised, gate_gemm --case gate_up_pairs and --case down_pairs green on the same build
+decide-in: keep it, and take IQ2_S's and IQ2_XS's raw words out of registers next, copied into the places their own codes go
+decide-below: as in the band, and do the same for the other types of at most eight raw words a thread
+decide-above: keep it only where no type is slower by more than 1 %, leave local memory alone, and count IQ2_S's tensor pipe (ncu) to see whether a k16 product takes a k32 product's slot
+# RESULT 2027-01-02 (RTX 5090, each build in a sitting of its own, the lease held, both bit cases green): pairs row on the walk, us, before and after: IQ3_S 4,554 to 3,796 (0.834),
+#   IQ3_XXS 3,930 to 3,384, IQ2_S 4,719 to 4,610, IQ2_XS 5,323 to 4,432, IQ2_XXS 3,528 to 3,899. Just under the band, and IQ2_XXS is 10 % slower: xxspair.card takes that up.

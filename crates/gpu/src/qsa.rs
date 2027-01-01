@@ -99,15 +99,16 @@
 
 use crate::elem::rms_scale_of_mean;
 use crate::fault::{FaultSink, FaultSite};
-use crate::flash::{f32_to_f16_bits, half_bits_to_f32};
+use crate::flash::{f32_to_f16_bits, f32x2_to_f16x2_bits, half_bits_to_f32};
 use crate::rope_neox::neox_pair;
 use crate::seq_rows::{SEQ_WORDS, SeqRows};
 use crate::{GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::atomic::{AtomicOrdering, BlockAtomicU32};
+use cuda_device::convert::cvt_f32x2_f16x2;
 use cuda_device::vector::{F32x4, U32x4, as_vectors};
 use cuda_device::{
-    DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
+    DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, shared, thread, warp, wmma,
 };
 use cuda_host::cuda_module;
 use std::ops::Range;
@@ -178,6 +179,24 @@ const LIVE_STAGE: usize = LIVE_TILE * KEY_QUADS / THREADS as usize;
 /// Words of the block's head dots: a slot a head, lane, half tile and row.
 const LIVE_DOTS: usize = MAX_ROWS * LIVE_TILE * HEADS;
 const _: () = assert!(LIVE_STAGE * THREADS as usize == LIVE_TILE * KEY_QUADS);
+/// Rows of a group of [`qsa_kernels::qsa_score_mma`], a fragment's.
+const MMA_ROWS: usize = 16;
+/// Fragments of eight pools one of its warps dots at a time, the pools those
+/// are, and the pools its block takes: two such tiles a warp.
+const MMA_TILES: usize = 4;
+const MMA_POOLS: usize = 8 * MMA_TILES;
+const MMA_TILE: usize = 2 * WARPS * MMA_POOLS;
+/// k16 steps of a head.
+const MMA_STEPS: usize = DIM / 16;
+/// What the second f16 part of a head's value is stored times: the first
+/// part's rounding error is at most 2^-11 of its binade, so the product has the
+/// value's own exponent.
+const MMA_LOW: f32 = 2048.0;
+/// u32 words of a group's staged heads, two f16 parts a value.
+const MMA_STAGE: usize = MMA_ROWS * HEADS * DIM;
+/// u32 words of a staged fragment: sixteen rows of a k16 step of one part.
+const MMA_FRAG: usize = MMA_ROWS * 8;
+const _: () = assert!(MMA_TILE == 256 && MMA_STAGE == HEADS * MMA_STEPS * 2 * MMA_FRAG);
 // One thread stages one quad of each row's heads, and each warp sums two rows.
 const _: () = assert!(HEADS * DIM / 4 == THREADS as usize && 2 * WARPS == MAX_ROWS);
 
@@ -1031,6 +1050,172 @@ unsafe fn live_block(
     }
 }
 
+/// Block `(group, tile)` of [`qsa_kernels::qsa_score_mma`]'s launch of `m`
+/// rows over `tiles` tiles (that entry's doc), its scores written through
+/// `scores`, over the block's shared `qs`.
+///
+/// # Safety
+///
+/// That entry's launch contract over `heads` (as quads), `n_keys` and
+/// `pooled` (as u32 pairs of values), `scores` its `m·pools` values, `qs`
+/// [`MMA_STAGE`] words of the block's own shared memory at a 16-byte boundary,
+/// and a block of [`THREADS`] of its grid.
+#[inline(always)]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+)]
+unsafe fn mma_block(
+    (group, tile, tiles): (usize, usize, usize),
+    (heads, n_keys, pooled): (&[F32x4], &[u32], *const u32),
+    (ctx, pools, kept, m): (u32, u32, u32, u32),
+    fault: FaultSink,
+    scores: *mut f32,
+    qs: *mut u32,
+) {
+    let r0 = group * MMA_ROWS;
+    if r0 >= m as usize {
+        return; // block-uniform
+    }
+    let tid = thread::threadIdx_x() as usize;
+    let w = tid / 32;
+    let lane = warp::lane_id() as usize;
+    let rows = (m as usize - r0).min(MMA_ROWS);
+    // The most pools a row of the group scores; the same in every thread.
+    let mut live_max = 0usize;
+    let mut t = 0usize;
+    while t < rows {
+        // SAFETY: r0 + t < m <= n_keys.len() by the launch contract.
+        live_max = live_max.max(unsafe { pools_seen(n_keys, r0 + t, ctx, kept) });
+        t += 1;
+    }
+    if tile == 0 && live_max > tiles * MMA_TILE {
+        // A row sees pools no block of the launch takes.
+        fault.raise(FaultSite::PoolSelect);
+    }
+    if tile * MMA_TILE >= live_max {
+        return; // block-uniform
+    }
+
+    // ---- the group's heads in two f16 parts, a quad of each row a thread;
+    // zeros past the rows.
+    let (h, step, pair) = (tid / (DIM / 4), tid % (DIM / 4) / 4, tid % 4 * 2);
+    for t in 0..MMA_ROWS {
+        thread::__unroll_config::<0>();
+        let x = if t < rows {
+            // SAFETY: r0 + t < m, tid < 128 = HEADS·DIM/4 quads a row: inside heads' m·128.
+            unsafe { *heads.get_unchecked((r0 + t) * (HEADS * DIM / 4) + tid) }.0
+        } else {
+            [0.0; 4]
+        };
+        for i in 0..2 {
+            thread::__unroll_config::<0>();
+            let (a, b) = (x[2 * i], x[2 * i + 1]);
+            let high = f32x2_to_f16x2_bits(a, b);
+            let (ha, hb) = cvt_f32x2_f16x2(high);
+            let low = f32x2_to_f16x2_bits((a - ha) * MMA_LOW, (b - hb) * MMA_LOW);
+            let at = (h * MMA_STEPS + step) * 2 * MMA_FRAG + 8 * t + pair + i;
+            // SAFETY: head h, step and part below theirs, row t < MMA_ROWS and word
+            // pair + i < 8: below MMA_STAGE, this thread's own.
+            unsafe {
+                *qs.add(at) = high;
+                *qs.add(at + MMA_FRAG) = low;
+            }
+        }
+    }
+    thread::sync_threads();
+
+    // This lane's rows of an accumulator fragment, and the pools each sees.
+    let row = [lane / 4, lane / 4 + 8];
+    let mut seen = [0usize; 2];
+    for i in 0..2 {
+        thread::__unroll_config::<0>();
+        if row[i] < rows {
+            // SAFETY: r0 + row < m <= n_keys.len().
+            seen[i] = unsafe { pools_seen(n_keys, r0 + row[i], ctx, kept) };
+        }
+    }
+    let frag = 8 * (lane % 16) + 4 * (lane / 16);
+    let mut part = 0usize;
+    while part < MMA_TILE / (WARPS * MMA_POOLS) {
+        let p0 = tile * MMA_TILE + (part * WARPS + w) * MMA_POOLS;
+        part += 1;
+        if p0 >= live_max {
+            break; // warp-uniform
+        }
+        // ---- the warp's pools as B fragments, each key read once for the
+        // sixteen rows and the four heads; zeros past live_max.
+        let mut k = [[[0u32; 2]; MMA_STEPS]; MMA_TILES];
+        for j in 0..MMA_TILES {
+            thread::__unroll_config::<0>();
+            let pool = p0 + 8 * j + lane / 4;
+            if pool < live_max {
+                for s in 0..MMA_STEPS {
+                    thread::__unroll_config::<0>();
+                    let at = pool * ROW_WORDS + 8 * s + lane % 4;
+                    // SAFETY: pool < live_max <= ctx/4 <= pools and 8·s + 7 < ROW_WORDS: inside
+                    // the plane's pools·64 pairs.
+                    k[j][s] = unsafe { [*pooled.add(at), *pooled.add(at + 4)] };
+                }
+            }
+        }
+        // ---- a head at a time: both parts' dots, and the heads' sum in order.
+        let mut sum = [[0.0f32; 4]; MMA_TILES];
+        let mut broken = false;
+        for h in 0..HEADS {
+            thread::__unroll_config::<0>();
+            let mut dot = [[[0.0f32; 4]; 2]; MMA_TILES];
+            for s in 0..MMA_STEPS {
+                thread::__unroll_config::<0>();
+                for v in 0..2 {
+                    thread::__unroll_config::<0>();
+                    let at = ((h * MMA_STEPS + s) * 2 + v) * MMA_FRAG + frag;
+                    // SAFETY: row lane % 16 and half step lane / 16 of a staged fragment, one
+                    // whole chunk at a 16-byte boundary, written before the barrier above; every
+                    // lane issues the load, then each `mma.sync` with its own fragments.
+                    unsafe {
+                        let q = wmma::ldmatrix_x4_shared_u32(shared::cvta_generic_to_shared_u32(
+                            qs.add(at).cast_const().cast::<u8>(),
+                        ));
+                        for j in 0..MMA_TILES {
+                            thread::__unroll_config::<0>();
+                            dot[j][v] = wmma::mma_m16n8k16_f32_f16(dot[j][v], q, k[j][s]);
+                        }
+                    }
+                }
+            }
+            for j in 0..MMA_TILES {
+                thread::__unroll_config::<0>();
+                for x in 0..4 {
+                    thread::__unroll_config::<0>();
+                    let d = f32::mul_add(dot[j][1][x], 1.0 / MMA_LOW, dot[j][0][x]);
+                    let pool = p0 + 8 * j + 2 * (lane % 4) + x % 2;
+                    broken |= pool < seen[x / 2] && !d.is_finite();
+                    sum[j][x] = if h == 0 { relu(d) } else { sum[j][x] + relu(d) };
+                }
+            }
+        }
+        for j in 0..MMA_TILES {
+            thread::__unroll_config::<0>();
+            for x in 0..4 {
+                thread::__unroll_config::<0>();
+                let pool = p0 + 8 * j + 2 * (lane % 4) + x % 2;
+                if pool < seen[x / 2] {
+                    broken |= !sum[j][x].is_finite();
+                    // SAFETY: pool < count/4 <= pools and r0 + row < m: below m·pools, inside the
+                    // rows `scores` addresses; one lane writes each score.
+                    unsafe {
+                        *scores.add((r0 + row[x / 2]) * pools as usize + pool) = sum[j][x];
+                    }
+                }
+            }
+        }
+        if broken {
+            fault.raise(FaultSite::PoolSelect);
+        }
+    }
+}
+
 /// Value `i` of [`qsa_kernels::qsa_key_append`]'s launch of `m` rows (that
 /// entry's doc), the ring written through `ring`.
 ///
@@ -1495,6 +1680,75 @@ mod qsa_kernels {
                     SharedArray::as_raw_mut_ptr(&raw mut KS),
                     SharedArray::as_raw_mut_ptr(&raw mut WS),
                 ),
+            );
+        }
+    }
+
+    /// [`qsa_score_live`] on the tensor cores, over groups of 16 rows and tiles
+    /// of 256 pools: block `b = g·tiles + i` takes pools `[256i, 256i + 256)`
+    /// for group `g`'s rows, each of its warps 32 of them at a time, all four
+    /// heads. A head's value is read as `high + low / 2048`, the first its f16
+    /// rounding and the second that of what it leaves, which is the value to at
+    /// most one unit of its last place; the keys are f16 as stored. A head's dot
+    /// is the two parts' sums over the 128 values, 16 at a time, and the score
+    /// `((h0 + h1) + h2) + h3` of the dots above zero. So a score is
+    /// [`qsa_score`]'s up to the order its products are added in and that last
+    /// place: within `2^-15 · Σ_h Σ_i |q_hi · k_i|` of it. Raises what
+    /// `qsa_score_live` raises.
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            pools >= 1,
+            tiles >= 1,
+            n_keys.len() >= m,
+            heads.len() >= m * 512,
+            pools * 4 >= ctx,
+            pooled.len() >= pools * 128,
+            scores.len() >= m * pools
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    pub fn qsa_score_mma(
+        heads: &[f32],
+        n_keys: &[u32],
+        pooled: &[u16],
+        ctx: u32,
+        pools: u32,
+        kept: u32,
+        m: u32,
+        tiles: u32,
+        fault: FaultSink,
+        mut scores: DisjointSlice<f32>,
+    ) {
+        static mut QS: SharedArray<u32, MMA_STAGE, 16> = SharedArray::UNINIT;
+
+        // SAFETY: m rows of 512 values, inside heads by the launch contract.
+        let rows = unsafe { heads.get_unchecked(..m as usize * HEADS * DIM) };
+        let keys = pooled.as_ptr().cast::<U32x4>();
+        let Some(rows) = as_vectors::<F32x4>(rows).filter(|_| keys.is_aligned()) else {
+            fault.raise(FaultSite::PoolSelect);
+            return; // launch-uniform
+        };
+        let tiles = tiles as usize;
+        let b = thread::blockIdx_x() as usize;
+        // SAFETY: the `static mut` above is this block's own shared allocation,
+        // aligned to a fragment's chunks; the raw form reaches it without a
+        // reference. The launch contract's lengths and output, the two bases
+        // aligned (checked above), and block b of its grid.
+        unsafe {
+            mma_block(
+                (b / tiles, b % tiles, tiles),
+                (rows, n_keys, keys.cast::<u32>()),
+                (ctx, pools, kept, m),
+                fault,
+                scores.as_mut_ptr(),
+                SharedArray::as_raw_mut_ptr(&raw mut QS),
             );
         }
     }
@@ -2443,11 +2697,11 @@ impl SelectArgs<'_> {
     }
 }
 
-/// The blocks of a score pass of `m` rows over `tiles` tiles.
-fn score_grid(what: &'static str, m: usize, tiles: usize) -> Result<u32, GpuError> {
-    let grid = (m.div_ceil(MAX_ROWS))
+/// The blocks of a score pass of `groups` groups of rows over `tiles` tiles.
+fn score_grid(what: &'static str, groups: usize, tiles: usize) -> Result<u32, GpuError> {
+    let grid = groups
         .checked_mul(tiles)
-        .ok_or_else(|| GpuError::shape(what, format!("{m} rows of {tiles} tiles")))?;
+        .ok_or_else(|| GpuError::shape(what, format!("{groups} groups of {tiles} tiles")))?;
     launch_u32(what, "score grid", grid)
 }
 
@@ -2764,7 +3018,7 @@ impl QsaKernels {
         let z = a.sizes(what)?;
         let tiles = pools_for(a.ctx).div_ceil(POOL_TILE);
         let prep = self.module.prepare_qsa_score(LaunchConfig1D::new(
-            score_grid(what, a.m, tiles)?,
+            score_grid(what, a.m.div_ceil(MAX_ROWS), tiles)?,
             THREADS,
             0,
         ))?;
@@ -2798,10 +3052,80 @@ impl QsaKernels {
     pub fn enqueue_select_live(
         &self,
         stream: &CudaStream,
-        a: SelectArgs<'_>,
+        mut a: SelectArgs<'_>,
         live: usize,
     ) -> Result<(), GpuError> {
         let what = "qsa::enqueue_select_live";
+        let z = self.live_heads(what, stream, &mut a, live)?;
+        let tiles = pools_for(live).div_ceil(LIVE_TILE);
+        let prep = self.module.prepare_qsa_score_live(LaunchConfig1D::new(
+            score_grid(what, a.m.div_ceil(MAX_ROWS), tiles)?,
+            THREADS,
+            0,
+        ))?;
+        self.module.qsa_score_live(
+            stream,
+            &prep,
+            &a.scratch.q_out,
+            a.n_keys,
+            a.pooled,
+            z.ctx,
+            z.pools,
+            z.kept,
+            z.m,
+            launch_u32(what, "tiles", tiles)?,
+            a.fault,
+            &mut a.scratch.scores,
+        )?;
+        self.enqueue_lists(stream, (a.n_keys, z), a.scratch)
+    }
+
+    /// [`QsaKernels::enqueue_select_live`]'s selection with its scores off the
+    /// tensor cores (`qsa_score_mma`, `⌈live/1024⌉` blocks of 128 for each
+    /// group of 16 rows): within that entry's bound of the live form's scores,
+    /// the same heads. Refuses what `enqueue_select_live` refuses. Three
+    /// launches, in order, on one stream. Asynchronous, allocation-free,
+    /// capturable.
+    pub fn enqueue_select_mma(
+        &self,
+        stream: &CudaStream,
+        mut a: SelectArgs<'_>,
+        live: usize,
+    ) -> Result<(), GpuError> {
+        let what = "qsa::enqueue_select_mma";
+        let z = self.live_heads(what, stream, &mut a, live)?;
+        let tiles = pools_for(live).div_ceil(MMA_TILE);
+        let prep = self.module.prepare_qsa_score_mma(LaunchConfig1D::new(
+            score_grid(what, a.m.div_ceil(MMA_ROWS), tiles)?,
+            THREADS,
+            0,
+        ))?;
+        self.module.qsa_score_mma(
+            stream,
+            &prep,
+            &a.scratch.q_out,
+            a.n_keys,
+            a.pooled,
+            z.ctx,
+            z.pools,
+            z.kept,
+            z.m,
+            launch_u32(what, "tiles", tiles)?,
+            a.fault,
+            &mut a.scratch.scores,
+        )?;
+        self.enqueue_lists(stream, (a.n_keys, z), a.scratch)
+    }
+
+    /// The query heads of a selection where no row sees more than `live` cache
+    /// rows, and its sizes.
+    fn live_heads(
+        &self,
+        what: &'static str,
+        stream: &CudaStream,
+        a: &mut SelectArgs<'_>,
+        live: usize,
+    ) -> Result<SelectSizes, GpuError> {
         let z = a.sizes(what)?;
         if live == 0 || live > a.ctx {
             return Err(GpuError::shape(
@@ -2824,27 +3148,7 @@ impl QsaKernels {
             z.m,
             &mut a.scratch.q_out,
         )?;
-        let tiles = pools_for(live).div_ceil(LIVE_TILE);
-        let prep = self.module.prepare_qsa_score_live(LaunchConfig1D::new(
-            score_grid(what, a.m, tiles)?,
-            THREADS,
-            0,
-        ))?;
-        self.module.qsa_score_live(
-            stream,
-            &prep,
-            &a.scratch.q_out,
-            a.n_keys,
-            a.pooled,
-            z.ctx,
-            z.pools,
-            z.kept,
-            z.m,
-            launch_u32(what, "tiles", tiles)?,
-            a.fault,
-            &mut a.scratch.scores,
-        )?;
-        self.enqueue_lists(stream, (a.n_keys, z), a.scratch)
+        Ok(z)
     }
 
     /// The top-k pass over the scores a selection of `z` left in `s`.

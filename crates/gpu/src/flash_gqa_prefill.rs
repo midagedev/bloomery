@@ -116,7 +116,9 @@
 //! the `_p4` and `_p12_sel` walks: the query rows normalized and turned in the
 //! staging from the `[q | gate]` rows (`NormedRows`) and each output value
 //! stored under its sigmoid gate (`SigmoidGate`), the bits of `rope_neox`'s
-//! query norm, the plain walk and `q38`'s out gate in turn.
+//! query norm, the plain walk and `q38`'s out gate in turn. Over an f16 cache
+//! the gated listed entries run `flash_gqa_ring`'s block, half the threads and
+//! half the shared memory of the plain one's.
 //!
 //! The `_q8` entries ([`FlashGqaPrefill::enqueue_q8`] and its eight-head
 //! `_256` kin, Qwen3.8's gated pack-of-four walk
@@ -176,6 +178,7 @@ use crate::flash_gqa::{
     Q8Kv, QuantKv, SEL_NAN4, check_listed_256, q8_word_values, real_head,
 };
 use crate::flash_gqa_h128_swa::GROUP_4;
+use crate::flash_gqa_ring::{BLOCKS_A_SM, DYN_BYTES_RING, THREADS_RING, prefill_256_ring};
 use crate::rope_neox::{ROT_256 as ROPE_256, q8_plane_lens, query_scale_256, query_value_256};
 use crate::route_core::sigmoid;
 use crate::tensor::{Pitched, dtod_2d};
@@ -3968,11 +3971,11 @@ mod flash_gqa_prefill_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(256, 1)]
+    #[launch_bounds(128, 2)]
     #[launch_contract(
         domain = 1,
-        block = (256, 1, 1),
-        dynamic_shared = 73728,
+        block = (128, 1, 1),
+        dynamic_shared = 34496,
         requires = (
             n_sel.len() >= m,
             pos.len() >= m,
@@ -4012,21 +4015,17 @@ mod flash_gqa_prefill_kernels {
             ctx,
             fault,
         };
-        // SAFETY: launch contract matches `prefill_256_sel` at PACK_8 with NormedRows + SigmoidGate.
+        // SAFETY: the launch contract is `prefill_256_ring`'s at this pack, and
+        // the block is THREADS_RING threads with DYN_BYTES_RING bytes of dynamic
+        // shared memory.
         unsafe {
-            prefill_256_sel::<_, _, _, PACK_8>(
-                qg,
-                rows,
-                F16Kv { k: kc, v: vc },
-                list,
-                n_sel,
+            prefill_256_ring::<PACK_8>(
+                (rows, SigmoidGate { qg, fault }),
+                (kc, vc),
+                (list, n_sel),
                 scale,
-                n_kv,
-                ctx,
-                width,
-                m,
+                (n_kv, ctx, width, m),
                 fault,
-                SigmoidGate { qg, fault },
                 y,
             )
         };
@@ -4244,8 +4243,79 @@ mod flash_gqa_prefill_kernels {
         };
     }
 
-    /// [`gqa_prefill_flash_256_p12_sel`]'s walk with the query rows and the
-    /// store of `gqa_prefill_flash_256_p4_gated`.
+    /// [`gqa_prefill_flash_256_p12_sel`]'s attention with the query rows and the
+    /// store of `gqa_prefill_flash_256_p4_gated`, in the small block of
+    /// `flash_gqa_ring`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(128, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        dynamic_shared = 34496,
+        requires = (
+            n_sel.len() >= m,
+            pos.len() >= m,
+            list.len() >= m * width,
+            qg.len() >= m * n_kv * 12 * 512,
+            gain.len() >= 256,
+            table.len() >= ctx * 64,
+            kc.len() >= n_kv * ctx * 256,
+            vc.len() >= n_kv * ctx * 256,
+            y.len() >= m * n_kv * 12 * 256
+        )
+    )]
+    pub fn gqa_prefill_flash_256_p12_sel_gated(
+        qg: &[f32],
+        gain: &[f32],
+        table: &[f32],
+        pos: &[u32],
+        eps: f32,
+        kc: &[u16],
+        vc: &[u16],
+        list: &[u32],
+        n_sel: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        width: u32,
+        m: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        let rows = NormedRows {
+            qg,
+            gain,
+            table,
+            pos,
+            eps,
+            ctx,
+            fault,
+        };
+        // SAFETY: the launch contract is `prefill_256_ring`'s at this pack, and
+        // the block is THREADS_RING threads with DYN_BYTES_RING bytes of dynamic
+        // shared memory.
+        unsafe {
+            prefill_256_ring::<PACK_12>(
+                (rows, SigmoidGate { qg, fault }),
+                (kc, vc),
+                (list, n_sel),
+                scale,
+                (n_kv, ctx, width, m),
+                fault,
+                y,
+            )
+        };
+    }
+
+    /// [`gqa_prefill_flash_256_p12_sel_gated`]'s attention by whole tiles
+    /// ([`prefill_256_sel`], the body of the quantized caches' entries over the
+    /// f16 planes): the same bits. No model launches it. The ring is held to it
+    /// bit for bit (`hw_ring_is_the_tiles_listed_walk`, `gate_qwen35moe_attn`'s
+    /// clause 22) and timed against it (`bench_picks`).
     #[allow(
         clippy::too_many_arguments,
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -4268,7 +4338,7 @@ mod flash_gqa_prefill_kernels {
             y.len() >= m * n_kv * 12 * 256
         )
     )]
-    pub fn gqa_prefill_flash_256_p12_sel_gated(
+    pub fn gqa_prefill_flash_256_p12_sel_gated_tiles(
         qg: &[f32],
         gain: &[f32],
         table: &[f32],
@@ -5574,7 +5644,7 @@ mod flash_gqa_prefill_kernels {
 /// query norm's gain (a head of [`HEAD_256`]), the rope table (`ROT_256` f32
 /// a position, at least `ctx` rows), the rows' positions and the norm's eps.
 #[derive(Clone, Copy)]
-pub(crate) struct QueryNorm<'a> {
+pub struct QueryNorm<'a> {
     pub gain: &'a DeviceBuffer<f32>,
     pub table: &'a DeviceBuffer<f32>,
     pub pos: &'a DeviceBuffer<u32>,
@@ -6268,9 +6338,11 @@ impl FlashGqaPrefill {
     /// [`FlashGqaPrefill::enqueue_256_p12_sel`] for Qwen3.8's prompt
     /// (`gqa_prefill_flash_256_p12_sel_gated`): `args.q` and `query` as
     /// [`FlashGqaPrefill::enqueue_256_p4_gated`]'s over the `m` rows, the
-    /// same bits as the query norm, the listed flash and `q38`'s out gate.
+    /// same bits as the query norm, the listed flash and `q38`'s out gate. An
+    /// f16 cache's blocks are `flash_gqa_ring`'s, 128 threads with 34,496 bytes
+    /// of dynamic shared memory, two an SM ([`FlashGqaPrefill::listed_blocks`]).
     /// Asynchronous, allocation-free, capturable.
-    pub(crate) fn enqueue_256_p12_sel_gated(
+    pub fn enqueue_256_p12_sel_gated(
         &self,
         stream: &CudaStream,
         args: GqaListArgs<'_>,
@@ -6280,6 +6352,71 @@ impl FlashGqaPrefill {
         let what = "flash_gqa_prefill::enqueue_256_p12_sel_gated";
         query.holds(what, args.q, (args.m, n_head, args.ctx))?;
         self.enqueue_listed(what, stream, args, n_head, Some(query))
+    }
+
+    /// The blocks of a gated listed launch an SM holds at once, over f16 planes
+    /// or over quantized ones, whose blocks take an SM's shared memory each.
+    #[must_use]
+    pub const fn listed_blocks(f16: bool) -> usize {
+        if f16 { BLOCKS_A_SM } else { 1 }
+    }
+
+    /// [`FlashGqaPrefill::enqueue_256_p12_sel_gated`]'s rows over an f16 cache
+    /// by the whole tiles of the quantized caches' walk
+    /// (`gqa_prefill_flash_256_p12_sel_gated_tiles`): the same bits, the form the
+    /// tests hold the ring to; no model launches it. A cache of another format and
+    /// a group that is not [`PACK_12`] are refused by name. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_256_p12_sel_gated_tiles(
+        &self,
+        stream: &CudaStream,
+        args: GqaListArgs<'_>,
+        n_head: usize,
+        query: QueryNorm<'_>,
+    ) -> Result<(), GpuError> {
+        let what = "flash_gqa_prefill::enqueue_256_p12_sel_gated_tiles";
+        query.holds(what, args.q, (args.m, n_head, args.ctx))?;
+        check_listed_256(what, &args, n_head)?;
+        let CachePlanes::F16 { kc, vc } = args.kv else {
+            return Err(GpuError::shape(what, "a quantized cache".to_owned()));
+        };
+        if n_head != PACK_12 * args.n_kv {
+            return Err(GpuError::shape(
+                what,
+                format!("{n_head} query heads over {}", args.n_kv),
+            ));
+        }
+        crate::tensor::check_alignment::<u64, _>(what, "q", args.q)?;
+        args.kv.check_aligned(what)?;
+        let cfg = LaunchConfig1D::new(
+            launch_u32(what, "grid", args.m * args.n_kv)?,
+            THREADS_256_U32,
+            DYN_BYTES_SEL_U32,
+        );
+        let prep = self
+            .module
+            .prepare_gqa_prefill_flash_256_p12_sel_gated_tiles(cfg)?;
+        self.module.gqa_prefill_flash_256_p12_sel_gated_tiles(
+            stream,
+            &prep,
+            args.q,
+            query.gain,
+            query.table,
+            query.pos,
+            query.eps,
+            kc,
+            vc,
+            args.list,
+            args.n_sel,
+            args.scale,
+            launch_u32(what, "n_kv", args.n_kv)?,
+            launch_u32(what, "ctx", args.ctx)?,
+            launch_u32(what, "width", args.width)?,
+            launch_u32(what, "m", args.m)?,
+            args.fault,
+            args.y,
+        )?;
+        Ok(())
     }
 
     /// The listed entries' one launcher: the checks of
@@ -6325,6 +6462,7 @@ impl FlashGqaPrefill {
         let m = launch_u32(what, "m", m)?;
         let f16 = LaunchConfig1D::new(grid, THREADS_256_U32, DYN_BYTES_SEL_U32);
         let q8 = LaunchConfig1D::new(grid, THREADS_256_U32, DYN_BYTES_SEL_Q8_U32);
+        let ring = LaunchConfig1D::new(grid, THREADS_RING, DYN_BYTES_RING);
         match (group, query, kv) {
             (PACK_12, None, CachePlanes::F16 { kc, vc }) => {
                 let prep = self.module.prepare_gqa_prefill_flash_256_p12_sel(f16)?;
@@ -6351,7 +6489,7 @@ impl FlashGqaPrefill {
             ) => {
                 let prep = self
                     .module
-                    .prepare_gqa_prefill_flash_256_p12_sel_gated(f16)?;
+                    .prepare_gqa_prefill_flash_256_p12_sel_gated(ring)?;
                 self.module.gqa_prefill_flash_256_p12_sel_gated(
                     stream, &prep, q, gain, table, pos, eps, kc, vc, list, n_sel, scale, n_kv, ctx,
                     width, m, fault, y,
@@ -6400,7 +6538,7 @@ impl FlashGqaPrefill {
             ) => {
                 let prep = self
                     .module
-                    .prepare_gqa_prefill_flash_256_p8_sel_gated(f16)?;
+                    .prepare_gqa_prefill_flash_256_p8_sel_gated(ring)?;
                 self.module.gqa_prefill_flash_256_p8_sel_gated(
                     stream, &prep, q, gain, table, pos, eps, kc, vc, list, n_sel, scale, n_kv, ctx,
                     width, m, fault, y,
@@ -8076,7 +8214,9 @@ mod tests {
     }
 
     /// The gated tests' inputs at `M` rows over a cache of `CTX` rows: the
-    /// planes' f32 values (multiples of 1/512 in [−1, 1), exact in f16), the
+    /// planes' f32 values (multiples of 1/512 in [−1, 1), exact in f16, the
+    /// rows of a plane all different ones: where rows repeat, a tile's warps share
+    /// their maxima and a key read for another's is not seen), the
     /// `[q | gate]` rows (raw queries in [−2, 2), gates in [−8, 8)), the
     /// query norm's gain and table, the counts across the cache, each row's
     /// list (every key below its count) and the positions.
@@ -8094,9 +8234,13 @@ mod tests {
     impl GatedInputs {
         fn new(s: &CudaStream, m: usize, ctx: usize) -> GatedInputs {
             let up = |v: &[f32]| DeviceBuffer::from_host(s, v).expect("an upload");
-            let plane = |mul: usize| -> Vec<f32> {
-                (0..G_KV * ctx * HEAD_256)
-                    .map(|i| ((i * mul) % 1024) as f32 / 512.0 - 1.0)
+            let plane = |seed: u32| -> Vec<f32> {
+                (0..(G_KV * ctx * HEAD_256) as u32)
+                    .map(|i| {
+                        let h = (i ^ (seed << 24)).wrapping_mul(0x9e37_79b1);
+                        let h = (h ^ (h >> 15)).wrapping_mul(0x85eb_ca77);
+                        (h >> 22) as f32 / 512.0 - 1.0
+                    })
                     .collect()
             };
             let mut rows = vec![0.0f32; m * G_ROW * 2];
@@ -8295,6 +8439,141 @@ mod tests {
             (want.to_host_vec(s).expect("read back"), want_fault),
             (got.to_host_vec(s).expect("read back"), got_fault),
         ]
+    }
+
+    /// The listed gated walk in `flash_gqa_ring`'s small block against the whole
+    /// tiles' over lists scattered across 2,700 keys, 24 query heads at counts
+    /// inside a tile, on its edge, past it and at a prompt's 2,048 to 2,051 of
+    /// 2,051, bit for bit; the group of eight against the same heads of that
+    /// answer. A list entry at the cache's height raises `pool_select`, a count
+    /// of zero and one past the width `key_count`: those rows are NaN in both
+    /// forms and every other row keeps its bits. Mutants of the ring: a row's
+    /// maximum without the second warp's (`not the tiles' bits`), a value part's
+    /// keys from `8 * i` on (the same line), the bounded copy without its raise
+    /// (`raised None`).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_ring_is_the_tiles_listed_walk() {
+        const LAYER: usize = 7;
+        const CTX: usize = 2_700;
+        const WIDTH: usize = 2_051;
+        const COUNTS: [u32; 14] = [
+            1, 2_048, 16, 63, 2_051, 64, 65, 2_049, 127, 128, 300, 2_050, 1_985, 17,
+        ];
+        /// Query heads of the group of eight's launch.
+        const HEADS_8: usize = G_KV * PACK_8;
+        let m = COUNTS.len();
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let s = gpu.stream();
+        let k = FlashGqaPrefill::load(gpu.context()).expect("the prefill module");
+        let sink = gpu.layer_sink(LAYER).expect("a sink");
+        let i = GatedInputs::new(s, m, CTX);
+        let f16 = |v: &[f32]| -> DeviceBuffer<u16> {
+            let p: Vec<u16> = v.iter().map(|&x| f32_to_f16_bits(x)).collect();
+            DeviceBuffer::from_host(s, &p).expect("a plane")
+        };
+        let (kc, vc) = (f16(&i.k), f16(&i.v));
+        let pos = DeviceBuffer::from_host(s, &i.pos).expect("positions");
+        let up = |v: &[u32]| DeviceBuffer::from_host(s, v).expect("an upload");
+        // 37 and 2,700 share no factor: a row's keys are distinct.
+        let list: Vec<u32> = (0..m * WIDTH)
+            .map(|at| ((at % WIDTH * 37 + at / WIDTH * 101) % CTX) as u32)
+            .collect();
+        // Head `h` of the group of eight's launch in the group of twelve's.
+        let twin = |h: usize| h / PACK_8 * PACK_12 + h % PACK_8;
+        let rows_8: Vec<f32> = (0..m * HEADS_8)
+            .flat_map(|r| {
+                let at = (r / HEADS_8 * G_HEAD + twin(r % HEADS_8)) * 2 * HEAD_256;
+                i.rows[at..at + 2 * HEAD_256].iter().copied()
+            })
+            .collect();
+        let qg = DeviceBuffer::from_host(s, &i.rows).expect("the query rows");
+        let qg_8 = DeviceBuffer::from_host(s, &rows_8).expect("the query rows of eight");
+        let run = |name: &str, list: &DeviceBuffer<u32>, n_sel: &DeviceBuffer<u32>| {
+            let (q, n_head) = if name == "eight" {
+                (&qg_8, HEADS_8)
+            } else {
+                (&qg, G_HEAD)
+            };
+            let mut y = DeviceBuffer::<f32>::zeroed(s, m * n_head * HEAD_256).expect("y");
+            let args = GqaListArgs {
+                q,
+                kv: CachePlanes::F16 { kc: &kc, vc: &vc },
+                list,
+                n_sel,
+                width: WIDTH,
+                scale: 0.0625,
+                n_kv: G_KV,
+                ctx: CTX,
+                m,
+                fault: sink,
+                y: &mut y,
+            };
+            let query = QueryNorm {
+                gain: &i.gain,
+                table: &i.table,
+                pos: &pos,
+                eps: G_EPS,
+            };
+            let what = "flash_gqa_prefill::hw_ring_is_the_tiles_listed_walk";
+            match name {
+                "tiles" => k.enqueue_256_p12_sel_gated_tiles(s, args, n_head, query),
+                "ring" => k.enqueue_256_p12_sel_gated(s, args, n_head, query),
+                _ => k.enqueue_listed(what, s, args, n_head, Some(query)),
+            }
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let fault = gpu.take_fault().expect("the fault word");
+            (y.to_host_vec(s).expect("read back"), fault)
+        };
+        // The rows of `got` against the tiles' `want`, but for the `lost` ones,
+        // NaN in both.
+        let held = |name: &str, want: &[f32], got: &[f32], lost: &[usize]| {
+            let n_head = got.len() / (m * HEAD_256);
+            for (r, got) in got.as_chunks::<HEAD_256>().0.iter().enumerate() {
+                let (t, h) = (r / n_head, r % n_head);
+                let at = (t * G_HEAD + if n_head == HEADS_8 { twin(h) } else { h }) * HEAD_256;
+                let want = &want[at..at + HEAD_256];
+                if lost.contains(&t) {
+                    assert!(
+                        want.iter().chain(got).all(|v| v.is_nan()),
+                        "{name}: row {t} head {h}: a refused row is not NaN"
+                    );
+                } else {
+                    assert!(
+                        want.iter().all(|v| v.is_finite()),
+                        "{name}: row {t} head {h}: a non-finite output"
+                    );
+                    assert!(
+                        same(want, got),
+                        "{name}: row {t} head {h}: not the tiles' bits"
+                    );
+                }
+            }
+        };
+        let mut far = list.clone();
+        // Row 4's last key, in a tile of three; row 5's key 20, in a full one.
+        far[4 * WIDTH + 2_050] = CTX as u32;
+        far[5 * WIDTH + 20] = u32::MAX;
+        let mut off = COUNTS;
+        (off[2], off[9]) = (0, WIDTH as u32 + 1);
+        let (list, far) = (up(&list), up(&far));
+        let (counts, off) = (up(&COUNTS), up(&off));
+        let cases = [
+            (&list, &counts, None, vec![]),
+            (&far, &counts, Some(FaultSite::PoolSelect), vec![4, 5]),
+            (&list, &off, Some(FaultSite::KeyCount), vec![2, 9]),
+        ];
+        for (list, n_sel, site, lost) in &cases {
+            let (want, fault) = run("tiles", list, n_sel);
+            let raised = |f: Option<crate::fault::Fault>| f.map(|f| (f.layer, f.site()));
+            let expect = site.map(|f| (LAYER as u32, Some(f)));
+            assert_eq!(raised(fault), expect, "tiles: raised {fault:?}");
+            for name in ["ring", "eight"] {
+                let (got, fault) = run(name, list, n_sel);
+                assert_eq!(raised(fault), expect, "{name}: raised {fault:?}");
+                held(name, &want, &got, lost);
+            }
+        }
     }
 
     /// The gated entries against the chain they replace (the query norm, the

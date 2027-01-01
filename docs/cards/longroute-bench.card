@@ -1,0 +1,25 @@
+# A prompt walk routes up to 409,600 slots in one table, which gemm_route_remap groups by expert in one block. At 512 experts its
+# shared counters hold 16 chunks, so 16 warps walk the slots, 512 a pass, twice: 381 passes a walk for 19,482 rows of ten slots.
+# [measured, trace fnext-p39k-u29, RTX 5090] 126 us a launch over 632 launches of up to 81,920 slots, 80 ms in all, with the
+# places in mapped host memory; the places are the card's now. The route of the card's places alone has no measured time.
+# [derived] one block: 3.5 us + 762 passes of 0.16..0.37 us at 194,820 slots: 125..285 us a table.
+# [derived] over blocks of 4,096 slots, 48 side by side: a count of 8 passes, a scan that reads each expert's 48 counts twice,
+# eight at a time (12 rounds of 0.3..0.6 us), a count and a fill of 16 passes, three launches' own 1..2 us: 11..19 us, and
+# 30 with a pass at the one-block trace's 0.6.
+# [derived] the prompt, two passes a layer and walk: 96 tables at 9.5k ids (one walk), 192 at 39k (two), 384 at 130k (four):
+# 6.5 ms, 29 (20..51) and 99 (66..170) less.
+# The run: 3 shapes, 3 graphs of 64, about 60 replays a graph of up to 35 ms: under 15 s.
+kind: profile
+question: does the route table of a prompt walk cost the same few passes whatever its length once it is filled over blocks?
+term: blocks_us_mean in `kcal route label=longroute_s194820`, RTX 5090 (just bench-picks --arm longroute_)
+unit: us
+predict: 11..30
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and both forms give
+  the same table (a mismatch ends the run)
+decide-in: the form stays for tables past 40,960 slots, and the 39k prompt is timed on it
+decide-below: as inside the band, and block_us_mean of the shortest shape prices the same form for the 4,096-row units of the other
+  families, whose plans then count the blocks' counts
+decide-above: under a third of block_us_mean the form still stays; over it the scan is split from the two walks in an nsys trace
+  before anything else is changed
+# RESULT 2027-01-01 (RTX 5090, tree 8bfd61cc8, lease held, both forms give the same table): blocks_us_mean 22.3 at 194,820 slots against 399.9 in one block (0.056); 18.7 against 168.2 at
+#   81,920 and 26.5 against 662.8 at 324,000. In the band: the form stays for tables past 40,960 slots.

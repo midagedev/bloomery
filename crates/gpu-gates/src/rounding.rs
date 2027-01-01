@@ -230,9 +230,157 @@ pub fn check_mma(tag: &str, (y, x, k): (&[f32], &[f32], usize), w: &[Vec<f32>]) 
     pass
 }
 
+/// F32 ulps of its largest magnitude one BF16 `m16n8k16` step may move an
+/// accumulator by: the sixteen exact products and the accumulator are aligned
+/// to the largest exponent and lose up to an ulp each there, and the result
+/// loses one as it is rounded. Every term may be cut the same way, so the
+/// steps' losses add up in full and do not cancel.
+const MMA_STEP_ULPS: f64 = 18.0;
+
+/// The exact dot of the BF16 values `w` and `x`, and how far the tensor cores'
+/// F32 sum of it may lie: [`MMA_STEP_ULPS`] of each step's largest magnitude
+/// (a product, or the sum before or after the step), the steps in order of K.
+/// Both operands are BF16 values, so nothing of their rounding is in it
+/// ([`bf16_dot_rel`] is that, and hundreds of times as wide).
+#[must_use]
+pub fn mma_dot(w: &[f32], x: &[f32]) -> (f64, f64) {
+    let (mut sum, mut bound) = (0.0f64, 0.0f64);
+    for (w, x) in w.chunks(16).zip(x.chunks(16)) {
+        let mut most = sum.abs();
+        for (&w, &x) in w.iter().zip(x) {
+            let term = f64::from(w) * f64::from(x);
+            most = most.max(term.abs());
+            sum += term;
+        }
+        bound += MMA_STEP_ULPS * 2.0 * U * most.max(sum.abs());
+    }
+    (sum, bound)
+}
+
+/// [`mma_dot`] of a dot taken as `parts` equal products of K and added in
+/// their order, each addition one f32 rounding.
+#[must_use]
+pub fn mma_dot_parts(w: &[f32], x: &[f32], parts: usize) -> (f64, f64) {
+    let k = w.len() / parts;
+    let (mut sum, mut bound) = (0.0f64, 0.0f64);
+    for (p, (w, x)) in w.chunks(k).zip(x.chunks(k)).enumerate() {
+        let (part, off) = mma_dot(w, x);
+        sum += part;
+        bound += off;
+        if p > 0 {
+            bound += U * (sum.abs() + bound);
+        }
+    }
+    (sum, bound)
+}
+
+/// Whether every dot of `y` (`[columns][rows]`), the tensor cores' F32 sums of
+/// the BF16 rows `w` over the BF16 columns `x` of `k` values in `parts`
+/// products, lies within its own [`mma_dot_parts`] bound: the sums themselves,
+/// before anything rounds them to BF16.
+pub fn check_mma_sums(
+    tag: &str,
+    (y, x, k): (&[f32], &[f32], usize),
+    w: &[Vec<f32>],
+    parts: usize,
+) -> bool {
+    let (mut worst, mut off2, mut bound2, mut sum2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut pass = !y.is_empty() && y.len() == x.len() / k * w.len();
+    for (dots, x) in y.chunks_exact(w.len()).zip(x.chunks_exact(k)) {
+        for (&dot, w) in dots.iter().zip(w) {
+            let (sum, bound) = mma_dot_parts(w, x, parts);
+            let off = (f64::from(dot) - sum).abs();
+            pass &= off <= bound;
+            worst = worst.max(off / bound.max(f64::MIN_POSITIVE));
+            off2 += off * off;
+            bound2 += bound * bound;
+            sum2 += sum * sum;
+        }
+    }
+    println!(
+        "mma_sums {tag} columns={} parts={parts} worst_err_over_bound={worst:.3e} \
+         rms_err={:.3e} rms_bound={:.3e} {}",
+        x.len() / k,
+        (off2 / sum2).sqrt(),
+        (bound2 / sum2).sqrt(),
+        crate::verdict(pass)
+    );
+    pass
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A BF16 MMA's F32 sum on the host: each step's terms cut toward zero two
+    /// bits under an ulp of its largest, the sum cut to 24 bits.
+    fn mma_sum(w: &[f32], x: &[f32]) -> f32 {
+        let cut = |v: f64, unit: f64| (v / unit).trunc() * unit;
+        let unit = |most: f64, bits: i32| 2f64.powi(most.log2().floor() as i32 + 1 - bits);
+        let mut sum = 0.0f64;
+        for (w, x) in w.chunks(16).zip(x.chunks(16)) {
+            let terms: Vec<f64> = (w.iter().zip(x))
+                .map(|(&w, &x)| f64::from(w) * f64::from(x))
+                .collect();
+            let most = terms.iter().fold(sum.abs(), |m, t| m.max(t.abs()));
+            let fine = unit(most, 26);
+            let next = terms.iter().map(|&t| cut(t, fine)).sum::<f64>() + cut(sum, fine);
+            sum = if next == 0.0 {
+                0.0
+            } else {
+                cut(next, unit(next.abs(), 24))
+            };
+        }
+        sum as f32
+    }
+
+    /// The sums' check passes a row in one product and in eight, and refuses
+    /// each way a part can go wrong, all of them inside [`bf16_dot_rel`]'s band.
+    #[test]
+    fn the_sums_check_sees_what_the_operand_band_hides() {
+        const K: usize = 10_240;
+        const PARTS: usize = 8;
+        let mut state = 0x9e37_79b9u32;
+        let mut value = |scale: f32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            bf16_round((f64::from(state >> 8) / 8_388_608.0 - 1.0) as f32 * scale)
+        };
+        let rows: Vec<Vec<f32>> = (0..4)
+            .map(|_| (0..K).map(|_| value(0.05)).collect())
+            .collect();
+        let x: Vec<f32> = (0..3 * K).map(|_| value(1.7)).collect();
+        let dots = |one: &dyn Fn(&[f32], &[f32]) -> f32| -> Vec<f32> {
+            (x.as_chunks::<K>().0.iter())
+                .flat_map(|x| rows.iter().map(|w| one(w, x)).collect::<Vec<_>>())
+                .collect()
+        };
+        let parted = |keep: &dyn Fn(f32) -> f32, w: &[f32], x: &[f32]| -> f32 {
+            (w.chunks(K / PARTS).zip(x.chunks(K / PARTS)))
+                .map(|(w, x)| keep(mma_sum(w, x)))
+                .fold(0.0, |sum, part| sum + part)
+        };
+        let whole = dots(&mma_sum);
+        let parts = dots(&|w, x| parted(&|v| v, w, x));
+        let sums = |y: &[f32], parts| check_mma_sums("host", (y, &x, K), &rows, parts);
+        assert!(sums(&whole, 1) && sums(&parts, PARTS));
+
+        let as_bf16 = dots(&|w, x| parted(&bf16_round, w, x));
+        let twice = dots(&|w, x| parted(&|v| v, w, x) + mma_sum(&w[K - 16..], &x[K - 16..]));
+        let short = dots(&|w, x| parted(&|v| v, &w[..K - 32], &x[..K - 32]));
+        for (name, y) in [("as_bf16", &as_bf16), ("twice", &twice), ("short", &short)] {
+            assert!(!sums(y, PARTS), "{name} passed the sums' check");
+            let hidden =
+                (x.as_chunks::<K>().0.iter().zip(y.chunks_exact(rows.len()))).all(|(x, dots)| {
+                    rows.iter().zip(dots).all(|(w, &dot)| {
+                        let mag: f64 = (w.iter().zip(x))
+                            .map(|(&w, &x)| (f64::from(w) * f64::from(x)).abs())
+                            .sum();
+                        (f64::from(dot) - mma_dot(w, x).0).abs() <= bf16_dot_rel(K) * mag
+                    })
+                });
+            assert!(hidden, "{name} is outside the operand band too");
+        }
+    }
 
     #[test]
     fn mma_rejects_undefined_kl() {

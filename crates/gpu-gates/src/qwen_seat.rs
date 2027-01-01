@@ -6,7 +6,7 @@
 
 use crate::GateError;
 use crate::model_file::refuse_decision_model;
-use bloomery_levers::{BonusPick, Qwen35Tile};
+use bloomery_levers::{BonusPick, PassWeights, Qwen35Tile};
 use gguf::Split;
 use model::arch::models::shape::gqa_row;
 use model::arch::models::{Ffn, ModelSpec};
@@ -163,6 +163,18 @@ pub fn tile_pick(asked: Qwen35Tile, load: TileLoad) -> TilePick {
             set: false,
         },
     }
+}
+
+/// The words a load line ends with for what the long prompts read of a low-bit matrix (`read`, as the body gives it):
+/// ` pass_weights=fp8`, and ` pass_weights_why=no-room` behind the file's values of an unset lever (`named` is its word).
+#[must_use]
+pub fn pass_words(
+    (weights, why): (PassWeights, Option<&'static str>),
+    named: Option<PassWeights>,
+) -> String {
+    let why = why.filter(|_| named.is_none());
+    let why = why.map_or(String::new(), |why| format!(" pass_weights_why={why}"));
+    format!(" pass_weights={}{why}", weights.as_str())
 }
 
 /// The load line of a resident bonus on a qwen4exp file's router: `pick` over the `layers` it steers,

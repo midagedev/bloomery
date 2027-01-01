@@ -1,12 +1,14 @@
 //! The long prompt of a placed qwen4exp load: walks whose every routed expert is read on the card, each
 //! layer's off-card experts copied there a layer ahead (`BLOOMERY_BULK_PROMPT`). What decides it before
-//! anything runs: from how many ids it takes less time than the ubatches ([`bulk_least`]), how many rows a
-//! walk holds ([`BULK_WALK_ROWS`]), and how its copies are staged.
+//! anything runs: from how many ids it takes less time than the ubatches ([`bulk_least`]), what its rows cost
+//! ([`walk_price`]) and how many it holds at most ([`BULK_WALK_ROWS`]), and how its copies are staged.
 //!
 //! A walk copies the same bytes whatever its rows: every expert the card does not hold, once. A ubatch's
 //! walk copies its own pick of them again for every ubatch and waits for the host's sums. So a prompt of a
 //! few ubatches pays for the copies, and past the rows where the card's work is as long as the copies a
-//! longer walk saves nothing more.
+//! longer walk saves a run through the experts for each walk it spares, and borrows more of the card.
+
+use runtime::bulk::WalkPrice;
 
 use super::place::UBATCH_PLANNED;
 
@@ -14,18 +16,10 @@ use super::place::UBATCH_PLANNED;
 /// layer's lands in the other.
 pub const BULK_SEGMENTS: usize = 2;
 
-/// The most rows of a walk. Their streams and what else crosses from a layer to the next take
-/// 30.7 kB a row, borrowed of the card's experts for the call. At the copies' rate the card's work is as
-/// long as a layer's copies from about 5,000 rows on [derived, Flash-Next's GSQ-RCO file on an RTX 5090].
-pub const BULK_WALK_ROWS: usize = 16_384;
+/// The most rows of a walk, and of the one run that takes them all through the experts: ten slots each are
+/// what one route table lists. A call takes the width its price asks ([`walk_price`]) and its room holds.
+pub const BULK_WALK_ROWS: usize = 40_960;
 const _: () = assert!((BULK_WALK_ROWS as u64).is_multiple_of(UBATCH_PLANNED));
-
-/// The rows one run of a walk's card route takes, the experts of as many at once. An expert's slots go
-/// through its products in tiles of 64 and each run leaves every expert's last tile part empty: ten slots a
-/// row over 512 experts are 40 an expert in a run of the ubatches' 2,048 rows, whose tiles are half full, and
-/// 160 in one of this many, 0.83 full [derived]. A run's buffers take about 119 kB a row, lent for the call.
-pub const BULK_ROUTE_ROWS: usize = 8_192;
-const _: () = assert!(BULK_ROUTE_ROWS <= BULK_WALK_ROWS);
 
 /// The lane stages whole experts in pinned host memory, [`BULK_STAGE_GROUPS`] groups of this many, 14 MB
 /// a group of Flash-Next's GSQ-RCO file.
@@ -40,6 +34,34 @@ const UNIT_MS: u64 = 930;
 /// What a walk takes beside its copies, in ms: the lent slots' way back and the pick behind the call
 /// [derived: 1,700 experts of 1.75 MB at 25 GB/s].
 const BESIDE_MS: u64 = 125;
+
+/// What a run through the experts costs for each expert of a layer whatever rows it holds, in ns. A slot goes
+/// through the products in tiles of 64 and a run leaves every expert's last tile part empty. The times
+/// of runs of 4,096, 6,203 and 8,192 rows lie on a line that starts at 1,028 us a layer of 512 experts, of
+/// Flash-Next's GSQ-RCO file on an RTX 5090.
+const RUN_EXPERT_NS: u64 = 2_000;
+
+/// What a row of a walk takes, in ns: 38,987 ids in 5.84 s on the same card.
+const ROW_NS: u64 = 150_000;
+
+/// What the walks of a call cost on a load that copies `host_bytes` a walk at `b_per_ms` bytes a ms, through
+/// `experts` experts in each of `layers` layers in runs of at most `run_rows` rows, and borrows `row_bytes` a
+/// row of a walk.
+#[must_use]
+pub fn walk_price(
+    (host_bytes, b_per_ms): (u64, u64),
+    (layers, experts): (usize, usize),
+    (run_rows, row_bytes): (usize, u64),
+) -> WalkPrice {
+    let crossing = |bytes: u64| bytes.saturating_mul(1_000_000) / b_per_ms.max(1);
+    WalkPrice {
+        copies: crossing(host_bytes),
+        row: ROW_NS,
+        run: (layers * experts) as u64 * RUN_EXPERT_NS,
+        run_rows,
+        back: crossing(row_bytes),
+    }
+}
 
 /// The fewest ids of a walk of whole layers that copies `host_bytes`, the bytes of the experts the card
 /// does not hold, at `b_per_ms` bytes a ms, the rate of the load's own link: half more than the rows where
@@ -87,8 +109,23 @@ mod tests {
     const FLASH: u64 = 10_510 * 1_750_000;
     const PCIE5: u64 = 21_410_000;
 
+    /// The widths of calls of Flash-Next on that load, 170,216 bytes a row: 9,535 ids walk once, 38,987 in
+    /// walks of five units and 129,736 in walks of eight. In runs of 8,192 rows a wider walk spares no run, and
+    /// borrows more. Mutant: a crossing in ms, not ns (`crossing` without its million), walks 38,987 once.
+    #[test]
+    fn a_load_prices_its_walks_by_its_own_link_and_experts() {
+        use runtime::bulk::walk_widths;
+        let price = |run| walk_price((FLASH, PCIE5), (48, 512), (run, 170_216));
+        let first = |n, run| walk_widths(n, (4_096, BULK_WALK_ROWS), &price(run))[0];
+        let whole = [9_535, 38_987, 129_736].map(|n| first(n, BULK_WALK_ROWS));
+        assert_eq!(whole, [12_288, 20_480, 32_768]);
+        assert_eq!(first(129_736, 8_192), 8_192);
+        let p = price(BULK_WALK_ROWS);
+        assert_eq!((p.copies, p.run, p.back), (859_061_186, 49_152_000, 7_950));
+    }
+
     /// They cross in 859 ms: the lines meet at 4,334 ids, so from 8,192. On a link of 6 GB/s they meet at
-    /// 14,050, and no walk holds half more. Mutant: the crossing itself as the least sends 16,384 ids there
+    /// 14,050, and a walk pays from 24,576. Mutant: the crossing itself as the least sends 16,384 ids there
     /// on a walk, and a rate of 25 GB/s whatever the link's sends 8,192.
     #[test]
     fn the_least_call_follows_the_bytes_a_walk_copies_and_the_link_they_cross() {
@@ -96,7 +133,8 @@ mod tests {
         assert_eq!(bulk_least(FLASH, 12_000_000), 12_288);
         let slow = bulk_least(FLASH, 6_000_000);
         assert_eq!(slow, 24_576);
-        assert!((1..200_000).all(|n| !bulk_asks(n, slow, BULK_WALK_ROWS)));
+        assert!((1..slow).all(|n| !bulk_asks(n, slow, BULK_WALK_ROWS)));
+        assert!(bulk_asks(slow, slow, BULK_WALK_ROWS));
         assert_eq!(bulk_least(0, PCIE5), 8_192);
         assert_eq!(bulk_least(3 * FLASH, PCIE5), 20_480);
     }
@@ -118,7 +156,7 @@ mod tests {
     /// walks pay from 12,288 on two walks of 10,000.
     #[test]
     fn every_walk_of_a_call_has_to_pay() {
-        let most = BULK_WALK_ROWS;
+        let most = 16_384;
         assert!(!bulk_asks(8_191, 8_192, most));
         assert!(bulk_asks(8_192, 8_192, most));
         assert!(

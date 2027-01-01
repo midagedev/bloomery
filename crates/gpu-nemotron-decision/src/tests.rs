@@ -57,7 +57,7 @@ impl Products {
         let held = [&mut s.hidden, &mut s.heads, &mut s.ff];
         for (acts, (sites, width)) in held.into_iter().zip(inputs(dims, layers)) {
             let names: Vec<&str> = sites.iter().map(|p| &*p.name).collect();
-            let wants = site::resident_wants(w, &names);
+            let wants = site::resident_wants(&*w, &names);
             *acts = DenseActs::new(gpu.stream(), wants, (chunk, width), &[]).expect("the rows");
         }
     }

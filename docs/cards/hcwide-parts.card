@@ -1,0 +1,31 @@
+# A wide mix's BF16 down was one tensor-core product whose blocks each walk a whole row: 320 stages of 32 values for 128 rows by
+# 128 columns. 4,096 columns are 96 blocks on the 5090's 170 SMs, and a prompt's 17-column tail is 3 blocks of the same length.
+# The row is now cut in eight parts (`hc_gated::down_parts`): 768 blocks of 40 stages, the 16-row fragments past the last row
+# left out, and the glue adds the eight dots in order.
+# [measured, trace fnext-p39k-u29, RTX 5090] us a launch: down 347.7 at 4,096 columns, 345.1 at 2,107, 346.5 at 17; glue 13.8.
+# A stage of a block costs its SM 0.934 us with two blocks resident (bf16_mma_gemm, 2,560 blocks of 80 stages in 1,125 us).
+# [derived] 4,096 columns: 256 blocks a row tile, the third tile's 68 rows 0.625 of a block: 672 blocks' work x 40 x 0.934 / 170
+# = 148 us, and up to half a block's 37 us of tail: 148..185. The glue reads 8 x 5.3 MB in place of 5.3: 5 us out of L2, 21 out of
+# memory. Saved: 347.7 - 148..185 - 5..21 = 142..195. 2,107 columns: 357 blocks' work, 78..112 us, 220..260 saved. 17
+# columns: 24 blocks on 24 SMs, 40 us and the launch's 3: 295..305 saved.
+# The arms are compared before the bottleneck rounds to BF16: each dot of 18 columns within its own bound, then the F32 bottleneck.
+# The run: 3 shapes x 2 arms; 32 launches a graph at 0.9 ms, under 30 s a shape with the uploads, under 2 minutes in all.
+# The up's own change (two blocks an SM in place of one) is in both arms: read `hc_gated_up_mma_mix_4` in a server trace, 323.4 us
+# before, 141 (its MMAs) .. 190 after [derived].
+kind: profile
+question: does the down cut in eight parts fill the card, and does the glue's wider read stay small?
+term: parts_saved_us in `kcal hcwide model=fnext m=4096`, RTX 5090 (just bench-picks --arm hcwide_)
+unit: us
+predict: 135..200
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and the two arms
+  hold their sums within the bounds the `mma_sums` rows print (a mismatch ends the run)
+decide-in: the cut stays, and a server trace of the 39k prompt prices the up's second resident block
+decide-below: between 60 and 135 an nsys of the same run splits the down from the glue, and four parts are tried if the glue
+  costs more than 25 us; under 60 the down is not bound by its blocks and the cut is dropped (down_parts gives 1)
+decide-above: the trace is read before the number is used, since the whole arm is then slower than the engine's 347.7 us
+# RESULT 2027-01-02 (RTX 5090, a tree with the exact-dot check of 1f2aa9907, whose commit the log does not name, lease held; worst error over its bound 0.037 in eight parts, 0.067 whole):
+#   parts_saved_us 203.8 at 4,096 columns (the mix 800.2 to 596.4), 269.4 at 2,107 (613.9 to 344.6), 341.7 at 17 (436.8 to 95.1). Over the band by 4 us, so the trace was read: the down takes
+#   181.7 us a launch of 4,096 columns in a 38,972-id prompt where it took 347.3, and every width together 172.8 ms where it took 367.0. The cut stays.
+# SINCE 2027-01-02: a part also runs in blocks of 32 rows by 64 columns at a launch of few columns (`hc_gated::DownForm::of`), bit for bit
+#   the same. The `hcwide_` arms are now `parts` (this card's), `fine` and the uncut row in the small blocks, `uncut` (hcdown-tile.card);
+#   this card's `whole`, the uncut row in the whole tile, is not built any more.
