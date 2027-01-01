@@ -3548,19 +3548,16 @@ impl DownForm {
     /// whole tile past [`FINE_MOST`] columns where the row is cut, in the
     /// fine one elsewhere.
     ///
-    /// Why two tiles, on an RTX 5090 with Flash-Next's 324 rows of 10,240
-    /// values, us a launch:
+    /// Why two tiles: on an RTX 5090, with Flash-Next's 324 rows of 10,240
+    /// values, a mix takes less time by 34 us up to 64 columns with its down in
+    /// the fine tile, by 27 at 256, 14 at 512 and 8 at 1,024, and more by 19 at
+    /// 2,107 and 72 at 4,096 [measured, `docs/cards/hcdown-tile.card`].
     /// - While a launch has fewer blocks than the card has multiprocessors it
-    ///   lasts as long as one block. A whole block of an eighth of the row is
-    ///   40 stages of about a microsecond, so up to 896 columns the whole
-    ///   tile takes about 42 [derived]; a fine one is 20 stages of about 0.3,
-    ///   5 to 8 [derived].
-    /// - Past that a launch costs what its blocks read and multiply. The
-    ///   whole tile takes 182 at 4,096 columns [measured, server trace]. The
-    ///   fine one reads each row again for every 64 columns and each column
-    ///   for every 32 rows: as much in parts as uncut, where 4,096 columns
-    ///   took it the uncut whole tile's 347 [measured, servers], so about 5.4
-    ///   for every 64 columns [derived].
+    ///   lasts as long as one block: 40 stages of about a microsecond in the
+    ///   whole tile, 20 of about 0.3 in the fine one [derived].
+    /// - Past that a launch costs what its blocks read and multiply, and the
+    ///   fine tile reads each row again for every 64 columns and each column
+    ///   for every 32 rows.
     ///
     /// A row that is not cut keeps the fine tile at every width: uncut, the
     /// whole one is level with it at 4,096 columns and behind below
@@ -3577,11 +3574,9 @@ impl DownForm {
     }
 }
 
-/// The most columns at which a cut row's parts run in the fine tile: seven of
-/// its column tiles take 38 us where the whole tile's launch takes 42, eight
-/// take 43 [derived, [`DownForm::of`]]; `docs/cards/hcdown-tile.card` is the
-/// run that measures both at each width.
-const FINE_MOST: usize = 448;
+/// The most columns at which a cut row's parts run in the fine tile: the widest
+/// measured at which it takes less time than the whole one ([`DownForm::of`]).
+const FINE_MOST: usize = 1_024;
 
 /// [`HcWideKernels::enqueue_down`]'s arguments: the BF16 down
 /// `[rank][4·hidden]`, the inject rows below it, the columns, and the form

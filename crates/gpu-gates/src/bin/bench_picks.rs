@@ -2375,7 +2375,7 @@ mod picks {
     }
 
     /// Columns of the wide mix's arms: a ubatch's, a 39k prompt's last unit, and down to one.
-    const WIDE_MIX_COLS: [usize; 10] = [4096, 2107, 1024, 512, 256, 64, 17, 8, 4, 1];
+    const WIDE_MIX_COLS: [usize; 11] = [4096, 2107, 1536, 1024, 512, 256, 64, 17, 8, 4, 1];
     /// The `hcwide` arms' names, in [`down_forms`]' order.
     const DOWN_ARMS: [&str; 3] = ["parts", "fine", "uncut"];
 

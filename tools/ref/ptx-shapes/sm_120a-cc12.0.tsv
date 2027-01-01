@@ -1341,3 +1341,20 @@ generate_ds41 gated_route_probe_256 0 0
 generate_ds41 gated_route_probe_512 0 0
 generate_ds41 gated_route_probe_fused_512 0 0
 generate_ds41 gated_route_probe_pairs 0 0
+# PIN(2027-01-02): the routed gate and up over pairs of tiles (crates/gpu/src/gemm/pair.rs) and the down over them (pair_down.rs). A lane of a
+# 512-thread block has 128 registers, for its 32 cells, a step's rows and factors and the next step's raw words; what is over goes to local
+# memory, and docs/cards/xxspair.card counts what a step stores and loads of it.
+generate_ds41 gate_up_iq1m_pair 16 8
+generate_ds41 gate_up_iq1s_pair 24 16
+generate_ds41 gate_up_iq2s_pair 332 112
+generate_ds41 gate_up_iq2xs_pair 332 104
+generate_ds41 gate_up_iq2xxs_pair 120 32
+generate_ds41 gate_up_iq3s_pair 196 56
+generate_ds41 gate_up_iq3xxs_pair 184 64
+generate_ds41 gate_up_iq4xs_pair 136 32
+generate_ds41 gate_up_q1_0_pair 96 16
+generate_ds41 gate_up_q2k_pair 160 48
+generate_ds41 gate_up_q3k_pair 224 80
+generate_ds41 gate_up_q6k_pair 748 216
+generate_ds41 gemm_iq4nl_bf16_pair 68 24
+generate_ds41 gemm_q2_0_bf16_pair 60 24
