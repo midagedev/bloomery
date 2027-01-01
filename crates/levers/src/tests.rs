@@ -3524,7 +3524,7 @@ fn products_run_behind_only_when_told() {
     assert!(read(&env(&[(BEHIND, "on")]), NO_LEVER).is_ok());
 }
 
-/// The reading of the five to eight rows' lever ([`Scope::Cols8`]): unset is on, each of its four words is its own
+/// The reading of the side-by-side lever ([`Scope::Cols8`]): unset is on, each of its five words is its own
 /// reading, anything else is refused by name, and every binary's `main` takes it. Mutant: the row's default `off`.
 #[test]
 fn rows_past_four_stand_side_by_side_unless_asked_not_to() {
@@ -3535,6 +3535,7 @@ fn rows_past_four_stand_side_by_side_unless_asked_not_to() {
         ("one", Cols8::OneRow),
         ("two", Cols8::TwoRows),
         ("off", Cols8::Off),
+        ("none", Cols8::Never),
     ] {
         assert_eq!(of(&[(COLS8, word)]).unwrap(), want, "{word}");
     }

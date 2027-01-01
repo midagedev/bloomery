@@ -1105,6 +1105,32 @@ pub fn a16_beside(
     }
 }
 
+/// Quantize the first `m` rows of `x` side by side into `act` on `stream`, for the launches of
+/// [`side_by_side`]: a fault raises into `fault`.
+pub(crate) fn stand(
+    stream: &CudaStream,
+    kk: &KGemvKernels,
+    (x, m): (&DeviceBuffer<f32>, usize),
+    act: &mut Q8Cols,
+    fault: FaultSink,
+) -> Result<(), GpuError> {
+    kk.kq.cols4.enqueue_quantize(stream, x, m, act, fault)
+}
+
+/// `y = W · act` on `stream` for site `name` of type `ty` ([`narrow::INTERLEAVED`]) over the rows
+/// `act` holds side by side, token-major: the bits of [`kgemv`] at one row, row by row, each weight
+/// read and decoded once.
+pub(crate) fn side_by_side(
+    stream: &CudaStream,
+    kk: &KGemvKernels,
+    (ty, w, name): (SiteTy, &Weights, &str),
+    act: &Q8Cols,
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    let w = kq(w, "site::side_by_side", name)?;
+    kk.kq.cols4.enqueue(stream, ty.ggml(), (w, act), y)
+}
+
 /// Whether [`a16_with_kv_on`] runs a site of type `ty` and two of types `kv` over the same BF16 columns of `k` values in one
 /// launch: a type [`crate::raw_a16`] reads beside two Q8_0 ones.
 #[must_use]

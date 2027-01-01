@@ -2574,11 +2574,11 @@ pub(crate) fn row_prefetch(ctx: &CudaContext) -> Result<bool, GpuError> {
 
 /// How far past one row the dense launches read their rows side by side on `ctx`'s device
 /// ([`cols4`]): at no count on one whose entries ask for each row ahead ([`row_prefetch`]), else to
-/// eight rows, or to four where `BLOOMERY_COLS8` says so. Load-time only.
+/// eight rows, or to four or none where `BLOOMERY_COLS8` says so. Load-time only.
 pub(crate) fn beside(ctx: &CudaContext) -> Result<Beside, GpuError> {
     let cols8 = bloomery_levers::cols8().map_err(|e| GpuError::plan("Gpu::beside", e))?;
     Ok(match (row_prefetch(ctx)?, cols8) {
-        (true, _) => Beside::Never,
+        (true, _) | (_, bloomery_levers::Cols8::Never) => Beside::Never,
         (false, bloomery_levers::Cols8::Off) => Beside::OneBank,
         (false, _) => Beside::TwoBanks,
     })

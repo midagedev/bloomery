@@ -1164,7 +1164,7 @@ impl Cols4Kernels {
         let asked = match cols8 {
             Cols8::OneRow => Some(false),
             Cols8::TwoRows => Some(true),
-            Cols8::Ruled | Cols8::Off => None,
+            Cols8::Ruled | Cols8::Off | Cols8::Never => None,
         };
         Ok(Cols4Kernels {
             module,

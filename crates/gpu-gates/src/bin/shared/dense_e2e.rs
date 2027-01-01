@@ -16,8 +16,10 @@
 //!   whose reference top-2 margin exceeds its stability bound (the row's `stable_k` times the oracle's own spread on
 //!   that row, mainline's CPU twin against its CUDA rows); the rows at or under it are counted and pinned
 //!   (`other_rows`).
-//! - (c) graph = eager = pass: five tokens as graph decode steps, one pass of five rows, eager steps and graph steps
-//!   after a `reset`, each leaving the same logits, tokens and every layer's store bit for bit.
+//! - (c) graph = eager = pass: five tokens as graph decode steps, one pass of five rows, one of four and a step, eager
+//!   steps and graph steps after a `reset`, each leaving the same logits, tokens and every layer's store bit for bit; the
+//!   captured passes of two to five rows hold the launches the body counts and their head's nodes; and on a card whose
+//!   launches read rows side by side every dense block has a product that does.
 //! - (d) reset: a 600-id sequence with 8 greedy steps, a `reset`, a shorter sequence, a `reset`, the first again: the
 //!   two runs equal bit for bit (logits, tokens, every store).
 //! - (e) checkpoints. With a delta layer: a prompt of [`KP`] ids takes its points at the ubatch's multiples and its
@@ -41,6 +43,7 @@ use bloomery_gpu_gates::{
     GateError, checks_failed, data_dir, gpu_census, kld, quantile, ref_model_path, verdict,
 };
 use gguf::{GgmlType, Split};
+use model::placement::kernels::narrow::Beside;
 use refset::arch::forced_logits::{ForcedLogits, Kind};
 use std::path::Path;
 
@@ -187,6 +190,7 @@ pub fn run<K: Kind>(row: &Row) -> Result<(), GateError> {
             println!("(c) graph = eager = pass");
             let toks: Vec<u32> = sets[0].prompt.iter().take(5).copied().collect();
             ok &= q35::paths(&mut m, &toks)?.0;
+            ok &= pass_nodes(row, &mut m)?;
         }
         if want("d") {
             ok &= reset_clause(row, &mut m)?;
@@ -217,6 +221,28 @@ pub fn run<K: Kind>(row: &Row) -> Result<(), GateError> {
         ok &= q35::slots_two(&slots)?;
     }
     if ok { Ok(()) } else { Err(checks_failed()) }
+}
+
+/// (c), the launches: a captured pass of two to five rows holds [`Body35::pass_launches`] of them and its head's nodes
+/// ([`q35::pass_head_nodes`]), and where the card's launches read rows side by side the trunk's dense blocks have
+/// products that do.
+fn pass_nodes(row: &Row, m: &mut Qwen35moeModel) -> Result<bool, GateError> {
+    let got = [
+        (2, m.capture_rows::<2>()?),
+        (3, m.capture_rows::<3>()?),
+        (4, m.capture_rows::<4>()?),
+        (5, m.capture_rows::<5>()?),
+    ];
+    let (sites, beside) = (m.side_sites()?, m.gpu().beside());
+    let body = m.body(row.gate)?;
+    let want = got.map(|(rows, _)| (rows, body.pass_launches(rows) + q35::pass_head_nodes(rows)));
+    let ok = got == want && (sites > 0) == (beside != Beside::Never);
+    println!(
+        "nodes of a captured pass (rows, nodes) {got:?}, counted {want:?}; {sites} products read rows side by side on a \
+         card of {beside:?} {}",
+        verdict(ok)
+    );
+    Ok(ok)
 }
 
 /// The head is Q6_K, else refused by name: the slots adapter's pass-node count is the Q6_K head's.

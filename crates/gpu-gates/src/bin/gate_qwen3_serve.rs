@@ -568,9 +568,14 @@
 //!   no word on the tile says `load tile_from=3 tile_sites=<n> (unset)` with `n` above 0 where the
 //!   trunk is dense, and `load tile=off (unset: …)` where it routes experts; its greedy completion of
 //!   [`MTP_N`] ids accepted at least [`MTP_FLOOR`] of its proposals. A row of the tile is rounded
-//!   another way than a step's, so the text is not held to the plain one's.
+//!   another way than a step's, and the attention of a verify of three rows or more runs there, so the
+//!   text is not held to the plain one's. The dense blocks' products of a verify of two to four rows do
+//!   not: the dense file says `load side_by_side rows=2..4 sites=<n>` with `n` above 0, or `off` on a
+//!   card whose launches read a row after another, and the routed file says neither. Their rows are the
+//!   steps' bit for bit, which the two clauses above hold over the whole pass.
 //!   FAIL-first: a seat that leaves an unset lever on the gemvs prints `tile=off` for the dense file;
-//!   one that reads no trunk puts the routed file on the tile.
+//!   one that reads no trunk puts the routed file on the tile; a load that stands no rows says
+//!   `side_by_side=off (no dense block …)`.
 //!
 //! The server is stopped by the handle this binary spawned it with before
 //! the CLI loads. Logs per file in `<dir>/<n>/` (`server.err`, `gen.log`,
@@ -5041,7 +5046,8 @@ mod gate {
 
     /// `mtp_tile_unset_is_by_the_trunk`: a drafted server with no word on the tile puts a dense
     /// trunk's long verifies there and says so with the sites it moved, keeps a routed trunk's on their
-    /// gemvs and says why, and its draft still pays. `false`, printed, where the server fails to listen
+    /// gemvs and says why, says of a dense trunk alone that its blocks read a few rows side by side, and its
+    /// draft still pays. `false`, printed, where the server fails to listen
     /// or to complete.
     fn mtp_tile(model: &Path, dir: &Path) -> bool {
         let read = || -> Result<bool, GateError> {
@@ -5068,12 +5074,25 @@ mod gate {
                         .is_some_and(|n| n > 0)
                 }
             });
+            let side = log.lines().find(|l| l.starts_with("load side_by_side"));
+            let stands = match side {
+                None => routed,
+                Some(l) => {
+                    !routed
+                        && (l
+                            == "load side_by_side=off (the card's launches read a row after another)"
+                            || l.strip_prefix("load side_by_side rows=2..4 sites=")
+                                .and_then(|n| n.parse::<usize>().ok())
+                                .is_some_and(|n| n > 0))
+                }
+            };
             let (floor_n, floor_d) = MTP_FLOOR;
             println!(
-                "mtp tile: routed={routed} {line:?}, {} ids, draft_n {proposed}, draft_n_accepted {accepted}",
+                "mtp tile: routed={routed} {line:?}, {side:?}, {} ids, draft_n {proposed}, draft_n_accepted {accepted}",
                 answer.tokens.len()
             );
             Ok(as_said
+                && stands
                 && answer.tokens.len() == MTP_N
                 && proposed > 0
                 && accepted * floor_d >= proposed * floor_n)

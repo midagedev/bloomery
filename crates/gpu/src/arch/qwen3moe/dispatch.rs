@@ -31,10 +31,11 @@ use super::plan::{
 use super::program::{Program, Tail};
 use super::proj::{OResidArgs, QkvArgs, QkvQ6kArgs};
 use super::scratch::{
-    Append128, Append256, AppendNorm, Arena, Beside, FlashPass, Io, KvPlanes, Tile, TileAt,
-    TileRows,
+    Append128, Append256, AppendNorm, Arena, Beside, FlashPass, Io, KvPlanes, PassForms, Tile,
+    TileAt, TileRows,
 };
 use super::wide::{self, GEMV_COLS};
+use crate::cols4::Q8Cols;
 use crate::elem::EmbedRowsArgs;
 use crate::gated_quant::GateLayout;
 use crate::head::Head;
@@ -51,6 +52,7 @@ use crate::{FaultSink, Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::quant::GgmlType;
 use model::arch::qwen3moe::names::token_embd;
+use model::placement::kernels::narrow;
 
 /// What every launch of one layer reads besides the arena and the store:
 /// the engine, the weights, the layer's plan, the kernels, the flash pass,
@@ -278,29 +280,30 @@ pub(super) fn enqueue_pass(
 /// where the gated flash stores the gated rows (`wide::flash_gates`): there the
 /// quantizer alone, none for F32.
 pub(super) fn pass_launches(plans: &[LayerPlan], m: usize, dims: (usize, usize)) -> usize {
-    pass_launches_on(plans, m, m, dims, None)
+    pass_launches_on(plans, m, m, dims, (PassForms::GEMV, 0))
 }
 
 /// [`pass_launches`] at `m` rows of an arena cut for `arena_rows`: the
 /// count differs where a delta layer's one-row fold needs a one-row
 /// arena ([`delta::launches`]), as a pass of one row over the slots' pass
-/// arena does not have, and where the arena holds the BF16 tile (`tile`:
-/// what runs on it, and the values of an attention row): a group of sites
-/// with one on the tile packs its rows first ([`pack_rows`]), a site on it
-/// is one launch, and a down on it reads the pairs the SwiGLU writes.
+/// arena does not have, and where the arena's sites read other rows than
+/// their gemvs' (`forms`, with the values of an attention row): a group of
+/// sites with one on the BF16 tile packs its rows first ([`pack_rows`]), a
+/// dense block's group with one that reads them side by side quantizes them
+/// so first ([`stand_rows`]), a site on either is one launch, and a down on
+/// the tile reads the pairs the SwiGLU writes.
 pub(super) fn pass_launches_on(
     plans: &[LayerPlan],
     m: usize,
     arena_rows: usize,
     (hidden, ff): (usize, usize),
-    tile: Option<(TileAt, usize)>,
+    (forms, attn): (PassForms, usize),
 ) -> usize {
     let wide = m > GEMV_COLS;
     let many = usize::from(m > 1);
     let site = |t: SiteTy| site_launches(t, m);
-    let tile = tile.filter(|_| !wide);
-    let attn = tile.map_or(0, |(_, attn)| attn);
-    let packs = |tys: &[SiteTy], k: usize| tile.is_some_and(|(at, _)| at.takes(m, tys, k));
+    let tile = forms.tile.filter(|_| !wide);
+    let packs = |tys: &[SiteTy], k: usize| tile.is_some_and(|at| at.takes(m, tys, k));
     let site_of = |t: SiteTy, k: usize| if packs(&[t], k) { 1 } else { site(t) };
     let per_layer = |p: &LayerPlan| {
         let mixer = match &p.mixer {
@@ -383,15 +386,28 @@ pub(super) fn pass_launches_on(
             (FfnRoute::Router { .. }, false) => 5 + split_norm,
             (FfnRoute::Dense, true) => 1 + wide_quants(&[f.gate_ty, f.up_ty]) + 5,
             (FfnRoute::Dense, false) => {
+                let (packs, stands) = (
+                    |tys: &[SiteTy], k: usize| forms.tiles(m, tys, k),
+                    |tys: &[SiteTy], k: usize| forms.stands(m, tys, k),
+                );
+                let site_of = |t: SiteTy| {
+                    if packs(&[t], hidden) || stands(&[t], hidden) {
+                        1
+                    } else {
+                        site(t)
+                    }
+                };
                 let gate_up = if gate_up_fused(f, m) {
                     1
                 } else {
-                    usize::from(packs(&[f.gate_ty, f.up_ty], hidden))
-                        + site_of(f.gate_ty, hidden)
-                        + site_of(f.up_ty, hidden)
+                    let tys = [f.gate_ty, f.up_ty];
+                    usize::from(packs(&tys, hidden))
+                        + usize::from(stands(&tys, hidden))
+                        + site_of(f.gate_ty)
+                        + site_of(f.up_ty)
                         + 1
                 };
-                let down = if down_sel(f, m, ff) {
+                let down = if down_sel(f, m, ff) || stands(&[f.down_ty], ff) {
                     2
                 } else if packs(&[f.down_ty], ff) {
                     usize::from(gate_up_fused(f, m)) + 1
@@ -406,15 +422,39 @@ pub(super) fn pass_launches_on(
     1 + usize::from(wide) + plans.iter().map(per_layer).sum::<usize>()
 }
 
-/// How many sites of `plans` a pass of `at.from` rows runs on the BF16 tile: those it launches
-/// alone of a type and a width the tile reads. `k` is a normed row's values, an attention row's
-/// and a SwiGLU row's.
+/// How many products of the dense blocks of `plans` read a pass's rows side by side at some count
+/// where the device does as `beside` says ([`PassForms::stands`]): those of the normed rows (the gates
+/// and the ups), then those of the SwiGLU's (the downs).
+pub(super) fn side_sites(
+    plans: &[LayerPlan],
+    beside: narrow::Beside,
+    (hidden, ff): (usize, usize),
+) -> [usize; 2] {
+    // The least such count: a type that stands at a wider pass stands at this.
+    const M: usize = 2;
+    let forms = PassForms { tile: None, beside };
+    let count =
+        |tys: &[SiteTy], k: usize| tys.iter().filter(|&&t| forms.stands(M, &[t], k)).count();
+    let of = |p: &LayerPlan| {
+        let f = &p.ffn;
+        [
+            usize::from(!gate_up_fused(f, M)) * count(&[f.gate_ty, f.up_ty], hidden),
+            usize::from(!down_sel(f, M, ff)) * count(&[f.down_ty], ff),
+        ]
+    };
+    (plans.iter().map(of)).fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
+}
+
+/// How many sites of `plans` run on the BF16 tile in the widest pass the tile serves ([`GEMV_COLS`]
+/// rows; a dense block's products that read fewer rows side by side are among them): those it
+/// launches alone of a type and a width the tile reads. `k` is a normed row's values, an attention
+/// row's and a SwiGLU row's.
 pub(super) fn tile_sites(
     plans: &[LayerPlan],
     at: TileAt,
     (hidden, attn, ff): (usize, usize, usize),
 ) -> usize {
-    let m = at.from;
+    let m = GEMV_COLS;
     let count = |tys: &[SiteTy], k: usize| tys.iter().filter(|&&t| at.takes(m, &[t], k)).count();
     let per_layer = |p: &LayerPlan| {
         let mixer = match &p.mixer {
@@ -607,20 +647,41 @@ pub(super) fn reads_q8_1(ty: SiteTy) -> bool {
     ty.reads() == site::Form::Q8x128
 }
 
-/// The rows a site reads, in each form its launch may take: q8_1, f32, and the BF16 pairs of a
-/// pass that runs one of the rows' sites on the tile ([`Tile`]).
+/// The rows a site reads, in each form its launch may take: q8_1, f32, the BF16 pairs of a
+/// pass that runs one of the rows' sites on the tile ([`Tile`]), and the q8_1 rows side by side of one
+/// that reads them so for one of a dense block's products.
 #[derive(Clone, Copy)]
 pub(super) struct SiteIn<'a> {
     pub(super) act: &'a Q8Act,
     pub(super) x: &'a DeviceBuffer<f32>,
     pub(super) tile: Option<TileRows<'a>>,
+    pub(super) side: Option<&'a Q8Cols>,
 }
 
 impl<'a> SiteIn<'a> {
     /// The rows of a site whose launch is its gemv at every width.
     pub(super) fn gemv(act: &'a Q8Act, x: &'a DeviceBuffer<f32>) -> SiteIn<'a> {
-        SiteIn { act, x, tile: None }
+        SiteIn {
+            act,
+            x,
+            tile: None,
+            side: None,
+        }
     }
+}
+
+/// Quantize the first `m` rows of `x` side by side into the arena's `stage` for a dense block's
+/// products that read them so ([`PassForms::stands`]), and hand them back as those sites' input.
+fn stand_rows<'t>(
+    c: &Ctx<'_>,
+    stage: Option<&'t mut Q8Cols>,
+    (x, m): (&DeviceBuffer<f32>, usize),
+) -> Result<&'t Q8Cols, GpuError> {
+    const WHAT: &str = "qwen3moe::stand_rows";
+    let stage = stage.ok_or(GpuError::state(WHAT, "the arena's rows side by side"))?;
+    let kk = &c.k.q35(WHAT)?.kgemv;
+    site::stand(c.gpu.stream(), kk, (x, m), stage, c.sink)?;
+    Ok(stage)
 }
 
 /// Pack the first `m` rows of `k` values of `x` into the tile's stage where a pass of `m` rows runs
@@ -643,8 +704,10 @@ pub(super) fn pack_rows<'t>(
 }
 
 /// `y = W · x` for site `name` of type `ty`, `rows` rows, at `m <=
-/// GEMV_COLS` rows, token-major: on the BF16 tile where the input holds the
-/// rows' pairs and the tile reads the type (`site::a16_beside`), else a
+/// GEMV_COLS` rows, token-major: over the rows side by side where the input
+/// holds them so and the type has the entry (`site::side_by_side`), on the
+/// BF16 tile where it holds the rows' pairs and the tile reads the type
+/// (`site::a16_beside`), else a
 /// K-quant's `site::kgemv` on the q8_1 rows
 /// `act` (a row-major one past one row into `cols`, then copied
 /// token-major), any other type's `site::gemv` on the f32 rows `x`.
@@ -675,7 +738,7 @@ pub(super) fn site_gemv_on(
     stream: &CudaStream,
     (ty, name): (SiteTy, &str),
     rows: usize,
-    SiteIn { act, x, tile }: SiteIn<'_>,
+    SiteIn { act, x, tile, side }: SiteIn<'_>,
     m: usize,
     cols: Option<&mut DeviceBuffer<f32>>,
     y: &mut DeviceBuffer<f32>,
@@ -683,6 +746,11 @@ pub(super) fn site_gemv_on(
     const WHAT: &str = "qwen3moe::site_gemv";
     let gpu = c.gpu;
     let q35 = c.k.q35(WHAT)?;
+    if let Some(rows) = side
+        && narrow::among(ty.ggml(), &narrow::INTERLEAVED)
+    {
+        return site::side_by_side(stream, &q35.kgemv, (ty, c.w, name), rows, y);
+    }
     if let Some(TileRows { xb, k }) = tile
         && site::a16_fits(ty, k)
     {
@@ -1046,6 +1114,7 @@ pub(super) fn attn_in(c: &Ctx<'_>, n: &GqaPlan, s: &mut Arena, m: usize) -> Resu
             act: &act_x[i],
             x: normed,
             tile: pack_rows(c, tile.as_mut(), normed, (m, d.hidden), &tys)?,
+            side: None,
         };
         beside(
             c,
@@ -1126,6 +1195,7 @@ pub(super) fn attn_out(c: &Ctx<'_>, n: &GqaPlan, s: &mut Arena, m: usize) -> Res
             act: &act_attn[i],
             x: rows,
             tile: pack_rows(c, tile.as_mut(), rows, (m, d.attn_len()), &[n.o_ty])?,
+            side: None,
         },
         m,
         (x, normed, cols.as_mut()),
@@ -1478,6 +1548,7 @@ fn slots_down(
             ),
         ));
     }
+    let forms = s.forms();
     if gate_up_fused(n, m) {
         match gate_up_entry(n.gate_ty, n.up_ty, WHAT)? {
             // The family's own Q4_K gate·up·SwiGLU over the slots' ids.
@@ -1537,7 +1608,7 @@ fn slots_down(
         // routed gate·up): the token's gate and up rows apart, then the
         // SwiGLU into `h`. Past one row each gemv reads its matrix once for
         // every row.
-        let to_pairs = !down_sel(n, m, d.ff) && s.tiles(m, n.down_ty, d.ff);
+        let to_pairs = !down_sel(n, m, d.ff) && forms.tiles(m, &[n.down_ty], d.ff);
         let Arena {
             normed,
             act_ffn,
@@ -1546,6 +1617,7 @@ fn slots_down(
             h,
             beside: b,
             tile,
+            side,
             ..
         } = s;
         let g = glu.as_mut().ok_or(GpuError::state(
@@ -1556,7 +1628,22 @@ fn slots_down(
         let x = SiteIn {
             act: &act_ffn[i],
             x: normed,
-            tile: pack_rows(c, tile.as_mut(), normed, (m, d.hidden), &tys)?,
+            tile: pack_rows(
+                c,
+                tile.as_mut().filter(|_| forms.tiles(m, &tys, d.hidden)),
+                normed,
+                (m, d.hidden),
+                &tys,
+            )?,
+            side: (forms.stands(m, &tys, d.hidden))
+                .then(|| {
+                    stand_rows(
+                        c,
+                        side.as_mut().and_then(|s| s.normed.as_mut()),
+                        (normed, m),
+                    )
+                })
+                .transpose()?,
         };
         beside(
             c,
@@ -1643,8 +1730,9 @@ fn slots_down(
     } else {
         // A dense FFN's one slot a token: the down over the token's SwiGLU
         // row is the plain projection, token-major.
-        let tiled = s.tiles(m, n.down_ty, d.ff);
-        if reads_q8_1(n.down_ty) && !tiled {
+        let tys = [n.down_ty];
+        let (tiled, stands) = (forms.tiles(m, &tys, d.ff), forms.stands(m, &tys, d.ff));
+        if reads_q8_1(n.down_ty) && !tiled && !stands {
             gpu.enqueue_quantize_q8_1_layer(&s.h, &mut s.act_h[i], c.layer)?;
         }
         let Arena {
@@ -1653,15 +1741,22 @@ fn slots_down(
             cols,
             down,
             tile,
+            side,
             ..
         } = s;
-        let tys = [n.down_ty];
+        let mut tile = tile.as_mut().filter(|_| tiled);
         let tile = if gate_up_fused(n, m) {
-            pack_rows(c, tile.as_mut(), h, (m * slots, d.ff), &tys)?
+            pack_rows(c, tile.take(), h, (m * slots, d.ff), &tys)?
         } else {
             // The SwiGLU wrote them.
             tile.as_ref().and_then(|t| t.rows(m, &tys, d.ff))
         };
+        let side = stands
+            .then(|| {
+                let stage = side.as_mut().and_then(|s| s.h.as_mut());
+                stand_rows(c, stage, (h, m * slots))
+            })
+            .transpose()?;
         site_gemv(
             c,
             (n.down_ty, &n.down),
@@ -1670,6 +1765,7 @@ fn slots_down(
                 act: &act_h[i],
                 x: h,
                 tile,
+                side,
             },
             m * slots,
             cols.as_mut(),
@@ -1913,8 +2009,8 @@ fn apart_down(
 #[cfg(test)]
 mod tests {
     use super::{
-        NORM_K, TileAt, pass_launches, pass_launches_on, reads_q8_1, tile_sites, unfolded,
-        wide_quants,
+        NORM_K, PassForms, TileAt, narrow::Beside, pass_launches, pass_launches_on, reads_q8_1,
+        side_sites, tile_sites, unfolded, wide_quants,
     };
     use crate::arch::qwen3moe::plan::fixtures::layer;
     use crate::arch::qwen3moe::plan::{FfnRoute, GqaKind, Pairs, SharedPlan, SharedSites, SiteTy};
@@ -2063,7 +2159,11 @@ mod tests {
         };
         let (at, attn) = (TileAt { from: 3 }, 6144);
         let on = |gate_up: SiteTy, m: usize| {
-            pass_launches_on(&plan(gate_up), m, m, (HIDDEN, FF), Some((at, attn)))
+            let forms = PassForms {
+                tile: Some(at),
+                ..PassForms::GEMV
+            };
+            pass_launches_on(&plan(gate_up), m, m, (HIDDEN, FF), (forms, attn))
         };
         let off = |gate_up: SiteTy, m: usize| pass_launches(&plan(gate_up), m, (HIDDEN, FF));
         // The embedding; the attention's norm, q, k, v, append, flash's two, out gate, projection
@@ -2076,6 +2176,83 @@ mod tests {
         }
         assert_eq!(tile_sites(&plan(Iq3Xxs), at, (HIDDEN, attn, FF)), 7);
         assert_eq!(tile_sites(&plan(Q5K), at, (HIDDEN, attn, FF)), 5);
+    }
+
+    /// A pass whose dense blocks read their rows side by side at two to four: the normed rows are
+    /// quantized so once for the gate and the up, the SwiGLU's once for the down, and each product is
+    /// one launch, with a tile or without; the attention goes by the tile's own count. From five rows on
+    /// the pass is the tile's, or the gemvs' with no tile, whichever banks the device reads. Mutants:
+    /// `PassForms::tiles` by the tile's count alone (the gate's pairs are packed beside its rows, a launch
+    /// more at 3 rows); a down that keeps its columns' quantizer.
+    #[test]
+    fn a_dense_block_reads_a_few_rows_side_by_side() {
+        use SiteTy::{Iq3Xxs, Nvfp4, Q4K, Q5K};
+        let plan = |gate: SiteTy, up: SiteTy, down: SiteTy| {
+            let mut p = layer(GqaKind::Gated256, [Iq3Xxs; 4]);
+            p.ffn.route = FfnRoute::Dense;
+            [p.ffn.gate_ty, p.ffn.up_ty, p.ffn.down_ty] = [gate, up, down];
+            [p]
+        };
+        let on = |tys: [SiteTy; 3], m: usize, tile: Option<usize>, beside: Beside| {
+            let tile = tile.map(|from| TileAt { from });
+            let [gate, up, down] = tys;
+            let forms = (PassForms { tile, beside }, 6144);
+            pass_launches_on(&plan(gate, up, down), m, m, (HIDDEN, FF), forms)
+        };
+        for beside in [Beside::OneBank, Beside::TwoBanks] {
+            // The embedding, the attention on its gemvs, and norm, form, gate, up, SwiGLU, form, down
+            // and combine; the plain gemvs take one form fewer, and a row-major pair its copies.
+            for (ty, gemvs) in [(Iq3Xxs, 7), (Q5K, 7), (Q4K, 10)] {
+                assert_eq!(
+                    on([ty; 3], 1, None, beside),
+                    on([ty; 3], 1, None, Beside::Never)
+                );
+                for m in 2..=4 {
+                    assert_eq!(on([ty; 3], m, None, beside), 1 + 10 + 8, "{ty}, {m} rows");
+                    assert_eq!(
+                        on([ty; 3], m, None, Beside::Never),
+                        1 + 10 + gemvs,
+                        "{ty}, {m} rows"
+                    );
+                }
+            }
+            // The attention packs its two groups' rows from the tile's count on.
+            for (m, attn) in [(2, 10), (3, 12), (4, 12)] {
+                assert_eq!(
+                    on([Iq3Xxs; 3], m, Some(3), beside),
+                    1 + attn + 8,
+                    "{m} rows"
+                );
+            }
+            // An up the tile alone reads packs the normed rows beside the gate's form.
+            assert_eq!(on([Iq3Xxs, Nvfp4, Iq3Xxs], 3, Some(3), beside), 1 + 12 + 9);
+            for m in 5..=8 {
+                for tile in [None, Some(3)] {
+                    let as_was = on([Iq3Xxs; 3], m, tile, Beside::Never);
+                    assert_eq!(
+                        on([Iq3Xxs; 3], m, tile, beside),
+                        as_was,
+                        "{m} rows, {tile:?}"
+                    );
+                }
+            }
+            let sites = |tys: [SiteTy; 3]| {
+                let [gate, up, down] = tys;
+                side_sites(&plan(gate, up, down), beside, (HIDDEN, FF))
+            };
+            assert_eq!(sites([Iq3Xxs; 3]), [2, 1]);
+            assert_eq!(sites([Iq3Xxs, Nvfp4, Nvfp4]), [1, 0]);
+        }
+        let none = side_sites(&plan(Iq3Xxs, Iq3Xxs, Iq3Xxs), Beside::Never, (HIDDEN, FF));
+        assert_eq!(none, [0, 0]);
+        assert_eq!(
+            side_sites(
+                &[layer(GqaKind::Neox128, [Q4K; 4])],
+                Beside::OneBank,
+                (HIDDEN, FF)
+            ),
+            [0, 0]
+        );
     }
 
     /// The FFN's norm joins the router's launch only where the fold's shared row holds the

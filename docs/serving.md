@@ -2075,12 +2075,17 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   place. The draft fits a target by its shapes, not its name, so fine-tunes with Qwen3.6's shapes (Sage-A1.5,
   Ornith-1.5) take it. A draft whose ids, mask or taps do not fit is refused before a weight is read.
   `BLOOMERY_DRAFT=lookup` serves the n-gram lookup draft on the same whole-card load.
-  A drafted load of a dense trunk on one slot runs its verifies of three rows and more on the card's BF16 tensor cores,
+  The feed-forward products of a dense trunk read the rows of a pass of two to four side by side, each weight read once
+  for all of them and each row its step's bit for bit, where the card has its own memory and the weights are Q2_K,
+  Q2_0, Q4_K, Q5_K, Q6_K or a raw i-quant: the load prints `load side_by_side rows=2..4 sites=<n>`.
+  `BLOOMERY_COLS8=none` keeps the launches that read a row after another.
+  A drafted load of a dense trunk on one slot runs the rest of its verifies of three rows and more, and all of one of five
+  and more, on the card's BF16 tensor cores,
   where a weight is read once for all of a pass's rows. The load prints `load tile_from=3 tile_sites=<n> (unset)`, or `load tile=off (…)`
   with the reason where the file has no weight of a type the tile reads or its trunk routes experts, whose picks another
   rounding can move (`BLOOMERY_QWEN35_TILE=3` puts such a file on the tile). It is faster and not exact: on Qwen3.8-27B
-  IQ3_XXS the rows' mean KL divergence from the exact ones is 0.0013, with the same first id on 98.6 % of 8,695
-  positions.
+  IQ3_XXS the rows' mean KL divergence from the exact ones, with the feed-forward products on the tile too, is 0.0013,
+  with the same first id on 98.6 % of 8,695 positions.
   `BLOOMERY_QWEN35_TILE=off` keeps the exact rows, so a greedy drafted text is the plain one. The lookup draft (one id a
   round) and a load of several slots keep them unasked.
 - **The mistrallarge4 seat.** `BLOOMERY_DRAFT=lookup` serves the n-gram draft, one context a slot. `BLOOMERY_DRAFT=dspark`

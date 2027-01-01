@@ -236,8 +236,9 @@ pub fn same_run(label: &str, got: &PathRun, want: &PathRun) -> bool {
     ok
 }
 
-/// Five tokens: graph decode steps, one pass of five rows, eager steps, and the same five steps from `reset` alone
-/// after the eager run's state, each from [`fresh`]'s zero stores, leave the same per-position logits and tokens and
+/// Five tokens: graph decode steps, one pass of five rows, one of four rows and a step (a dense block reads four rows in
+/// another form than five, `dispatch::PassForms`), eager steps, and the same five steps from `reset` alone after the
+/// eager run's state, each from [`fresh`]'s zero stores, leave the same per-position logits and tokens and
 /// every layer's store bit for bit. The decode run is handed back.
 pub fn paths(m: &mut Qwen35moeModel, toks: &[u32]) -> Result<(bool, PathRun), GateError> {
     let toks5: [u32; 5] = toks
@@ -254,6 +255,22 @@ pub fn paths(m: &mut Qwen35moeModel, toks: &[u32]) -> Result<(bool, PathRun), Ga
         stores: stores(m)?,
     };
     let mut ok = same_run("pass m=5 vs five decode steps (graph)", &pass, &decode);
+    fresh(m)?;
+    let [a, b, c, d, last] = toks5;
+    let mut tokens = m.step_rows::<4>([a, b, c, d])?.to_vec();
+    let mut logits = m.rows_logits::<4>()?.to_vec();
+    tokens.push(m.step(&[last])?);
+    logits.push(m.logits()?);
+    let pass = PathRun {
+        logits,
+        tokens,
+        stores: stores(m)?,
+    };
+    ok &= same_run(
+        "pass m=4 and a step vs five decode steps (graph)",
+        &pass,
+        &decode,
+    );
     m.set_mode(StepMode::Eager);
     let eager = decode_run(m, toks, false)?;
     ok &= same_run("five eager steps vs five graph replays", &eager, &decode);

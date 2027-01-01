@@ -88,7 +88,7 @@ pub(super) fn launches(
     d: &DeltaPlan,
     m: usize,
     arena_rows: usize,
-    (hidden, tile): (usize, Option<(TileAt, usize)>),
+    (hidden, tile): (usize, Option<TileAt>),
 ) -> usize {
     if m > GEMV_COLS {
         return 1 + dispatch::wide_quants(&[d.qkv_ty, d.gate_ty, d.beta_ty, d.alpha_ty]) + 4
@@ -97,7 +97,7 @@ pub(super) fn launches(
             + usize::from(d.out_ty == SiteTy::Fp8B128 && crate::NATIVE_FP4)
             + 2;
     }
-    let packs = |tys: &[SiteTy], k: usize| tile.is_some_and(|(at, _)| at.takes(m, tys, k));
+    let packs = |tys: &[SiteTy], k: usize| tile.is_some_and(|at| at.takes(m, tys, k));
     let site = |ty: SiteTy| {
         if packs(&[ty], hidden) {
             1
@@ -141,7 +141,7 @@ fn input_tys(d: &DeltaPlan) -> [SiteTy; 4] {
     [d.qkv_ty, d.gate_ty, d.beta_ty, d.alpha_ty]
 }
 
-/// How many of the projections of `d` a pass of `at.from` rows runs on the BF16 tile
+/// How many of the projections of `d` the passes of `at.from` rows on run on the BF16 tile
 /// ([`dispatch::tile_sites`]).
 pub(super) fn tile_sites(d: &DeltaPlan, at: TileAt, hidden: usize) -> usize {
     let takes = |ty: SiteTy, k: usize| usize::from(at.takes(at.from, &[ty], k));
@@ -163,7 +163,12 @@ pub(super) fn input_rows<'a>(
     hidden: usize,
 ) -> SiteIn<'a> {
     let tile = tile.and_then(|t| t.rows(m, &input_tys(d), hidden));
-    SiteIn { act, x, tile }
+    SiteIn {
+        act,
+        x,
+        tile,
+        side: None,
+    }
 }
 
 /// The mixer's input half at `m` rows (module doc, 1–2): the arena checked
@@ -427,6 +432,7 @@ pub(super) fn project(c: &Ctx<'_>, d: &DeltaPlan, s: &mut Arena, m: usize) -> Re
             act,
             x: normed,
             tile: dispatch::pack_rows(c, tile.as_mut(), normed, (m, hidden), &input_tys(d))?,
+            side: None,
         };
         return dispatch::beside(
             c,
@@ -583,6 +589,7 @@ pub(super) fn output(c: &Ctx<'_>, d: &DeltaPlan, s: &mut Arena, m: usize) -> Res
             act: &act_attn[i],
             x: attn,
             tile: dispatch::pack_rows(c, tile.as_mut(), attn, (m, values), &[d.out_ty])?,
+            side: None,
         },
         m,
         (x, normed, cols.as_mut()),

@@ -5093,7 +5093,7 @@ fn behind_of(levers: &Levers) -> bool {
 
 /// `BLOOMERY_COLS8` from the process environment ([`COLS8`]), parsed as
 /// [`at_main`] parses it, and refused when it is set to a value its kind does
-/// not take and when a retired name is set: how a dense product over five to
+/// not take and when a retired name is set: how a dense product over two to
 /// eight rows reads them, [`Cols8::Ruled`] when unset. Nothing else.
 pub fn cols8() -> Result<Cols8, LeverError> {
     let env = process_env();
@@ -5107,11 +5107,13 @@ fn cols8_of(levers: &Levers) -> Cols8 {
         Some("one") => Cols8::OneRow,
         Some("two") => Cols8::TwoRows,
         Some("off") => Cols8::Off,
+        Some("none") => Cols8::Never,
         Some(other) => panic!("{COLS8} holds {other:?}, a word its row does not take"),
     }
 }
 
-/// How a dense product over five to eight rows reads them ([`COLS8`]).
+/// How a dense product over two to eight rows reads them ([`COLS8`]): side by side at two to four but
+/// for [`Cols8::Never`], and at five to eight as each says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cols8 {
     /// Side by side, the matrix rows a warp walks by the launch's own rule.
@@ -5122,6 +5124,8 @@ pub enum Cols8 {
     TwoRows,
     /// One after another.
     Off,
+    /// One after another, and at two to four rows too.
+    Never,
 }
 
 /// How a Hy4 prompt chunk's latent attention runs ([`PROMPT_ATTENTION`]).
