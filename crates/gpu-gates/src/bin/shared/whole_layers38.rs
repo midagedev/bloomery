@@ -13,7 +13,8 @@
 //! - A load with a few experts a layer on the host and every K/V plane there, which lends its own experts'
 //!   slots for the segment, the carried rows and the K/V planes' card copy.
 //!
-//! Each of the two walks the prompt as one walk and as two, and every part of [`Stood`] is the first load's
+//! Each of the two walks the prompt as one walk and as two, its experts routed in one run over a walk's rows,
+//! in runs that cross its units' ends and a unit at a time, and every part of [`Stood`] is the first load's
 //! bit for bit, from the load's seats and again behind the pick the call makes. On the load that lends, the
 //! bytes of every expert in the card's slots are the same before and after; a loan refused for the widest
 //! walk runs as two and says so once; a loan that stops at a lender, a copy that fails under the walk and
@@ -73,6 +74,12 @@ const SLOTS: usize = 2;
 /// The most rows of a walk: the prompt as one, and as two.
 const WIDE: usize = 8_192;
 const NARROW: usize = 4_096;
+/// The rows a run of the walks' route takes: a whole walk's, some that end inside a unit, and no more than a
+/// ubatch's own route, which each unit then runs for itself.
+const WHOLE_RUN: usize = WIDE;
+const CROSS_RUN: usize = 2_500;
+const UNIT_RUN: usize = UB;
+const _: () = assert!(!CROSS_RUN.is_multiple_of(UB) && CROSS_RUN < IDS / 2);
 /// The fewest ids a walk: both of two hold as many, and [`SHORT`] ids do not.
 const LEAST: usize = 2_500;
 const SHORT: usize = 2_400;
@@ -99,7 +106,7 @@ const PLANE_FILL: u16 = 0x5640;
 const PAST: usize = 2;
 /// The experts left to the host by the load that lends, of the file's: 16 a layer of the fixture's four. A
 /// layer lends the upper half of its slots, and one segment takes a layer's 512 [derived: 4 · 248 slots
-/// against 512, the rows of [`WIDE`] and the K/V copy].
+/// against 512, the rows of [`WIDE`], a run of [`CROSS_RUN`] and the K/V copy].
 const FEW: u64 = 64;
 /// What staging an expert waits, so the copies come slower than a walk reads them.
 const PACE: Duration = Duration::from_micros(200);
@@ -343,21 +350,31 @@ struct Case {
     least: Option<usize>,
     most: usize,
     walks: usize,
+    route: usize,
 }
 
 impl Case {
+    /// The load's walks made so, refused where its line says other runs of the route.
     fn arm(&self, m: &mut Qwen38Model) -> Result<(), GateError> {
         let mut arm = BulkArm38 {
             seats: self.seats,
             segments: self.segments,
             least: self.least,
             most: self.most,
+            route: self.route,
             ..BulkArm38::lent()
         };
         (arm.lane.fill_threads, arm.lane.pace) = (1, PACE);
         let (gpu, w, body) = m.body_parts(WHAT)?;
         let words = body.arm_bulk_at(gpu, w, arm)?;
         println!("{WHAT} {}: {words}", self.name);
+        let runs = match self.route {
+            UNIT_RUN => "route_rows=own ".to_owned(),
+            rows => format!("route_rows={rows} "),
+        };
+        if !words.contains(&runs) {
+            return Err(format!("{WHAT} {}: the line wants {runs:?}", self.name).into());
+        }
         Ok(())
     }
 
@@ -388,7 +405,8 @@ impl Case {
         let ok = parts.is_empty()
             && (took.ids, took.walks) == (IDS, walks)
             && took.lane.experts >= off_card * walks as u64
-            && picked;
+            && picked
+            && went.is_none();
         println!(
             "{WHAT} {what}: {} ids in {} walks of whole layers (want {IDS} in {walks}), {} experts copied (at \
              least {off_card} a walk), a pick behind them: {picked}, said {went:?}; apart from the whole \
@@ -435,9 +453,9 @@ impl Case {
 fn halves(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<bool, GateError> {
     let (ids, want) = held;
     let (gpu, w, body) = m.body_parts(WHAT)?;
-    let unset = body.arm_bulk(gpu, w, None)?;
+    let unset = body.arm_bulk(gpu, w, (None, None))?;
     let on = body
-        .arm_bulk(gpu, w, Some(true))
+        .arm_bulk(gpu, w, (Some(true), None))
         .err()
         .map_or_else(|| "accepted".to_owned(), |e| e.to_string());
     let short = "a long prompt borrows";
@@ -466,9 +484,10 @@ fn halves(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<
         verdict(near)
     );
     ok &= near;
-    for (name, most, walks) in [
-        ("own room, one walk", WIDE, 1),
-        ("own room, two walks", NARROW, 2),
+    for (name, most, walks, route) in [
+        ("own room, one walk", WIDE, 1, WHOLE_RUN),
+        ("own room, two walks", NARROW, 2, CROSS_RUN),
+        ("own room, one walk routed by units", WIDE, 1, UNIT_RUN),
     ] {
         let case = Case {
             name,
@@ -477,6 +496,7 @@ fn halves(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<
             least: Some(LEAST),
             most,
             walks,
+            route,
         };
         ok &= case.run(m, held, off_card)?;
     }
@@ -582,6 +602,7 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
         least: Some(LEAST),
         most,
         walks,
+        route: CROSS_RUN,
     };
     let two = lent("lent room, two walks", NARROW, 2);
     let one = lent("lent room, one walk", WIDE, 1);
@@ -601,7 +622,7 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
     let narrow = planted
         && parts.is_empty()
         && took.walks == 2
-        && words.contains("rows at a time")
+        && words.contains("rows at a time, the experts of 2500 at once")
         && words.contains("map into no span")
         && once;
     println!(
@@ -716,6 +737,7 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
         least: None,
         most: WIDE,
         walks: 2,
+        route: CROSS_RUN,
     };
     own.arm(m)?;
     m.reset()?;
@@ -762,8 +784,8 @@ fn neighbour(
 fn refused(all: &Load<'_>) -> Result<bool, GateError> {
     let mut m = all.open(Residency::Off)?;
     let (gpu, w, body) = m.body_parts(WHAT)?;
-    let unset = body.arm_bulk(gpu, w, None)?;
-    let on = (body.arm_bulk(gpu, w, Some(true)).err())
+    let unset = body.arm_bulk(gpu, w, (None, None))?;
+    let on = (body.arm_bulk(gpu, w, (Some(true), None)).err())
         .map_or_else(|| "accepted".to_owned(), |e| e.to_string());
     let why = "the card shares the host's memory";
     let ok = unset.starts_with("bulk_prompt=off (")
@@ -806,7 +828,7 @@ pub fn clause(path: &Path, host: HostCfg) -> Result<bool, GateError> {
         let held = Load::residency(&whole.n_l)?;
         let mut m = all.open(held)?;
         let (gpu, w, body) = m.body_parts(WHAT)?;
-        let unset = body.arm_bulk(gpu, w, None)?;
+        let unset = body.arm_bulk(gpu, w, (None, None))?;
         let want = format!(
             "bulk_prompt=off (layer {} holds no expert on the card)",
             whole.host_only[0]
@@ -829,7 +851,7 @@ pub fn clause(path: &Path, host: HostCfg) -> Result<bool, GateError> {
     let (want, width, mut ok) = {
         let mut m = all.open(Residency::Off)?;
         let (gpu, w, body) = m.body_parts(WHAT)?;
-        let unset = body.arm_bulk(gpu, w, None)?;
+        let unset = body.arm_bulk(gpu, w, (None, None))?;
         let ok = unset.starts_with("bulk_prompt=off (no residency machine");
         println!("{WHAT} every expert on the card: {unset:?} {}", verdict(ok));
         (stood(&mut m, &ids, WINDOW)?, m.draft_tap_width(), ok)

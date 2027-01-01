@@ -585,6 +585,17 @@ impl UnitRows38 {
         })
     }
 
+    /// The unit's route input at the walk's rows `to` from row `at` on
+    /// ([`Routed38`]) in place of the arena's.
+    fn route_behind(&mut self, g: Geo38, to: &Routed38, at: usize) -> Result<(), GpuError> {
+        let at = UnitSpans::of(g, at, self.m);
+        self.ffn_x = rows_of("the walk's ffn_x", &to.ffn_x, at.ffn_x)?;
+        self.ids = rows_of("the walk's ids", &to.ids, at.ids)?;
+        self.weights = rows_of("the walk's weights", &to.weights, at.weights)?;
+        self.sh_y = rows_of("the walk's sh_y", &to.sh_y, at.sh_y)?;
+        Ok(())
+    }
+
     /// The unit cut to its last `keep` rows: each window over those rows of
     /// its own ([`UnitSpans::of`] from row `m − keep`), the scalars moved with
     /// them. A row keeps its place in every buffer, so a part over the cut
@@ -659,64 +670,161 @@ impl Drop for UnitHc<'_> {
 /// each layer over several units in turn ([`Gemm38::whole_layer`]): the
 /// residual streams, each row's position and live key count, the sub-layer's
 /// output and the combine weights of its next site. Every other buffer a layer
-/// reads it has written itself. Cut from room that holds them for every unit.
+/// reads it has written itself. Windows of the unit's rows of [`Carried38`].
 pub(super) struct Carry38 {
-    /// `[rows][STREAMS][HIDDEN]` BF16 values, two to a word.
-    res: DeviceBuffer<f32>,
-    pos: DeviceBuffer<u32>,
-    n_keys: DeviceBuffer<u32>,
-    y: DeviceBuffer<f32>,
-    wgt: DeviceBuffer<f32>,
-}
-
-/// The elements of [`Carry38`]'s buffers for `rows` rows, in its order: the
-/// streams' words, the positions (and the key counts), the outputs, the
-/// weights.
-const fn carry_lens(g: Geo38, rows: usize) -> [usize; 4] {
-    [
-        (rows * g.wide()).div_ceil(2),
-        rows,
-        rows * g.hidden,
-        rows * geo::STREAMS,
-    ]
+    /// `[m][STREAMS][HIDDEN]` BF16 values, two to a word.
+    res: Win<f32>,
+    pos: Win<u32>,
+    n_keys: Win<u32>,
+    y: Win<f32>,
+    wgt: Win<f32>,
 }
 
 impl Carry38 {
-    /// The bytes of a room that holds units of `rows` rows in all.
-    pub(super) const fn bytes(g: Geo38, rows: usize, units: usize) -> usize {
-        let [res, pos, y, wgt] = carry_lens(g, rows);
-        // Each unit's five buffers start at the room's alignment.
-        let pads = units * 5 * Rooms::taken::<u32>(1);
-        Rooms::taken::<f32>(res)
-            + 2 * Rooms::taken::<u32>(pos)
-            + Rooms::taken::<f32>(y)
-            + Rooms::taken::<f32>(wgt)
-            + pads
-    }
-
-    /// The buffers of a unit of `rows` rows, the next of `room`. They hold
-    /// what lay there: the unit's first layer writes each before it reads it.
-    pub(super) fn take(room: &mut Rooms, g: Geo38, rows: usize) -> Result<Carry38, GpuError> {
-        let [res, pos, y, wgt] = carry_lens(g, rows);
-        Ok(Carry38 {
-            res: room.take(res)?,
-            pos: room.take(pos)?,
-            n_keys: room.take(pos)?,
-            y: room.take(y)?,
-            wgt: room.take(wgt)?,
-        })
-    }
-
-    /// Swap the unit's buffers with the arena's `s` and the walk's `x`, whose
+    /// Swap the unit's rows with the arena's `s` and the walk's `x`, whose
     /// carried streams are buffer `carried` of [`Arena38::res`]: before a
     /// layer of the unit in, after it out.
     pub(super) fn swap(&mut self, s: &mut Arena38, x: &mut Wide38, carried: usize) {
-        std::mem::swap(&mut self.res, &mut s.res[carried]);
-        std::mem::swap(&mut self.pos, &mut s.pos);
-        std::mem::swap(&mut self.n_keys, &mut s.n_keys);
-        std::mem::swap(&mut self.y, &mut s.y);
-        std::mem::swap(&mut self.wgt, &mut x.hc.wgt);
+        std::mem::swap(&mut *self.res, &mut s.res[carried]);
+        std::mem::swap(&mut *self.pos, &mut s.pos);
+        std::mem::swap(&mut *self.n_keys, &mut s.n_keys);
+        std::mem::swap(&mut *self.y, &mut s.y);
+        std::mem::swap(&mut *self.wgt, &mut x.hc.wgt);
     }
+}
+
+/// What the units of a walk of whole layers leave their card route, every
+/// unit's rows behind the one's before: the normed input, the routed slots and
+/// their weights, the shared expert's output. A layer's route runs over them
+/// behind the last unit's front ([`Gemm38::whole_route`]), in runs no unit
+/// cuts.
+pub(super) struct Routed38 {
+    ffn_x: DeviceBuffer<f32>,
+    ids: DeviceBuffer<u32>,
+    weights: DeviceBuffer<f32>,
+    sh_y: DeviceBuffer<f32>,
+}
+
+/// The rows of a walk of whole layers that outlive a unit's layer, token-major
+/// over the walk: each unit's [`Carry38`], and where its layers route behind
+/// the last unit their [`Routed38`]. Cut from room a call borrows.
+pub(super) struct Carried38 {
+    units: Vec<Carry38>,
+    /// Each unit's first row of the walk.
+    first: Vec<usize>,
+    /// The units' outputs, which a walk's route writes at once.
+    y: DeviceBuffer<f32>,
+    routed: Option<Routed38>,
+    /// The other carried buffers, whose windows the units hold.
+    _held: (DeviceBuffer<f32>, [DeviceBuffer<u32>; 2], DeviceBuffer<f32>),
+}
+
+impl Carried38 {
+    /// The elements of a walk's buffers over `rows` rows: the streams' words,
+    /// the positions (and the key counts), the outputs, the weights.
+    const fn lens(g: Geo38, rows: usize) -> [usize; 4] {
+        [
+            (rows * g.wide()).div_ceil(2),
+            rows,
+            rows * g.hidden,
+            rows * geo::STREAMS,
+        ]
+    }
+
+    /// The bytes of a room that holds a walk of `rows` rows, its [`Routed38`]
+    /// among them when `routed`.
+    pub(super) const fn bytes(g: Geo38, rows: usize, routed: bool) -> usize {
+        let [res, pos, y, wgt] = Self::lens(g, rows);
+        let carried = Rooms::taken::<f32>(res)
+            + 2 * Rooms::taken::<u32>(pos)
+            + Rooms::taken::<f32>(y)
+            + Rooms::taken::<f32>(wgt);
+        if !routed {
+            return carried;
+        }
+        carried
+            + 2 * Rooms::taken::<f32>(rows * g.hidden)
+            + Rooms::taken::<u32>(rows * g.w_pitch())
+            + Rooms::taken::<f32>(rows * g.w_pitch())
+    }
+
+    /// The rows of a walk of units of `units` rows each, cut from `room`. They
+    /// hold what lay there: a unit's first layer writes each before it reads
+    /// it, and a layer's units write the [`Routed38`] before its route.
+    pub(super) fn take(
+        room: &mut Rooms,
+        g: Geo38,
+        units: &[usize],
+        routed: bool,
+    ) -> Result<Carried38, GpuError> {
+        let rows = units.iter().sum();
+        let [res, pos, y, wgt] = Self::lens(g, rows);
+        let (res, pos, n_keys) = (room.take(res)?, room.take(pos)?, room.take(pos)?);
+        let (y, wgt) = (room.take(y)?, room.take(wgt)?);
+        let mut first = Vec::with_capacity(units.len());
+        let mut at = 0;
+        for &m in units {
+            first.push(at);
+            at += m;
+        }
+        let units = units
+            .iter()
+            .zip(&first)
+            .map(|(&m, &r0)| {
+                let of = UnitSpans::of(g, r0, m);
+                Ok(Carry38 {
+                    res: rows_of("the carried streams", &res, Span::rows(r0, m, g.wide() / 2))?,
+                    pos: rows_of("the carried pos", &pos, of.pos)?,
+                    n_keys: rows_of("the carried n_keys", &n_keys, of.n_keys)?,
+                    y: rows_of("the carried y", &y, of.y)?,
+                    wgt: rows_of("the carried weights", &wgt, of.wgt)?,
+                })
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let routed = routed
+            .then(|| -> Result<Routed38, GpuError> {
+                Ok(Routed38 {
+                    ffn_x: room.take(rows * g.hidden)?,
+                    ids: room.take(rows * g.w_pitch())?,
+                    weights: room.take(rows * g.w_pitch())?,
+                    sh_y: room.take(rows * g.hidden)?,
+                })
+            })
+            .transpose()?;
+        Ok(Carried38 {
+            units,
+            first,
+            y,
+            routed,
+            _held: (res, [pos, n_keys], wgt),
+        })
+    }
+
+    /// Unit `k`'s carried rows; refused by name past the walk's units.
+    pub(super) fn unit(&mut self, k: usize) -> Result<&mut Carry38, GpuError> {
+        (self.units.get_mut(k)).ok_or_else(|| GpuError::shape(WHAT, format!("no unit {k} carried")))
+    }
+
+    /// Where unit `k`'s rows lie for the walk's route, and its first; `None`
+    /// where each unit routes its own.
+    pub(super) fn routed(&self, k: usize) -> Option<(&Routed38, usize)> {
+        Some((self.routed.as_ref()?, *self.first.get(k)?))
+    }
+
+    /// The walk's rows for its route and the outputs the route writes.
+    pub(super) fn route(&mut self) -> Option<(&Routed38, &mut DeviceBuffer<f32>)> {
+        Some((self.routed.as_ref()?, &mut self.y))
+    }
+}
+
+/// Where the rows of a unit of a walk of whole layers are routed.
+pub(super) enum RouteBy<'a, 'k> {
+    /// Behind the unit's own front: over the layer's landed segment, each run's
+    /// routed ids handed to what keeps them.
+    Unit(&'a RingLayer, Option<&'a mut KeepIds<'k>>),
+    /// Behind the walk's last unit ([`Gemm38::whole_route`]), from the rows the
+    /// unit leaves there, its first at the row named.
+    Walk(&'a Routed38, usize),
 }
 
 /// A gate's route taps of a ubatch walk: each layer's router logits (its
@@ -864,8 +972,35 @@ impl WideForce {
 /// time, turning the layer's max(host, card) into a sum.
 pub(super) struct CardRoute38 {
     geo: Geo38,
-    /// The tokens one run takes (`place::card_route_run`).
-    pub(super) run: usize,
+    /// The run's buffers, for the runs the plan counts (`place::card_route_run`).
+    own: RunRows38,
+    /// The card slots' weighted sums, a row a token of the whole walk; a
+    /// unit's sums are its window of them ([`UnitRows38`]'s `acc`).
+    acc: DeviceBuffer<f32>,
+    /// On a load with an expert tier, the unit's tier places, ten a token:
+    /// each slot's place on the tier ([`crate::hybrid::HOST`] off it), which
+    /// the front downloads beside the routing and the join reads.
+    tsel: Option<DeviceBuffer<u32>>,
+    /// Beside the tier places, each slot's rank among the unit's tier slots
+    /// (`q38_tier_rank`): the row of the tier's packed rows the join reads.
+    trank: Option<DeviceBuffer<u32>>,
+    /// One route table per distinct card count.
+    routes: RouteSet,
+    /// The identity map over the experts (`e -> e`): the ids compression's
+    /// stand-in for the places rule's map.
+    ids_map: DeviceBuffer<u32>,
+    /// The ring pass's buffers once the load armed the expert stream
+    /// ([`CardRoute38::arm_ring`]).
+    ring: Option<RingRoute38>,
+    /// The same over a whole layer's experts, once the load armed the walks
+    /// of whole layers ([`CardRoute38::arm_whole`]).
+    whole: Option<WholeRoute38>,
+}
+
+/// What one run of a card route writes and reads back.
+struct RunRows38 {
+    /// The tokens one run takes.
+    run: usize,
     /// The compressed routed ids, ten a run token: the places launch over
     /// the walk's ids (a pitch of eleven) with an identity map, whose bytes
     /// are the remapped route's input.
@@ -874,6 +1009,9 @@ pub(super) struct CardRoute38 {
     /// a load with an expert tier: the places launch over the same ids with
     /// the slot map's layer row.
     sel: DeviceBuffer<u32>,
+    /// A landing batch's places, the batched stack pass's (a batch at a
+    /// time; `sel` holds the full run's for the card sum).
+    bsel: DeviceBuffer<u32>,
     /// The run's normed rows (`[run][HIDDEN]`), the gate and up GEMMs'
     /// input, in each form the load's card gates and ups read ([`RouteX`]).
     x: RouteX,
@@ -895,30 +1033,99 @@ pub(super) struct CardRoute38 {
     /// values, slot-major — a token of the whole unit on a load with an
     /// expert tier, whose join reads every run's rows after the host's wait.
     down: Down38,
-    /// The card slots' weighted sums, a row a token of the whole walk; a
-    /// unit's sums are its window of them ([`UnitRows38`]'s `acc`).
-    acc: DeviceBuffer<f32>,
-    /// On a load with an expert tier, the unit's tier places, ten a token:
-    /// each slot's place on the tier ([`crate::hybrid::HOST`] off it), which
-    /// the front downloads beside the routing and the join reads.
-    tsel: Option<DeviceBuffer<u32>>,
-    /// Beside the tier places, each slot's rank among the unit's tier slots
-    /// (`q38_tier_rank`): the row of the tier's packed rows the join reads.
-    trank: Option<DeviceBuffer<u32>>,
-    /// One route table per distinct card count.
-    routes: RouteSet,
-    /// The identity map over the experts (`e -> e`): the ids compression's
-    /// stand-in for the places rule's map.
-    ids_map: DeviceBuffer<u32>,
-    /// A landing batch's places, the batched stack pass's (a batch at a
-    /// time; `sel` holds the full run's for the card sum).
-    bsel: DeviceBuffer<u32>,
-    /// The ring pass's buffers once the load armed the expert stream
-    /// ([`CardRoute38::arm_ring`]).
-    ring: Option<RingRoute38>,
-    /// The same over a whole layer's experts, once the load armed the walks
-    /// of whole layers ([`CardRoute38::arm_whole`]).
-    whole: Option<RingRoute38>,
+}
+
+impl RunRows38 {
+    /// The buffers of runs of `run` tokens over `card`'s card experts, the GEMMs'
+    /// rows cut from `cells`, a room, and `words`, the ids and the two sets of
+    /// places, and `down` as given.
+    fn new(
+        stream: &CudaStream,
+        cells: &mut Cells<'_>,
+        (geo, run): (Geo38, usize),
+        card: &Card38,
+        ([ids, sel, bsel], down): ([DeviceBuffer<u32>; 3], Down38),
+    ) -> Result<RunRows38, GpuError> {
+        let slots = run * geo.n_used;
+        let forms = card.gate_up_forms();
+        let all_nvfp4 = forms.blocks32
+            && card
+                .routed_types()
+                .all(|(gate, down)| gate == GgmlType::NVFP4 && down == GgmlType::NVFP4);
+        let room = cells
+            .room()
+            .ok_or(GpuError::state(WHAT, "a card route's run over a room"))?;
+        let act = if all_nvfp4 {
+            GemmAct32::cut_gate_up_output(stream, room, slots, geo.ff)?
+        } else {
+            let downs = card.routed_types().map(|(_, down)| down);
+            GemmAct32::cut_routed_for(room, slots, geo.ff, downs)?
+        };
+        let fused = act.has_native_form() && all_nvfp4;
+        let product_cells = if fused { 0 } else { slots * geo.ff };
+        Ok(RunRows38 {
+            run,
+            ids,
+            sel,
+            bsel,
+            x: RouteX {
+                q8_1: forms
+                    .grouped
+                    .then(|| GemmAct::cut(room, run, geo.hidden).map(Box::new))
+                    .transpose()?,
+                blocks32: forms
+                    .blocks32
+                    .then(|| {
+                        if fused {
+                            GemmAct32::cut_native_input(stream, room, run, geo.hidden)
+                        } else {
+                            let gates = card.routed_types().map(|(gate, _)| gate);
+                            GemmAct32::cut_routed_for(room, run, geo.hidden, gates)
+                        }
+                        .map(Box::new)
+                    })
+                    .transpose()?,
+            },
+            act,
+            act_grouped: card
+                .has_grouped_down()
+                .then(|| GemmAct::cut(room, slots, geo.ff).map(Box::new))
+                .transpose()?,
+            g: cells.take(product_cells)?,
+            u: cells.take(product_cells)?,
+            down,
+        })
+    }
+
+    /// Every buffer of such runs from `room`, of a route with no expert tier.
+    fn lent(
+        stream: &CudaStream,
+        room: &mut Rooms,
+        (geo, run): (Geo38, usize),
+        card: &Card38,
+    ) -> Result<RunRows38, GpuError> {
+        let slots = run * geo.n_used;
+        let cells = &mut Cells::of(stream, room);
+        let words = [cells.take(slots)?, cells.take(slots)?, cells.take(slots)?];
+        let down = Down38::take(cells, card.whole_down_store(), slots * geo.hidden)?;
+        RunRows38::new(stream, cells, (geo, run), card, (words, down))
+    }
+
+    /// Device bytes.
+    fn bytes(&self) -> usize {
+        self.ids.num_bytes()
+            + self.sel.num_bytes()
+            + self.bsel.num_bytes()
+            + self.x.bytes()
+            + self.g.num_bytes()
+            + self.u.num_bytes()
+            + self.act.bytes()
+            + self.act_grouped.as_deref().map_or(0, GemmAct::bytes)
+            + match &self.down {
+                Down38::F32(d) => d.num_bytes(),
+                Down38::Bf16(d) => d.num_bytes(),
+            }
+    }
 }
 
 /// What reads a run's routed ids where a walk keeps them
@@ -959,6 +1166,14 @@ enum Down38 {
 }
 
 impl Down38 {
+    /// `len` cells of `cells`, in the store `to`.
+    fn take(cells: &mut Cells<'_>, to: DownStore, len: usize) -> Result<Down38, GpuError> {
+        Ok(match to {
+            DownStore::Bf16 => Down38::Bf16(cells.take(len)?),
+            DownStore::F32 => Down38::F32(cells.take(len)?),
+        })
+    }
+
     /// Cells `off .. off + len` of the store `to` as a run's window, which lives
     /// no longer than the rows; refused by name past them, and F32 cells of BF16
     /// rows.
@@ -1001,9 +1216,30 @@ struct RingRoute38 {
 }
 
 impl RingRoute38 {
+    /// For runs of `slots` slots over a segment of `experts`. Load-time only.
+    fn new(stream: &CudaStream, slots: usize, experts: usize) -> Result<RingRoute38, GpuError> {
+        Ok(RingRoute38 {
+            route: GemmRoute::new(stream, slots, experts)?,
+            sel: DeviceBuffer::zeroed(stream, slots)?,
+            union: DeviceBuffer::zeroed(stream, slots)?,
+        })
+    }
+
     fn bytes(&self) -> usize {
         self.route.bytes() + self.sel.num_bytes() + self.union.num_bytes()
     }
+}
+
+/// The ring pass over a whole layer's segment. Every run of a GEMM leaves each
+/// expert's last tile part empty, so the walks of whole layers may take wider
+/// runs than the route's own: their tables are the load's, their rows a call's.
+struct WholeRoute38 {
+    ring: RingRoute38,
+    /// The tables over the card's stacks at the wider runs.
+    wide: Option<RouteSet>,
+    /// The rows of the wider runs while a call lends them room
+    /// ([`CardRoute38::open_runs`]); the route's own run without.
+    rows: Option<RunRows38>,
 }
 
 /// The ring pass's gate and up GEMMs and down weight over the half `blk` of
@@ -1185,59 +1421,19 @@ impl CardRoute38 {
         }
         let slots = run * geo.n_used;
         let kept = if tiered { rows * geo.n_used } else { slots };
-        let forms = card.gate_up_forms();
-        let all_nvfp4 = forms.blocks32
-            && card
-                .routed_types()
-                .all(|(gate, down)| gate == GgmlType::NVFP4 && down == GgmlType::NVFP4);
-        let room = cells
-            .room()
-            .ok_or(GpuError::state(WHAT, "a card route over the walk's room"))?;
-        let act = if all_nvfp4 {
-            GemmAct32::cut_gate_up_output(stream, room, slots, geo.ff)?
-        } else {
-            let downs = card.routed_types().map(|(_, down)| down);
-            GemmAct32::cut_routed_for(room, slots, geo.ff, downs)?
+        let words = [
+            DeviceBuffer::zeroed(stream, slots)?,
+            DeviceBuffer::zeroed(stream, kept)?,
+            DeviceBuffer::zeroed(stream, kept)?,
+        ];
+        let (store, cells_kept) = (card.down_store(), kept * geo.hidden);
+        let down = match tiered {
+            true => Down38::take(&mut Cells::own(stream), store, cells_kept)?,
+            false => Down38::take(cells, store, cells_kept)?,
         };
-        let bf16_down = card.down_store() == DownStore::Bf16;
-        let fused = act.has_native_form() && all_nvfp4;
-        let product_cells = if fused { 0 } else { slots * geo.ff };
         Ok(CardRoute38 {
             geo,
-            run,
-            ids: DeviceBuffer::zeroed(stream, slots)?,
-            sel: DeviceBuffer::zeroed(stream, kept)?,
-            x: RouteX {
-                q8_1: forms
-                    .grouped
-                    .then(|| GemmAct::cut(room, run, geo.hidden).map(Box::new))
-                    .transpose()?,
-                blocks32: forms
-                    .blocks32
-                    .then(|| {
-                        if fused {
-                            GemmAct32::cut_native_input(stream, room, run, geo.hidden)
-                        } else {
-                            let gates = card.routed_types().map(|(gate, _)| gate);
-                            GemmAct32::cut_routed_for(room, run, geo.hidden, gates)
-                        }
-                        .map(Box::new)
-                    })
-                    .transpose()?,
-            },
-            act,
-            act_grouped: card
-                .has_grouped_down()
-                .then(|| GemmAct::cut(room, slots, geo.ff).map(Box::new))
-                .transpose()?,
-            g: cells.take(product_cells)?,
-            u: cells.take(product_cells)?,
-            down: match (tiered, bf16_down) {
-                (true, true) => Down38::Bf16(DeviceBuffer::zeroed(stream, kept * geo.hidden)?),
-                (true, false) => Down38::F32(DeviceBuffer::zeroed(stream, kept * geo.hidden)?),
-                (false, true) => Down38::Bf16(cells.take(kept * geo.hidden)?),
-                (false, false) => Down38::F32(cells.take(kept * geo.hidden)?),
-            },
+            own: RunRows38::new(stream, cells, (geo, run), card, (words, down))?,
             acc: DeviceBuffer::zeroed(stream, rows * geo.hidden)?,
             tsel: tiered
                 .then(|| DeviceBuffer::zeroed(stream, rows * geo.n_used))
@@ -1247,7 +1443,6 @@ impl CardRoute38 {
                 .transpose()?,
             routes: RouteSet::new(stream, slots, counts)?,
             ids_map: DeviceBuffer::from_host(stream, &(0..geo.experts as u32).collect::<Vec<_>>())?,
-            bsel: DeviceBuffer::zeroed(stream, kept)?,
             ring: None,
             whole: None,
         })
@@ -1267,27 +1462,84 @@ impl CardRoute38 {
                 "a card route the ring is not armed on",
             ));
         }
-        self.ring = Some(self.ring_route(stream, half_slots)?);
+        let slots = self.own.run * self.geo.n_used;
+        self.ring = Some(RingRoute38::new(stream, slots, half_slots)?);
         Ok(())
     }
 
     /// The ring pass's buffers for a segment of a whole layer's experts
-    /// ([`crate::host::bulk_layers`]), beside the expert stream's. Load-time
-    /// only; a second arming keeps the first's.
-    pub(super) fn arm_whole(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
-        if self.whole.is_none() {
-            self.whole = Some(self.ring_route(stream, self.geo.experts)?);
-        }
+    /// ([`crate::host::bulk_layers`]), beside the expert stream's, for runs of
+    /// up to `run` tokens, `card`'s the load's leg. Runs wider than the
+    /// route's own take their rows from the room of a call
+    /// ([`CardRoute38::open_runs`]). Load-time only; a second arming takes the
+    /// first's place.
+    pub(super) fn arm_whole(
+        &mut self,
+        stream: &CudaStream,
+        card: &Card38,
+        run: usize,
+    ) -> Result<(), GpuError> {
+        let slots = run.max(self.own.run) * self.geo.n_used;
+        self.whole = Some(WholeRoute38 {
+            ring: RingRoute38::new(stream, slots, self.geo.experts)?,
+            wide: (run > self.own.run)
+                .then(|| RouteSet::new(stream, slots, card.card_counts()))
+                .transpose()?,
+            rows: None,
+        });
         Ok(())
     }
 
-    fn ring_route(&self, stream: &CudaStream, half_slots: usize) -> Result<RingRoute38, GpuError> {
-        let slots = self.run * self.geo.n_used;
-        Ok(RingRoute38 {
-            route: GemmRoute::new(stream, slots, half_slots)?,
-            sel: DeviceBuffer::zeroed(stream, slots)?,
-            union: DeviceBuffer::zeroed(stream, slots)?,
-        })
+    /// The tokens one run takes outside the walks of whole layers.
+    pub(super) fn run(&self) -> usize {
+        self.own.run
+    }
+
+    /// The tokens a run takes of a walk of whole layers of `rows` rows at most,
+    /// where runs of `run` are armed; `None` where that is the route's own run.
+    pub(super) fn wide_run(&self, run: usize, rows: usize) -> Option<usize> {
+        Some(run.min(rows)).filter(|&n| n > self.own.run)
+    }
+
+    /// The bytes of a room the rows of runs of `run` tokens take.
+    pub(super) fn run_bytes(
+        &self,
+        stream: &CudaStream,
+        card: &Card38,
+        run: usize,
+    ) -> Result<usize, GpuError> {
+        // SAFETY: the rows are dropped with no launch enqueued over them.
+        unsafe {
+            Rooms::bytes_of(stream.context(), |room| {
+                RunRows38::lent(stream, room, (self.geo, run), card)
+            })
+        }
+    }
+
+    /// The walks of whole layers of a call take runs of `run` tokens from here
+    /// on, their rows cut from `room`, until [`CardRoute38::close_runs`].
+    /// Refused by name past the runs armed.
+    pub(super) fn open_runs(
+        &mut self,
+        stream: &CudaStream,
+        room: &mut Rooms,
+        card: &Card38,
+        run: usize,
+    ) -> Result<(), GpuError> {
+        let geo = self.geo;
+        let whole = (self.whole.as_mut().filter(|w| w.wide.is_some())).ok_or(GpuError::state(
+            WHAT,
+            "a card route armed for a walk's wider runs",
+        ))?;
+        whole.rows = Some(RunRows38::lent(stream, room, (geo, run), card)?);
+        Ok(())
+    }
+
+    /// The route's own runs again: no view of a call's room is left.
+    pub(super) fn close_runs(&mut self) {
+        if let Some(whole) = self.whole.as_mut() {
+            whole.rows = None;
+        }
     }
 
     /// The device bytes of the ring pass's buffers (`arm_ring`); 0 before the arming.
@@ -1295,36 +1547,24 @@ impl CardRoute38 {
         self.ring.as_ref().map_or(0, |r| r.bytes() as u64)
     }
 
-    /// The device bytes of the whole layers' ring pass ([`CardRoute38::arm_whole`]).
-    pub(super) fn whole_bytes(&self) -> usize {
-        self.whole.as_ref().map_or(0, RingRoute38::bytes)
-    }
-
-    /// Device bytes.
+    /// Device bytes, what a call lends left out.
     pub(super) fn bytes(&self) -> usize {
-        self.ids.num_bytes()
-            + self.sel.num_bytes()
-            + self.x.bytes()
-            + self.g.num_bytes()
-            + self.u.num_bytes()
-            + self.act.bytes()
-            + self.act_grouped.as_deref().map_or(0, GemmAct::bytes)
-            + match &self.down {
-                Down38::F32(d) => d.num_bytes(),
-                Down38::Bf16(d) => d.num_bytes(),
-            }
+        self.own.bytes()
             + self.acc.num_bytes()
             + self.tsel.as_ref().map_or(0, DeviceBuffer::num_bytes)
             + self.trank.as_ref().map_or(0, DeviceBuffer::num_bytes)
             + self.routes.bytes()
             + self.ids_map.num_bytes()
-            + self.bsel.num_bytes()
             + self.ring.as_ref().map_or(0, RingRoute38::bytes)
-            + self.whole_bytes()
+            + (self.whole.as_ref()).map_or(0, |w| {
+                w.ring.bytes() + w.wide.as_ref().map_or(0, RouteSet::bytes)
+            })
     }
 
     /// Enqueue layer `l`'s card route over the unit's `m` tokens (module
-    /// doc): per run of at most `run` tokens, the compressed ids and the
+    /// doc): per run of at most the route's `run` tokens ([`RunRows38`]; in a
+    /// walk of whole layers the wider one a call opened,
+    /// [`CardRoute38::open_runs`]), the compressed ids and the
     /// full places from the unit's ids (`ids`, eleven slots a token, the
     /// shared expert's last — never read), the q8_1 of the run's normed rows
     /// (`ffn_x`, `[m][HIDDEN]`; their 32-value form for a gate and up the
@@ -1414,12 +1654,12 @@ impl CardRoute38 {
         }
         let gate_up = match (st.gate.route(st.gate_up_ty), st.up.route(st.gate_up_ty)) {
             (Some(gate @ RouteW::Grouped(..)), Some(up @ RouteW::Grouped(..)))
-                if self.x.q8_1.is_some() =>
+                if self.own.x.q8_1.is_some() =>
             {
                 [gate, up]
             }
             (Some(gate @ RouteW::Blocks32(_)), Some(up @ RouteW::Blocks32(_)))
-                if self.x.blocks32.is_some() =>
+                if self.own.x.blocks32.is_some() =>
             {
                 [gate, up]
             }
@@ -1457,12 +1697,29 @@ impl CardRoute38 {
             true => card.whole_down_store(),
             false => card.down_store(),
         };
+        let CardRoute38 {
+            own,
+            routes,
+            ids_map,
+            ring: stream_pass,
+            whole: layer_pass,
+            ..
+        } = self;
+        // The run's rows, the tables over the stacks at its width, and the pass
+        // over the layer's stream.
+        let (rows, routes, mut pass) = match (whole, layer_pass) {
+            (true, Some(WholeRoute38 { ring, wide, rows })) => match (rows, wide) {
+                (Some(rows), Some(wide)) => (rows, wide, Some(ring)),
+                _ => (own, routes, Some(ring)),
+            },
+            _ => (own, routes, stream_pass.as_mut()),
+        };
         // `map` is where the stack pass finds the layer's experts.
         let mut run = |map: &DeviceBuffer<u32>,
                        half: Option<(&DeviceBuffer<u32>, &RouteBlock<'_>)>| {
             let mut c0 = 0;
             while c0 < m {
-                let n = self.run.min(m - c0);
+                let n = rows.run.min(m - c0);
                 // The places and the down rows of the run: from the run's
                 // first token of the unit when the route keeps them for the
                 // join, else from the run buffers' start.
@@ -1477,11 +1734,11 @@ impl CardRoute38 {
                         param_view::<u32>(ids, c0 * pitch, n * pitch),
                         cells_view(weights, c0 * pitch, n * pitch),
                         cells_view(ffn_x, c0 * g.hidden, n * g.hidden),
-                        param_view::<u32>(&self.sel, at * g.n_used, n * g.n_used),
+                        param_view::<u32>(&rows.sel, at * g.n_used, n * g.n_used),
                     )
                 };
                 let cells = g.n_used * g.hidden;
-                let mut down_w = self.down.window(store, at * cells, n * cells)?;
+                let mut down_w = rows.down.window(store, at * cells, n * cells)?;
                 let places = |map: &DeviceBuffer<u32>, out: &mut DeviceBuffer<u32>| {
                     c.k.handoff.enqueue_places_cols_used(
                         stream,
@@ -1496,12 +1753,12 @@ impl CardRoute38 {
                         out,
                     )
                 };
-                places(&self.ids_map, &mut self.ids)?;
+                places(ids_map, &mut rows.ids)?;
                 if let Some(keep) = keep.as_deref_mut() {
-                    keep((c0, n), &self.ids)?;
+                    keep((c0, n), &rows.ids)?;
                 }
-                self.routes.at(WHAT, l, n_card)?;
-                let RouteX { q8_1, blocks32 } = &mut self.x;
+                routes.at(WHAT, l, n_card)?;
+                let RouteX { q8_1, blocks32 } = &mut rows.x;
                 let gate_up = match (gate_up, q8_1.as_deref_mut(), blocks32.as_deref_mut()) {
                     ([RouteW::Grouped(gty, gate), RouteW::Grouped(uty, up)], Some(x), _) => {
                         gpu.enqueue_quantize_gemm(&x_w, n, x, sink)?;
@@ -1527,7 +1784,7 @@ impl CardRoute38 {
                         c,
                         stream,
                         None,
-                        (&ids_w, &self.ids),
+                        (&ids_w, &rows.ids),
                         map,
                         gate_up,
                         down,
@@ -1535,12 +1792,12 @@ impl CardRoute38 {
                         sink,
                         &mut down_w,
                         (
-                            &mut self.g,
-                            &mut self.u,
-                            &mut self.act,
-                            self.act_grouped.as_deref_mut(),
+                            &mut rows.g,
+                            &mut rows.u,
+                            &mut rows.act,
+                            rows.act_grouped.as_deref_mut(),
                         ),
-                        (&mut sel_w, self.routes.of_mut(WHAT, l, n_card)?),
+                        (&mut sel_w, routes.of_mut(WHAT, l, n_card)?),
                     )?;
                 } else {
                     // The full places beside the batches: the card sum's
@@ -1552,7 +1809,7 @@ impl CardRoute38 {
                                 c,
                                 stream,
                                 b.event.as_deref(),
-                                (&ids_w, &self.ids),
+                                (&ids_w, &rows.ids),
                                 bmap,
                                 gate_up,
                                 down,
@@ -1560,12 +1817,12 @@ impl CardRoute38 {
                                 sink,
                                 &mut down_w,
                                 (
-                                    &mut self.g,
-                                    &mut self.u,
-                                    &mut self.act,
-                                    self.act_grouped.as_deref_mut(),
+                                    &mut rows.g,
+                                    &mut rows.u,
+                                    &mut rows.act,
+                                    rows.act_grouped.as_deref_mut(),
                                 ),
-                                (&mut self.bsel, self.routes.of_mut(WHAT, l, n_card)?),
+                                (&mut rows.bsel, routes.of_mut(WHAT, l, n_card)?),
                             )
                         })?;
                     }
@@ -1573,11 +1830,7 @@ impl CardRoute38 {
                 // The card sum's places and experts: the stack's, or with a
                 // stream the union row's over the stack's and the ring's.
                 let mut sum_places = (&*sel_w, n_card);
-                let pass = match whole {
-                    true => self.whole.as_mut(),
-                    false => self.ring.as_mut(),
-                };
-                if let (Some(r), Some((union_map, blk)), Some(rr)) = (ring, half, pass) {
+                if let (Some(r), Some((union_map, blk)), Some(rr)) = (ring, half, pass.as_mut()) {
                     let (ring_gate_up, ring_down) = ring_weights(l, gate_up, blk)?;
                     places(union_map, &mut rr.union)?;
                     for b in &r.batches {
@@ -1586,7 +1839,7 @@ impl CardRoute38 {
                                 c,
                                 stream,
                                 b.event.as_deref(),
-                                (&ids_w, &self.ids),
+                                (&ids_w, &rows.ids),
                                 bmap,
                                 ring_gate_up,
                                 ring_down,
@@ -1594,10 +1847,10 @@ impl CardRoute38 {
                                 sink,
                                 &mut down_w,
                                 (
-                                    &mut self.g,
-                                    &mut self.u,
-                                    &mut self.act,
-                                    self.act_grouped.as_deref_mut(),
+                                    &mut rows.g,
+                                    &mut rows.u,
+                                    &mut rows.act,
+                                    rows.act_grouped.as_deref_mut(),
                                 ),
                                 (&mut rr.sel, &mut rr.route),
                             )
@@ -1722,10 +1975,10 @@ impl CardRoute38 {
             stream,
             self.geo.n_used,
             CardTierAccArgs {
-                down: self.down.rows(),
+                down: self.own.down.rows(),
                 trows,
                 w: weights,
-                sel: &self.sel,
+                sel: &self.own.sel,
                 tsel,
                 trank,
                 n: self.geo.hidden,
@@ -3281,10 +3534,10 @@ impl<'a> Gemm38<'a> {
     }
 
     /// Layer `l` of a walk of one unit, every routed expert read on the card
-    /// ([`WideParts::whole`]): `ring` is the layer's landed segment, and `keep`
-    /// is handed each run's routed ids. The front, the mix, the router, the
-    /// shared expert and the card route, whose sums are the block's output: no
-    /// host serves the layer, so nothing is downloaded and nothing waited for.
+    /// ([`WideParts::whole`]). The front, the mix, the router, the shared expert
+    /// and the card route, whose sums are the block's output: no host serves the
+    /// layer, so nothing is downloaded and nothing waited for. The route runs
+    /// here or behind the walk's last unit, as `by` says ([`RouteBy`]).
     ///
     /// What the layer leaves for the next lies in the unit's [`Carry38`], so a
     /// walk may run one layer over several units before the next. `filled` is
@@ -3297,7 +3550,7 @@ impl<'a> Gemm38<'a> {
         &mut self,
         l: usize,
         hsum: &DeviceBuffer<f32>,
-        (ring, keep): (&RingLayer, Option<&mut KeepIds<'_>>),
+        by: RouteBy<'_, '_>,
         filled: &mut Option<usize>,
     ) -> Result<(), GpuError> {
         let m = self.p.m;
@@ -3317,6 +3570,9 @@ impl<'a> Gemm38<'a> {
             ));
         }
         let mut u = UnitRows38::new(&self.p, hsum, l, (0, m), 0)?;
+        if let RouteBy::Walk(rows, at) = by {
+            u.route_behind(self.p.c.geo, rows, at)?;
+        }
         let stream = self.p.c.gpu.stream();
         if *filled != Some(m) {
             self.p.c.k.gemm.enqueue_route_dense(
@@ -3332,8 +3588,10 @@ impl<'a> Gemm38<'a> {
             self.p.ffn_mix(&mut u, l)?;
             self.p.route(&u, l)?;
             self.p.shared(&mut u, l)?;
-            self.p
-                .route_card(&mut u, l, false, (Some(ring), &[]), keep)?;
+            if let RouteBy::Unit(ring, keep) = by {
+                self.p
+                    .route_card(&mut u, l, false, (Some(ring), &[]), keep)?;
+            }
         }
         if u.m != m {
             // The cut filled the table for the rows it kept.
@@ -3344,6 +3602,37 @@ impl<'a> Gemm38<'a> {
             self.p.x.units = vec![u];
         }
         Ok(())
+    }
+
+    /// Layer `l`'s card route over the `m` rows of a walk whose units left them
+    /// in `rows` ([`RouteBy::Walk`]), the block's outputs into `y`, a row each:
+    /// over the layer's landed segment `ring`, each run's routed ids handed to
+    /// `keep`.
+    pub(super) fn whole_route(
+        &mut self,
+        (l, m): (usize, usize),
+        (rows, y): (&Routed38, &mut DeviceBuffer<f32>),
+        ring: &RingLayer,
+        keep: Option<&mut KeepIds<'_>>,
+    ) -> Result<(), GpuError> {
+        let p = &mut self.p;
+        let route =
+            (p.x.card.as_mut().filter(|_| p.whole && p.card.has(l))).ok_or(GpuError::state(
+                WHAT,
+                "a walk of whole layers over a layer with card experts",
+            ))?;
+        let sum = CardSum::Block { sh: &rows.sh_y, y };
+        route.enqueue(
+            &p.c,
+            p.card,
+            l,
+            (&rows.ffn_x, &rows.ids, &rows.weights, sum),
+            p.slots,
+            m,
+            Some(ring),
+            &[],
+            keep,
+        )
     }
 
     /// After the walk of a prompt call whose tap reads every row it ran
@@ -3687,8 +3976,8 @@ pub(super) fn route_taps_host(
 #[cfg(test)]
 mod tests {
     use super::{
-        Carry38, Geo38, LoadKind, Rooms, Span, SplitCosts, SplitWalk, UnitSpans, carry_lens, geo,
-        inside, record_rows, refuse_split, unit_dense, unit_kept, unit_rows, unit_widths,
+        Carried38, Geo38, LoadKind, Span, SplitCosts, SplitWalk, UnitSpans, geo, inside,
+        record_rows, refuse_split, unit_dense, unit_kept, unit_rows, unit_widths,
     };
 
     const Q38_GEO: Geo38 = Geo38 {
@@ -3845,7 +4134,7 @@ mod tests {
                         record = m;
                         assert_eq!(ids, Some(u.tok), "the ids the embedding reads");
                     }
-                    let [words, rows, y, wgt] = carry_lens(g, m);
+                    let [words, rows, y, wgt] = Carried38::lens(g, m);
                     for (name, at, stride) in fields(g, &u) {
                         let (at, room) = match name {
                             "tok" => (ids, record),
@@ -4001,31 +4290,31 @@ mod tests {
 
     /// What a walk of whole layers carries of a row from a layer to the next: two bytes a value of four
     /// streams, its position and key count, four bytes a value of its output and its four weights, 30,744 B
-    /// at 2,560 values, 504 MB for 16,384 rows; and the room counted for a walk holds the buffers of every
-    /// cut of it into as many units, each at the room's alignment. Mutant: `pads` left out is short of the
-    /// cut into odd units.
+    /// at 2,560 values, 504 MB for 16,384 rows; and what a row leaves its route, the normed input and the
+    /// shared expert's output at four bytes a value and eleven ids and weights, 20,568 B. The room counted
+    /// for a walk holds the buffers, each at the room's alignment. Mutant: the routed rows left out of the
+    /// count is short by all of them.
     #[test]
     fn the_carried_rows_fit_the_room_counted_for_them() {
         let bytes = |g, rows| {
-            let [res, pos, y, wgt] = carry_lens(g, rows);
+            let [res, pos, y, wgt] = Carried38::lens(g, rows);
             (res + 2 * pos + y + wgt) * 4
         };
         assert_eq!(bytes(Q38_GEO, 1), 30_744);
         assert_eq!(bytes(Q4_GEO, 1), 24_600);
-        for g in [Q38_GEO, Q4_GEO] {
-            let units = [4096, 4096, 3001, 1, 2190, 1];
-            let rows = units.iter().sum();
-            let cut: usize = (units.iter())
-                .map(|&m| {
-                    let [res, pos, y, wgt] = carry_lens(g, m);
-                    [res, pos, pos, y, wgt]
-                        .map(Rooms::taken::<u32>)
-                        .iter()
-                        .sum::<usize>()
-                })
-                .sum();
-            let room = Carry38::bytes(g, rows, units.len());
-            assert!((bytes(g, rows)..=room).contains(&cut), "{cut} B of {room}");
+        for (g, left) in [(Q38_GEO, 20_568), (Q4_GEO, 16_456)] {
+            for rows in [1, 3_001, 16_384] {
+                let carried = Carried38::bytes(g, rows, false);
+                assert!(
+                    (0..5 * 4_096).contains(&(carried - bytes(g, rows))),
+                    "{rows} rows"
+                );
+                let routed = Carried38::bytes(g, rows, true) - carried;
+                assert!(
+                    (0..4 * 4_096).contains(&(routed - left * rows)),
+                    "{rows} rows"
+                );
+            }
         }
     }
 

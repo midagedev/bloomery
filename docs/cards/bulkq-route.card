@@ -1,0 +1,19 @@
+# bulkq-route: the experts of a whole-layer walk in runs of 8,192 rows against a ubatch's 2,048, on Qwen3.8-Flash-Next (GSQ-RCO IQ3_XXS) and one RTX 5090; one binary, the lever alone.
+# [derived] ten slots a row over 512 experts are 40 an expert in a run of 2,048 rows, which fill a tile of 64 to 0.50, and 160 in one of 8,192, 0.83. The expert pass is 85 to 130 us a row of a walk over
+#   48 layers, so it falls by 34 to 52 us a row: 1.3 to 2.0 s of 38,987 ids. The lent room grows by 1.3 GB, whose experts take about 50 ms to come back.
+# [measured] the same prompt at runs of 2,048 rows and F32 down rows: 7.29 s, 5.84 s of them the walks' launches, 150 us a row where 160 to 205 were derived; so the band starts at 1.0 s.
+# The one term the derivation leaves open: how much of the expert pass goes with the tiles and not with the slots (the down rows' writes, the card sum), which stays as it is.
+# The seat must arm both: the load line says `route_rows=8192` and `route_rows=own`; and no arm says `bulk prompt:`, which names a call the card lent too little for.
+#   BLOOMERY_STEP_STATS=1 on both arms: `stat bulk` must name all 38,987 ids.
+# Beside it, not judged: BLOOMERY_BULK_ROUTE=12288 (tiles about 0.88 full, 0.5 GB more room), and 9,535 ids, one walk of two runs.
+kind: ab
+question: how much shorter is a 38,987-id prompt when a walk routes its experts 8,192 rows at a time?
+term: first-token seconds @ 38,987 ids, ctx 131072, RTX 5090, BLOOMERY_KV_HOST=off; unset over BLOOMERY_BULK_ROUTE=2048
+unit: %
+predict: -28..-14
+rounds: 3
+condition: one lease, the 5090 alone, the file read into memory before the first arm; the arms turn each round; `stat bulk` of the timed request
+  names all 38,987 ids in both arms; no major faults in one
+decide-in: the default stands; the next round gives the experts of 256 rows and more a form that reads each weight block once for all their tiles
+decide-below: a longer cut than predicted: time 12,288 rows as the default's candidate in the next sitting
+decide-above: a shorter cut: a cut under 5 % drops the wide runs and gives their 1.3 GB back; between, trace one walk by kernel before anything is built

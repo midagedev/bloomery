@@ -534,6 +534,7 @@ mod tests {
     const READS: &[(&str, &[&str])] = &[
         ("autotune", &[bloomery_levers::AUTOTUNE]),
         ("bulk_prompt", &[bloomery_levers::BULK_PROMPT]),
+        ("bulk_route", &[bloomery_levers::BULK_ROUTE]),
         ("draft", &[bloomery_levers::DRAFT]),
         ("draft_word", &[bloomery_levers::DRAFT]),
         ("draft_store_cap", &[bloomery_levers::DRAFT_STORE_CAP]),

@@ -485,7 +485,8 @@
 //! ahead of a walk of several ubatches into room the card's own experts lend,
 //! and the host sums none. Unset it is on wherever the load can, for a call of
 //! the ids the `xstream=` line's `bulk_prompt=` words name (`least=`) and
-//! more. Why a long prompt stopped running so is said once (`bulk prompt:`),
+//! more; `BLOOMERY_BULK_ROUTE` is how many rows of it go through the experts
+//! at once. Why a long prompt stopped running so is said once (`bulk prompt:`),
 //! and each such call prints its `stat bulk` under `BLOOMERY_STEP_STATS`.
 //!
 //! An engine error ends the process: the request gets a 500, `/health` a 503
@@ -505,7 +506,7 @@
 //! tier's load settings, `BLOOMERY_PIN_MAIN` with `BLOOMERY_HOST_LANES`,
 //! the draft's levers,
 //! `BLOOMERY_RESIDENCY`, `BLOOMERY_XSTREAM`, `BLOOMERY_BULK_PROMPT`,
-//! `BLOOMERY_PREFILL`,
+//! `BLOOMERY_BULK_ROUTE`, `BLOOMERY_PREFILL`,
 //! `BLOOMERY_ROUTE_TRACE` and `BLOOMERY_STEP_STATS` (the `slots round` record
 //! a round of several slots prints, and the `stat round` record a drafted round
 //! of one slot prints); the ubatch size
@@ -2927,6 +2928,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         trace,
         xstream: levers.xstream(),
         bulk: levers.bulk_prompt(),
+        bulk_route: levers.bulk_route(),
         stats: levers.step_stats(),
         width,
         cache_ram: cache.ram,
@@ -3279,6 +3281,8 @@ struct SeatArgs {
     xstream: Option<&'static str>,
     /// `BLOOMERY_BULK_PROMPT` as set (`Body38::arm_bulk`).
     bulk: Option<bool>,
+    /// `BLOOMERY_BULK_ROUTE` as set.
+    bulk_route: Option<usize>,
     /// `BLOOMERY_STEP_STATS`, the round records the seat prints.
     stats: bool,
     /// `BLOOMERY_MTP_WIDTH`: the width a drafted window verifies, the
@@ -3863,7 +3867,7 @@ impl Q38 {
                 return Err(STEPS_NO_BULK.into());
             }
             (Prompt38::Step, None) => "bulk_prompt=off (a prompt runs a step an id)".to_owned(),
-            (_, set) => body.arm_bulk(gpu, w, set)?,
+            (_, set) => body.arm_bulk(gpu, w, (set, a.bulk_route))?,
         };
         eprintln!("{line} {bulk}");
         if a.stats {

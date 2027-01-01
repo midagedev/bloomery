@@ -3561,7 +3561,7 @@ impl Body38 {
     /// routed expert on the card. Gate use.
     #[must_use]
     pub fn card_route_run(&self) -> Option<usize> {
-        self.wide.card.as_ref().map(|c| c.run)
+        self.wide.card.as_ref().map(|c| c.run())
     }
 
     /// Whether a returning prompt call ([`super::wide38`]'s module doc) runs

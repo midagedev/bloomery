@@ -28,6 +28,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::RESIDENCY,
     bloomery_levers::XSTREAM,
     bloomery_levers::BULK_PROMPT,
+    bloomery_levers::BULK_ROUTE,
     bloomery_levers::ELASTIC,
     bloomery_levers::PREFILL,
     bloomery_levers::ROUTE_RESIDENT_BONUS,

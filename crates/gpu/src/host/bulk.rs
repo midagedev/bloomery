@@ -1746,6 +1746,25 @@ impl Rooms {
         (len * size_of::<T>()).next_multiple_of(ALIGN)
     }
 
+    /// The bytes `cut` takes of a room, by cutting one of no memory.
+    ///
+    /// # Safety
+    /// `cut` enqueues nothing over its views and keeps none.
+    pub(crate) unsafe fn bytes_of<T>(
+        ctx: &Arc<CudaContext>,
+        cut: impl FnOnce(&mut Rooms) -> Result<T, GpuError>,
+    ) -> Result<usize, GpuError> {
+        let mut room = Rooms {
+            base: ALIGN as u64,
+            bytes: usize::MAX >> 1,
+            at: 0,
+            views: 0,
+            ctx: Arc::clone(ctx),
+        };
+        drop(cut(&mut room)?);
+        Ok(room.at)
+    }
+
     /// Bytes left.
     #[must_use]
     pub fn left(&self) -> usize {

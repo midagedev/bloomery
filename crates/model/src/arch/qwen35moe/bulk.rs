@@ -20,6 +20,13 @@ pub const BULK_SEGMENTS: usize = 2;
 pub const BULK_WALK_ROWS: usize = 16_384;
 const _: () = assert!((BULK_WALK_ROWS as u64).is_multiple_of(UBATCH_PLANNED));
 
+/// The rows one run of a walk's card route takes, the experts of as many at once. An expert's slots go
+/// through its products in tiles of 64 and each run leaves every expert's last tile part empty: ten slots a
+/// row over 512 experts are 40 an expert in a run of the ubatches' 2,048 rows, whose tiles are half full, and
+/// 160 in one of this many, 0.83 full [derived]. A run's buffers take about 119 kB a row, lent for the call.
+pub const BULK_ROUTE_ROWS: usize = 8_192;
+const _: () = assert!(BULK_ROUTE_ROWS <= BULK_WALK_ROWS);
+
 /// The lane stages whole experts in pinned host memory, [`BULK_STAGE_GROUPS`] groups of this many, 14 MB
 /// a group of Flash-Next's GSQ-RCO file.
 pub const BULK_STAGE_GROUP: usize = 8;

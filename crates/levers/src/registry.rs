@@ -52,6 +52,7 @@ pub const ELASTIC: &str = "BLOOMERY_ELASTIC";
 pub const SPLIT_WALK: &str = "BLOOMERY_SPLIT_WALK";
 pub const BULK_PROMPT: &str = "BLOOMERY_BULK_PROMPT";
 pub const BULK_SHARE: &str = "BLOOMERY_BULK_SHARE";
+pub const BULK_ROUTE: &str = "BLOOMERY_BULK_ROUTE";
 pub const RESEAT: &str = "BLOOMERY_RESEAT";
 pub const ROUTE_TRACE: &str = "BLOOMERY_ROUTE_TRACE";
 pub const WARM_PROFILE: &str = "BLOOMERY_WARM_PROFILE";
@@ -161,6 +162,10 @@ pub const PREFILL_BULK_MAX: u64 = 65_536;
 
 /// The largest `BLOOMERY_BULK_SHARE`: the ids of the widest walk.
 pub const BULK_SHARE_MAX: u64 = 16_384;
+/// The smallest and the largest `BLOOMERY_BULK_ROUTE`: a run of a ubatch's card route, and the most whole
+/// ones whose slots, ten a row, one route table takes.
+pub const BULK_ROUTE_MIN: u64 = 2_048;
+pub const BULK_ROUTE_MAX: u64 = 12_288;
 /// The largest `BLOOMERY_QWEN35_TILE`: the rows of the widest pass (`gpu::model::MAX_PASS_ROWS`).
 pub const QWEN35_TILE_MAX: u64 = 8;
 /// The largest `BLOOMERY_RESEAT`: past an answer's length a move pays for itself on any difference.
@@ -1939,6 +1944,27 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               number past the default takes host memory for its rows that the plan does not count. \
               Refused by name: a number under the fewest ids the family shares a walk of (256), and any on a \
               family that prices no such split.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: BULK_ROUTE,
+        class: Class::A,
+        kind: Kind::Count {
+            min: BULK_ROUTE_MIN,
+            max: BULK_ROUTE_MAX,
+            trim: false,
+        },
+        default: Unset::Means("`8192`"),
+        doc: "How many rows of a walk of whole layers (`BLOOMERY_BULK_PROMPT`) go through the experts at once \
+              on Qwen3.8-Flash-Next and Qwen4 (the qwen38 seat): the more, the fewer of the products' tiles \
+              are part empty, and about 119 kB a row is borrowed of the card's experts for the call beside \
+              the layers, 1.0 GB at the default. `2048`, what a run of a ubatch takes, borrows none and runs \
+              each ubatch's rows on their own, the same-binary arm, as a call does by itself where the \
+              card's experts cannot lend the room; the server says so once. The answer's bits are the same \
+              at every number.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

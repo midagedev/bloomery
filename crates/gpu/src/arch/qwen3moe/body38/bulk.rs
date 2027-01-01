@@ -10,13 +10,19 @@
 //! The order is layer by layer, and in a layer unit by unit: the units are the ubatches the call would run
 //! ([`GpuModel::feed38`](crate::model::GpuModel)), each layer of one the ubatch walk's own launches over its
 //! rows ([`Gemm38::whole_layer`]). What a unit's layers leave for the layers after them lies in room lent
-//! beside the segments ([`Carry38`]) and stands in the arena's place while the unit runs. A recurrent store
+//! beside the segments ([`Carried38`]) and stands in the arena's place while the unit runs. A recurrent store
 //! passes the units in order within its layer, so its state at a unit's end is there only until the next
 //! unit's launch: a checkpoint inside the call copies each store on the engine stream between the two
 //! ([`Body38::copy_layer`]). A walk's first unit brings every unit's layers but the last, and each unit its
 //! own last layer, so that a tap, a checkpoint and the head find the arena as a ubatch leaves it.
 //!
-//! A row's bits are its own inputs' whatever unit holds it, and those of a load that holds every expert on
+//! The experts run behind a layer's last unit, over the rows of all of them at once ([`Routed38`]), in runs
+//! of [`BULK_ROUTE_ROWS`] rows, four times what a ubatch's route takes: an expert's slots go through its
+//! products in tiles of 64, and each run leaves every expert's last tile part empty. The runs' buffers are
+//! lent with the rest. Where the card's experts cannot lend them, each unit routes its own rows as a ubatch
+//! does.
+//!
+//! A row's bits are its own inputs' whatever unit or run holds it, and those of a load that holds every expert on
 //! the card, whose stores the walk's are ([`Card38::whole_down_store`](super::super::card38::Card38)); the
 //! ubatches' walk sums the host's experts with the host's kernels and keeps its experts' outputs as F32
 //! values, so its rows differ from these by rounding.
@@ -38,19 +44,18 @@ use cuda_core::{CudaStream, DeviceBuffer};
 use engram::hash::History;
 use model::arch::names::routed_stacks;
 use model::arch::qwen35moe::bulk::{
-    BULK_SEGMENTS, BULK_STAGE_GROUP, BULK_STAGE_GROUPS, BULK_WALK_ROWS, bulk_asks, bulk_least,
-    bulk_least_in_place,
+    BULK_ROUTE_ROWS, BULK_SEGMENTS, BULK_STAGE_GROUP, BULK_STAGE_GROUPS, BULK_WALK_ROWS, bulk_asks,
+    bulk_least, bulk_least_in_place,
 };
 use runtime::bulk::{beside, even_walks};
 use runtime::reseat::{Policy, TOKENS};
 
 use super::{
-    Body38, CHECKPOINT_EVERY, EndMark, LOST, Plant, TargetRows, Unit38, WHAT, WalkRows38,
-    dense_rows, geo, planted,
+    Body38, EndMark, LOST, Plant, TargetRows, Unit38, WHAT, WalkRows38, dense_rows, geo, planted,
 };
 use crate::arch::qwen3moe::card38::Walk38;
 use crate::arch::qwen3moe::scratch38::final_res;
-use crate::arch::qwen3moe::wide38::{Carry38, KeepIds};
+use crate::arch::qwen3moe::wide38::{Carried38, KeepIds, RouteBy};
 use crate::checkpoint::Pending;
 use crate::head::Head;
 use crate::host::bulk::{BulkCfg, HeldFailure, LoanLayer, LoanStep, Rooms};
@@ -70,8 +75,8 @@ const NONE: GpuError = GpuError::State {
     missing: "walks of whole layers armed (Body38::arm_bulk)",
 };
 
-/// Where the copies of whole layers land, in how many segments, from how many ids a walk a call streams them
-/// and how many rows a walk holds at most.
+/// Where the copies of whole layers land, in how many segments, from how many ids a walk a call streams them,
+/// how many rows a walk holds at most, and how many of them its card route takes a run.
 #[derive(Clone, Copy, Debug)]
 pub struct BulkArm38 {
     pub seats: Seats,
@@ -80,6 +85,8 @@ pub struct BulkArm38 {
     /// `None` for what the bytes the load's walks copy and its link's rate ask ([`bulk_least`]).
     pub least: Option<usize>,
     pub most: usize,
+    /// No more than the ubatches' route takes a run: each unit routes its own rows, in that route's buffers.
+    pub route: usize,
     pub lane: BulkCfg,
 }
 
@@ -92,6 +99,7 @@ impl BulkArm38 {
             segments: BULK_SEGMENTS,
             least: None,
             most: BULK_WALK_ROWS,
+            route: BULK_ROUTE_ROWS,
             lane: BulkCfg {
                 group: BULK_STAGE_GROUP,
                 groups: BULK_STAGE_GROUPS,
@@ -125,6 +133,7 @@ pub(super) struct Bulk38 {
     layers: BulkLayers,
     least: Least,
     most: usize,
+    route: usize,
     /// The picks of a call's last rows, a plane a layer.
     tail: RowTail,
     /// The call that runs as such walks, and its loan from its first walk to its last.
@@ -145,6 +154,8 @@ struct Asked {
     from: u32,
     /// The rows a walk holds at most.
     most: usize,
+    /// The rows a run of the walks' route takes; `None`, each unit routes its own.
+    route: Option<usize>,
     beside: Beside,
     /// Whether it begins a sequence.
     begins: bool,
@@ -155,24 +166,22 @@ struct Asked {
 /// The bytes a call borrows beside its segments.
 #[derive(Clone, Copy, Debug)]
 struct Beside {
-    /// The units' carried buffers ([`Carry38`]).
+    /// The walks' rows from layer to layer ([`Carried38`]).
     carry: usize,
     /// The K/V planes' card copy ([`RoomStage::lend`]); 0 where no row lies on the host or the copy has
     /// pages of its own.
     stage: usize,
+    /// The buffers of the route's runs; 0 where each unit routes its own rows.
+    route: usize,
 }
 
 impl Beside {
-    /// The bytes of both, each at the room's alignment.
+    /// The bytes of all, each at the room's alignment.
     fn bytes(self) -> usize {
-        Rooms::taken::<u32>(self.carry.div_ceil(4)) + Rooms::taken::<u32>(self.stage.div_ceil(4))
+        Rooms::taken::<u32>(self.carry.div_ceil(4))
+            + Rooms::taken::<u32>(self.stage.div_ceil(4))
+            + self.route
     }
-}
-
-/// The units of `rows` rows of a walk at most: the ubatches they fill, one more a checkpoint cuts, and the
-/// short ones at the call's start, before a closing call's last id and that id.
-const fn most_units(rows: usize, ubatch: usize) -> usize {
-    rows.div_ceil(ubatch) + rows.div_ceil(CHECKPOINT_EVERY as usize) + 3
 }
 
 /// An open call's copies and the room it borrowed.
@@ -190,7 +199,7 @@ struct Open38 {
 /// The units of the walk that runs.
 #[derive(Default)]
 struct Walk {
-    carry: Vec<Carry38>,
+    carried: Option<Carried38>,
     /// Each unit's PLE history behind its rows, once its rows are named.
     hists: Vec<History>,
     /// Each unit's checkpoint, opened ahead of the walk.
@@ -203,18 +212,21 @@ struct Walk {
     last: Option<RingLayer>,
 }
 
-/// A layer of a unit of the walk: the unit `k`-th of it, at position `pos`.
+/// A layer of a unit of the walk: the unit `k`-th of it, at position `pos`. `alone`: it routes its own rows
+/// whatever the walk's others do.
 struct At<'a> {
     l: usize,
     k: usize,
     u: Unit38,
     ids: &'a [u32],
     pos: u32,
+    alone: bool,
 }
 
 impl Body38 {
     /// Whether long prompts stream whole layers of experts, as `set` asks (`BLOOMERY_BULK_PROMPT`): unset,
-    /// wherever the load can. The load line's words. Load-time only, once every other buffer is made.
+    /// wherever the load can, its walks' route in runs of `route` rows ([`BulkArm38::route`],
+    /// `BLOOMERY_BULK_ROUTE`), unset [`BULK_ROUTE_ROWS`]. The load line's words. Load-time only, once every other buffer is made.
     ///
     /// # Errors
     /// By name: `on` where the load cannot. Unset there, or where making the buffers fails (the line names
@@ -223,11 +235,15 @@ impl Body38 {
         &mut self,
         gpu: &Gpu,
         w: &Weights,
-        set: Option<bool>,
+        (set, route): (Option<bool>, Option<usize>),
     ) -> Result<String, GpuError> {
         self.settle_bulk()?;
         self.bulk = None;
-        arm_words(WHAT, set, || self.fit_bulk(gpu, w, BulkArm38::lent()))
+        let arm = BulkArm38 {
+            route: route.unwrap_or(BULK_ROUTE_ROWS),
+            ..BulkArm38::lent()
+        };
+        arm_words(WHAT, set, || self.fit_bulk(gpu, w, arm))
     }
 
     /// [`Body38::arm_bulk`]'s `on`, at `arm`: a gate's.
@@ -275,10 +291,8 @@ impl Body38 {
         if host_bytes == 0 {
             return no("every routed expert is on the card");
         }
-        let beside = Beside {
-            carry: self.carry_bytes(arm.most),
-            stage: self.kv_stage.as_ref().map_or(0, RoomStage::whole),
-        };
+        let stage = self.kv_stage.as_ref().map_or(0, RoomStage::whole);
+        let (route, beside) = self.beside(gpu.stream(), (arm.most, arm.route), stage)?;
         let lenders: Vec<LoanLayer> = (0..layers)
             .map(|layer| LoanLayer {
                 layer,
@@ -314,15 +328,16 @@ impl Body38 {
             Some((_, rate)) => format!("least={} link_gbs={:.2}", least.ids, rate as f64 / 1e6),
             None => format!("least={} (set)", least.ids),
         };
-        let Some(route) = self.wide.card.as_mut() else {
+        let Some(card) = self.wide.card.as_mut() else {
             return no("the ubatches' walk has no card route");
         };
-        route.arm_whole(gpu.stream())?;
+        card.arm_whole(gpu.stream(), &self.card, arm.route)?;
         let need = owner.need();
         self.bulk = Some(Box::new(Bulk38 {
             layers: owner,
             least,
             most: arm.most,
+            route: arm.route,
             tail: RowTail::new(gpu, layers, self.geo.n_used)?,
             asked: None,
             open: None,
@@ -332,8 +347,12 @@ impl Body38 {
             did: None,
         }));
         Ok(Ok(format!(
-            "lent_bytes={need} wide_bytes={} kv_bytes={} walk_rows={} {said}",
-            beside.carry, beside.stage, arm.most
+            "lent_bytes={need} wide_bytes={} kv_bytes={} route_bytes={} walk_rows={} route_rows={} {said}",
+            beside.carry,
+            beside.stage,
+            beside.route,
+            arm.most,
+            route.map_or_else(|| "own".to_owned(), |run| run.to_string())
         )))
     }
 
@@ -360,9 +379,27 @@ impl Body38 {
         (row, hosted)
     }
 
-    /// The bytes of the carried buffers of a walk of `rows` rows.
-    fn carry_bytes(&self, rows: usize) -> usize {
-        Carry38::bytes(self.geo, rows, most_units(rows, self.wide.rows))
+    /// The rows a run of the route of walks of up to `rows` rows takes where runs of `run` are armed, `None`
+    /// where each unit routes its own; and what such a walk borrows beside its segments, `stage` the bytes of
+    /// the K/V's card copy.
+    fn beside(
+        &self,
+        stream: &CudaStream,
+        (rows, run): (usize, usize),
+        stage: usize,
+    ) -> Result<(Option<usize>, Beside), GpuError> {
+        let card = self.wide.card.as_ref();
+        let run = card.and_then(|c| c.wide_run(run, rows));
+        let route = match (card, run) {
+            (Some(c), Some(run)) => c.run_bytes(stream, &self.card, run)?,
+            _ => 0,
+        };
+        let beside = Beside {
+            carry: Carried38::bytes(self.geo, rows, run.is_some()),
+            stage,
+            route,
+        };
+        Ok((run, beside))
     }
 
     /// The fewest ids a walk of a call that streams whole layers, its K/V on the card; `None` where none is
@@ -455,9 +492,10 @@ impl Body38 {
     /// Whether the ubatch call of `n` ids from `start`, its stores grown, runs as walks of whole layers, which
     /// its units then find ([`Body38::runs_whole`]): one that asks for them ([`bulk_asks`]), a shorter one
     /// too where its ubatches would read the host's K/V in place ([`Least::of`]), that nothing
-    /// reads by another rule, and whose room the card's experts lend, for the widest walks or for half as
-    /// wide ones. Why one that asks does not is said once ([`Body38::bulk_went`]). `begins`: it begins a
-    /// sequence; `tapped`: a sink reads its units.
+    /// reads by another rule, and whose room the card's experts lend: for the widest walks or half as wide
+    /// ones, and where for neither, for those of them whose units each route their own rows. Why one that
+    /// asks does not is said once ([`Body38::bulk_went`]). `begins`: it begins a sequence; `tapped`: a sink
+    /// reads its units.
     pub(super) fn begin_whole(
         &mut self,
         stream: &CudaStream,
@@ -471,6 +509,7 @@ impl Body38 {
         };
         (bulk.asked, bulk.picks) = (None, false);
         let (least, widths) = (bulk.least.of(reads), [bulk.most, bulk.most / 2]);
+        let route = bulk.route;
         if !bulk_asks(n, least, bulk.most) {
             return Ok(false);
         }
@@ -484,22 +523,34 @@ impl Body38 {
             Some(stage) if self.on_host && !stage.is_open() => stage.whole(),
             _ => 0,
         };
-        let besides = widths.map(|most| Beside {
-            carry: self.carry_bytes(n.min(most)),
-            stage,
-        });
+        // The route's runs save on every row, wider walks on the copies alone.
+        let mut shapes = Vec::with_capacity(2 * widths.len());
+        for route in [route, 0] {
+            for most in widths {
+                let (run, beside) = self.beside(stream, (n.min(most), route), stage)?;
+                if route > 0 && run.is_none() {
+                    continue;
+                }
+                shapes.push((most, run, beside));
+            }
+        }
         let tap_from = self.tap_from;
         let bulk = self.bulk.as_deref_mut().ok_or(NONE)?;
         let mut went = refused;
         if went.is_none() {
             let machine = self.hybrid.swap().ok_or(NONE)?;
-            for (most, beside) in widths.into_iter().zip(besides) {
+            for (most, route, beside) in shapes {
                 if !bulk_asks(n, least, most) {
                     continue;
                 }
                 let short = bulk.layers.short_beside(machine, stream, beside.bytes())?;
                 let Some(why) = short else {
-                    let narrow = |why| format!("long prompts walk {most} rows at a time: {why}");
+                    let runs = route.map_or_else(
+                        || "each unit's experts on their own".to_owned(),
+                        |run| format!("the experts of {run} at once"),
+                    );
+                    let narrow =
+                        |why| format!("long prompts walk {most} rows at a time, {runs}: {why}");
                     bulk.went.note(went.map(narrow));
                     if begins {
                         bulk.tail.open(start..end)?;
@@ -507,6 +558,7 @@ impl Body38 {
                     bulk.asked = Some(Asked {
                         from: start,
                         most,
+                        route,
                         beside,
                         begins,
                         tap_from,
@@ -595,7 +647,12 @@ impl Body38 {
     /// The segments of the call's walks borrowed with the room beside them, and the first copies on their
     /// way.
     fn lend(&mut self, gpu: &Gpu, bulk: &mut Bulk38, units: &[Unit38]) -> Result<Open38, GpuError> {
-        let Asked { most, beside, .. } = bulk.asked.ok_or(NONE)?;
+        let Asked {
+            most,
+            route,
+            beside,
+            ..
+        } = bulk.asked.ok_or(NONE)?;
         let rows: Vec<usize> = units.iter().map(|u| u.m).collect();
         let walks = even_walks(&rows, most);
         let visits: Vec<usize> = (0..walks.len()).flat_map(|_| 0..self.plans.len()).collect();
@@ -618,6 +675,10 @@ impl Body38 {
                 // are copied before a launch reads them ([`RoomStage::read`]).
                 unsafe { stage.lend(&span, |planes, to| planes.moved(to)) }?;
             }
+            if let (Some(card), Some(run)) = (self.wide.card.as_mut(), route) {
+                // Each row is written by its run before it is read; `give_back` takes the views.
+                card.open_runs(gpu.stream(), &mut room, &self.card, run)?;
+            }
             Ok(carry)
         })();
         match cut {
@@ -628,7 +689,21 @@ impl Body38 {
                 walk: None,
                 named: self.ple.hist.clone(),
             }),
-            Err(e) => bulk.layers.close(gpu, call, Err(e)),
+            Err(e) => {
+                self.close_views();
+                bulk.layers.close(gpu, call, Err(e))
+            }
+        }
+    }
+
+    /// Let go of every view of a call's room the body holds.
+    fn close_views(&mut self) {
+        self.wide.forget_units();
+        if let Some(card) = self.wide.card.as_mut() {
+            card.close_runs();
+        }
+        if let Some(stage) = self.kv_stage.as_mut() {
+            stage.take_back();
         }
     }
 
@@ -649,13 +724,21 @@ impl Body38 {
             self.start_walk(stream, bulk, open, (&units[at.clone()], pos))?;
             for l in 0..last {
                 let ring = bulk.layers.land(&open.call, stream, l)?;
-                let mut pos = pos;
+                let mut next = pos;
                 for (k, &u) in units[at.clone()].iter().enumerate() {
-                    let ids = &tokens[u.at..u.at + u.m];
-                    let here = At { l, k, u, ids, pos };
+                    let here = At {
+                        l,
+                        k,
+                        u,
+                        ids: &tokens[u.at..u.at + u.m],
+                        pos: next,
+                        alone: false,
+                    };
                     self.whole_layer((gpu, w), bulk, open, &here, &ring, None)?;
-                    pos += launch_u32(WHAT, "positions", u.m)?;
+                    next += launch_u32(WHAT, "positions", u.m)?;
                 }
+                let rows = (next - pos) as usize;
+                self.route_walk((gpu, w), bulk, open, (l, pos, rows), &ring)?;
                 bulk.layers.read(&mut open.call, stream)?;
             }
             let ring = bulk.layers.land(&open.call, stream, last)?;
@@ -677,6 +760,8 @@ impl Body38 {
             u,
             ids,
             pos,
+            // The last layer runs of each unit the rows something reads.
+            alone: true,
         };
         self.whole_layer((gpu, w), bulk, open, &here, &ring, Some(head))?;
         planted(&mut self.plant, Plant::AfterLaunch)?;
@@ -713,6 +798,9 @@ impl Body38 {
         let mut room = unsafe { Rooms::over(&open.carry, stream.context()) };
         let walk = open.walk.insert(Walk::default());
         let asked = bulk.asked.ok_or(NONE)?;
+        let rows: Vec<usize> = units.iter().map(|u| u.m).collect();
+        let carried = Carried38::take(&mut room, self.geo, &rows, asked.route.is_some())?;
+        walk.carried = Some(carried);
         let taken = units.iter().map(|u| u.m).sum::<usize>() - units.last().map_or(0, |u| u.m);
         // Without a position asked for, a tap reads the last walk's rows: the last unit's.
         let lone = pos + launch_u32(WHAT, "positions", taken)?;
@@ -720,7 +808,6 @@ impl Body38 {
         let (mut first, mut laid) = (pos, 0);
         for u in units {
             let end = first + launch_u32(WHAT, "positions", u.m)?;
-            walk.carry.push(Carry38::take(&mut room, self.geo, u.m)?);
             let to = if u.marked { Some(end) } else { u.folded };
             let mark = match to {
                 Some(to) if self.pending.is_none() => self.open_mark(stream, to)?,
@@ -748,7 +835,14 @@ impl Body38 {
         head: Option<Option<&mut Head>>,
     ) -> Result<(), GpuError> {
         let stream = gpu.stream();
-        let At { l, k, u, ids, pos } = *at;
+        let At {
+            l,
+            k,
+            u,
+            ids,
+            pos,
+            alone,
+        } = *at;
         if l == 0 {
             self.wr.write(stream, ids, pos)?;
         }
@@ -770,21 +864,22 @@ impl Body38 {
             keep: u.keep,
             whole: true,
         };
-        // The pick behind the call reads no row of the last layer, which runs those something reads alone.
-        let keeps = bulk.asked.is_some_and(|a| a.begins) && l + 1 < self.plans.len();
+        let keeps = self.keeps(bulk, l);
         let tail = &mut bulk.tail;
         let mut keep =
             |(row, n): (usize, usize), ids: &DeviceBuffer<u32>| -> Result<(), GpuError> {
                 tail.keep(stream, (l, pos + launch_u32(WHAT, "rows", row)?, n), ids)
             };
-        let carried = 1 - final_res(&self.plans);
-        let carry = (walk.carry.get_mut(k))
-            .ok_or_else(|| GpuError::shape(WHAT, format!("a walk with no unit {k}")))?;
-        carry.swap(&mut self.wa, &mut self.wide, carried);
+        let buffer = 1 - final_res(&self.plans);
+        let carried = walk.carried.as_mut().ok_or(NONE)?;
+        carried.unit(k)?.swap(&mut self.wa, &mut self.wide, buffer);
         let ran = {
             let (mut prog, side) = self.walk_parts(gpu, w, rows);
-            let keep = keeps.then_some(&mut keep as &mut KeepIds<'_>);
-            prog.whole_layer(l, side.hsum, (ring, keep), &mut walk.filled)
+            let by = match carried.routed(k).filter(|_| !alone) {
+                Some((rows, at)) => RouteBy::Walk(rows, at),
+                None => RouteBy::Unit(ring, keeps.then_some(&mut keep as &mut KeepIds<'_>)),
+            };
+            prog.whole_layer(l, side.hsum, by, &mut walk.filled)
                 .and_then(|()| {
                     let Some(head) = head else {
                         return Ok(());
@@ -798,7 +893,7 @@ impl Body38 {
                     }
                 })
         };
-        carry.swap(&mut self.wa, &mut self.wide, carried);
+        carried.unit(k)?.swap(&mut self.wa, &mut self.wide, buffer);
         ran?;
         if l + 1 == self.plans.len() {
             // The head's mix fills the one-expert table for its own rows.
@@ -808,6 +903,45 @@ impl Body38 {
             Some(Some(mark)) => self.copy_layer(stream, mark, l),
             _ => Ok(()),
         }
+    }
+
+    /// Whether the pick behind the call reads the ids routed at layer `l`: none of the last one's, which runs
+    /// the rows something reads alone.
+    fn keeps(&self, bulk: &Bulk38, l: usize) -> bool {
+        bulk.asked.is_some_and(|a| a.begins) && l + 1 < self.plans.len()
+    }
+
+    /// Behind the last unit of layer `l` of the walk of `rows` rows from `pos`: the experts of all of them,
+    /// where the walk's units left theirs to it. Nothing where each unit routed its own.
+    fn route_walk(
+        &mut self,
+        (gpu, w): (&Gpu, &Weights),
+        bulk: &mut Bulk38,
+        open: &mut Open38,
+        (l, pos, rows): (usize, u32, usize),
+        ring: &RingLayer,
+    ) -> Result<(), GpuError> {
+        let walk = open.walk.as_mut().ok_or(NONE)?;
+        let Some(routed) = walk.carried.as_mut().and_then(Carried38::route) else {
+            return Ok(());
+        };
+        let (keeps, stream) = (self.keeps(bulk, l), gpu.stream());
+        let tail = &mut bulk.tail;
+        let mut keep =
+            |(row, n): (usize, usize), ids: &DeviceBuffer<u32>| -> Result<(), GpuError> {
+                tail.keep(stream, (l, pos + launch_u32(WHAT, "rows", row)?, n), ids)
+            };
+        let of = WalkRows38 {
+            m: rows,
+            pos0: pos as usize,
+            dense: 0,
+            read: rows,
+            keep: false,
+            whole: true,
+        };
+        let (mut prog, _) = self.walk_parts(gpu, w, of);
+        let keep = keeps.then_some(&mut keep as &mut KeepIds<'_>);
+        prog.whole_route((l, rows), routed, ring, keep)
     }
 
     /// The copies `mark` takes of the stores layer `l` writes, on `stream` behind the layer's launches of the
@@ -854,10 +988,7 @@ impl Body38 {
         };
         let t0 = Instant::now();
         let from = bulk.asked.take().map_or(0, |a| a.from);
-        self.wide.forget_units();
-        if let Some(stage) = self.kv_stage.as_mut() {
-            stage.take_back();
-        }
+        self.close_views();
         let marks = walk.map_or_else(Vec::new, |walk| walk.marks);
         let mut dropped = Ok(());
         for mark in marks.into_iter().flatten() {
