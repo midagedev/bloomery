@@ -499,13 +499,21 @@ fn hw_qwen4exp_mtp_plan() {
         );
     }
     let own = Split::open(OWN).unwrap_or_else(|e| panic!("open {OWN}: {e}"));
-    let refused = MtpInputs::read(&own, &target, &inputs, HeadSet::Full)
-        .err()
-        .map_or("read".to_string(), |e| e.to_string());
+    // The file with both matrices of its own reads too, and borrows neither (#1283).
+    let own = MtpInputs::read(&own, &target, &inputs, HeadSet::Full);
+    let (own_ok, own_is) = match &own {
+        Ok(m) => match &m.draft.source {
+            MtpSource::File { borrows, .. } => {
+                (!borrows.embedding && !borrows.head, format!("{borrows:?}"))
+            }
+            s => (false, format!("{s:?}")),
+        },
+        Err(e) => (false, e.to_string()),
+    };
     check(
         &mut o,
-        format!("the unshared file is refused by name: {refused}"),
-        refused.contains("tensor token_embd.weight: is in the draft file"),
+        format!("the unshared file reads and borrows neither matrix: {own_is}"),
+        own_ok,
     );
     let other = MtpInputs::read(
         &draft,

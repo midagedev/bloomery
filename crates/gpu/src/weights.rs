@@ -3837,12 +3837,12 @@ mod tests {
         assert!(err.to_string().contains("slab"), "{err}");
         let first = at(&w, "blk.0.router");
         let parts = ["blk.0.router", "blk.0.router_tail"];
-        w.join_rows(&stream, &parts, "joint".to_string())
+        w.join_rows(&stream, &parts, "derived.joint".to_string())
             .expect("the joint");
-        assert_eq!(at(&w, "joint"), first, "no copy");
+        assert_eq!(at(&w, "derived.joint"), first, "no copy");
         let mut want = values(3, [64, 33]);
         want.extend(values(0, [64, 1]));
-        assert_eq!(read(&w, "joint"), want);
+        assert_eq!(read(&w, "derived.joint"), want);
         assert!(w.get("blk.0.router").is_none(), "the parts are the joint's");
     }
 

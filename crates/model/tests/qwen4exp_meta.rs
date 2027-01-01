@@ -1324,9 +1324,9 @@ fn hw_qwen4exp_card_plan() {
     );
 }
 
-/// The Q3 file: unsloth's `UD-Q3_K_XL`. Its first shard holds the header and
-/// no tensor.
-const Q3: &str = "/data/moved/models/Qwen3.8-Flash-Next-UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00003.gguf";
+/// The Q3 file: unsloth's `UD-Q3_K_XL`, as the census keeps it: its shards' headers at their real
+/// offsets and no tensor bytes, which a plan does not read.
+const Q3: &str = "/models/census-stubs-a134239f/unsloth/Qwen3.8-Flash-Next-GGUF/UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00003.gguf";
 
 // PIN(2026-10-06): the Q3 file's dense card part and routed share [derived from its headers, as
 // CARD_DENSE's derivation reads the Q4 file's: every non-routed tensor but the PLE table on the
