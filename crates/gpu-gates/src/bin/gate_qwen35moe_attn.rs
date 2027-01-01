@@ -4553,7 +4553,7 @@ mod gate {
                 let named = matches!(
                     &r,
                     Err(GpuError::Shape { what, detail })
-                        if *what == want && detail.contains("in one block")
+                        if *what == want && detail.contains("query heads in groups of")
                 );
                 println!(
                     "qsa {name} group refusal {n_head} heads over {N_KV}: {} {}",
