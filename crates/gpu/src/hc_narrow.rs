@@ -28,7 +28,8 @@ use crate::cores::{next_may_start, still_written, wait_for_last};
 use crate::fault::FaultSink;
 use crate::hc_gated::{
     Before, DOWN_INJ_BLOCKS, HcMatrix, INV, MixArgs, RANK_256, SITE, STREAMS, SiteWeights, Slots,
-    check_mix, down_inject, gate_value, inject_weights, mix_step, norm_stream, refused, store_mix,
+    check_mix, down_inject, from_row, gate_value, inject_weights, mix_step, norm_stream, refused,
+    store_mix,
 };
 use crate::linear::silu;
 use crate::q8f32::{w8a16_held, w8a16_hold};
@@ -524,6 +525,7 @@ impl HcNarrowKernels {
         let (y, combine, init) = match a.before {
             Before::Plain => (None, 0u32, 0u32),
             Before::Combine { y } => (Some(y), 1, 0),
+            Before::CombineFrom { row, .. } => return Err(from_row(what, row)),
             Before::Init { y } => (Some(y), 0, 1),
         };
         check_mix(what, (geo, geo.sizes(m)), (a.res.len(), y, &*a.mixed), &a.w)?;

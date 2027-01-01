@@ -184,24 +184,24 @@ fn folded_launches(shape: &Shape, file: &Split) -> Folds {
 
 /// The extra launches of the file's dense sites over what a site of f32 rows makes, from its
 /// header's types by the rule the engine's walks follow: a type whose dense entry reads q8_1
-/// rows (the K-quants, NVFP4) quantizes its input first, and past one row Q3_K, Q4_K and Q6_K,
-/// whose gemvs are row-major, copy the result token-major. The sites are the delta layer's
+/// rows (the K-quants, NVFP4) quantizes its input first, and past one row Q3_K, whose gemv is
+/// row-major, copies the result token-major; Q4_K and Q6_K read two to four rows side by side and
+/// write token-major, and copy at more or on an integrated device. The sites are the delta layer's
 /// q·k·v, z and output, the selecting layer's q, k, v, output and the indexer's key and query,
 /// every layer's shared expert and the PLE site's key and value; the joined β·α stack and the
 /// router read f32 rows.
 #[must_use]
 fn dense_launches(shape: &Shape, file: &Split) -> ByName {
     use model::arch::qwen35moe::names as n;
-    let extra = |name: &str, m: usize| -> usize {
-        let Some((_, t)) = file.find(name) else {
-            return 0;
-        };
-        match kernels::dense(t.ty) {
-            Some(e) if e.reads() == SiteAct::Q8x128 => {
-                let row_major = matches!(t.ty, GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q6_K);
-                1 + usize::from(m > 1 && row_major)
-            }
-            _ => 0,
+    let site = |name: &str| -> ByName {
+        let q8_1 = |t: GgmlType| kernels::dense(t).is_some_and(|e| e.reads() == SiteAct::Q8x128);
+        match file.find(name).map(|(_, t)| t.ty) {
+            Some(t) if q8_1(t) => ByName {
+                one: 1,
+                rows: 1 + usize::from(t == GgmlType::Q3_K),
+                copies: usize::from(matches!(t, GgmlType::Q4_K | GgmlType::Q6_K)),
+            },
+            _ => ByName::default(),
         }
     };
     let mut by = ByName::default();
@@ -227,8 +227,10 @@ fn dense_launches(shape: &Shape, file: &Split) -> ByName {
             names.extend([n::ple_key(l), n::ple_value(l)]);
         }
         for name in &names {
-            by.one += extra(name, 1);
-            by.rows += extra(name, 2);
+            let s = site(name);
+            by.one += s.one;
+            by.rows += s.rows;
+            by.copies += s.copies;
         }
     }
     by

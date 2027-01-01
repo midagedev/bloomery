@@ -300,7 +300,7 @@ use model::placement::{Machine, Plan, PlanLevers};
 use runtime::Target;
 use runtime::prompt::CallEnd;
 use runtime::seqstate::{Price, Why};
-use runtime::width::Mode as WidthMode;
+use runtime::width::{Mode as WidthMode, Rule as WidthRule};
 use serve::flag::number;
 #[cfg(feature = "vision")]
 use serve::media::{MediaFeed, SharedMediaModel};
@@ -1408,9 +1408,13 @@ impl Glm {
         s.add_slots(a.slots)?;
         let drafted = match a.draft_off {
             Some(_) => SlotDrafts::none(),
-            None => SlotDrafts::open(&mut s, a.slots, a.width, &mut PairCapture, |m| {
-                open_draft(m, prefill, StepMode::Eager)
-            })?,
+            None => SlotDrafts::open(
+                &mut s,
+                a.slots,
+                (a.width, WidthRule::DEFAULT),
+                &mut PairCapture,
+                |m| open_draft(m, prefill, StepMode::Eager),
+            )?,
         };
         let lane = match a.cache_ram {
             0 => None,

@@ -65,7 +65,7 @@ pub struct Shape {
     /// states it, which the header's values alone do not.
     pub head: Head,
     /// The launches the dense sites' q8_1 projections add to a captured walk (a K-quant site
-    /// quantizes its input rows first, and past one row a row-major type copies its result
+    /// quantizes its input rows first, and past one row a row-major launch copies its result
     /// token-major): at one row and at more than one. [`Shape::with_by_name`] states them, which
     /// the header's values alone do not; zero on a file whose dense sites read the f32 rows or q8
     /// blocks of 32.
@@ -104,8 +104,12 @@ pub struct Folds {
 pub struct ByName {
     /// A captured step's, over every layer.
     pub one: usize,
-    /// A captured verify's at two to four rows, over every layer.
+    /// A captured verify's at two to four rows, over every layer, on a discrete device.
     pub rows: usize,
+    /// What a verify of more rows, or one on an integrated device, adds to them: its Q4_K and Q6_K
+    /// launches write row-major and copy, where these read the rows side by side and write
+    /// token-major.
+    pub copies: usize,
 }
 
 /// The extra launches of a file's head over a projection of f32 rows ([`Shape::head`]).
@@ -233,12 +237,23 @@ impl Shape {
         2 * (self.n_layer - hostless)
     }
 
-    /// The captured verify's nodes at 2, 3 and 4 rows: a walk's launches (a delta layer's joined
-    /// β·α projection is one launch at every row count, its conv and its delta step one each), the
-    /// by-name launches of more than one row and the head's row copy.
+    /// The captured verify's nodes at 2, 3 and 4 rows on a discrete device: a walk's launches (a
+    /// delta layer's joined β·α projection is one launch at every row count, its conv and its delta
+    /// step one each), the by-name launches of more than one row and the head's row copy.
     #[must_use]
     pub fn nodes_verify(&self) -> usize {
         self.nodes_walk() + self.by_name.rows + usize::from(self.head.copies_rows)
+    }
+
+    /// The copies of a captured verify of `rows` rows past [`Shape::nodes_verify`]'s
+    /// ([`ByName::copies`]): none at two to four on a discrete device.
+    #[must_use]
+    pub fn by_name_copies(&self, rows: usize, integrated: bool) -> usize {
+        if rows > 4 || integrated {
+            self.by_name.copies
+        } else {
+            0
+        }
     }
 
     /// Of the layers `hostless` names, the ones whose down runs the join and the shared add
@@ -354,13 +369,20 @@ mod tests {
         assert_eq!(q5.nodes_slot(), fix.nodes_slot());
         // Dense sites that read q8_1 rows: a delta layer's q·k·v, z and output and the shared
         // expert's gate and up (five sites) and a selecting layer's six and the same two (eight)
-        // quantize once a launch; past one row Q4_K and Q6_K sites copy token-major too.
+        // quantize once a launch; past one row a Q3_K site copies token-major too, and past four or
+        // on an integrated device a Q4_K and a Q6_K one.
         let by = fix.clone().with_by_name(ByName {
             one: 2 * 5 + 2 * 8,
-            rows: 2 * 5 + 2 * 8 + 3 + 4,
+            rows: 2 * 5 + 2 * 8 + 3,
+            copies: 4,
         });
         assert_eq!(by.nodes_decode(), 111 + 26);
-        assert_eq!(by.nodes_verify(), 113 + 26 + 7);
+        assert_eq!(by.nodes_verify(), 113 + 26 + 3);
+        let copies = |rows, integrated| by.by_name_copies(rows, integrated);
+        assert_eq!(
+            (copies(4, false), copies(5, false), copies(2, true)),
+            (0, 4, 4)
+        );
         assert_eq!(by.nodes_slot(), 3);
         assert_eq!(by.nodes_decode_card(4), 131 + 26);
         // Mixes that enter in one launch (eight less the PLE site's layer's, and the head's) and

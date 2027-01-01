@@ -25,7 +25,7 @@ pub const RUNS: usize = 5;
 
 /// The types whose gemv over two to [`INTERLEAVED_COLS`] rows reads the interleaved form
 /// (`bloomery_gpu::cols4`, whose entries the build holds to this list).
-pub const INTERLEAVED: [GgmlType; 11] = [
+pub const INTERLEAVED: [GgmlType; 13] = [
     GgmlType::IQ1_S,
     GgmlType::IQ1_M,
     GgmlType::IQ2_XXS,
@@ -36,7 +36,9 @@ pub const INTERLEAVED: [GgmlType; 11] = [
     GgmlType::IQ4_XS,
     GgmlType::Q2_K,
     GgmlType::Q2_0,
+    GgmlType::Q4_K,
     GgmlType::Q5_K,
+    GgmlType::Q6_K,
 ];
 
 /// The block-quantized types whose rows the one launch over several weights walks

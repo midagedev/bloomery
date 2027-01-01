@@ -3347,9 +3347,10 @@ impl Mtp38 {
     /// A walk's launches after its attention, over the `m` rows from row
     /// `from` on: the gate and the output projection, the feed-forward site,
     /// the head site's mix, the projection into `head` and the argmax. The
-    /// flash, the query's gates and the streams are read at those rows, the
-    /// streams written there; every other buffer holds the `m` rows from its
-    /// start, the readback's words with them.
+    /// flash, the query's gates, the streams and the attention mix's combine
+    /// weights are read at those rows, the streams written there; every other
+    /// buffer holds the `m` rows from its start, the readback's words with
+    /// them.
     fn walk_out(
         &mut self,
         c: &MtpCtx<'_>,
@@ -3413,7 +3414,7 @@ impl Mtp38 {
         cx.mix(
             &n.ffn_site,
             &mut res,
-            Before::Combine { y: &a.y },
+            Before::CombineFrom { y: &a.y, row: from },
             m,
             sink,
             &mut a.hc,
