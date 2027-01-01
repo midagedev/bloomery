@@ -17,11 +17,9 @@
 //! form of a sigmoid instance of the three: its entries, its output buffers
 //! and its launchers at one expert and slot count.
 //!
-//! The bodies are `#[inline(always)]` and each is whole: on this
-//! toolchain a function boundary around the selection loop changes the
-//! instruction stream (predicated selects become branches), so the loop, its
-//! butterfly and the weight stage stay inside their bodies. The score and the
-//! tie rule come from [`crate::route_core`]. Every shape an instance asserts
+//! The bodies are `#[inline(always)]`. The score and the tie rule come from
+//! [`crate::route_core`], the selection from
+//! [`crate::route_pick`]. Every shape an instance asserts
 //! holds when `E` is a multiple of [`ROWS_PER_BLOCK`] and `⌈E / 32⌉ <= 32`. Where
 //! `E` is not a multiple of 32 the selecting lanes own `⌈E / 32⌉` or one fewer
 //! experts; the guard that skips the missing ones is a compile-time `true`
@@ -29,7 +27,8 @@
 //! ones.
 
 use crate::q8f32::f32_lane_partial_1col_w32;
-use crate::route_core::{Score, Sigmoid, floor_divisor, renorm_divisor, router_score, take};
+use crate::route_core::{Score, Sigmoid, router_score, take};
+use crate::route_pick::select_ord_n;
 use crate::{FaultSink, FaultSite};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
 use cuda_device::{DisjointSlice, thread, threadfence, warp};
@@ -115,22 +114,12 @@ pub unsafe fn publish_n<const E: usize>(
     unsafe { publish_n_stride::<E, ROUTER_THREADS>(probs, bias, at, score, sel_v, tid, fault) }
 }
 
-/// V4.1's `select` over `E` experts and `U` slots: `U` rounds of the butterfly
-/// argmax under [`take`]`::<true>`, lane `L` scanning experts `L + 32 j < E`
-/// (`j < ⌈E / 32⌉`) no earlier round took; lane 0 writes each round's id to
-/// `ids[at + s]`, then sums the `U` scores in f64 in slot order. The divisor
-/// is [`floor_divisor`] with `FLOOR`, [`renorm_divisor`] otherwise, of the
-/// sum narrowed to f32. Each weight is `score / divisor · scale`, raising
-/// [`FaultSite::Router`] on one that is not finite. With `REFUSE_NAN`, any
-/// nonfinite selection value writes NaN weights instead, so the ids are
-/// not a defined pick.
+/// [`select_ord_n`] under V4.1's tie rule: of equal selection values the larger
+/// expert id comes first.
 ///
 /// # Safety
 ///
-/// all 32 lanes of warp 0 call it; `⌈E / 32⌉ <= 32`; `score` and
-/// `sel_v` are shared arrays of `E` values published by a barrier, `slot_p`
-/// one of `U` that lane 0 alone uses; `ids` and `weights` hold `at + U`
-/// values, of which the calling block is the only writer of `at ..`.
+/// [`select_ord_n`]'s contract.
 #[allow(
     clippy::too_many_arguments,
     reason = "the selecting block's shared arrays, its lane and scale, the fault and the outputs"
@@ -157,137 +146,6 @@ pub unsafe fn select_n<
         select_ord_n::<E, U, REFUSE_NAN, FLOOR, true>(
             score, sel_v, slot_p, lane, scale, fault, ids, weights, at,
         )
-    }
-}
-
-/// [`select_n`] under the tie rule `LARGER_ID`: equal selection values go to
-/// the larger expert id with it ([`select_n`]'s rule, V4.1's), to the smaller
-/// without it (the rule of a reference whose top-k packs the reversed index
-/// into its key, Mistral 5's `moe.py`). Everything else is [`select_n`]'s.
-///
-/// # Safety
-///
-/// [`select_n`]'s contract.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the selecting block's shared arrays, its lane and scale, the fault and the outputs"
-)]
-#[inline(always)]
-pub unsafe fn select_ord_n<
-    const E: usize,
-    const U: usize,
-    const REFUSE_NAN: bool,
-    const FLOOR: bool,
-    const LARGER_ID: bool,
->(
-    score: *const f32,
-    sel_v: *const f32,
-    slot_p: *mut f32,
-    lane: usize,
-    scale: f32,
-    fault: FaultSink,
-    ids: &mut DisjointSlice<u32>,
-    weights: &mut DisjointSlice<f32>,
-    at: usize,
-) {
-    let mut taken = 0u32;
-    let mut s = 0usize;
-    while s < U {
-        let mut bv = f32::NEG_INFINITY;
-        let mut bi = 0u32;
-        let mut j = 0usize;
-        while j < const { E.div_ceil(32) } {
-            if (taken >> j) & 1 == 0 {
-                let ej = lane + 32 * j;
-                // At a multiple of 32 every `ej` is below `E`: the guard is a
-                // compile-time `true` and leaves no instruction.
-                if const { E.is_multiple_of(32) } || ej < E {
-                    // SAFETY: ej < E (lane < 32 and j < E / 32 at a multiple
-                    // of 32, the guard otherwise), published by the caller's
-                    // barrier.
-                    let v = unsafe { *sel_v.add(ej) };
-                    if take::<LARGER_ID>(v, ej as u32, bv, bi) {
-                        bv = v;
-                        bi = ej as u32;
-                    }
-                }
-            }
-            j += 1;
-        }
-        let mut off = 16u32;
-        while off > 0 {
-            let (ov, oi) = (warp::shuffle_xor_f32(bv, off), warp::shuffle_xor(bi, off));
-            if take::<LARGER_ID>(ov, oi, bv, bi) {
-                bv = ov;
-                bi = oi;
-            }
-            off >>= 1;
-        }
-        // Every lane leaves the butterfly with the same winner; its owner
-        // marks it taken.
-        if bi as usize % 32 == lane {
-            taken |= 1 << (bi as usize / 32);
-        }
-        if lane == 0 {
-            // SAFETY: bi < E (every candidate is one of a lane's own
-            // entries); s < U; lane 0 alone writes and reads slot_p; at + s <
-            // at + U is inside ids by this fn's contract.
-            unsafe {
-                *slot_p.add(s) = *score.add(bi as usize);
-                *ids.get_unchecked_mut(at + s) = bi;
-            }
-        }
-        s += 1;
-    }
-    if lane != 0 {
-        return;
-    }
-    // A non-finite lane is not a winner. Refuse it by NaN weights so the
-    // finite rank order in `ids` is not a defined pick.
-    let mut poisoned = false;
-    if const { REFUSE_NAN } {
-        let mut e = 0usize;
-        while e < E {
-            // SAFETY: e < E; `sel_v` was published by the caller's barrier.
-            if !unsafe { *sel_v.add(e) }.is_finite() {
-                poisoned = true;
-            }
-            e += 1;
-        }
-    }
-    if poisoned {
-        let mut s = 0usize;
-        while s < U {
-            fault.raise(FaultSite::Router);
-            // SAFETY: at + s < at + U; lane 0 is the only writer.
-            unsafe { *weights.get_unchecked_mut(at + s) = f32::NAN };
-            s += 1;
-        }
-    } else {
-        let mut sum = 0.0f64;
-        let mut s = 0usize;
-        while s < U {
-            // SAFETY: s < U, this lane's own write.
-            sum += f64::from(unsafe { *slot_p.add(s) });
-            s += 1;
-        }
-        let sum = if const { FLOOR } {
-            floor_divisor(sum as f32)
-        } else {
-            renorm_divisor(sum as f32)
-        };
-        let mut s = 0usize;
-        while s < U {
-            // SAFETY: s < U, this lane's own write.
-            let wt = unsafe { *slot_p.add(s) } / sum * scale;
-            if !wt.is_finite() {
-                fault.raise(FaultSite::Router);
-            }
-            // SAFETY: at + s < at + U is inside weights by this fn's contract;
-            // lane 0 is the only writer.
-            unsafe { *weights.get_unchecked_mut(at + s) = wt };
-            s += 1;
-        }
     }
 }
 
@@ -2092,7 +1950,7 @@ macro_rules! sigmoid_router_instance {
         ));
 
         const _: () = assert!(N_EXPERT.is_multiple_of(ROWS_PER_BLOCK));
-        // The selecting lane keeps its taken entries as bits of one u32.
+        // The selecting lane keeps its experts' keys in 32 registers.
         const _: () = assert!(N_EXPERT.div_ceil(32) <= 32);
         // The entries' `launch_bounds` and `launch_contract` block are literals; the expert and slot counts in the contracts are the instance's own tokens.
         const _: () = assert!(ROUTER_THREADS == 128);
@@ -2628,7 +2486,7 @@ crate::sigmoid_router_instance! {
     /// of `sigmoid_128_6` at another expert and pick count (`exp_probs_b`
     /// steering the selection only, the kept unbiased scores renormalized,
     /// scale 1). Its 28 experts a selecting lane and 16 rounds are inside the
-    /// generic bodies' limits (`⌈E / 32⌉ <= 32`, one `u32` of taken bits). A
+    /// generic bodies' limits (`⌈E / 32⌉ <= 32`). A
     /// non-finite selection value writes NaN weights, so the finite rank order
     /// is not a defined pick.
     pub mod sigmoid_896_16 {
@@ -2649,7 +2507,7 @@ crate::sigmoid_router_instance! {
     /// every architecture whose file carries no `expert_weights_norm_eps`. The
     /// launch's `scale` is the file's `expert_weights_scale`. Its 16 experts a
     /// selecting lane and 16 rounds are inside the generic bodies' limits
-    /// (`⌈E / 32⌉ <= 32`, one `u32` of taken bits). A non-finite selection value
+    /// (`⌈E / 32⌉ <= 32`). A non-finite selection value
     /// writes NaN weights, so the finite rank order is not a defined pick.
     pub mod sigmoid_512_16 {
         experts: 512,
@@ -3211,7 +3069,7 @@ pub mod sigmoid_split_512_10 {
     pub const N_USED: usize = 10;
 
     const _: () = assert!(N_EXPERT.is_multiple_of(ROWS_PER_BLOCK));
-    // The selecting lane keeps its taken entries as bits of one u32.
+    // The selecting lane keeps its experts' keys in 32 registers.
     const _: () = assert!(N_EXPERT.div_ceil(32) <= 32);
     // The entries' `launch_bounds` and `launch_contract` block are literals.
     const _: () = assert!(ROUTER_THREADS == 128);
@@ -3676,7 +3534,7 @@ pub mod sigmoid_keyed_512_10 {
     pub const N_USED: usize = 10;
 
     const _: () = assert!(N_EXPERT.is_multiple_of(ROWS_PER_BLOCK));
-    // The selecting lane keeps its taken entries as bits of one u32.
+    // The selecting lane keeps its experts' keys in 32 registers.
     const _: () = assert!(N_EXPERT.div_ceil(32) <= 32);
     // The entries' `launch_bounds` and `launch_contract` block are literals.
     const _: () = assert!(ROUTER_THREADS == 128);
@@ -4057,5 +3915,229 @@ pub mod sigmoid_keyed_512_10 {
             )?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route_core::{floor_divisor, renorm_divisor};
+    use crate::{DeviceTensor, Gpu};
+    use cuda_core::DeviceBuffer;
+
+    /// The width of the routers' rows here, and the scale of their weights.
+    const K: usize = 32;
+    const SCALE: f32 = 2.5;
+
+    /// Seeded values in `0 .. 1`.
+    struct Draw(u64);
+
+    impl Draw {
+        fn unit(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 40) as f32 / (1u64 << 24) as f32
+        }
+    }
+
+    /// Selection biases by kind: expert `e` of `n`'s.
+    type Kind = (&'static str, fn(&mut Draw, usize, usize) -> f32);
+    const KINDS: [Kind; 7] = [
+        // Below zero and above it.
+        ("signed", |d, _, _| 4.0 * d.unit() - 2.0),
+        // Three levels, one of them 0 under a score of one half.
+        ("tied", |d, _, _| 0.5 * (3.0 * d.unit()).floor() - 1.0),
+        // One value: the order is the ids'.
+        ("level", |_, _, _| -0.5),
+        ("some NaN", |d, _, _| {
+            if d.unit() < 0.3 {
+                f32::NAN
+            } else {
+                d.unit() - 0.5
+            }
+        }),
+        // Two experts a token can take, fewer than the picks.
+        (
+            "two",
+            |d, e, n| {
+                if e % (n / 2) == 1 { d.unit() } else { f32::NAN }
+            },
+        ),
+        // Three finite values, below zero, and no others but −inf.
+        ("masked", |d, e, n| {
+            if e % (n / 3) == 1 {
+                -1.5 - d.unit()
+            } else {
+                f32::NEG_INFINITY
+            }
+        }),
+        ("infinite", |d, _, _| {
+            [f32::INFINITY, f32::NEG_INFINITY, -1.0, 1.0][(4.0 * d.unit()) as usize]
+        }),
+    ];
+
+    /// What an instance holds fixed.
+    struct Rule {
+        used: usize,
+        /// Equal values to the larger id.
+        larger: bool,
+        refuse_nan: bool,
+        floor: bool,
+    }
+
+    /// The selection as a serial scan on the host: a round a slot over the experts no round took,
+    /// under [`take`] from its seed, and the weight stage's operations in its order. The ids, and
+    /// the weights' bits with every NaN one value.
+    fn scan(score: &[f32], sel: &[f32], rule: &Rule) -> (Vec<u32>, Vec<u32>) {
+        let mut taken = vec![false; sel.len()];
+        let mut ids = Vec::new();
+        for _ in 0..rule.used {
+            let (mut bv, mut bi) = (f32::NEG_INFINITY, 0u32);
+            for (e, &v) in sel.iter().enumerate() {
+                let wins = if rule.larger {
+                    take::<true>(v, e as u32, bv, bi)
+                } else {
+                    take::<false>(v, e as u32, bv, bi)
+                };
+                if !taken[e] && wins {
+                    (bv, bi) = (v, e as u32);
+                }
+            }
+            taken[bi as usize] = true;
+            ids.push(bi);
+        }
+        let kept: Vec<f32> = ids.iter().map(|&e| score[e as usize]).collect();
+        let sum = kept.iter().fold(0.0f64, |s, &p| s + f64::from(p)) as f32;
+        let by = if rule.floor {
+            floor_divisor(sum)
+        } else {
+            renorm_divisor(sum)
+        };
+        let refused = rule.refuse_nan && sel.iter().any(|v| !v.is_finite());
+        let weights = kept.iter().map(|p| p / by * SCALE);
+        let weights = weights.map(|w| if refused { f32::NAN } else { w });
+        (ids, weights.map(one_nan).collect())
+    }
+
+    fn one_nan(v: f32) -> u32 {
+        if v.is_nan() { u32::MAX } else { v.to_bits() }
+    }
+
+    /// The selection of every kind of instance is the serial scan's, ids and weights bit for bit
+    /// ([`scan`]), over scores apart and scores all one half under [`KINDS`]' biases: counts of 16 to
+    /// 896 experts, whole warps of them and not, 6 to 22 picks, both tie rules, both divisors, with and
+    /// without the refusal. A selection value that is not finite raises the router's fault, and no
+    /// other case does.
+    ///
+    /// Mutants, each with the case it turns red first: `order_key` with a negative value's `size` for
+    /// its key, "16, level: ids"; `best_entry` with the lowest hit under the larger id
+    /// (`hit.trailing_zeros()` in both), "128, masked: ids"; `order_key` with −inf a key under the
+    /// smaller id, "512 keyed, masked: ids"; `select_ord_n` without the `top != 0` test, "16, two: ids";
+    /// `poisoned` left false, "16, some NaN: weights".
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_selection_is_the_serial_scan() {
+        use crate::arch::nemotron_h_moe::router::{e240, e496, e512};
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let s = gpu.stream();
+        let sink = gpu.layer_sink(0).expect("a sink");
+        let mut one = [0.0f32; K];
+        one[0] = 1.0;
+        let x = DeviceBuffer::from_host(s, &one).expect("the activations");
+        let mut cases = 0usize;
+        // One launch a case: `$route` is the instance's launcher over its weight, its bias and its
+        // outputs, `$key` what a bias is added to, of the logits and the scores.
+        macro_rules! hold {
+            ($name:literal, $m:ident, $rule:expr, $key:expr, $route:expr) => {{
+                let rule: Rule = $rule;
+                let n = $m::N_EXPERT;
+                assert_eq!(rule.used, $m::N_USED, $name);
+                let kernels = $m::RouterKernels::load(gpu.context()).expect($name);
+                let mut out = $m::RouterOut::new(s).expect("the outputs");
+                let mut draw = Draw(0x5bd1_e995 + n as u64);
+                for apart in [true, false] {
+                    let mut w = vec![0.0f32; n * K];
+                    if apart {
+                        w.chunks_exact_mut(K)
+                            .for_each(|row| row[0] = 4.0 * draw.unit() - 2.0);
+                    }
+                    let w = DeviceTensor::upload(s, &w, n, K).expect("the weight");
+                    for (kind, of) in KINDS {
+                        let at = format!("{}, {kind} (scores apart: {apart})", $name);
+                        let bias: Vec<f32> = (0..n).map(|e| of(&mut draw, e, n)).collect();
+                        let steer = DeviceBuffer::from_host(s, &bias).expect("the bias");
+                        $route(&kernels, &w, &steer, &mut out).expect("a router launch");
+                        s.synchronize().expect("synchronized");
+                        let logits = out.logits.to_host_vec(s).expect("logits");
+                        let score = out.probs.to_host_vec(s).expect("scores");
+                        let key: &[f32] = $key(&logits, &score);
+                        let sel: Vec<f32> = key.iter().zip(&bias).map(|(k, b)| k + b).collect();
+                        let (ids, weights) = scan(&score, &sel, &rule);
+                        assert_eq!(out.ids.to_host_vec(s).expect("ids"), ids, "{at}: ids");
+                        let got = out.weights.to_host_vec(s).expect("weights");
+                        let got: Vec<u32> = got.into_iter().map(one_nan).collect();
+                        assert_eq!(got, weights, "{at}: weights");
+                        let raised = gpu.take_fault().expect("the fault word").map(|f| f.site());
+                        let finite = sel.iter().all(|v| v.is_finite());
+                        let want = (!finite).then_some(Some(FaultSite::Router));
+                        assert_eq!(raised, want, "{at}: the fault");
+                        cases += 1;
+                    }
+                }
+            }};
+            ($name:literal, $m:ident, $used:literal, $refuse:literal) => {
+                hold!(
+                    $name,
+                    $m,
+                    Rule {
+                        used: $used,
+                        larger: true,
+                        refuse_nan: $refuse,
+                        floor: false
+                    },
+                    |_, score| score,
+                    |r: &$m::RouterKernels, w, b, out| r
+                        .enqueue_router(s, w, &x, b, SCALE, out, sink)
+                )
+            };
+        }
+        hold!("16", sigmoid_16_8, 8, true);
+        hold!("128", sigmoid_128_6, 6, false);
+        hold!("240", e240, 9, false);
+        hold!("384", sigmoid_384_8, 8, true);
+        hold!("496", e496, 9, false);
+        hold!("512", e512, 22, false);
+        hold!("896", sigmoid_896_16, 16, true);
+        hold!(
+            "256 floor",
+            sigmoid_floor_256_6,
+            Rule {
+                used: 6,
+                larger: true,
+                refuse_nan: true,
+                floor: true
+            },
+            |_, score| score,
+            |r: &sigmoid_floor_256_6::RouterKernels, w, b, out| {
+                r.enqueue_router(s, w, &x, Some(b), SCALE, out, sink)
+            }
+        );
+        hold!(
+            "512 keyed",
+            sigmoid_keyed_512_10,
+            Rule {
+                used: 10,
+                larger: false,
+                refuse_nan: true,
+                floor: false
+            },
+            |logits, _| logits,
+            |r: &sigmoid_keyed_512_10::RouterKernels, w, b, out| {
+                let bias = (b, sigmoid_keyed_512_10::BiasSpace::Logit);
+                r.enqueue_router(s, w, &x, bias, SCALE, out, sink)
+            }
+        );
+        println!("router selection: {cases} cases are the scan's");
     }
 }

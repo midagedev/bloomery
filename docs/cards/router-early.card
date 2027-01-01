@@ -1,0 +1,20 @@
+# Flash-Next's fused router runs the split block at eight rows a block and is set up while the launch before it runs: 65 blocks ask for
+# all of their weights, 40 KiB each, then wait, and the activations follow the wait. The probe's `list` is the same block without that.
+# [measured, router-split.card's run, RTX 5090] the probe 6.18, 6.71, 7.14 and 9.48 us a launch at 1, 3, 4 and 8 rows. On Qwen4's split
+# block the early start hides 1.38, 1.41, 1.43 and 1.35 us: the launch without its routing at the engine's two rows a block, and the
+# routing, less the engine's entry.
+# [derived] what it hides is the gap between two launches, the kernel's start and the weights' way from memory. The gap and the start are
+# the same here, and a block's 40 KiB against Qwen4's 16 are 0.1 to 0.3 us more of that way. Over 48 layers 55 to 80 us of a pass, every
+# one of them on its path. The card's memory is busy 1.6 us of the launch in either form; the host, PCIe and the drive have no part in it.
+# The run: `--arm router_fnext_fused` is four rows of eight graphs, 64 launches a graph: under 60 s with the uploads.
+kind: profile
+question: what does an early start hide on Flash-Next's split router block, whose weights are all asked for ahead of the wait?
+term: engine_saved_us in `kcal routed label=router_fnext_fused_u10_m3`, RTX 5090 (just bench-picks --arm router_fnext_fused)
+unit: us
+predict: 1.1..1.7
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, every arm holds the
+  contract's bits (the run ends otherwise), and aa_saved_us of the row stays within 0.1
+decide-in: the entry stays as it is, and the A/B of a whole round against the build before the split runs next
+decide-below: from 0.3 up the entry stays and a trace says which load still follows the wait; under 0.3 the two fused entries leave the
+  early table and the split block alone ships
+decide-above: as inside the band, and the gap between two launches is read from a trace before another launch is set up early
