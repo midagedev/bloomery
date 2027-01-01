@@ -4109,6 +4109,7 @@ fn residency_words_take_any_p_and_s_at_least_1() {
         ("mid-p138-s2", RuleSet::Mid, 138, 2),
         ("quick-p0-s2", RuleSet::Quick, 0, 2),
         ("quick-p7-s1", RuleSet::Quick, 7, 1),
+        ("eager-p0-s1", RuleSet::Eager, 0, 1),
     ] {
         assert_eq!(set.word(pinned, spares), v);
         assert_eq!(
@@ -4140,6 +4141,7 @@ fn residency_words_take_any_p_and_s_at_least_1() {
     for v in [
         "mid-p33-s0",
         "quick-p0-s0",
+        "eager-p0-s0",
         "quick",
         "quickmid-p0-s1",
         "fast-p0-s1",

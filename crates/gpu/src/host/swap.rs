@@ -199,7 +199,7 @@ use std::time::{Duration, Instant};
 
 use ::model::placement::elastic::seed_tail;
 use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, sys};
-use runtime::swaprule::{Flip, KeptRows, Shape, SwapParams, SwapRule};
+use runtime::swaprule::{CountRows, Flip, KeptRows, Shape, SwapParams, SwapRule};
 
 use super::lane::{
     self, Job, Lane, LaneStats, NO_FLIP_LANDING, WORD_STRIDE, dispatch, ring_ticket,
@@ -220,7 +220,7 @@ pub(crate) use super::lane::Shared;
 
 /// The residency lever: `off`, or the rule under a named parameter set
 /// ([`RuleSet`]) with `P` pinned seed experts a layer and `S` spare slots a
-/// layer (`mid-p<P>-s<S>`, `quick-p<P>-s<S>`).
+/// layer (`mid-p<P>-s<S>`, `quick-p<P>-s<S>`, `eager-p<P>-s<S>`).
 /// The values a binary takes are the lever registry's, read at `main`
 /// (`bloomery_levers::Levers::residency`); `bloomery_levers::residency_word`
 /// is their grammar.
@@ -304,15 +304,16 @@ impl Residency {
             None => Err(GpuError::shape(
                 "Residency::parse",
                 format!(
-                    "{RESIDENCY}={v:?}: it takes off, mid-p<P>-s<S> or quick-p<P>-s<S> (S at least 1)"
+                    "{RESIDENCY}={v:?}: it takes off, mid-p<P>-s<S>, quick-p<P>-s<S> or \
+                     eager-p<P>-s<S> (S at least 1)"
                 ),
             )),
         }
     }
 
     /// The rule's parameters at the model's live delay `delay` (passes from
-    /// the boundary that makes a flip to the one it lands at), and the pinned
-    /// count; `None` for `off`.
+    /// the boundary that makes a flip to the one it lands at; [`eager`] lands
+    /// a pass later whatever it is), and the pinned count; `None` for `off`.
     #[must_use]
     pub fn params(self, delay: u64) -> Option<(SwapParams, usize)> {
         match self {
@@ -325,6 +326,7 @@ impl Residency {
                 let of = match set {
                     RuleSet::Mid => SwapParams::mid(delay),
                     RuleSet::Quick => quick(delay),
+                    RuleSet::Eager => eager(delay),
                 };
                 Some((SwapParams { spares, ..of }, pinned))
             }
@@ -349,6 +351,33 @@ fn quick(delay: u64) -> SwapParams {
         min_count: 1.0,
         decay: 0.98,
         ..SwapParams::mid(delay)
+    }
+}
+
+/// [`RuleSet::Eager`]'s parameters: a plan at every pass, landing at the next one, up to 48 flips a
+/// plan, an admitted count of 2 that clears its victim's by 1.5, counts that halve in 17 plans, taken
+/// from every row a pass ran ([`CountRows::Ran`]) and kept when a new sequence begins. For a family
+/// whose 48 experts cross the card's link well inside one pass (Qwen3.8-Flash-Next: 512 experts a
+/// layer, half of them on the card, a flip 1.74 MB, 3 ms for 48 on a PCIe 5.0 link).
+/// [derived] Flash-Next's own routes over three sets of chats, replayed over 12,665 card experts in
+/// the windows its draft ran, a turned-down row routed half the time as the text went on and half as
+/// another of its rows: 93 to 94 % of the picks on the card for 15 to 21 flips a pass, where
+/// `mid-p0-s1` has 87 to 88 % for 7 and `quick-p0-s2` 91 % for 20 to 23. Each part alone, taken back:
+/// landing two passes later costs 1.2 to 1.5 points, the kept rows alone 1.6 to 2.1, counts cleared at
+/// a new sequence 0.3 to 0.8, a cap of 24 0.4 to 0.6. A margin of 1 to 2 and a decay of 0.94 to 0.98
+/// read within 0.2.
+/// The flips land a pass later whatever the model's live delay: a boundary waits for a staging that
+/// is late ([`PassReport::wait_us`]), which a family of larger experts would make it do.
+fn eager(delay: u64) -> SwapParams {
+    SwapParams {
+        every: 1,
+        cap: 48,
+        margin: 1.5,
+        min_count: 2.0,
+        decay: 0.96,
+        rows: CountRows::Ran,
+        carry: true,
+        ..SwapParams::mid(delay.min(1))
     }
 }
 
@@ -6184,8 +6213,8 @@ mod tests {
     use super::super::lane::Stamp;
     use super::super::slots::{HOST, Slot, SlotMap};
     use super::{
-        CardTable, LATE_RING, LateAt, LateFlip, LateRing, Nvfp4From, Residency, RuleSet, SetDiff,
-        SlotLedger, SlotState, SwapParams, TableCheck, TableOff, Tally, Transform,
+        CardTable, CountRows, LATE_RING, LateAt, LateFlip, LateRing, Nvfp4From, Residency, RuleSet,
+        SetDiff, SlotLedger, SlotState, SwapParams, TableCheck, TableOff, Tally, Transform,
     };
     use crate::GpuError;
 
@@ -6445,6 +6474,9 @@ mod tests {
             "mid-p40-s2",
             "quick-p0-s2",
             "quick-p0-s0",
+            "eager-p0-s1",
+            "eager-p0-s0",
+            "eager",
             "quick",
             "",
             "on",
@@ -6493,9 +6525,10 @@ mod tests {
     }
 
     /// A word's set is the parameters the machine runs: `mid`'s are the
-    /// replay's, `quick`'s its own, and the spares, the pinned count and the
-    /// delay come from the word and the model under both. Mutant: `params`
-    /// reading `SwapParams::mid` whatever the set.
+    /// replay's, `quick`'s and `eager`'s their own, the spares and the pinned
+    /// count come from the word under every one, and the delay from the model
+    /// but under `eager`, which lands a pass later. Mutants: `params` reading
+    /// `SwapParams::mid` whatever the set; `eager` at the model's delay.
     #[test]
     fn a_words_set_is_the_rules_parameters() {
         let of = |v: &str| {
@@ -6507,9 +6540,14 @@ mod tests {
         let (p, pinned) = of("quick-p7-s2");
         assert_eq!((pinned, p.spares, p.delay, p.decay), (7, 2, 3, 0.98));
         assert_eq!((p.every, p.cap, p.margin, p.min_count), (1, 24, 1.0, 1.0));
+        assert_eq!((p.rows, p.carry), (CountRows::Kept, false));
+        let (p, pinned) = of("eager-p7-s2");
+        assert_eq!((pinned, p.spares, p.delay, p.decay), (7, 2, 1, 0.96));
+        assert_eq!((p.every, p.cap, p.margin, p.min_count), (1, 48, 1.5, 2.0));
+        assert_eq!((p.rows, p.carry), (CountRows::Ran, true));
         assert_eq!(Residency::Off.params(3), None);
         assert_eq!(Residency::mid(7, 1).word(), "mid-p7-s1");
-        for v in ["off", "mid-p0-s1", "quick-p7-s2"] {
+        for v in ["off", "mid-p0-s1", "quick-p7-s2", "eager-p0-s1"] {
             assert_eq!(Residency::parse(v).expect("a word").word(), v);
         }
     }

@@ -461,7 +461,7 @@ impl Kind {
             }
             Kind::Residency => {
                 format!(
-                    "off, or mid-p<P>-s<S> or quick-p<P>-s<S>, optionally ending in -unhosted, \
+                    "off, or mid-p<P>-s<S>, quick-p<P>-s<S> or eager-p<P>-s<S>, optionally ending in -unhosted, \
                      with P and S whole numbers ({DIGITS}), S at least 1"
                 )
             }
@@ -495,10 +495,13 @@ pub enum RuleSet {
     /// `quick`: plans at every kept row, admits on a lower count and margin,
     /// moves more a pass.
     Quick,
+    /// `eager`: plans at every pass and lands a pass later, counts every row a
+    /// pass ran, and keeps its counts from one sequence to the next.
+    Eager,
 }
 
 impl RuleSet {
-    const ALL: [RuleSet; 2] = [RuleSet::Mid, RuleSet::Quick];
+    const ALL: [RuleSet; 3] = [RuleSet::Mid, RuleSet::Quick, RuleSet::Eager];
 
     /// The set's part of a word.
     #[must_use]
@@ -506,6 +509,7 @@ impl RuleSet {
         match self {
             RuleSet::Mid => "mid",
             RuleSet::Quick => "quick",
+            RuleSet::Eager => "eager",
         }
     }
 
@@ -521,7 +525,7 @@ impl RuleSet {
 pub const UNHOSTED_SUFFIX: &str = "-unhosted";
 
 /// `v` in the residency lever's grammar, the one owner of it: `off`, or
-/// a set's name ([`RuleSet`]: `mid` or `quick`) and `-p<P>-s<S>` with `P` and
+/// a set's name ([`RuleSet`]: `mid`, `quick` or `eager`) and `-p<P>-s<S>` with `P` and
 /// `S` whole numbers in base 10 with no sign or leading zero and `S` at least
 /// 1, optionally followed by [`UNHOSTED_SUFFIX`]; `None` for anything else.
 #[must_use]

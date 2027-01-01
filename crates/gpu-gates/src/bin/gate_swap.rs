@@ -58,6 +58,14 @@
 //!   kept rows — flips at odd boundaries too, which a pass clock at `every` 2
 //!   never issues — and the machine's flips are an independent rule's over
 //!   the same history (its mutant: the rule's clock counting passes).
+//! - eager: the trace under the `eager` word's own parameters (a plan at every
+//!   pass, flips live at the next boundary, every row a pass ran counted),
+//!   with the copies prompt and with the staging window closed: both runs'
+//!   values are clean, the same and a static replay's, every flip lands one
+//!   boundary after the one that made it, and the flips are an independent
+//!   rule's under those parameters and not the rule's that counts the kept
+//!   rows alone (its mutants: the word at the model's live delay; the
+//!   machine's rule counting the kept rows).
 //! - c7: a reset with flips in flight cancels them and brings every layer's
 //!   card set back to its seed (`residency reset` diff=0, the live sets and
 //!   the slot ledger's), releases the host pages of the seed experts it
@@ -386,8 +394,8 @@ mod gate {
     use bloomery_gpu::host::slots::{HOST, Slot, SlotMap};
     use bloomery_gpu::host::swap::{
         CallCfg, CallPick, CallReport, CardTable, FillPhases, HostSite, Leak, LeakReason,
-        MachineCfg, Nvfp4From, PassReport, Piece, ResetPhases, SlotState, SwapMachine, SwapSource,
-        Transform, Victims, set_leak_sink,
+        MachineCfg, Nvfp4From, PassReport, Piece, ResetPhases, Residency, SlotState, SwapMachine,
+        SwapSource, Transform, Victims, set_leak_sink,
     };
     use bloomery_gpu::host::xstream::land_batch_size;
     use bloomery_gpu::hybrid::{Boundary, BoundaryShape, HostExperts, HostTier};
@@ -400,7 +408,7 @@ mod gate {
     use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
     use cuda_host::cuda_module;
     use model::Tensor2;
-    use runtime::swaprule::{Flip, KeptRows, Shape, SwapParams, SwapRule};
+    use runtime::swaprule::{CountRows, Flip, KeptRows, Shape, SwapParams, SwapRule};
 
     const LAYERS: Range<usize> = 2..6;
     const L: usize = LAYERS.end - LAYERS.start;
@@ -1345,7 +1353,7 @@ mod gate {
             min_count: 2.0,
             decay: 0.9,
             spares: 1,
-            delay,
+            ..SwapParams::mid(delay)
         }
     }
 
@@ -2104,16 +2112,21 @@ mod gate {
     /// its kept rows, each boundary after the first planned — the machine's
     /// seed (slots `0..n_l` less one spare), pinned counts and parameters.
     fn rule_replay(trace: &Trace, delay: u64) -> Result<Vec<(u64, Flip)>, GateError> {
+        rule_replay_under(trace, params(delay))
+    }
+
+    /// [`rule_replay`] under `params`.
+    fn rule_replay_under(trace: &Trace, params: SwapParams) -> Result<Vec<(u64, Flip)>, GateError> {
         let seeds: Vec<Vec<u32>> = N_L.iter().map(|&n| (0..n as u32).collect()).collect();
         let refs: Vec<&[u32]> = seeds.iter().map(Vec::as_slice).collect();
         let capacity: Vec<usize> = N_L.iter().map(|&n| n.saturating_sub(1)).collect();
-        let pinned = cfg(delay, DEADLINE).pinned;
+        let pinned = cfg(params.delay, DEADLINE).pinned;
         let shape = Shape {
             experts: E,
             top_k: K,
             max_rows: MAX_ROWS,
         };
-        let mut r = SwapRule::new_pinned(params(delay), shape, &refs, &capacity, &pinned)?;
+        let mut r = SwapRule::new_pinned(params, shape, &refs, &capacity, &pinned)?;
         let mut flips = Vec::new();
         for (p, (rows, kept)) in trace.passes.iter().enumerate() {
             let b = p as u64;
@@ -2420,6 +2433,67 @@ mod gate {
             r.flips.len(),
             want.len(),
             errs(&r.values),
+            verdict(ok)
+        );
+        Ok(ok)
+    }
+
+    /// The machine under the `eager` word's parameters, whose flips land a
+    /// boundary after the one that makes them, prompt and with the staging
+    /// window closed for the whole run.
+    fn eager(
+        gpu: &Gpu,
+        pm: &probe_kernels::LoadedModule,
+        trace: &Trace,
+    ) -> Result<bool, GateError> {
+        let word = bloomery_levers::RuleSet::Eager.word(PINNED, 1);
+        let (params, _) = Residency::parse(&word)?
+            .params(DELAY)
+            .ok_or("gate_swap: the eager word runs no machine")?;
+        let mut runs = Vec::new();
+        for copies in [Copies::Prompt, Copies::Held] {
+            let cfg = MachineCfg {
+                params,
+                ..cfg(DELAY, DEADLINE)
+            };
+            let mut r = start(gpu, pm, seed_map(&[])?, Faults::default(), cfg)?;
+            drive(gpu, &mut r, trace, 0..PASSES, copies, Hold::None)?;
+            runs.push(r);
+        }
+        let (r, held) = (&runs[0], &runs[1]);
+        let fixed = static_replay(gpu, pm, trace, &r.sets)?;
+        let want = rule_replay_under(trace, params)?;
+        let kept = rule_replay_under(
+            trace,
+            SwapParams {
+                rows: CountRows::Kept,
+                ..params
+            },
+        )?;
+        let next = r.flips.iter().all(|(b, f)| f.live_at == b + 1);
+        let same = fnvs(&r.values) == fnvs(&held.values) && fnvs(&r.values) == fnvs(&fixed);
+        let ruled = r.flips == want && held.flips == want && want != kept;
+        let ok = r.err.is_none()
+            && held.err.is_none()
+            && flips_everywhere(r)
+            && next
+            && same
+            && ruled
+            && clean(&r.values)
+            && clean(&held.values);
+        println!(
+            "eager: {word}: {} flips on every card layer {}, each live at the next boundary {next}, \
+             an independent rule's {} ({} where only kept rows count) {ruled}; the values prompt, \
+             held and placed by hand the same {same}, errors (stale, double, miss) {:?} and {:?}; \
+             run errors {} and {} {}",
+            r.flips.len(),
+            flips_everywhere(r),
+            want.len(),
+            kept.len(),
+            errs(&r.values),
+            errs(&held.values),
+            show(&r.err),
+            show(&held.err),
             verdict(ok)
         );
         Ok(ok)
@@ -6391,6 +6465,7 @@ mod gate {
         ok &= c5(&[&a, &b, &h]);
         ok &= c6(&trace, &a)?;
         ok &= clock(&gpu, &pm, &trace)?;
+        ok &= eager(&gpu, &pm, &trace)?;
         ok &= pinned(&a);
         ok &= priority(&gpu, &a)?;
         record::residency_pass(&a.reports.last().copied().unwrap_or_default()).print();
