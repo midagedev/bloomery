@@ -91,7 +91,8 @@ Sage-A1.5's `Q4_K_M` plans the same weight bytes as Qwen3.6-35B's too (21,311,25
 `nvidia/Qwen3.8-27B-NVFP4` opens as a checkpoint folder: NVFP4 feed-forward blocks and head, FP8 attention and gated-delta projections. On a GPU with FP8 units (RTX 50 series, DGX Spark) the projections keep their FP8 values and a prompt's products run on those units; any other GPU reads them as Q8_0, quantized at load. On one RTX 5090 (driver 615.71.09, 600 W, `--ctx-size 40000`) the FP8 projections against the same folder's read as Q8_0: a prompt of 3,914 tokens in 531 ms against 689 ms, one of 16,088 in 2.40 s against 3.05 s, decode at 74.0 against 73.2 tok/s, and 25,632 MiB of card memory against 25,880 MiB. Its next-token layer (`mtp.*`) is not read.
 
 **ISTA-DASLab's GSQ-RCO builds** of three more models open from the published files, by `-m`, with nothing converted. What
-follows is read from the files' headers; none of them has been run on a card yet.
+follows is read from the files' headers. The Qwen4-35B-A3B ones have been served on an RTX 5090; the Hy4.1-Flash and
+Inkling 2 Mini ones have not been run on a card.
 
 - **Qwen4-35B-A3B** (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`). A build is file 1 of 2, and every build shares file 2, the
   n-gram table in the repository's `ngram/` folder (BF16, 40.96 GB, or Q8_0, 21.76 GB). Link the table beside the build
