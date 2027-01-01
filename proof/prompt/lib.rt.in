@@ -1,0 +1,30 @@
+//! Where a prompt that comes in several calls ends, and that all of its calls read the same twin.
+
+#![total]
+#![targets("aarch64-macos", "x86_64-linux")]
+
+// item gpu/src/arch/qwen3moe/body35.rs TWIN_ALL_TO
+
+fn reads_all(end: u32) -> bool
+    ensures { (result ≡ true) ↔ (end ≤ types.TWIN_ALL_TO) }
+// body gpu/src/arch/qwen3moe/body35.rs
+
+/// Stands for the card's error, whose words are not read here.
+pub enum GpuError {
+    Shape { what: &'static str, why: String },
+}
+
+impl GpuError {
+    fn shape(what: &'static str, why: String) -> GpuError
+    {
+        GpuError::Shape { what, why }
+    }
+}
+
+fn prompt_end(told: Option<u32>, pos0: u32, n: u32) -> Result<u32, GpuError>
+    requires { pos0 + n < 2 ^ 32 }
+    ensures covers { (end : ℕ) → result ≡ Ok end → pos0 + n ≤ end }
+    ensures told { (to : ℕ) → told ≡ Some to → pos0 < to → pos0 + n ≤ to → result ≡ Ok to }
+    ensures past { (to end : ℕ) → told ≡ Some to → pos0 < to → result ≡ Ok end → end ≡ to }
+    ensures untold { told ≡ None → result ≡ Ok (pos0 + n) }
+// body gpu/src/arch/qwen3moe/body35.rs

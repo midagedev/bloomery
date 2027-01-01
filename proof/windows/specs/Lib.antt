@@ -1,0 +1,21 @@
+-- Where a unit's windows lie, and the room that what it carries needs.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌≤◌
+from Rattle.windows.types use Geo38, Span, UnitSpans, geo-STREAMS
+from RattleGenerated.Prelude use List, [], ◌∷◌, ◌≡◌
+
+-- The window over the rows `r0 .. r0 + m` of a buffer of `stride` words a row.
+abbrev pub On : ℕ → ℕ → ℕ → Span → Type 0
+On r0 m stride span = (span.off ≡ r0 * stride) × (span.len ≡ m * stride)
+
+abbrev pub OwnRows : Geo38 → ℕ → ℕ → UnitSpans → Type 0
+OwnRows g r0 m u =
+    On r0 m 1 u.tok × On r0 m g.hidden u.emb × On r0 m 1 u.pos × On r0 m 1 u.n_keys × On r0 m (geo-STREAMS * g.hidden) u.res
+    × On r0 m g.hidden u.ple_e × On r0 m g.hidden u.ffn_x × On r0 m (g.n_used + 1) u.ids × On r0 m (g.n_used + 1) u.weights
+    × On r0 m g.hidden u.y × On r0 m g.hidden u.sh_y × On r0 m g.hidden u.acc × On r0 m g.hidden u.hsum
+    × On r0 m geo-STREAMS u.wgt
+
+-- The streams' words hold two values each. The others have the rows' own words.
+abbrev pub HoldsUnit : Geo38 → ℕ → List ℕ → Type 0
+HoldsUnit g rows (res ∷ pos ∷ y ∷ wgt ∷ []) =
+    (rows * (geo-STREAMS * g.hidden) ≤ 2 * res) × (rows ≤ pos) × (rows * g.hidden ≤ y) × (rows * geo-STREAMS ≤ wgt)
+HoldsUnit _ _ _ = ⊥

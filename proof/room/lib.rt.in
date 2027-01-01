@@ -1,0 +1,33 @@
+//! What the placement's arithmetic gives: a slot's share of the context, the bytes a growing K/V takes back from the
+//! experts, and the slots a fill may take.
+
+#![total]
+#![targets("aarch64-macos", "x86_64-linux")]
+
+use std::num::NonZeroU64;
+
+#[derive(Clone, Copy)]
+// item placement/src/slots.rs SplitError
+
+// item placement/src/placement/elastic.rs FILL_KEEP_QUANTA
+
+pub fn split_ctx(total: u64, slots: u64, floor: NonZeroU64) -> Result<u64, SplitError>
+    ensures fits { (split : ℕ) → result ≡ Ok split → split * slots ≤ total × total < (split + 1) * slots }
+    ensures least { (split : ℕ) → result ≡ Ok split → floor ≤ split }
+    ensures serves { 0 < slots → floor * slots ≤ total → (split : ℕ) × (result ≡ Ok split) }
+// body placement/src/slots.rs
+
+pub fn yield_first(asks: u64, free: u64, margin: u64, page: u64, gives: u64) -> u64
+    ensures most { result ≤ gives }
+    ensures enough { 0 < asks → asks + margin < 2 ^ 64 → result < gives → asks + margin ≤ free + result }
+    ensures none { asks + margin ≤ free → result ≡ 0 }
+// body placement/src/placement/elastic.rs
+
+pub fn quantum(layers: u64, slot_bytes: u64) -> u64
+    ensures { result ≡ min (layers * slot_bytes) (2 ^ 64 - 1) }
+// body placement/src/placement/elastic.rs
+
+pub fn fill_slots(free: u64, margin: u64, layers: u64, slot_bytes: u64, withdrawn: usize) -> usize
+    ensures most { result ≤ withdrawn }
+    ensures leaves { 0 < result → margin + (types.FILL_KEEP_QUANTA + result) * (layers * slot_bytes) ≤ free }
+// body placement/src/placement/elastic.rs

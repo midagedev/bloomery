@@ -1,0 +1,64 @@
+//! The windows of a walk's unit: each lies on the unit's own rows, and what a unit carries from layer to layer has room
+//! for them, however few rows it has beside the others.
+
+#![total]
+#![targets("aarch64-macos", "x86_64-linux")]
+
+mod geo {
+    // item gpu/src/arch/qwen3moe/plan38.rs geo::STREAMS
+}
+
+#[derive(Clone, Copy)]
+// item gpu/src/arch/qwen3moe/plan38.rs Geo38
+
+impl Geo38 {
+    pub const fn wide(self) -> usize
+        requires { types.geo-STREAMS * self.hidden < 2 ^ 64 }
+        ensures { result ≡ types.geo-STREAMS * self.hidden }
+    // body gpu/src/arch/qwen3moe/plan38.rs
+
+    pub const fn w_pitch(self) -> usize
+        requires { self.n_used + 1 < 2 ^ 64 }
+        ensures { result ≡ self.n_used + 1 }
+    // body gpu/src/arch/qwen3moe/plan38.rs
+}
+
+#[derive(Clone, Copy)]
+// item gpu/src/arch/qwen3moe/wide38.rs Span
+
+impl Span {
+    const fn rows(r0: usize, m: usize, stride: usize) -> Span
+        requires { (r0 + m) * stride < 2 ^ 64 }
+        ensures { result ≡ record { off = r0 * stride; len = m * stride } }
+    // body gpu/src/arch/qwen3moe/wide38.rs
+}
+
+const fn record_rows(l: usize, tok: Span) -> Option<Span>
+    ensures first { l ≡ 0 → result ≡ Some tok }
+    ensures later { 0 < l → result ≡ None }
+// body gpu/src/arch/qwen3moe/wide38.rs
+
+// item gpu/src/arch/qwen3moe/wide38.rs UnitSpans
+
+impl UnitSpans {
+    const fn of(g: Geo38, r0: usize, m: usize) -> UnitSpans
+        requires { 0 < g.hidden }
+        requires { types.geo-STREAMS * g.hidden < 2 ^ 64 }
+        requires { g.n_used + 1 < 2 ^ 64 }
+        requires { (r0 + m) * (types.geo-STREAMS * g.hidden) < 2 ^ 64 }
+        requires { (r0 + m) * (g.n_used + 1) < 2 ^ 64 }
+        ensures { specs.OwnRows g r0 m result }
+    // body gpu/src/arch/qwen3moe/wide38.rs
+}
+
+/// Stands for a walk's carried buffers, which are the card's: what is proved is the lengths they are cut with.
+pub struct Carried38 {}
+
+impl Carried38 {
+    const fn lens(g: Geo38, rows: usize) -> [usize; 4]
+        requires { 0 < g.hidden }
+        requires { types.geo-STREAMS * g.hidden < 2 ^ 64 }
+        requires { rows * (types.geo-STREAMS * g.hidden) < 2 ^ 64 }
+        ensures { specs.HoldsUnit g rows result }
+    // body gpu/src/arch/qwen3moe/wide38.rs
+}

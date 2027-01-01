@@ -1,0 +1,27 @@
+-- The next multiple of a page, and what lies between two of them.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Integers.Unsigned use up_to_multiple
+from native.Nat use add-mul-mod_self_right, mod-add-div', mod-lt, mul-sub, zero-mod
+from std.Path use ap, ◌∙◌
+from RattleGenerated.Prelude use ◌≡◌
+
+abbrev pub next : ℕ → ℕ → ℕ
+next x y = x + (y - x % y) % y
+
+pub next_is_multiple : (x y : ℕ) → 0 < y → next x y % y ≡ 0
+next_is_multiple x y positive =
+    let fact = up_to_multiple x y in
+    let parts = mod-add-div' x y in
+    let round = add-mul-mod_self_right 0 (x / y + 1) y in
+    grind
+
+pub next_is_near : (x y : ℕ) → 0 < y → (x ≤ next x y) × (next x y < x + y)
+next_is_near x y positive = let fact = mod-lt (y - x % y) positive in omega
+
+-- What is between two multiples is a multiple.
+pub between : (x z y : ℕ) → x % y ≡ 0 → z % y ≡ 0 → (x - z) % y ≡ 0
+between x z y whole_x whole_z =
+    let parts : y * (x / y - z / y) ≡ x - z =
+      mul-sub y (x / y) (z / y) ∙ (let goal : y * (x / y) - y * (z / y) ≡ x - z = grind in goal) in
+    let times : x - z ≡ 0 + (x / y - z / y) * y = grind in
+    ap (λ n. n % y) times ∙ add-mul-mod_self_right 0 (x / y - z / y) y ∙ zero-mod y
