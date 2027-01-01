@@ -161,7 +161,7 @@
 //!   is gone: every row as above, no more graphs held than `SlotRows::HELD_PASSES`, and the 8-slot pass's nodes within what the
 //!   plan counts (`pass_graphs`) on the default arms.
 //! - `slots_graph_is_eager_<load>_<arm>`: `slots_together`'s passes captured and replayed, every row the eager pass's bit for bit;
-//!   a slot more adds [`SEQ_LAUNCHES`] launches a layer to a captured pass and nothing else but, past four slots of a file with
+//!   a slot more adds [`SEQ_LAUNCHES`] launches a layer to a captured pass and nothing else but, past the slots a device reads side by side of a file with
 //!   Q4_K or Q6_K sites, their token-major copies ([`TOKEN_MAJOR`]). The launches of a step are printed.
 //! - `slots_refused_<load>`: refused by name, with every sequence's next step then its next step alone bit for bit: an id past the
 //!   vocabulary, armed taps, armed draft taps, a sequence that stands elsewhere, the second range of a pass whose first is sound,
@@ -2206,8 +2206,8 @@ mod gate {
     /// The launches a slot adds to each layer of a pass: its append, its attention's segments and their merge.
     const SEQ_LAUNCHES: usize = 3;
 
-    /// The entry that copies a row-major product token-major: a Q4_K or Q6_K site's launch at two to four columns goes without
-    /// it and at more needs it (`bloomery_gpu::site::by_name_extra`).
+    /// The entry that copies a row-major product token-major: a Q4_K or Q6_K site's launch goes without it at the columns the
+    /// device reads side by side and needs it at more (`bloomery_gpu::site::by_name_extra`).
     const TOKEN_MAJOR: &str = "token_major";
 
     /// The full-attention layer's keys and values on the GGUF cut's slot load.

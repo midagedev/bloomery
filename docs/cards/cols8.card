@@ -1,0 +1,23 @@
+# [derived] from one nsys trace of the code text, by how far each launch moves the pass's end: an eight-row pass goes from
+# 5,571 us [measured] to about 4,860 (-0.71 ms, range -0.50 to -0.76), a pass of 5, 6 or 7 rows loses 0.32, 0.46 or 0.60 ms.
+# By the share of such passes a round of the code text loses 0.26 to 0.69 ms, the middle 0.40, so 778 tok/s goes to about 840.
+# Passes of up to four rows run what they ran, so prose and Korean, which draft short, gain 0 to 2 %.
+# The form of a warp [derived], on 170 multiprocessors that hold 16 warps each: a warp of Q5_K, IQ4_XS or Q4_K asks for the
+# same bytes at one matrix row or two (1,408 of Q5_K), so the forms differ by their trips to memory. At 2,048 rows of 4,096
+# values one row a warp makes 2 and two rows 4; at 4,096 rows of 2,048 values 1.5 and 2; at 8,192 rows 3 and 3, where two rows
+# read the columns half as often. `on` takes one, one and two. So `two` loses at 2,048 rows, by 1.5 to 3 us a launch, and by
+# 1 us or less at 4,096, which the noise may hide. Q6_K asks for half the bytes at two rows: `one` is the faster at any count.
+kind: ab
+question: Does Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) with a DFlash 2 draft write code faster when a dense product over 5 to 8 rows
+  reads them side by side (BLOOMERY_COLS8=on against off, one binary)?
+term: drafted decode tok/s @ n=256, the code text, greedy, default draft width, RTX 5090
+unit: %
+predict: 5..12
+rounds: 3
+condition: one binary, the arms alternate inside one lease, both arms give the same ids for every text, and the rows-a-pass
+  counts of both arms are printed beside the rates (the width follows the passes' own times, so the on arm may draft wider)
+decide-in: the lever keeps its unset value, on; the arms `one` and `two` follow in the same lease, and the form that loses to
+  `on` goes out of the lever before the landing; Flash-Next with its draft is measured next at the same lever
+decide-below: trace one code request of the on arm: an eight-row pass near 4.9 ms means the passes are fewer than the trace's
+  share, and the lever stays on; a pass near 5.5 ms means the launches did not shrink, and the bench's card is read first
+decide-above: the lever keeps its unset value, and the draft's stop is priced again with the cheaper wide pass

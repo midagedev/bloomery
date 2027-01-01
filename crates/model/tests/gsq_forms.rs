@@ -10,7 +10,7 @@ use gguf::card::SiteAct;
 use gguf::requant::q8_0_exact;
 use model::arch::dspark::head_matrix;
 use model::arch::mistral5::place::PLACED_RESERVE;
-use model::placement::kernels::narrow::{self, Act, Forms, OneLaunch};
+use model::placement::kernels::narrow::{self, Act, Beside, Forms, OneLaunch};
 use model::placement::kernels::{dense, gemm, gemm_reads_blocks32, wide_takes_rows};
 use runtime::dspark::HeadMatrix;
 
@@ -148,15 +148,15 @@ fn sites(matrices: &[Matrix<'_>]) -> Vec<Vec<(GgmlType, u64)>> {
 
 /// What a pass of `m` rows over `site` reads of the rows, one entry a launch it may take
 /// (`JoinedSites::enqueue_on`).
-fn reads(site: &[(GgmlType, u64)], m: usize, row_ahead: bool) -> Vec<(Act, u64)> {
+fn reads(site: &[(GgmlType, u64)], m: usize, beside: Beside) -> Vec<(Act, u64)> {
     let one = narrow::one_launch(site.iter().copied(), m);
     let joined = (one != OneLaunch::Never).then(|| (Act::Columns(m), site[0].1));
     let own = site.iter().filter(|_| one != OneLaunch::Always);
-    let own = own.filter_map(|&(ty, k)| Some((narrow::by_name(ty, m, row_ahead)?, k)));
+    let own = own.filter_map(|&(ty, k)| Some((narrow::by_name(ty, m, beside)?, k)));
     joined.into_iter().chain(own).collect()
 }
 
-/// No launch of 1 to 8 rows over any site of any file reads a form its load did not make, on either kind
+/// No launch of 1 to 8 rows over any site of any file reads a form its load did not make, on any kind
 /// of device: the sites by their own names (`ByName::for_sites`) and by one launch where one runs them
 /// (`JoinedSites`).
 ///
@@ -170,20 +170,20 @@ fn no_file_meets_a_form_its_load_did_not_make() {
     for (file, matrices) in &files {
         let sites = sites(matrices);
         assert!(!sites.is_empty() || file.contains("ngram") || file.contains("Engram"));
-        for row_ahead in [false, true] {
+        for beside in [Beside::Never, Beside::OneBank, Beside::TwoBanks] {
             let whole = sites.iter().filter(|s| s.len() == 1).map(|s| s[0]);
-            let by_name = Forms::by_name(whole.clone(), narrow::COLS, row_ahead);
+            let by_name = Forms::by_name(whole.clone(), narrow::COLS, beside);
             let slices = sites.iter().map(Vec::as_slice);
-            let joined = Forms::joined(slices, narrow::COLS, row_ahead);
+            let joined = Forms::joined(slices, narrow::COLS, beside);
             for m in 1..=narrow::COLS {
                 for (ty, k) in whole.clone() {
-                    let act = narrow::by_name(ty, m, row_ahead);
+                    let act = narrow::by_name(ty, m, beside);
                     if act.is_some_and(|a| !by_name.holds(a, k)) {
                         missing.push((file, format!("{ty} of {k} by name at {m}: {act:?}")));
                     }
                 }
                 for site in &sites {
-                    for (act, k) in reads(site, m, row_ahead) {
+                    for (act, k) in reads(site, m, beside) {
                         if !joined.holds(act, k) {
                             missing.push((file, format!("{site:?} at {m}: {act:?}")));
                         }
@@ -274,7 +274,11 @@ fn a_mistral5_loads_narrow_rows_are_under_five_mib_of_its_reserve() {
             let mixer = |m: &&Matrix<'_>| m.block == Some(block) && STACKS[0].contains(&m.stem);
             widest = widest.max(matrices.iter().filter(mixer).map(|m| m.rows).sum::<u64>());
         }
-        let forms = Forms::joined(sites.iter().map(Vec::as_slice), narrow::COLS, false);
+        let forms = Forms::joined(
+            sites.iter().map(Vec::as_slice),
+            narrow::COLS,
+            Beside::TwoBanks,
+        );
         let unit = forms.bytes() + 2 * widest * narrow::COLS as u64 * 4;
         assert!(2 * unit < 5 << 20, "{}", 2 * unit);
         assert!(2 * unit < PLACED_RESERVE / 8);

@@ -405,7 +405,7 @@ fn narrow_forms(
         .chain(whole)
         .collect::<Result<Vec<Vec<(GgmlType, u64)>>, GpuError>>()?;
     let sites = sites.iter().map(Vec::as_slice);
-    Ok(narrow::Forms::joined(sites, cols, gpu.row_prefetch()))
+    Ok(narrow::Forms::joined(sites, cols, gpu.beside()))
 }
 
 impl JoinedSites {

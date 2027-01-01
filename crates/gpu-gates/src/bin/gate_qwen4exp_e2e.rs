@@ -742,7 +742,7 @@ mod gate {
 
     /// [`Shape::nodes_verify`] on `m`'s device, at two to four rows.
     fn nodes_verify(m: &Qwen38Model) -> usize {
-        shape().nodes_verify() + shape().by_name_copies(2, m.gpu().row_prefetch())
+        shape().nodes_verify() + shape().by_name_copies(2, m.gpu().beside())
     }
 
     /// The PLE site's layer: the band of the PLE ring is the error model's
@@ -5590,7 +5590,7 @@ mod gate {
         let integrated = m.gpu().row_prefetch();
         let fused = shape().fused_gate_ups(&hostless_layers(plan), integrated);
         let nodes = shape().nodes_verify_card(plan.card_layers)
-            + shape().by_name_copies(2, integrated)
+            + shape().by_name_copies(2, m.gpu().beside())
             - (memops() - want_memops)
             - hostless_saves(plan)
             - 2 * fused;

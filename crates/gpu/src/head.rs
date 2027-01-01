@@ -2235,7 +2235,8 @@ mod tests {
     }
 
     /// A one-expert head's buffers are its planned part's at every row count of the interleaved form,
-    /// whichever form the card reads, at a width that form fits and at the one it does not at two rows.
+    /// whichever form the card reads, and at one past it, at a width that form fits and at the one it
+    /// does not at two rows.
     /// Mutant: the head's form through `Q8Cols::new` (refused by name at three rows of 512 values).
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
@@ -2260,7 +2261,7 @@ mod tests {
             let split = Split::open(&path).expect("the file opens");
             let w = Weights::load_where(gpu.stream(), &split, |_| true).expect("resident");
             let _ = std::fs::remove_dir_all(path.parent().expect("the file's directory"));
-            for m in 1..=cols4::COLS + 1 {
+            for m in 1..=cols4::MOST_COLS + 1 {
                 let head = Head::with_m(&gpu, &w, 1e-6, m).expect("a head");
                 head.check_planned(&w, HeadNorm::Rms, HeadLayout::One, m)
                     .unwrap_or_else(|e| panic!("{ty}, {m} rows of {k} values: {e}"));

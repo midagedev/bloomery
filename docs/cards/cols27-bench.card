@@ -1,0 +1,21 @@
+# A 27B's drafted pass of 2 to 4 rows reads its feed-forward matrices on the BF16 tile from 3 rows on and one column after
+# another at 2. The form side by side reads and decodes each weight once as a step does, so its cost over a step's launch is
+# the dot products of three more columns, which no run has priced at rows this wide.
+# One row [measured, nsys of Qwen3.8-27B GSQ-RCO, us a launch, RTX 5090]: 17,408 rows of 5,120 values 28.8 (IQ3_XXS) and 21.7
+# (IQ2_XS), 5,120 rows of 17,408 values 26.0 and 21.4. Four rows one after another: 34.4 and 37.4, 73.4 and 95.4.
+# [derived] the tile is 2 us and its weights over 2.6 a ps: 36.3 us for either shape and type. Side by side, one row times 1.10
+# (1.02 to 1.22): a layer's gate, up and down 86 to 102 us in IQ3_XXS where a step takes 84 and the tile 109, and 66 to 79 in
+# IQ2_XS where a step takes 65. Four rows ask 34.1 MB of IQ3_XXS, 19.5 us of the card's memory.
+# The run: 8 graphs of 64 launches a shape and type, about 100 replays each, near 2 s a shape and under 15 s with the uploads.
+kind: profile
+question: does a 27B's feed-forward block read four rows side by side for little more than one row's time?
+term: side_over_one at m=4 in the two `kcal ffn` rows (IQ3_XXS and IQ2_XS), RTX 5090 (just bench-picks --arm ffncols_)
+unit: ratio
+predict: 1.02..1.20
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, every candidate
+  but the tile holds the one-column launches' bits and the tile lies inside its band (either one ends the run)
+decide-in: the three feed-forward products of a drafted pass go side by side at 2 to 4 rows and the A/B of the whole round runs
+  next; the m=2 rows say whether two rows go with them
+decide-below: as inside the band, and the attention's four projections are priced in the same form next
+decide-above: at 1.35 or more the form gains nothing over the tile and the patch is dropped; between 1.20 and 1.35 the A/B of
+  the round decides, and side_over_tile of each type says which types keep the tile
