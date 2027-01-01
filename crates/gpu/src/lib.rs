@@ -165,6 +165,7 @@ pub mod route_body;
 pub mod route_core;
 pub mod route_dial;
 pub mod route_norm;
+pub(crate) mod route_pick;
 pub mod route_softmax;
 pub mod route_steer;
 pub mod routed_block;

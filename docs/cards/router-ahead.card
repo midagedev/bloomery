@@ -1,0 +1,24 @@
+# Flash-Next's fused router is launched once the launch ahead of it has ended. `ahead` is the same chain over the same rows, set up while
+# that launch runs: 33 blocks ask for the rows of their first three stages of weight and wait, and the activations follow the wait.
+# [measured, a trace of 17,280 router launches on an RTX 5090] the router stands directly behind the hyper-connection's up and mix, which
+# lets its dependents start: one edge, from a kernel, so it becomes programmatic. It starts 0.32 us (p50) behind that launch's end and
+# runs 14.6 us, and the hand-off to the host starts 0.19 us behind the router's end, in every layer: what the router saves, the pass does.
+# [derived] the chain is 20 stages of 8 products at 335 ns a stage, its warp's own instructions: three stages, 1 us, are always on
+# their way, which covers the memory's latency, so nothing is saved past the first of them. What an early start hides is the gap, the
+# kernel's own start and the first rows' way from memory: 1.0 to 1.6 us. Over 48 layers 50 to 75 us of the 8.5 ms pass.
+# In the bench every launch stands behind one of its own kind, 11.7 us a launch now [measured, router-rows.card's run].
+# The card's memory is busy 1.6 us of the launch in either form; the host, PCIe and the drive have no part in it.
+# The split block (router-split.card) saves more where it holds, and can be set up early as it is; then this form goes.
+# The run: `--arm router_fnext_fused` is four rows of nine graphs, 64 launches a graph, 126 replays: under 60 s with the uploads. It goes
+# into the sitting of router-split.card, whose rows it shares.
+kind: profile
+question: how much of a router launch behind a launch of a graph is its set-up and its first weights' way, which an early start hides?
+term: ahead_saved_us in `kcal routed label=router_fnext_fused_u10_m3`, RTX 5090 (just bench-picks --arm router_fnext_fused)
+unit: us
+predict: 1.0..1.6
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, the arm holds the
+  contract's bits (the run ends otherwise), and aa_saved_us of the row stays within 0.1
+decide-in: if split_saved_us is under its card's 2.0, an A/B of whole rounds with BLOOMERY_ROUTER_AHEAD on and off runs next and the lever's
+  default follows it; else the split block is wired with the early start and this entry, its lever and its arm go
+decide-below: under 0.5 the entry, its lever and its arm go and the row goes to docs/perf-tried.md; from 0.5 up as inside the band
+decide-above: as inside the band, and a trace says what else the early start hides before the other launches of the path are written so

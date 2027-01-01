@@ -1,0 +1,29 @@
+# Flash-Next's fused router computes its logits in 33 blocks, and in each one warp runs a row's 2,560 values as 160 products one
+# behind another, through a pipeline of four stages. `split_r16`, `split_r8` and `split_r4` are the block Qwen4's router has: the
+# eight warps of a block take an eighth of the values each, 20 products, all of a warp's loads stand before its first product, and
+# the eight partial sums are added at the end; so many rows a block (33, 65 and 129 blocks). The routing behind them is the engine's.
+# [measured, router-rows.card's run, RTX 5090, us a launch without the routing, 3 rows] Flash-Next's chain 9.55, no less at fewer rows a
+# block (9.60, 9.74, 10.71 at 8, 4, 2); Qwen4's split block 5.87, 4.55, 4.37 and 4.33 at 16, 8, 4 and 2; an empty launch 0.74 and 0.69.
+# [derived] what such a block waits for is its bytes: 128 KiB of weight and 12 of activations at Qwen4's 16 rows and 64 and 12 at 8 cost
+# 1.32 us apart, 0.021 us a KiB, and under about 70 KiB the time is flat. Flash-Next's blocks read 80, 40 and 20 KiB of weight and 30 of
+# activations: 5.3, 4.5 and 4.4 us. So 4.2, 5.0 and 5.1 us a launch are saved, over 48 layers 200 to 245 us of the 8.5 ms pass, every one
+# of them on its path. The card's memory is busy 1.6 us of the launch in either form; the host, PCIe and the drive have no part in it.
+# The logits are the same products of the same rounded operands added in another order, so their low bits move, and a token whose
+# 10th and 11th experts stand within that rounding may take the other one. [derived] two sums of 160 and of 8 x 20 accumulations at
+# logits of 0.84 rms: a difference of 2e-7 to 1e-6 rms against a mean margin of 0.034, 3 to 20 changed sets a million tokens a layer.
+# The bench stops at a difference past 2 x gamma(2560) x |w| |x|, and the `kcal distance` rows print what it is.
+# The run: 4 routing rows of 4 graphs and 4 fused rows of 8 for Flash-Next, 4 and 4 of 9 for Qwen4, 64 launches a graph, 126 replays:
+# under 90 s with the uploads. `--arm router_fnext_fused_u10_m3` runs the deciding row alone.
+kind: profile
+question: does a router's logit launch wait for its bytes and no longer for its products once a row's products are split over warps?
+term: split_r8_saved_us in `kcal routed label=router_fnext_fused_u10_m3`, RTX 5090 (just bench-picks --arm router_)
+unit: us
+predict: 4.0..5.6
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, every arm but the split
+  ones holds the contract's bits and those one another's and the distance's bound (either ends the run), and aa_saved_us of the
+  row stays within 0.1
+decide-in: the block goes to the engine's BF16 fused entry at the row count that saves most, the gate's clause that holds the
+  fused launch to the ubatch tile bit for bit takes the pairs entries' rounding bound, and the A/B of a whole round runs next
+decide-below: from 2.0 up a trace of the split launch says what it waits for before anything is wired; under 2.0 the arms leave the
+  bench and the row goes to docs/perf-tried.md
+decide-above: as inside the band, and the ubatch tile's own chain is the next paper, since it runs the same 160 products

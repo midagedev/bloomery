@@ -6,10 +6,12 @@
 //! candidates, the selection loop and the weight stage — and takes its score
 //! and its tie rule from here. Both are scalar in, scalar out and
 //! `#[inline(always)]`, and at that grain a kernel's instructions are the
-//! same as with the code written in place. The selection loop, its butterfly
-//! and the weight stage stay in the kernels: on this toolchain a function
-//! boundary around any of them, even a scalar one, changes the kernel's
-//! instruction stream (predicated selects become branches).
+//! same as with the code written in place. The weight stage stays in the
+//! kernels, and so does a selection loop that scans shared memory and merges by
+//! a butterfly: on this toolchain a function boundary around either, even a
+//! scalar one, changes the kernel's instruction stream (predicated selects
+//! become branches). A selection over keys in registers has no branch to keep
+//! and takes its round from `crate::route_pick`.
 //!
 //! [`Score`] names the element-wise score functions. Softmax is not one — it
 //! needs all of a token's logits — and stays in its wrapper's own pass.

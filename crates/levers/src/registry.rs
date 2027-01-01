@@ -82,6 +82,8 @@ pub const WORD_OPS: &str = "BLOOMERY_WORD_OPS";
 pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
 /// Whether the gated hyper-connection mixes have their weights on their way before they wait.
 pub const HC_AHEAD: &str = "BLOOMERY_HC_AHEAD";
+/// Whether the fused router of 512 experts has its weight on its way before it waits.
+pub const ROUTER_AHEAD: &str = "BLOOMERY_ROUTER_AHEAD";
 /// Whether the experts' large products run behind the path beside them ([`crate::behind`]).
 pub const BEHIND: &str = "BLOOMERY_BEHIND";
 pub const KV_BESIDE: &str = "BLOOMERY_KV_BESIDE";
@@ -875,6 +877,23 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               mix's kernels are loaded, where this is read. BLOOMERY_OVERLAP=off leaves the launches of `on` in place and \
               takes the overlap away: each starts once the one ahead of it has ended. A mix of one row, one of F32-read \
               Q8_0 matrices and a prompt's ubatches run the same launches either way.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: ROUTER_AHEAD,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Is("off"),
+        doc: "Whether the fused router of 512 experts over a BF16 weight, Qwen3.8-Flash-Next's for 1 to 8 rows, runs the \
+              launch that has its first weights on their way before the launch ahead of it has ended \
+              (`crates/gpu/src/arch/qwen3moe/router.rs`): `on` is that one; `off` the one that starts behind it, the \
+              same-binary arm. Both write the same bits. A build for an arch below sm_90, where no launch can start before \
+              the one ahead of it has ended, refuses `on` by name when the router's kernels are loaded, where this is \
+              read. BLOOMERY_OVERLAP=off leaves the launch of `on` in place and takes the overlap away. Other routers, \
+              and a card without the dense MMA tile, run the same launches either way.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

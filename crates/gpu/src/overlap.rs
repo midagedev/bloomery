@@ -8,11 +8,12 @@
 //! names the entries written so. An entry that does not wait would read what is not written yet, so no other kernel gets
 //! such an edge, and a lib test holds the table to the compiled code both ways.
 //!
-//! The wait orders plain `ld.global` loads only. A slice the kernel only reads is compiled to `ld.global.nc`, outside the
-//! memory model, and the assembler lifts those over the wait, so an early entry hands every slice a launch before it may
-//! write to `cores::still_written`. [`EARLY`] says of each slice an entry reads which kind it is, and a second lib test
-//! traces every load of the compiled entries to its slice: one of a written slice that is `.nc`, or ahead of the wait, is
-//! red. A third says when an edge may be made at all ([`set_up_early`]).
+//! The wait orders plain `ld.global` loads, and the `cp.async` copies issued behind it, which the memory model holds as
+//! it does those. A slice the kernel only reads is compiled to `ld.global.nc`, outside that model, and the assembler
+//! lifts those over the wait, so an early entry hands every slice a launch before it may write to
+//! `cores::still_written`. [`EARLY`] says of each slice an entry reads which kind it is, and a second lib test traces
+//! every load and every such copy of the compiled entries to its slice: one of a written slice that is `.nc`, or ahead
+//! of the wait, is red. A third says when an edge may be made at all ([`set_up_early`]).
 //!
 //! That a settled slice is one is a fact of the graph, not of the kernel, so each capture reads it off its own launches:
 //! a launch that may still run once an early one is set up, and writes what that one takes for settled, is an error that
@@ -139,6 +140,7 @@ const EARLY: &[Early] = &[
     early("q6_k_cols8", &[0], &[1, 3]),
     early("q6_k_cols8_two", &[0], &[1, 3]),
     early("q8_0_w8a16", &[0, 1], &[2]),
+    early("qwen35moe_router_fused_512_bf16_mma_ahead", &[0], &[1]),
     early("qwen35moe_router_pairs", &[0], &[1]),
     early("qwen35moe_router_pairs_512", &[0], &[1]),
     early("qwen35moe_router_pairs_512_bf16", &[0], &[1]),
@@ -671,8 +673,9 @@ pub(crate) mod tests {
         )
     }
 
-    /// The narrow Q8_0 product and the four pairs routers behind a slow launch ([`behind_a_slow_launch`]). Mutants: the
-    /// wait of `w8a16_walk`, and of `gated_pairs_body`, moved behind its first products.
+    /// The narrow Q8_0 product, the four pairs routers and the chain's early router behind a slow launch
+    /// ([`behind_a_slow_launch`]). Mutants: the wait of `w8a16_walk`, and of `gated_pairs_body`, moved behind its first
+    /// products; the one of `bf16_mma_narrow` behind its stages' columns.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_the_narrow_product_and_the_routers_wait_for_the_launch_before_them() {
@@ -708,10 +711,15 @@ pub(crate) mod tests {
                 .map(|p| (p[0].to_bits() >> 16) | (p[1].to_bits() & 0xffff_0000))
                 .collect();
             let wb = DeviceTensor::upload(stream, &words, rows, k / 2).expect("the bf16 weight");
-            for (form, weight) in [
-                ("f32", RouterWeight::F32(&wf)),
-                ("bf16", RouterWeight::Bf16 { w: &wb }),
+            let wb = RouterWeight::Bf16 { w: &wb };
+            for (form, weight, chain) in [
+                ("f32", RouterWeight::F32(&wf), false),
+                ("bf16", wb, false),
+                ("bf16 in a chain", wb, true),
             ] {
+                if chain && experts != 512 {
+                    continue;
+                }
                 let dims = RouterDims::of(MoeShape {
                     rule: rules::SOFTMAX_NORM_GATED,
                     experts: experts as u32,
@@ -722,9 +730,13 @@ pub(crate) mod tests {
                 behind_a_slow_launch(
                     &gpu,
                     &format!("the router of {experts} over {form}"),
-                    &|s, xb| {
-                        let out = &mut out.borrow_mut();
-                        kernels.enqueue_pairs(s, weight, xb, m, gpu.unlabelled_sink(), out)
+                    &|s, x| {
+                        let (out, sink) = (&mut out.borrow_mut(), gpu.unlabelled_sink());
+                        if chain {
+                            kernels.enqueue_fused_ahead(s, weight, x, m, sink, out)
+                        } else {
+                            kernels.enqueue_pairs(s, weight, x, m, sink, out)
+                        }
                     },
                     &|| bits(stream, &out.borrow().logits),
                 );
@@ -1220,10 +1232,10 @@ pub(crate) mod tests {
         traced(text).0
     }
 
-    /// The loads of the entry `text`, from its name to the end of its body, in order, and what the address of each of its
-    /// stores to the card's memory is made of ([`Load::of`]). An address is followed back over
-    /// the 64-bit registers to the parameters it comes from: over the last assignment ahead of it in its own block, or
-    /// over every one of a register that the block does not assign. (A refused vector view's pointer is copied from one
+    /// The loads of the entry `text`, from its name to the end of its body, in order, a `cp.async` one of what it copies
+    /// from, and what the address of each of its stores to the card's memory is made of ([`Load::of`]). An address is
+    /// followed back over the 64-bit registers to the parameters it comes from: over the last assignment ahead of it in
+    /// its own block, or over every one of a register that the block does not assign. (A refused vector view's pointer is copied from one
     /// slice's register into another's before the first is given its own.)
     fn traced(text: &str) -> (Vec<Load>, Vec<u64>) {
         let (signature, body) = text.split_once("\n{").expect("an entry's body");
@@ -1268,6 +1280,13 @@ pub(crate) mod tests {
                 let (to, from) = args.split_once(',').expect("a parameter");
                 let slice = slices.iter().position(|s| names(from).any(|n| n == *s));
                 (to, Vec::new(), slice.map_or(0, |i| 1 << i))
+            } else if kind("cp.async.") && is("global") {
+                // `[to], [from], bytes`: it reads the card's memory and assigns no register.
+                let (_, at) = args.split_once("],").expect("where it copies to");
+                let at = at.split(']').next().expect("where from");
+                let regs: Vec<String> = names(at).map(held).collect();
+                reads.push((regs, false, false, waited));
+                continue;
             } else if kind("st.") || kind("bra") || kind("setp") || kind("//") {
                 continue;
             } else {
@@ -1425,7 +1444,8 @@ pub(crate) mod tests {
     /// to nothing); `nc` false; `waited` true from the start; a first pass's branch taken for one on any counter, on either
     /// side, or for no wait; a sum taken for 0 by one of the two; a load in `ld.global` alone; [`READ`] taken as 0; the
     /// stores left unread, an atomic among them, or read on a way with no pass; a register followed over every assignment
-    /// of it, or over the last one past a block's start or a predicate.
+    /// of it, or over the last one past a block's start or a predicate; a copy read by where it copies to, left unread, or
+    /// taken for an assignment.
     #[test]
     fn a_load_is_followed_to_its_slice() {
         const TEXT: &str = "tiny(
@@ -1546,6 +1566,21 @@ $L__BB0_2:
             let more = format!("{early}\n\t{op} \t%r8, [%rd2];");
             assert!(with(early, &more).contains("ahead of the wait"), "{op}");
         }
+        // A copy into the block's memory: of the written slice behind the wait and ahead of it, and one to where a
+        // register points that a load takes its address from next.
+        let copy = "cp.async.cg.shared.global \t[%rd13], [%rd6], 16";
+        assert_eq!(with(plain, copy), "");
+        for from in ["%rd2", "%rd2+16"] {
+            let more = format!("cp.async.cg.shared.global \t[%rd1], [{from}], 16;\n\t{early}");
+            assert!(with(early, &more).contains("ahead of the wait"), "{from}");
+        }
+        let table = "mov.b64 \t%rd9, __device_global_0;";
+        let onto = format!("{table}\n\tcp.async.cg.shared.global \t[%rd9], [%rd6], 16;");
+        assert_eq!(with(table, &onto), "");
+        let copied = TEXT
+            .replace("ld.global.v4.b32 \t{%r2, %r3, %r4, %r5}, [%rd5]", copy)
+            .replace(plain, copy);
+        assert_eq!(faults(&TINY, &copied), [""; 0]);
         let spilled = with(
             "mul.wide.u32 \t%rd8, %r1, 4",
             "ld.local.b64 \t%rd8, [%SP+8]",
