@@ -1214,8 +1214,9 @@ pub fn two_segments(path: &Path, host: HostCfg) -> Result<bool, GateError> {
          {}",
         verdict(ok)
     );
+    // The price cuts this file's walks at two ubatches, so the least is under that.
     let set = BulkArm38 {
-        least: Some(LEAST),
+        least: Some(UB),
         route: CROSS_RUN,
         ..BulkArm38::lent()
     };
