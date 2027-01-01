@@ -219,8 +219,9 @@ impl DevWeight {
         }
     }
 
-    /// Where its first buffer starts on the card.
-    fn at(&self) -> sys::CUdeviceptr {
+    /// Where its first buffer starts on the card: among the words of a launch
+    /// that reads it whole ([`crate::KernelNode::words`]).
+    pub fn at(&self) -> sys::CUdeviceptr {
         match self {
             DevWeight::KQuant { w, .. }
             | DevWeight::Q5_0 { w, .. }

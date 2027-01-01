@@ -46,6 +46,10 @@
 //!   the launches that start once their norm has ended, `ahead` the ones with their weights on their way before that
 //!   (`runtime::hc_gated::MixForm`). The `_warm` rows read one weight copy over and over, out of L2: what a mix costs
 //!   without the way from memory. A `kcal hcmix` row gives the µs a mix and a pass that `ahead` saves.
+//! - `router_<model>_<part>_u<used>_m<m>`: what is open about the gated router, its pick's two forms, its weight's rows a
+//!   block and its early start, as the routing launch alone (`route`) and inside the launch that computes the logits
+//!   (`fused`), with inputs of its own a launch. Its instrument, its arms and its rows (`kcal router`, `kcal routed`,
+//!   `kcal spread`) are `shared/route_arms.rs`'s.
 //!
 //! - `qsascore_n<n>`: the selection of a prompt chunk of 152 rows behind `n` cache rows over a cache of 131,072, four heads
 //!   and 512 pools kept (Qwen3.8-Flash-Next's): the score pass over every pool of the cache (`grid`,
@@ -72,6 +76,8 @@
 mod bench_arm;
 #[path = "shared/head_scan.rs"]
 mod head_scan;
+#[path = "shared/route_arms.rs"]
+mod route_arms;
 
 fn main() -> std::process::ExitCode {
     bloomery_gpu_gates::exit_with("bench_picks", picks::run())
@@ -82,6 +88,7 @@ mod picks {
         GREPS, N, ROUNDS, burst, fill_pattern, fill_pattern_f32, print_arm, replay,
     };
     use crate::head_scan::{self, HeadScan};
+    use crate::route_arms;
     use bloomery_gpu::arch::qwen3moe::experts::{ExpertKernels, GateUpArgs};
     use bloomery_gpu::autotune::Mcol;
     use bloomery_gpu::card_slots::{CardSlotKernels, Places};
@@ -2730,6 +2737,7 @@ mod picks {
         headscan(&gpu, &o)?;
         qsascore(&gpu, &o)?;
         placemap(&gpu, &o, &g32)?;
+        route_arms::run(&gpu, o.time, &|label| o.keeps(label))?;
         Ok(())
     }
 }

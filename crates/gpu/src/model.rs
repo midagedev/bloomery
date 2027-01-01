@@ -57,7 +57,7 @@ use crate::hybrid::{Boundary, BoundaryShape, Chain, HostResidency, Hybrid, Refus
 use crate::parts::PartsRead;
 use crate::watchdog;
 use crate::weights::{CardOf, HEAD_TENSOR, StackRooms, Weights, card_ranges, head_tensor};
-use crate::{Gpu, GpuError, Graph, NodeInfo};
+use crate::{Gpu, GpuError, Graph, NodeInfo, Waits};
 use bloomery_device::round::Mark;
 use bloomery_levers::{ChurnHosting, HostCfg, NvTierMem};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
@@ -1715,6 +1715,18 @@ impl<B: ChainBody> GpuModel<B> {
                 "no captured chain",
             ))?
             .span()
+    }
+
+    /// Which of [`GpuModel::step_graph_nodes`] wait for which: where a body's
+    /// fork runs a launch beside the chain, and what waits for it.
+    pub fn step_graph_waits(&self) -> Result<Waits, GpuError> {
+        self.graphs
+            .get(1)
+            .ok_or(GpuError::state(
+                "GpuModel::step_graph_waits",
+                "no captured chain",
+            ))?
+            .waits()
     }
 
     /// Enqueue the whole chain eagerly on the engine stream. Pure enqueues —
@@ -3979,6 +3991,18 @@ impl<B: Rows> GpuModel<B> {
                 "no captured pass of these rows",
             ))?
             .nodes()
+    }
+
+    /// [`GpuModel::step_graph_waits`] of the captured pass of `M` rows.
+    pub fn rows_graph_waits<const M: usize>(&self) -> Result<Waits, GpuError> {
+        const { rows_fit::<B>(M) };
+        self.graphs
+            .get(M)
+            .ok_or(GpuError::state(
+                "GpuModel::rows_graph_waits",
+                "no captured pass of these rows",
+            ))?
+            .waits()
     }
 
     /// Each row's logits of the last [`GpuModel::step_rows`] of `M` rows

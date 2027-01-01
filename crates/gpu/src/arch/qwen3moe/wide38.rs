@@ -18,7 +18,9 @@
 //!   tile; the walk's rows hold the forms their sites read and no other
 //!   ([`site::DenseActs`]);
 //! - the router the ubatch instance of the 512-expert router, in runs of
-//!   [`ROUTE_ROWS`] tokens, bit for bit the fused launch for each token;
+//!   [`ROUTE_ROWS`] tokens: bit for bit the fused launch for each token, but
+//!   over a BF16 weight on the tensor cores the same products added in another
+//!   order ([`gated`]);
 //! - the routed experts the slot map puts on the card, on a layer with card
 //!   experts, the card route ([`CardRoute38`]): per run of [`ROUTE_ROWS`]
 //!   tokens, or of the whole unit on a plan that gave the route that run

@@ -253,28 +253,93 @@ impl Graph {
     /// of a capture on one stream, less what each fork's shorter side
     /// ([`Branch`]) runs beside its longer one.
     pub fn span(&self) -> Result<usize, GpuError> {
-        const WHAT: &str = "Graph::span";
+        self.waits()?
+            .longest()
+            .ok_or(GpuError::state("Graph::span", "an acyclic template"))
+    }
+
+    /// Which of [`Graph::nodes`] wait for which: a fork as the capture
+    /// recorded it, read off the template's edges and not off a run.
+    pub fn waits(&self) -> Result<Waits, GpuError> {
         let handles = self.handles()?;
-        let edges = crate::overlap::edges(self.graph)?;
         let index: std::collections::HashMap<sys::CUgraphNode, usize> =
             handles.iter().enumerate().map(|(i, &h)| (h, i)).collect();
         let at = |h: &sys::CUgraphNode| {
             index.get(h).copied().ok_or(GpuError::state(
-                WHAT,
+                "Graph::waits",
                 "an edge between the template's nodes",
             ))
         };
-        let mut after: Vec<Vec<usize>> = vec![Vec::new(); handles.len()];
-        let mut waits = vec![0usize; handles.len()];
-        for e in &edges {
-            let (f, t) = (at(&e.from)?, at(&e.to)?);
-            after[f].push(t);
-            waits[t] += 1;
+        let mut from: Vec<Vec<usize>> = vec![Vec::new(); handles.len()];
+        for e in &crate::overlap::edges(self.graph)? {
+            from[at(&e.to)?].push(at(&e.from)?);
+        }
+        Ok(Waits { from })
+    }
+
+    /// The template's node handles, in the order `cuGraphGetNodes` returns them.
+    fn handles(&self) -> Result<Vec<sys::CUgraphNode>, GpuError> {
+        template_nodes(self.graph)
+    }
+}
+
+/// Which nodes of a template wait for which, each node by its place in
+/// [`Graph::nodes`]. The edge that lets a kernel be set up early
+/// ([`crate::overlap`]) counts as any other: the kernel reads behind it once
+/// the node before has ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waits {
+    /// The nodes each node has an edge from.
+    from: Vec<Vec<usize>>,
+}
+
+impl Waits {
+    /// Whether node `then` runs behind node `first` in every replay: a path of
+    /// edges leads from `first` to it.
+    #[must_use]
+    pub fn orders(&self, first: usize, then: usize) -> bool {
+        first != then && self.before(then).get(first).is_some_and(|&b| b)
+    }
+
+    /// Nodes that neither wait for `node` nor are waited for by it: 0 on a
+    /// chain, and on a fork's side the nodes of the other one.
+    #[must_use]
+    pub fn beside(&self, node: usize) -> usize {
+        let before = self.before(node);
+        (0..self.from.len())
+            .filter(|&n| n != node && !before[n] && !self.orders(node, n))
+            .count()
+    }
+
+    /// Of every node, whether a path of edges leads from it to `node`.
+    fn before(&self, node: usize) -> Vec<bool> {
+        let mut seen = vec![false; self.from.len()];
+        let mut open = vec![node];
+        while let Some(n) = open.pop() {
+            for &f in self.from.get(n).into_iter().flatten() {
+                if !std::mem::replace(&mut seen[f], true) {
+                    open.push(f);
+                }
+            }
+        }
+        seen
+    }
+
+    /// The most nodes on one path of edges; `None` when the edges close a
+    /// ring.
+    fn longest(&self) -> Option<usize> {
+        let n = self.from.len();
+        let mut after: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (t, from) in self.from.iter().enumerate() {
+            for &f in from {
+                after[f].push(t);
+            }
         }
         // Longest path by topological order: a node's depth is one more than
         // its deepest dependency's.
-        let mut depth = vec![1usize; handles.len()];
-        let mut ready: Vec<usize> = (0..handles.len()).filter(|&i| waits[i] == 0).collect();
+        let mut waits: Vec<usize> = self.from.iter().map(Vec::len).collect();
+        let mut depth = vec![1usize; n];
+        let mut ready: Vec<usize> = (0..n).filter(|&i| waits[i] == 0).collect();
         let mut done = 0usize;
         while let Some(v) = ready.pop() {
             done += 1;
@@ -286,15 +351,7 @@ impl Graph {
                 }
             }
         }
-        if done != handles.len() {
-            return Err(GpuError::state(WHAT, "an acyclic template"));
-        }
-        Ok(depth.into_iter().max().unwrap_or(0))
-    }
-
-    /// The template's node handles, in the order `cuGraphGetNodes` returns them.
-    fn handles(&self) -> Result<Vec<sys::CUgraphNode>, GpuError> {
-        template_nodes(self.graph)
+        (done == n).then(|| depth.into_iter().max().unwrap_or(0))
     }
 }
 
@@ -1793,8 +1850,8 @@ impl Drop for Graph {
 #[cfg(test)]
 mod tests {
     use super::{
-        Branch, FLAG_WAIT_OPS, Graph, HostFlags, KernelNode, NodeInfo, StagedRows, capturing,
-        census_over, cu, histogram, in_place_flags, variant_census,
+        Branch, FLAG_WAIT_OPS, Graph, HostFlags, KernelNode, NodeInfo, StagedRows, Waits,
+        capturing, census_over, cu, histogram, in_place_flags, variant_census,
     };
     use crate::DeviceBufferRaw;
     use crate::{DeviceTensor, Gpu, GpuError, Q8Act, capsync};
@@ -2140,6 +2197,28 @@ mod tests {
         );
     }
 
+    /// The fork of `hw_a_fork_left_open_runs_on_until_its_rejoin`, written out: main 0, 2, 4, 5 and the branch's 1 and
+    /// 3, of which main meets 1 and rejoins 3. Mutants: [`Waits::orders`] over one edge alone; `beside` counting one
+    /// side; the last node without the rejoin's edge.
+    #[test]
+    fn a_node_waits_for_what_a_path_of_edges_leads_from() {
+        let mut waits = Waits {
+            from: vec![vec![], vec![0], vec![0], vec![1], vec![2, 1], vec![4, 3]],
+        };
+        assert!(waits.orders(0, 5) && waits.orders(1, 4) && waits.orders(3, 5));
+        assert!(!waits.orders(3, 4) && !waits.orders(4, 3) && !waits.orders(5, 0));
+        assert!(!waits.orders(2, 2), "a node does not wait for itself");
+        let beside = |w: &Waits| (0..6).map(|n| w.beside(n)).collect::<Vec<_>>();
+        assert_eq!(beside(&waits), [0, 1, 2, 2, 1, 0]);
+        assert_eq!(waits.longest(), Some(4));
+        // Without the rejoin nothing waits for the branch's last node.
+        waits.from[5] = vec![4];
+        assert!(!waits.orders(3, 5));
+        assert_eq!(beside(&waits), [0, 1, 2, 3, 1, 1]);
+        waits.from[0] = vec![5];
+        assert_eq!(waits.longest(), None, "a ring");
+    }
+
     /// A fork met and left open: main's next node waits for what the branch
     /// held at the meet and runs beside what it takes after it, until the
     /// rejoin. A second fork is refused by name while one is left open, so is
@@ -2180,9 +2259,17 @@ mod tests {
         assert_eq!(graph.node_count(), 6, "the captured nodes");
         assert_eq!(graph.span().expect("the span"), 4, "two pairs side by side");
         assert_eq!(edge_count(&graph), 7, "the meet's edge among them");
+        let beside = |graph: &Graph| {
+            let waits = graph.waits().expect("the waits");
+            let mut beside: Vec<usize> = (0..graph.node_count()).map(|n| waits.beside(n)).collect();
+            beside.sort_unstable();
+            beside
+        };
+        assert_eq!(beside(&graph), [0, 0, 1, 1, 2, 2], "the forks' nodes");
         // A walk that ends before its rejoin leaves the capture whole and the branch free.
         let cut = Graph::capture(&stream, |s| walk(s, &mut branch, false)).expect("a capture");
         assert_eq!(cut.node_count(), 5, "the nodes of a walk cut short");
+        assert_eq!(beside(&cut), [0, 1, 1, 2, 2], "no node joins them");
         branch
             .fork()
             .expect("a free branch")
