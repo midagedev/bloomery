@@ -2327,7 +2327,9 @@ gate-gpu-qwen4exp-e2e:
 # script pins by SHA-256, made under $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4 when absent); it needs no reference, holds
 # every expert on the card, and carries no fixture key, so the recipe names it under the real tier. The second run is the
 # script's `--routed` file (2.1 GB, qwen4exp-synth4-routed.gguf): Q2_0, Q3_K and Q2_K routed gates and ups in one load, so clause
-# (g)'s ubatch walk reads both activation forms of the prompt GEMM against the step's launches.
+# (g)'s ubatch walk reads both activation forms of the prompt GEMM against the step's launches. Both files' ple_key and
+# ple_value are BF16: clause (e) reads off the captured graphs' edges that the two products run ahead of the PLE site's layer
+# and that the site's gate waits for both (the e2e gate's Q8_0 pair stays in the chain).
 [group('solo-real')]
 gate-gpu-qwen4exp-narrow:
     BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py "$S" && python3 tools/ref/synth-qwen4.py --routed "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4-routed.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow'

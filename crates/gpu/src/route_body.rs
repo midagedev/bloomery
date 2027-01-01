@@ -2486,7 +2486,7 @@ crate::sigmoid_router_instance! {
     /// of `sigmoid_128_6` at another expert and pick count (`exp_probs_b`
     /// steering the selection only, the kept unbiased scores renormalized,
     /// scale 1). Its 28 experts a selecting lane and 16 rounds are inside the
-    /// generic bodies' limits (`⌈E / 32⌉ <= 32`, one `u32` of taken bits). A
+    /// generic bodies' limits (`⌈E / 32⌉ <= 32`). A
     /// non-finite selection value writes NaN weights, so the finite rank order
     /// is not a defined pick.
     pub mod sigmoid_896_16 {
@@ -2507,7 +2507,7 @@ crate::sigmoid_router_instance! {
     /// every architecture whose file carries no `expert_weights_norm_eps`. The
     /// launch's `scale` is the file's `expert_weights_scale`. Its 16 experts a
     /// selecting lane and 16 rounds are inside the generic bodies' limits
-    /// (`⌈E / 32⌉ <= 32`, one `u32` of taken bits). A non-finite selection value
+    /// (`⌈E / 32⌉ <= 32`). A non-finite selection value
     /// writes NaN weights, so the finite rank order is not a defined pick.
     pub mod sigmoid_512_16 {
         experts: 512,

@@ -2910,7 +2910,7 @@ impl Body38 {
     }
 
     /// The captured step's nodes ([`super::program38`]'s launches and the PLE
-    /// rows' arrival at each PLE site, [`StagedRows`]), how many of them are
+    /// rows' arrival for each PLE site, [`StagedRows`]), how many of them are
     /// stream memory-operation batches (the go and the wait of each layer
     /// with a host leg, [`Card38::hostless`], and each arrival's wait), and
     /// how many are copies (each arrival's row, and a draft tap's that copies:
@@ -3832,7 +3832,7 @@ impl Body38 {
 
     /// The captured verify's nodes at `m` rows: its walk's launches
     /// ([`super::program38`]'s count) and its PLE rows' arrival
-    /// ([`PLE_ARRIVAL_NODES`]) at each PLE site.
+    /// ([`PLE_ARRIVAL_NODES`]) for each PLE site.
     #[must_use]
     pub fn verify_launches(&self, m: usize) -> usize {
         let sites = self.plans.iter().filter(|p| p.ple.is_some()).count();
@@ -8265,7 +8265,8 @@ impl ChainBody for Body38 {
     /// stands drained by the readback of the step before; a run of several
     /// tokens waits here for each step's walk). Once it is sent the step is
     /// launched ([`Body38::launch`]) and its PLE rows are due: they arrive at
-    /// its PLE site, delivered once the walk is enqueued
+    /// its PLE site or, where the site's products run ahead of it, beside the
+    /// layer before ([`super::program38`]), delivered once the walk is enqueued
     /// ([`Body38::deliver_ple`]), so their read runs under the walk's launch
     /// and the layers before the site. What follows enqueues or replays its
     /// chain.
@@ -8997,8 +8998,9 @@ impl TierBody for Body38 {
     }
 
     /// A launched step's or verify's PLE rows delivered first
-    /// ([`Body38::deliver_ple`]): the host legs its walk serves come after
-    /// its PLE site.
+    /// ([`Body38::deliver_ple`]), then the host legs its walk serves: every leg
+    /// from the PLE site's layer on waits for the rows, in either place the
+    /// walk takes them.
     fn serve_chain(&mut self, chain: Chain) -> Result<(), GpuError> {
         let delivered = self.deliver_ple();
         let served = self.hybrid.serve_captured_of(chain);
@@ -9012,11 +9014,12 @@ impl Body38 {
     /// stores stand: the ids checked as a prompt's are, the PLE rows named,
     /// the arrival's flag lowered, the record copied to the pass arena, then
     /// the verify launched ([`Body38::launch`]) and left waiting for its
-    /// commit and for its PLE rows, which arrive at its PLE site
-    /// ([`StagedRows`]): the host reads and delivers them once the walk is
-    /// enqueued ([`Body38::deliver_ple`]), so their read runs under the
-    /// layers before the site. Its graph's launch follows this plan with no
-    /// body call between. Refused by name
+    /// commit and for its PLE rows, which arrive at its PLE site or, where the
+    /// site's products run ahead of it, beside the layer before
+    /// ([`super::program38`], [`StagedRows`]): the host reads and delivers them
+    /// once the walk is enqueued ([`Body38::deliver_ple`]), so their read runs
+    /// under the layers before the site. Its graph's launch follows this plan
+    /// with no body call between. Refused by name
     /// before anything moves: a slot map with a routed expert on a tier card
     /// ([`MapCheck::refuse`]), another row count, the taps armed, a verify
     /// already waiting, a position other than the stores' or past them, an

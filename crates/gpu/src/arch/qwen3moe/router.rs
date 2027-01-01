@@ -693,14 +693,6 @@ pub mod gated {
             (1, shape::LANE_PICKS)
         )
     );
-    // Each lane's taken experts are the bits of one u32, one per `j`, and its
-    // rescan walks them four at a time.
-    const _: () = assert!(
-        PER_LANE <= 32
-            && PER_LANE_WIDE <= 32
-            && PER_LANE.is_multiple_of(4)
-            && PER_LANE_WIDE.is_multiple_of(4)
-    );
     // The fused and norm-fused grids are one block per row, and the norm
     // quantizes group `g` in block `g` — row `t`'s group `g` in block
     // `t · (k / 128) + g` at more than one row.
@@ -3164,18 +3156,21 @@ pub mod gated {
             }
         }
 
-        /// The split entries' outputs are the same bits at every grid, one row
-        /// a block to sixteen: logits, probabilities, ids and weights of 1, 3
-        /// and 8 tokens at 256 and 512 experts, over F32 and BF16 weights; and
-        /// a BF16 weight's over F32 activations are its over their pairs, each
-        /// value rounded to nearest even as `elem::to_bf16_pairs` packs them, on
-        /// a device of [`crate::dense_mma`], whose fused entry it is.
+        /// The split entries' outputs are the same bits at every grid their
+        /// launches take, the grid read off each launch: over pairs one row a
+        /// block to sixteen, over F32 activations [`LEAST_ROWS_F32`] to sixteen.
+        /// Logits, probabilities, ids and weights of 1, 3 and 8 tokens at 256
+        /// and 512 experts, over F32 and BF16 weights; and a BF16 weight's over
+        /// F32 activations are its over their pairs, each value rounded to
+        /// nearest even as `elem::to_bf16_pairs` packs them, on a device of
+        /// [`crate::dense_mma`], whose fused entry it is.
         ///
         /// Mutants, each red at "8 rows a block: logits": the body's `row0` by
         /// [`FRAGMENT_ROWS`] instead of `per`; `off < per` left out. Red at
         /// "f32 activations, 1 tokens, 16 rows a block: logits against the
         /// pairs'": the two values of one of [`F32Vecs`]' pairs exchanged, or
-        /// cut to BF16 (`cvt_rz_bf16x2_f32`) instead of rounded.
+        /// cut to BF16 (`cvt_rz_bf16x2_f32`) instead of rounded. Red at "8 rows a
+        /// block: the grid": a fused launch of [`FRAGMENT_ROWS`] at least.
         #[test]
         #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
         fn hw_a_pairs_router_is_its_bits_at_every_rows_a_block() {
@@ -3225,28 +3220,42 @@ pub mod gated {
                 }
                 let mut of_bf16: HashMap<usize, [Vec<u32>; 4]> = HashMap::new();
                 for (entry, weight, fused) in entries {
+                    let least = if fused {
+                        LEAST_ROWS_F32
+                    } else {
+                        LEAST_ROWS_PAIRS
+                    };
                     for m in [1usize, 3, tokens] {
                         // The fused launch's are the bits the pairs of its rows left.
                         let mut want = fused.then(|| of_bf16[&m].clone());
                         let held_to = if fused { "the pairs'" } else { "16 rows'" };
-                        for per in [16usize, 8, 4, 2, 1] {
+                        for per in [16usize, 8, 4, 2, 1].into_iter().filter(|&p| p >= least) {
                             // The fewest units that give a launch these rows a block.
                             kernels.sms = if per == FRAGMENT_ROWS {
                                 1
                             } else {
                                 experts / per + 1
                             };
-                            assert_eq!(rows_a_block(experts, kernels.sms, 1), per);
+                            let at = format!("{experts} {entry}, {m} tokens, {per} rows a block");
                             let mut out = RouterOut::with_tokens(s, dims, m).expect("the outputs");
                             let sink = gpu.unlabelled_sink();
-                            if fused {
-                                kernels.enqueue_fused(s, weight, &values, m, sink, &mut out)
-                            } else {
-                                kernels.enqueue_pairs(s, weight, &pairs, m, sink, &mut out)
-                            }
-                            .expect("a router launch");
+                            let launch = gpu
+                                .capture(|s| {
+                                    if fused {
+                                        kernels.enqueue_fused(s, weight, &values, m, sink, &mut out)
+                                    } else {
+                                        kernels.enqueue_pairs(s, weight, &pairs, m, sink, &mut out)
+                                    }
+                                })
+                                .expect("a router launch");
+                            let nodes = launch.nodes().expect("the launch's node");
+                            let grids: Vec<Option<u32>> = (nodes.iter())
+                                .map(|n| n.kernel.as_ref().map(|k| k.grid[0]))
+                                .collect();
+                            let blocks = (experts / per + 1) as u32;
+                            assert_eq!(grids, [Some(blocks)], "{at}: the grid");
+                            launch.launch(s).expect("its replay");
                             s.synchronize().expect("synchronized");
-                            let at = format!("{experts} {entry}, {m} tokens, {per} rows a block");
                             assert_eq!(gpu.take_fault().expect("the fault word"), None, "{at}");
                             let bits = |v: &DeviceBuffer<f32>| -> Vec<u32> {
                                 let v = v.to_host_vec(s).expect("read back");

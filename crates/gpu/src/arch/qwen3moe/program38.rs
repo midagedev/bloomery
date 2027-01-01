@@ -16,7 +16,8 @@
 //!   starts every stream from the embedding); on the PLE layer the previous
 //!   combine alone, the PLE site into the other stream buffer, then a plain
 //!   mix (its key and value, over rows the host delivers after the launch, on
-//!   a branch of their own from the layer before); the mixer — the gated
+//!   a branch of their own from the layer before, where each reads those rows
+//!   alone); the mixer — the gated
 //!   delta rule ([`GdnPlan`]) or the selecting attention ([`QsaPlan`]), the
 //!   projection it reads last (the delta rule's `z`, the attention's q) on
 //!   the walk's [`Branch`] beside its other launches up to that read; the

@@ -8,12 +8,11 @@
 //! names the entries written so. An entry that does not wait would read what is not written yet, so no other kernel gets
 //! such an edge, and a lib test holds the table to the compiled code both ways.
 //!
-//! The wait orders plain `ld.global` loads, and the `cp.async` copies issued behind it, which the memory model holds as
-//! it does those. A slice the kernel only reads is compiled to `ld.global.nc`, outside that model, and the assembler
-//! lifts those over the wait, so an early entry hands every slice a launch before it may write to
-//! `cores::still_written`. [`EARLY`] says of each slice an entry reads which kind it is, and a second lib test traces
-//! every load and every such copy of the compiled entries to its slice: one of a written slice that is `.nc`, or ahead
-//! of the wait, is red. A third says when an edge may be made at all ([`set_up_early`]).
+//! The wait orders plain `ld.global` loads only. A slice the kernel only reads is compiled to `ld.global.nc`, outside the
+//! memory model, and the assembler lifts those over the wait, so an early entry hands every slice a launch before it may
+//! write to `cores::still_written`. [`EARLY`] says of each slice an entry reads which kind it is, and a second lib test
+//! traces every load of the compiled entries to its slice: one of a written slice that is `.nc`, or ahead of the wait, is
+//! red. A third says when an edge may be made at all ([`set_up_early`]).
 //!
 //! That a settled slice is one is a fact of the graph, not of the kernel, so each capture reads it off its own launches:
 //! a launch that may still run once an early one is set up, and writes what that one takes for settled, is an error that
@@ -1234,11 +1233,11 @@ pub(crate) mod tests {
         traced(text).0
     }
 
-    /// The loads of the entry `text`, from its name to the end of its body, in order, a `cp.async` one of what it copies
-    /// from, and what the address of each of its stores to the card's memory is made of ([`Load::of`]). An address is
-    /// followed back over the 64-bit registers to the parameters it comes from: over the last assignment ahead of it in
-    /// its own block, or over every one of a register that the block does not assign. (A refused vector view's pointer is
-    /// copied from one slice's register into another's before the first is given its own.)
+    /// The loads of the entry `text`, from its name to the end of its body, in order, and what the address of each of its
+    /// stores to the card's memory is made of ([`Load::of`]). An address is followed back over
+    /// the 64-bit registers to the parameters it comes from: over the last assignment ahead of it in its own block, or
+    /// over every one of a register that the block does not assign. (A refused vector view's pointer is copied from one
+    /// slice's register into another's before the first is given its own.)
     fn traced(text: &str) -> (Vec<Load>, Vec<u64>) {
         let (signature, body) = text.split_once("\n{").expect("an entry's body");
         let slices: Vec<&str> = signature
@@ -1282,13 +1281,6 @@ pub(crate) mod tests {
                 let (to, from) = args.split_once(',').expect("a parameter");
                 let slice = slices.iter().position(|s| names(from).any(|n| n == *s));
                 (to, Vec::new(), slice.map_or(0, |i| 1 << i))
-            } else if kind("cp.async.") && is("global") {
-                // `[to], [from], bytes`: it reads the card's memory and assigns no register.
-                let (_, at) = args.split_once("],").expect("where it copies to");
-                let at = at.split(']').next().expect("where from");
-                let regs: Vec<String> = names(at).map(held).collect();
-                reads.push((regs, false, false, waited));
-                continue;
             } else if kind("st.") || kind("bra") || kind("setp") || kind("//") {
                 continue;
             } else {
@@ -1416,8 +1408,9 @@ pub(crate) mod tests {
             };
             wrong.push(format!("{}: load {i} is one {what}: {l:?}", e.entry));
         }
-        // What it writes, the launch before may still read; and what a function it calls does is not in this text. After
-        // a walk of no pass, which no launch asks for, an entry stores its zeros and reads them back without a wait.
+        // What it writes, the launch before may still read; what a function it calls does is not in this text; and
+        // [`traced`] follows no copy into the block's memory, which reads the card's as a load does. After a walk of no
+        // pass, which no launch asks for, an entry stores its zeros and reads them back without a wait.
         let (_, body) = text.split_once("\n{").expect("an entry's body");
         let lines: Vec<&str> = body.lines().collect();
         for (i, waits) in ahead_of_wait(body) {
@@ -1430,8 +1423,12 @@ pub(crate) mod tests {
                 ));
             }
         }
-        for l in lines.iter().filter(|l| parted(l).0.starts_with("call")) {
-            wrong.push(format!("{}: a call: {l}", e.entry));
+        for l in &lines {
+            for (op, what) in [("call", "a call"), ("cp.async.", "a copy")] {
+                if parted(l).0.starts_with(op) {
+                    wrong.push(format!("{}: {what}: {l}", e.entry));
+                }
+            }
         }
         for i in e.written {
             if !loads.iter().any(|l| l.of & !TABLE == 1 << i) {
@@ -1446,8 +1443,7 @@ pub(crate) mod tests {
     /// to nothing); `nc` false; `waited` true from the start; a first pass's branch taken for one on any counter, on either
     /// side, or for no wait; a sum taken for 0 by one of the two; a load in `ld.global` alone; [`READ`] taken as 0; the
     /// stores left unread, an atomic among them, or read on a way with no pass; a register followed over every assignment
-    /// of it, or over the last one past a block's start or a predicate; a copy read by where it copies to, left unread, or
-    /// taken for an assignment.
+    /// of it, or over the last one past a block's start or a predicate; a copy not named.
     #[test]
     fn a_load_is_followed_to_its_slice() {
         const TEXT: &str = "tiny(
@@ -1568,21 +1564,6 @@ $L__BB0_2:
             let more = format!("{early}\n\t{op} \t%r8, [%rd2];");
             assert!(with(early, &more).contains("ahead of the wait"), "{op}");
         }
-        // A copy into the block's memory: of the written slice behind the wait and ahead of it, and one to where a
-        // register points that a load takes its address from next.
-        let copy = "cp.async.cg.shared.global \t[%rd13], [%rd6], 16";
-        assert_eq!(with(plain, copy), "");
-        for from in ["%rd2", "%rd2+16"] {
-            let more = format!("cp.async.cg.shared.global \t[%rd1], [{from}], 16;\n\t{early}");
-            assert!(with(early, &more).contains("ahead of the wait"), "{from}");
-        }
-        let table = "mov.b64 \t%rd9, __device_global_0;";
-        let onto = format!("{table}\n\tcp.async.cg.shared.global \t[%rd9], [%rd6], 16;");
-        assert_eq!(with(table, &onto), "");
-        let copied = TEXT
-            .replace("ld.global.v4.b32 \t{%r2, %r3, %r4, %r5}, [%rd5]", copy)
-            .replace(plain, copy);
-        assert_eq!(faults(&TINY, &copied), [""; 0]);
         let spilled = with(
             "mul.wide.u32 \t%rd8, %r1, 4",
             "ld.local.b64 \t%rd8, [%SP+8]",
@@ -1601,6 +1582,8 @@ $L__BB0_2:
         }
         let called = with("\tret;", "\tcall.uni (), helper, (param0);\n\tret;");
         assert!(called.contains("a call"));
+        let copy = "\tcp.async.cg.shared.global \t[%rd1], [%rd2], 16;\n\tret;";
+        assert!(with("\tret;", copy).contains("a copy"));
         // A walk of no pass.
         let none = TEXT
             .replace("$L__BB0_1:", "\t@%p4 bra \t$L__BB0_3;\n$L__BB0_1:")

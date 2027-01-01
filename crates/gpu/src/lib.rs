@@ -191,7 +191,7 @@ pub mod words;
 pub use fault::{FAULT_NONE, FAULT_WORDS, Fault, FaultSink, FaultSite, LAYER_HEAD, LAYER_NONE};
 pub use graph::{
     Branch, FLAG_WAIT_OPS, FamilyLaunches, Graph, HostFlags, KERNEL_VARIANTS, KernelNode,
-    MappedHost, NodeInfo, StagedRows, VariantCensus, capture_template, capturing, histogram,
+    MappedHost, NodeInfo, StagedRows, VariantCensus, Waits, capture_template, capturing, histogram,
     mem_batch, node_info, op_add, op_barrier_sys, op_wait_geq, op_write, variant_census,
 };
 pub use model::{GpuModel, Slots};
