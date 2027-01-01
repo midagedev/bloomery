@@ -28,6 +28,7 @@ use gguf::GgmlType;
 
 pub mod arm;
 pub(crate) mod fp8;
+pub mod int8;
 pub mod sites;
 pub(crate) mod stack;
 

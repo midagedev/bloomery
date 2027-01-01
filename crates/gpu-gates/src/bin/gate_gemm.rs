@@ -4241,6 +4241,7 @@ mod gate {
                     || nvfp4_gate_up_arm(gpu, arm)?
                     || q4k_gate_up_arm(gpu, arm)?
                     || twin_arms(gpu, arm)?
+                    || int8_arms(gpu, arm)?
                     || gate_up_pair_arm(gpu, arm)?
                     || down_pair_arm(gpu, arm)?
                     || kq_dense_arm(gpu, arm)?
@@ -4943,6 +4944,170 @@ mod gate {
                 today / mean(6),
                 today / (mean(6) - mean(4) / 2.0),
             );
+            if let Some(fault) = gpu.take_fault()? {
+                return Err(format!("{op}: a launch raised {fault:?}").into());
+            }
+            Ok(())
+        }
+
+        /// The int8 twin's arms (`--bench-arm int8`, or `int8_<shape>_<type>` for one): a dense matrix's product over its
+        /// file's own codes decoded once ([`bloomery_gpu::gemm::Int8Twin`]), beside the file's product and the MXFP8
+        /// twin's. `qkv` is 10240 × 2560 and `out` 2560 × 6144, each under 4,096 rows. The file's product runs first and
+        /// last. `rel_rms` is an output's distance from the file's product, whose activations take a scale a 128 values
+        /// where the int8 twin's take one a 32.
+        fn int8_arms(gpu: &bloomery_gpu::Gpu, arm: &str) -> Result<bool, GateError> {
+            use super::{GemmWeight, GgmlType};
+            const CASES: [(&str, &str, GgmlType); 4] = [
+                ("qkv", "q6k", GgmlType::Q6_K),
+                ("out", "q6k", GgmlType::Q6_K),
+                ("qkv", "iq4xs", GgmlType::IQ4_XS),
+                ("out", "iq3s", GgmlType::IQ3_S),
+            ];
+            let mut ran = false;
+            for (shape, word, ggml) in CASES {
+                if arm == "int8" || arm == format!("int8_{shape}_{word}") {
+                    ran = true;
+                    int8_case(gpu, shape, word, (ggml, GemmWeight::from_ggml(ggml)?))?;
+                }
+            }
+            Ok(ran)
+        }
+
+        /// One case of [`int8_arms`].
+        fn int8_case(
+            gpu: &bloomery_gpu::Gpu,
+            shape: &str,
+            word: &str,
+            (ggml, ty): (super::GgmlType, super::GemmWeight),
+        ) -> Result<(), GateError> {
+            use bloomery_gpu::gemm::{
+                Gemm32Kernels, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels, GemmRoute,
+                Int8Twin, MmaForm, TWIN_SLOTS, TwinArm,
+            };
+            let (rows, k, cols) = match shape {
+                "out" => (2560usize, 6144usize, 4096usize),
+                _ => (10240, 2560, 4096),
+            };
+            let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+            let gk = GemmKernels::load(gpu.context())?;
+            let g32 = Gemm32Kernels::load(gpu.context())?;
+            let words = k / 256 * ty.block_bytes() / 4;
+            let mut ws = Vec::with_capacity(TWIN_SLOTS);
+            for seed in 0..TWIN_SLOTS as u64 {
+                let v = super::bytes_to_words(&super::synthetic(ty, rows * k / 256, 0x1d8e + seed));
+                ws.push(DeviceTensor::<u32>::upload(stream, &v, rows, words)?);
+            }
+            let xs = DeviceBuffer::<f32>::from_host(stream, &fill_pattern_f32(cols * k))?;
+            let mut act = GemmAct::new(stream, cols, k)?;
+            let mut act8 = GemmAct32::new(stream, cols, k)?.with_form(stream, MmaForm::Mxfp8)?;
+            let mut route = GemmRoute::new(stream, cols, 1)?;
+            gk.enqueue_route_dense(stream, cols, &mut route, sink)?;
+            gpu.enqueue_quantize_gemm(&xs, cols, &mut act, sink)?;
+            g32.enqueue_quantize_gemm32(stream, &xs, cols, &mut act8, sink)?;
+            g32.enqueue_mxfp8_cols(stream, &xs, cols, &mut act8)?;
+            let mut y = DeviceBuffer::<f32>::zeroed(stream, cols * rows)?;
+            let mut fp8 = TwinArm::new(gpu, 1, (rows, k))?;
+            let mut int8 = Int8Twin::new(gpu, TWIN_SLOTS, (rows, k), cols)?;
+            int8.columns(stream, &act8, cols)?;
+            for (at, w) in ws.iter().enumerate() {
+                fp8.write_fp8(gpu, at, (ggml, w))?;
+                int8.write(gpu, at, (ggml, w))?;
+            }
+            let file = |s: &CudaStream, at: usize, y: &mut DeviceBuffer<f32>| {
+                gk.enqueue_gemm(
+                    s,
+                    GemmArgs {
+                        ty,
+                        w: &ws[at],
+                        rows_per_expert: rows,
+                        act: &act,
+                        route: &route,
+                        input: GemmInput::PerSlot,
+                        y,
+                    },
+                )
+            };
+            // The matrices in turn, across a case's bursts.
+            let turn = std::cell::Cell::new(0usize);
+            let next = || {
+                let at = turn.get();
+                turn.set((at + 1) % TWIN_SLOTS);
+                at
+            };
+            let fp8_in = (&xs, &act8, cols);
+            let us = [
+                ("file", burst(stream, &mut |s| file(s, next(), &mut y))?),
+                (
+                    "fp8_gemm",
+                    burst(stream, &mut |s| {
+                        fp8.gemm_fp8((&g32, s), next(), fp8_in, &mut y)
+                    })?,
+                ),
+                (
+                    "int8_write",
+                    burst(stream, &mut |_| {
+                        let at = next();
+                        int8.write(gpu, at, (ggml, &ws[at]))
+                    })?,
+                ),
+                (
+                    "int8_gemm",
+                    burst(stream, &mut |s| int8.gemm(s, next(), &act8, &mut y))?,
+                ),
+                (
+                    "int8_write_gemm",
+                    burst(stream, &mut |s| {
+                        let at = next();
+                        int8.write(gpu, at, (ggml, &ws[at]))?;
+                        int8.gemm(s, at, &act8, &mut y)
+                    })?,
+                ),
+                (
+                    "file_again",
+                    burst(stream, &mut |s| file(s, next(), &mut y))?,
+                ),
+            ];
+            let op = format!("int8_{shape}_{word}");
+            let macs = (cols * rows * k) as f64;
+            for (what, (lo, mean, hi)) in us {
+                let rate = if what.ends_with("write") {
+                    0.0
+                } else {
+                    macs / mean / 1e6
+                };
+                println!(
+                    "bench op={op} arm={what} us_min={lo:.1} us_mean={mean:.1} us_max={hi:.1} tmac_s={rate:.1}"
+                );
+            }
+            file(stream, 0, &mut y)?;
+            let want = y.to_host_vec(stream)?;
+            fp8.gemm_fp8((&g32, stream), 0, fp8_in, &mut y)?;
+            let got8 = y.to_host_vec(stream)?;
+            int8.gemm(stream, 0, &act8, &mut y)?;
+            let got = y.to_host_vec(stream)?;
+            let rel = |got: &[f32]| {
+                let (mut d, mut n) = (0.0f64, 0.0f64);
+                for (g, w) in got.iter().zip(&want).take(1024 * rows) {
+                    d += (f64::from(*g) - f64::from(*w)).powi(2);
+                    n += f64::from(*w).powi(2);
+                }
+                (d / n).sqrt()
+            };
+            let (rel_fp8, rel_int8) = (rel(&got8), rel(&got));
+            let today = (us[0].1.1 + us[5].1.1) / 2.0;
+            println!(
+                "bench op={op} rows={rows} k={k} cols={cols} rel_rms_fp8={rel_fp8:.4} rel_rms_int8={rel_int8:.4} \
+                 x_fp8={:.3} x_int8={:.3} x_int8_once={:.3}",
+                today / us[1].1.1,
+                today / us[3].1.1,
+                today / us[4].1.1,
+            );
+            if rel_int8.is_nan() || rel_int8 > 0.02 {
+                return Err(format!(
+                    "{op}: the int8 product is {rel_int8:.4} from the file's, over 0.02: a write or a product is wrong"
+                )
+                .into());
+            }
             if let Some(fault) = gpu.take_fault()? {
                 return Err(format!("{op}: a launch raised {fault:?}").into());
             }
