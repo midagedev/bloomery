@@ -161,7 +161,8 @@
 //!   is gone: every row as above, no more graphs held than `SlotRows::HELD_PASSES`, and the 8-slot pass's nodes within what the
 //!   plan counts (`pass_graphs`) on the default arms.
 //! - `slots_graph_is_eager_<load>_<arm>`: `slots_together`'s passes captured and replayed, every row the eager pass's bit for bit;
-//!   a slot more adds [`SEQ_LAUNCHES`] launches a layer to a captured pass and nothing else. The launches of a step are printed.
+//!   a slot more adds [`SEQ_LAUNCHES`] launches a layer to a captured pass and nothing else but, past four slots of a file with
+//!   Q4_K or Q6_K sites, their token-major copies ([`TOKEN_MAJOR`]). The launches of a step are printed.
 //! - `slots_refused_<load>`: refused by name, with every sequence's next step then its next step alone bit for bit: an id past the
 //!   vocabulary, armed taps, armed draft taps, a sequence that stands elsewhere, the second range of a pass whose first is sound,
 //!   and rows past the context; and before the load made its prompt pass, a pass of two slots.
@@ -2205,6 +2206,10 @@ mod gate {
     /// The launches a slot adds to each layer of a pass: its append, its attention's segments and their merge.
     const SEQ_LAUNCHES: usize = 3;
 
+    /// The entry that copies a row-major product token-major: a Q4_K or Q6_K site's launch at two to four columns goes without
+    /// it and at more needs it (`bloomery_gpu::site::by_name_extra`).
+    const TOKEN_MAJOR: &str = "token_major";
+
     /// The full-attention layer's keys and values on the GGUF cut's slot load.
     const SLOTS_KV: KvPair = KvPair {
         k: KvSideFmt::Hq4,
@@ -2373,7 +2378,7 @@ mod gate {
         name: &str,
         seqs: &[SlotSeq],
         (band, w4a16): (f64, u64),
-        (vocab, layers): (usize, usize),
+        (vocab, layers, by_row): (usize, usize, bool),
     ) -> Result<(), GateError> {
         m.set_mode(StepMode::Eager);
         let alone = slots_alone(m, health, seqs, vocab)?;
@@ -2465,31 +2470,43 @@ mod gate {
             .zip(&eager.rows)
             .filter(|(a, b)| same_bits(a, b))
             .count();
+        // A pass's launches, and the token-major copies among them, which the site's rule gives by the columns.
         let mut launches = [0usize; 3];
-        for (n, pass) in launches.iter_mut().zip(TOGETHER) {
-            let nodes = m.slots_graph_nodes(pass)?;
-            *n = nodes.iter().filter(|n| n.kernel.is_some()).count();
+        let mut copies = [0usize; 3];
+        for ((n, c), pass) in launches.iter_mut().zip(&mut copies).zip(TOGETHER) {
+            for kernel in m
+                .slots_graph_nodes(pass)?
+                .iter()
+                .filter_map(|n| n.kernel.as_ref())
+            {
+                *n += 1;
+                *c += usize::from(kernel.name == TOKEN_MAJOR);
+            }
         }
+        let others = std::array::from_fn::<_, 3, _>(|i| launches[i] - copies[i]);
         let step = m
             .step_graph_nodes()?
             .iter()
             .filter(|n| n.kernel.is_some())
             .count();
-        let [two, four, eight] = launches;
+        let [two, four, eight] = others;
         let a_slot = SEQ_LAUNCHES * layers;
         check(
             ok,
             &format!("slots_graph_is_eager_{name}"),
             &format!(
-                "{same}/{} rows bit for bit the eager passes'; launches at 2, 4 and 8 slots {two}, {four} and {eight} ({a_slot} a \
-                 slot), a step's {step}",
+                "{same}/{} rows bit for bit the eager passes'; launches at 2, 4 and 8 slots {launches:?}, {copies:?} of them \
+                 token-major copies, the others {two}, {four} and {eight} ({a_slot} a slot), a step's {step}",
                 eager.rows.len()
             ),
             same == eager.rows.len()
                 && graph.rows.len() == eager.rows.len()
                 && two > 2 * a_slot
                 && four == two + 2 * a_slot
-                && eight == two + 6 * a_slot,
+                && eight == two + 6 * a_slot
+                && copies[0] == copies[1]
+                && copies[2] >= copies[1]
+                && (by_row || copies[2] == copies[1]),
         );
         let nodes = m.slots_graph_nodes(TOGETHER[2])?.len();
         let bound = pass_graphs(layers).most_nodes(NonZeroUsize::new(SLOTS).ok_or("no slot")?);
@@ -3197,7 +3214,12 @@ mod gate {
                 m.body(NAME)?.pass().map_or(0, |p| p.slot_words_bytes()),
                 m.body(NAME)?.full_kv()
             );
-            let dims = (vocab, inputs.model.layers);
+            let by_row = inputs
+                .model
+                .tensors
+                .iter()
+                .any(|t| matches!(t.ty, GgmlType::Q4_K | GgmlType::Q6_K));
+            let dims = (vocab, inputs.model.layers, by_row);
             // The five projections of a pass of several served rows run the W4A16 arm on both loads: the folder's NVFP4 sites and
             // the file's Q4_K ones.
             let w4a16 = 5 * inputs.model.layers as u64;
