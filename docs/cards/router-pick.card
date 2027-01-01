@@ -1,0 +1,27 @@
+# The gated router ends in one warp a token that softmaxes its experts and then takes its picks a round each: a walk of the
+# lane's entries out of shared memory and a butterfly of five steps, 10 rounds for Flash-Next's 512 experts, 8 for Qwen4's 256.
+# New forms, every one the old one's bits: `rounds` (the entries stay in registers, a round is two redux.sync), `list` (the used-th
+# greatest of the lanes' greatest bounds the picks, the entries at or above it are listed and ranked once, no rounds), and either
+# behind a softmax whose exps and divisions are in flight together (`_at_once`). The engine's entries are on list_at_once.
+# [measured, traces fnext-u21, qwen4-mtp-u15, RTX 5090] least us a launch: routing alone 6.72 (512/10) and 3.97 (256/8); fused 13.38
+# (median 14.46) and 7.9 to 10.3 (median 12.5 to 12.8).
+# [derived, a latency count of the routing warp at 2.7 GHz with a 0.5 us launch] scan 7.0 and 4.1 us, of which the picks are 12,500
+# and 6,480 cycles and the softmax 4,320 and 2,430. Picks: rounds 1,690 and 1,170, list 1,300 and 1,100; softmax at once 1,840 and
+# 1,300. So the routing alone is 2.1 (rounds) and 2.0 us (list) at 512/10, 1.7 at 256/8, and at one pick 2.9 falls to 1.6 to 1.7.
+# The same warp in the fused launch saves the same 4.9 to 5.1 us there if its share is the routing launch's: `routing_us` of the
+# fused rows says whether it is. Over 48 layers 243 us of Flash-Next's 8.5 ms pass; Qwen4 has 176 of its router's 507 us on the
+# path, so about 35 of the 97 it saves.
+# The run: 32 rows, 8 or 9 graphs of 64 launches, 126 replays a graph: 20 s of launches, under 90 s with the uploads.
+kind: profile
+question: does the routing warp cost a third of its time when no pick waits for the one before it?
+term: list_at_once_saved_us in `kcal routed label=router_fnext_fused_u10_m3`, RTX 5090 (just bench-picks --arm router_)
+unit: us
+predict: 3.8..5.6
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, every arm holds the
+  scan's bits (a mismatch ends the run), and aa_saved_us of the row stays within 0.2
+decide-in: the engine keeps the form with the larger saving, rounds_at_once where the two lie within 0.15 us (it has no fallback
+  and no list), the other forms are deleted, and the A/B of a whole Flash-Next round runs next
+decide-below: routing_us of the same row against the routing launch's own names the cause before anything lands; where routing_us is
+  under 5 the fused launch hides the warp, and the change goes to docs/perf-tried.md unless the whole round's A/B shows a gain
+decide-above: as inside the band, and the scan's latencies in this card are read again from the one-pick rows, since a round costs
+  more than 1,250 cycles
