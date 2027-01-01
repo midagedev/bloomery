@@ -128,7 +128,8 @@ a prompt of two of them through NVFP4 costs is in [`serving.md`](serving.md). Qw
 with BF16 β and α, an IQ1_M or IQ2_S token embedding and an IQ4_XS or Q4_K head. Qwen3.8-Flash-Next takes them in its
 dense weights and its shared expert, whose Q2_0, Q4_0, Q5_0 or IQ4_NL down loads as Q8_0 planes of the same values.
 Those are the types of the `GSQ-RCO` files
-of the two models. GLM-5.3's token embedding may be q4_K, q5_K or q6_K. On GLM-5.3 a
+of the two models. A prompt of the Qwen3.8-27B ones is read through NVFP4 by default, what that costs is in
+[`serving.md`](serving.md) too. GLM-5.3's token embedding may be q4_K, q5_K or q6_K. On GLM-5.3 a
 layer whose down is Q6_K runs its experts on the card beside a card gate and up.
 
 **Recommended** (the configuration the maintainers' numbers in the README ran on): a 32-core AVX2 CPU with 8 DDR4

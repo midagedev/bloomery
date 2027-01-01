@@ -2428,7 +2428,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         class: Class::A,
         kind: Kind::Words(&["file", "fp4", "fp4-weights", "fp4-rows"]),
         default: Unset::Means(
-            "`fp4` where a Glimmer load can run it and no matrix is finer than Q4_K, else `file`",
+            "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, else `file`",
         ),
         doc: "What the matrix products of a long prompt unit read where a site is a low-bit K- or I-quant or \
               Q2_0 (the Glimmer seat reads it, and a dense Qwen3.5 to Qwen3.8 load). `file` reads the file's \
@@ -2446,9 +2446,13 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               product, dense blocks that are NVFP4 as they are or of a type with no twin, a projection or a dense block of a \
               type finer than Q4_K (Q5_K, Q6_K; k and v at Q8_0 aside), an integrated card (GB10), a named \
               `BLOOMERY_PASS_MLP=split`, layers on the host, or a card that holds what the start asks for without the \
-              scratch alone. The load line says why (`pass_weights_why`). Unset, a Qwen3.5 to Qwen3.8 load runs `file`: \
-              on Qwen3.8-27B IQ3_XXS `fp4` stands at 0.0104 from `file` up to 16,384 ids, but at 0.0223 and a \
-              perplexity ratio of 1.037 +- 0.009 at 65,536. \
+              scratch alone. The load line says why (`pass_weights_why`). \
+              On a dense Qwen3.5 to Qwen3.8 load `fp4` goes by where the prompt ends: up to 16,384 ids every low-bit \
+              matrix is read as NVFP4, past it the delta layers' matrices and the attention's k and v keep the file's \
+              values in every unit of that prompt. Unset, a Qwen3.8-27B load runs it where it can, held as a Glimmer load is, and \
+              any other of those models runs `file`. On Qwen3.8-27B IQ3_XXS against `file`: 0.0104 and 1.0029 +- 0.0026 over 30 \
+              documents of up to 16,384 ids; at 65,536 ids, fifteen documents, 0.0064 and 1.0025 +- 0.0026 for a prompt sent \
+              at once, 0.0064 and 1.0083 +- 0.0037 for one whose first 16,384 ids an earlier turn read. \
               With `fp4` the dense blocks run the fused launch \
               (`BLOOMERY_PASS_MLP`) and a unit is 2,048 rows unless `BLOOMERY_PASS_ROWS` says otherwise; the scratch \
               is about two dense matrices at 4.5 bits a value. A named `fp4` stops the load by name where the build \

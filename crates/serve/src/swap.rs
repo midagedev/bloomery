@@ -248,6 +248,9 @@ impl Engine for SwapEngine {
     fn prefill_splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
         self.inner.prefill_splits(first, end, marks)
     }
+    fn prompt_ends(&mut self, end: usize) -> Result<(), EngineError> {
+        self.inner.prompt_ends(end)
+    }
     /// The inner engine's call with its marks, images and all: an engine that takes images takes
     /// them behind its turns, and one that takes none refuses the call by name as it does alone.
     fn prefill_marked(
@@ -614,8 +617,9 @@ mod tests {
     /// The inner engine's words about its draft and its cache files reach the server: a draft that
     /// is off for a stated reason (`/slots` and each request's `timings` say it) and the
     /// byte-checked read of a cache file entry (`POST /cache/load`, a slot restore). An engine that
-    /// takes neither keeps the trait's answers. Mutant: the three left to the defaults, which say
-    /// the draft proposes and read no cache file entry by bytes.
+    /// takes neither keeps the trait's answers. Where a prompt ends reaches it too, and its refusal
+    /// comes back. Mutants: the three left to the defaults, which say the draft proposes and read no
+    /// cache file entry by bytes; [`Engine::prompt_ends`] left to its own, which tells nobody.
     #[test]
     fn a_swap_engine_gives_the_inner_engines_draft_word_and_cache_reads_through() {
         struct Probe(MockEngine);
@@ -645,6 +649,9 @@ mod tests {
             fn draft_off(&self) -> Option<&'static str> {
                 Some("no-side")
             }
+            fn prompt_ends(&mut self, end: usize) -> Result<(), EngineError> {
+                Err(EngineError(format!("the probe was told {end}")))
+            }
             fn reads_saved(&self) -> bool {
                 true
             }
@@ -659,6 +666,8 @@ mod tests {
         let mut e = SwapEngine::new(Box::new(Probe(MockEngine::new(64))), 2, Park::Ids)
             .expect("one slot inside");
         assert_eq!(e.draft_off(), Some("no-side"));
+        let told = e.prompt_ends(9).map_err(|EngineError(why)| why);
+        assert_eq!(told, Err("the probe was told 9".to_owned()));
         assert!(e.reads_saved());
         match e.read_saved(vec![1, 2, 3], 3) {
             Err(StateError::Format(why)) => assert_eq!(why, "the probe's own refusal"),

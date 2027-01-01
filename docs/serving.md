@@ -1774,7 +1774,8 @@ the file's own values. `fp4` needs a build for a card
 with FP4 tensor cores and every layer on the card. The weights and the rows of such a unit are rounded to 4 bits, so the
 first token and the cache a prompt leaves differ from `file`'s. Decode steps, a draft's verify rows, prompt units of fewer
 than 128 rows and Q8_0 matrices read the file's values under both words. The copies take turns in a few matrices' room: about
-0.2 GB for the whole load, whatever the layer count. On Glimmer the word brings the FP4 projections, the 2,048-row units and
+0.2 GB for the whole load, whatever the layer count. On Qwen3.8-27B they take 0.10 GB, and the 4-bit rows beside them 0.23 GB
+at prompt units of 4,096 rows or 0.11 GB at 2,048, as the start counts them. On Glimmer the word brings the FP4 projections, the 2,048-row units and
 the joined norms with it.
 
 Unset, Glimmer runs `fp4` where it can and `file` elsewhere: a build for another card, a file with a matrix finer than Q4_K,
@@ -1802,8 +1803,32 @@ notes and code), 128 scored positions each:
 files), the technical notes at 65,536 (both files read there; the perplexity ratio 1.024 on the `IQ3_XXS`, 1.011 on the
 `Q4_K`) and English at 4,096. The `IQ2_S` is not read at 65,536 ids.
 
-On Qwen3.8-27B an unset load keeps `file`: its `IQ3_XXS` under `fp4` stands at 0.0104 ± 0.0010 from `file` up to 16,384 ids,
-but at 0.0223 ± 0.0043 and a perplexity ratio of 1.037 ± 0.009 at 65,536. Two more words measure the two roundings apart and
+Unset, Qwen3.8-27B runs `fp4` where it can too, and keeps `file` for the reasons Glimmer does, in the same words, plus two of
+its own: prompt units of fewer than 128 rows (`-ub 64`: `pass_weights_why=short-units`), and a dense Qwen3.5 to Qwen3.8 file
+of another size, which no one has scored (`unscored-model`). Where the card lacks the room, `fp4` gives way first
+(`no-room`), before a draft nobody asked for and before the context. In this family `fp4` goes by where the prompt ends. A
+prompt that ends at or before position 16,384 reads every low-bit matrix as NVFP4. A longer one reads the delta layers' matrices
+and the attention's k and v at the file's values, in all its units, because their rounding adds up over a long prompt: with
+every matrix rounded the file below stands at 0.0223 ± 0.0043 and a perplexity ratio of 1.037 ± 0.009 at 65,536 ids. What the
+default costs, on the `GSQ-RCO IQ3_XXS` file and an RTX 5090 against `file`:
+
+| prompt | documents | mean KL divergence, nat | worst group | perplexity ratio | same top token |
+|---|---|---|---|---|---|
+| 512 to 16,384 ids | 30 | 0.0104 ± 0.0010 | 0.0234 | 1.0029 ± 0.0026 | 95.9 % |
+| 65,536 ids, sent at once | 15 | 0.0064 ± 0.0010 | 0.0093 | 1.0025 ± 0.0026 | 97.7 % |
+| 65,536 ids, the first 16,384 read by an earlier turn | 15 | 0.0064 ± 0.0010 | 0.0098 | 1.0083 ± 0.0037 | 97.2 % |
+
+An earlier read of six documents of 65,536 ids stood higher, at 0.0127 ± 0.0024 and 1.008 ± 0.005 sent at once and at 0.0147 ± 0.0037 and
+1.021 ± 0.008 in the last row's case. The worst groups are code at 16,384 ids and the technical notes at 65,536. The model's
+other low-bit files are not scored.
+
+The server tells the model where each prompt ends, so a prompt cut into parts, at a checkpoint or for another slot's turn,
+leaves the cache the uncut prompt leaves. A conversation that grows past position 16,384 is the last row of the table: the turns
+before it were read with every matrix rounded, their cache stays as it is, and the next turns read the longer form. Its answer
+can then differ from that of the same conversation sent at once to an empty slot. Set `BLOOMERY_PASS_WEIGHTS=file` where the two
+must agree.
+
+Two more words measure the two roundings apart and
 are slower: `fp4-weights` reads the NVFP4 copies with 8-bit rows, `fp4-rows` the file's values with rows rounded to 4 bits. A
 cache in host memory holds what the running server's word wrote; no server of the two families writes one to a file.
 

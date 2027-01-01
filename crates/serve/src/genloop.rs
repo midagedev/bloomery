@@ -3289,7 +3289,8 @@ impl Slot {
     /// [`Engine::prefill_marked`] of the prompt's positions
     /// `at..at + ids.len()` ([`call_parts`] of them: `media` the prompt's
     /// feeds, `marks` the prompt call's) that books what it fed. `end` is
-    /// where the prompt ends, in this call or past it.
+    /// where the prompt ends, in this call or past it, which the engine is
+    /// told first ([`Engine::prompt_ends`]).
     fn prefill_range(
         &mut self,
         ids: &[u32],
@@ -3301,6 +3302,7 @@ impl Slot {
         let held = std::mem::take(&mut self.held);
         let t = (!feeds.is_empty()).then(Instant::now);
         self.call(&[self.cur], end - at, false, |engine| {
+            engine.prompt_ends(end)?;
             engine.prefill_marked(ids, &feeds, &inside)
         })?;
         self.media_ms += t.map_or(0.0, ms_since);
@@ -3417,7 +3419,8 @@ impl Slot {
 
     /// The prompt call's last call `ids` at the prompt's positions `at..`
     /// (`media`, the prompt's feeds; `marks`, the prompt call's) and the step
-    /// of its last id as one [`Engine::prefill_next`], every id booked
+    /// of its last id as one [`Engine::prefill_next`], the engine told that the
+    /// prompt ends there ([`Engine::prompt_ends`]), every id booked
     /// ([`Slot::book`]). A prompt call takes the checkpoints of its marks, so
     /// it is never an answer run's [`Engine::next_after`].
     fn close_call(
@@ -3430,6 +3433,7 @@ impl Slot {
         let held = std::mem::take(&mut self.held);
         let t = (!feeds.is_empty()).then(Instant::now);
         let g = self.call(&[self.cur], ids.len(), false, |engine| {
+            engine.prompt_ends(at + ids.len())?;
             engine.prefill_next(ids, &feeds, &inside, logits.as_deref_mut())
         })?;
         self.media_ms += t.map_or(0.0, ms_since);

@@ -24,8 +24,15 @@
 //! so they run on any low-bit file of the family by its path. `t_short_is_file`: a prompt under a twin's least rows and the steps after
 //! it, bit for bit. `t_block_is_file`: a first, a middle and the last layer's dense block over more rows than that, within
 //! [`twin::TWIN_BAND`]. `t_long_moves`: a long prompt's last row differs from the file's (the arm ran), within the distance of
-//! two unrelated rows; what it costs in quality is `docs/cards/gsqtwin27-kld.card`'s to say. On a build with no native FP4 product
-//! the word is refused by name (`t_refused`). Mutants: `Wide::twin` never hung (`hang_twin` without its assignment: `t_block_is_file`
+//! two unrelated rows; what it costs in quality is `docs/cards/gsqtwin27-kld.card`'s to say. Three clauses, under `fp4` alone, hold
+//! the choice by where the prompt ends ([`TWIN_ALL_TO`](bloomery_gpu::arch::qwen3moe::TWIN_ALL_TO)), on the same long prompt told an
+//! end. `t_end_picks_sites`: told to end at that position it reads every twin and its last row is the untold call's, bit for
+//! bit; told one further it reads none of a delta layer's sites nor an attention layer's k and v, and its row is another.
+//! `t_parts_are_the_call`: under either end the prompt cut into two calls, each told the prompt's end, leaves the one call's row, bit
+//! for bit. `t_end_is_one_prompts`: the next prompt, told nothing, reads every twin again. On a build with no native FP4 product
+//! the word is refused by name (`t_refused`). Mutants: `stand_twin` by the call's own end (`prompt_end` answering `pos0 + n`:
+//! `t_end_picks_sites` reads every site under the longer end); `late_sites` without `ssm_out` (the same clause's count); the told end kept
+//! past its call (`self.told` in place of its `take`: `t_end_is_one_prompts`); `Wide::twin` never hung (`hang_twin` without its assignment: `t_block_is_file`
 //! reads 0 and `t_long_moves` is red); the up's planes in the gate's slot (`twin_sites` adding every site to the first list: the
 //! first long unit is refused by name); the FFN norm's rows quantized for the file's types (`ffn_front` with `n.gate_ty`: the
 //! same).
@@ -153,7 +160,7 @@ mod gate {
 #[cfg(feature = "gpu")]
 mod twin {
     use super::q35_clauses::lcg_ids;
-    use bloomery_gpu::arch::qwen3moe::{Body35, Open35};
+    use bloomery_gpu::arch::qwen3moe::{Body35, Open35, Qwen35moeModel, TWIN_ALL_TO};
     use bloomery_gpu::kv_format::KvQ8;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::rel::rel;
@@ -171,13 +178,75 @@ mod twin {
     const LONG: usize = 1_333;
     const SHORT: usize = 100;
     const STEPS: usize = 4;
+    /// Where the long prompt is cut in two.
+    const CUT: usize = 700;
 
     /// What one load leaves: the short prompt's rows and its steps', the blocks' own outputs by layer, the long
-    /// prompt's last row.
+    /// prompt's last row, and under [`PassWeights::Fp4`] what it leaves told an end.
     struct Side {
         short: Vec<Vec<f32>>,
         blocks: Vec<(usize, Vec<f32>)>,
         long: Vec<f32>,
+        ends: Option<Ends>,
+    }
+
+    /// The long prompt's last row in one call and in two, and the sites the calls read of all the load can.
+    struct Told {
+        whole: Vec<f32>,
+        parts: Vec<f32>,
+        reads: [(usize, usize); 2],
+    }
+
+    /// The long prompt told to end at [`TWIN_ALL_TO`] and one position further, the sites it reads told nothing after that, and
+    /// those of the load whose rounding a longer prompt does not carry, by the file's names and types.
+    struct Ends {
+        near: Told,
+        far: Told,
+        after: (usize, usize),
+        late: usize,
+    }
+
+    /// `ids` from position 0 in calls cut at `cuts`, each told that the prompt ends at `end`: the last row, and the sites the
+    /// last call read.
+    fn told(
+        m: &mut Qwen35moeModel,
+        ids: &[u32],
+        cuts: &[usize],
+        end: u32,
+    ) -> Result<(Vec<f32>, (usize, usize)), GateError> {
+        m.reset()?;
+        let mut from = 0;
+        for &to in cuts.iter().chain([&ids.len()]) {
+            m.prompt_ends(end)?;
+            <Body35 as app::Prompt>::prompt(m, &ids[from..to])?;
+            from = to;
+        }
+        Ok((m.logits()?, reads(m)?))
+    }
+
+    fn reads(m: &Qwen35moeModel) -> Result<(usize, usize), GateError> {
+        Ok(m.twin_reads()?.ok_or("a load on fp4 with no twin")?)
+    }
+
+    fn ends(m: &mut Qwen35moeModel, ids: &[u32], late: usize) -> Result<Ends, GateError> {
+        let mut at = |end| -> Result<Told, GateError> {
+            let (whole, one) = told(m, ids, &[], end)?;
+            let (parts, two) = told(m, ids, &[CUT], end)?;
+            Ok(Told {
+                whole,
+                parts,
+                reads: [one, two],
+            })
+        };
+        let (near, far) = (at(TWIN_ALL_TO)?, at(TWIN_ALL_TO + 1)?);
+        m.reset()?;
+        <Body35 as app::Prompt>::prompt(m, ids)?;
+        Ok(Ends {
+            near,
+            far,
+            after: reads(m)?,
+            late,
+        })
     }
 
     fn side(path: &Path, weights: PassWeights) -> Result<Side, GateError> {
@@ -194,6 +263,15 @@ mod twin {
             .find("blk.0.ffn_gate.weight")
             .map(|(_, t)| t.dims[0] as usize)
             .ok_or("the file holds no blk.0.ffn_gate.weight")?;
+        let layers = m.layers().len();
+        let late = (0..layers)
+            .flat_map(|l| {
+                ["attn_qkv", "attn_gate", "ssm_out", "attn_k", "attn_v"]
+                    .map(|stem| format!("blk.{l}.{stem}.weight"))
+            })
+            .filter_map(|name| split.find(&name))
+            .filter(|(_, t)| t.ty != gguf::GgmlType::Q8_0)
+            .count();
         drop(split);
         m.set_mode(StepMode::Eager);
         let ids = lcg_ids(LONG, m.n_vocab()?);
@@ -203,7 +281,6 @@ mod twin {
             tok = m.step(&[tok])?;
             short.push(m.logits()?);
         }
-        let layers = m.layers().len();
         // Rows of independent values about 1 in size: the block norms its input, so their scale is not the clause's.
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         let inp: Vec<f32> = (0..LONG * hidden)
@@ -222,10 +299,15 @@ mod twin {
         m.reset()?;
         <Body35 as app::Prompt>::prompt(&mut m, &ids)?;
         let long = m.logits()?;
+        let ends = match weights {
+            PassWeights::Fp4 => Some(ends(&mut m, &ids, late)?),
+            _ => None,
+        };
         Ok(Side {
             short,
             blocks,
             long,
+            ends,
         })
     }
 
@@ -278,6 +360,33 @@ mod twin {
                 verdict(long)
             );
             ok &= long;
+            let Some(e) = &twin.ends else { continue };
+            let all = e.near.reads[0].1;
+            let picks = e.near.reads == [(all, all); 2]
+                && e.far.reads == [(all - e.late, all); 2]
+                && e.late > 0
+                && bits(&e.near.whole, &twin.long)
+                && !bits(&e.far.whole, &twin.long);
+            println!(
+                "  t_end_picks_sites: a prompt told to end at {TWIN_ALL_TO} reads {:?} of the twins, one further {:?} ({} of the \
+                 file's sites stay) {}",
+                e.near.reads,
+                e.far.reads,
+                e.late,
+                verdict(picks)
+            );
+            let parts = [&e.near, &e.far].map(|t| bits(&t.parts, &t.whole));
+            println!(
+                "  t_parts_are_the_call: cut at {CUT}, the one call's last row bit for bit under either end: {parts:?} {}",
+                verdict(parts == [true; 2])
+            );
+            let after = e.after == (all, all);
+            println!(
+                "  t_end_is_one_prompts: the next prompt, told nothing, reads {:?} {}",
+                e.after,
+                verdict(after)
+            );
+            ok &= picks && parts == [true; 2] && after;
         }
         if ok { Ok(()) } else { Err(checks_failed()) }
     }

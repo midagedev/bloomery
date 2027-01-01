@@ -111,7 +111,9 @@ use super::wide38::STREAM_FLOOR;
 use crate::checkpoint::{self, Checkpoints};
 use crate::flash_gqa_rows::GROUP_6;
 use crate::folder::{Model, Origin};
-use crate::gemm::{BlockOrder, Gemm32Kernels, Nvfp4Twin, TWIN_ROWS, twin_slot_bytes};
+use crate::gemm::{
+    BlockOrder, Gemm32Kernels, Nvfp4Twin, TWIN_ROWS, finer_than_twin, twin_slot_bytes,
+};
 use crate::head::Head;
 use crate::host::prompt_stream::PromptStream;
 use crate::host::swap::{CallPick, CallReport, Residency};
@@ -139,7 +141,7 @@ use chain::arch::qwen3moe::read::{
     PlanDims, Read35, Sites35, joint, joint_gate_inp, layer_plans, plan_ffn, plan_gqa,
 };
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
-use gguf::{Split, TensorInfo};
+use gguf::{GgmlType, Split, TensorInfo};
 use model::arch::Arch;
 use model::arch::models::headpick::{HeadSet, vocab_sha256};
 use model::arch::models::shape::MoeShape;
@@ -187,7 +189,9 @@ pub struct Open35 {
     pub media: bool,
     /// What the products of a prompt unit of [`TWIN_ROWS`] rows or more read of a low-bit matrix:
     /// the file's values, or NVFP4 made of them on the card (`wide.rs`' module doc), refused by
-    /// name on a load that cannot ([`twin_why_not`]). Every other walk reads the file's values.
+    /// name on a load that cannot ([`twin_why_not`]). Under [`PassWeights::Fp4`] a prompt that ends
+    /// past [`TWIN_ALL_TO`] leaves some at the file's values ([`late_sites`]). Every other walk reads
+    /// the file's values.
     pub weights: PassWeights,
 }
 
@@ -257,10 +261,89 @@ pub(super) fn twin_need(weights: PassWeights, plans: &[LayerPlan], d: &Dims) -> 
         .sum()
 }
 
+/// The last position a prompt may end at for its calls to read every site of the twin under [`PassWeights::Fp4`]; a
+/// longer prompt leaves [`late_sites`] at the file's values in every one of its units. Against the file's values on
+/// Qwen3.8-27B's `IQ3_XXS`, the rounding of every site holds the quality rule at 16,384 ids (mean KL divergence 0.0154
+/// nat) and not at 65,536 (0.0223, a perplexity ratio of 1.037 ± 0.009). There the late sites at the file's values hold it
+/// over fifteen documents, in every unit (0.0064, 1.0025 ± 0.0026) and from position 16,384 on alone (0.0064,
+/// 1.0083 ± 0.0037), which is what a conversation that grows past it reads.
+pub const TWIN_ALL_TO: u32 = 16_384;
+
+/// Whether a prompt that ends at position `end` reads every site of the twin as NVFP4 ([`TWIN_ALL_TO`]).
+fn reads_all(end: u32) -> bool {
+    end <= TWIN_ALL_TO
+}
+
+/// Where the prompt ends whose call of `n` ids starts at `pos0`: at `told` ([`GpuModel::prompt_ends`]), else at the
+/// call's own end, which is also the word of a prompt told to end by `pos0`: its last id was a step's and no call took it.
+/// A call past the end it was told is refused by name.
+fn prompt_end(told: Option<u32>, pos0: u32, n: u32) -> Result<u32, GpuError> {
+    let end = pos0 + n;
+    match told.filter(|&to| to > pos0) {
+        Some(to) if to < end => Err(GpuError::shape(
+            "qwen35moe::prefill",
+            format!("a prompt call of positions {pos0}..{end} of a prompt told to end at {to}"),
+        )),
+        Some(to) => Ok(to),
+        None => Ok(end),
+    }
+}
+
+/// The sites of `plans`' twin whose rounding a long prompt does not carry ([`TWIN_ALL_TO`]): every product of a delta
+/// layer, whose state hands each row's error to all the rows after it, and an attention layer's k and v, which every
+/// later row reads back.
+fn late_sites(plans: &[LayerPlan]) -> Vec<&str> {
+    let mut late: Vec<&str> = Vec::new();
+    for p in plans {
+        match &p.mixer {
+            MixerPlan::Delta(g) => late.extend([g.qkv.as_str(), &g.gate, &g.ssm_out]),
+            MixerPlan::Gqa(g) => late.extend([g.attn_k.as_str(), &g.attn_v]),
+            MixerPlan::ShortConv(_) => {}
+        }
+    }
+    late
+}
+
+/// Whether a matrix NVFP4 would stand in for, or one beside it, is of a type finer than a prompt was scored at
+/// ([`finer_than_twin`]), `ty_of` giving the file's type of a name. A delta layer's β and α are not read, and an attention
+/// layer's k or v of Q8_0 does not count: it has no twin, and a file of coarser matrices holds the two so.
+fn finer_site(plans: &[LayerPlan], ty_of: impl Fn(&str) -> Option<GgmlType>) -> bool {
+    let finer = |name: &str| ty_of(name).is_none_or(finer_than_twin);
+    let kv = |name: &str| ty_of(name) != Some(GgmlType::Q8_0) && finer(name);
+    plans.iter().any(|p| {
+        let mixer = match &p.mixer {
+            MixerPlan::Delta(g) => finer(&g.qkv) || finer(&g.gate) || finer(&g.ssm_out),
+            MixerPlan::Gqa(g) => {
+                finer(&g.attn_q) || kv(&g.attn_k) || kv(&g.attn_v) || finer(&g.attn_output)
+            }
+            MixerPlan::ShortConv(_) => false,
+        };
+        mixer
+            || [&p.ffn.gate, &p.ffn.up, &p.ffn.down]
+                .into_iter()
+                .any(|n| finer(n))
+    })
+}
+
+/// The fewest rows a wide unit of a load that reads NVFP4 (`twins`) in ubatches of `ubatch` tokens holds: a twin's
+/// least, so that every row of a call that long reads the same values wherever the call is cut, where a ubatch lends a
+/// tail that many; else the wide arm's ([`WIDE_FROM`]).
+fn least_unit(twins: bool, ubatch: usize) -> usize {
+    if twins && ubatch >= 2 * TWIN_ROWS {
+        TWIN_ROWS
+    } else {
+        WIDE_FROM
+    }
+}
+
 /// Why a load of `plans` in ubatches of `ubatch` tokens reads no low-bit matrix as NVFP4
-/// ([`PassWeights::Fp4`]), in words; `None` where it can. The one condition of every word but the file's, so that
-/// they compare on one load.
-pub(super) fn twin_why_not(plans: &[LayerPlan], d: &Dims, ubatch: usize) -> Option<&'static str> {
+/// ([`PassWeights::Fp4`]), as one word and in words; `None` where it can. The one condition of every word but the
+/// file's, so that they compare on one load.
+pub(super) fn twin_why_not(
+    plans: &[LayerPlan],
+    d: &Dims,
+    ubatch: usize,
+) -> Option<(&'static str, &'static str)> {
     let dense = |p: &LayerPlan| matches!(p.ffn.route, FfnRoute::Dense);
     let mixer = |p: &LayerPlan| match &p.mixer {
         MixerPlan::Gqa(g) => g.kind == GqaKind::Gated256,
@@ -269,20 +352,54 @@ pub(super) fn twin_why_not(plans: &[LayerPlan], d: &Dims, ubatch: usize) -> Opti
     };
     let ffn = |p: &LayerPlan| [p.ffn.gate_ty, p.ffn.up_ty, p.ffn.down_ty].map(Nvfp4Twin::takes);
     if !crate::NATIVE_FP4 {
-        Some("this build has no native FP4 product")
+        Some(("no-fp4-product", "this build has no native FP4 product"))
     } else if !plans.iter().all(dense) {
-        Some("a layer routes experts: the prompt reads each one's few rows")
+        Some((
+            "routed-experts",
+            "a layer routes experts: the prompt reads each one's few rows",
+        ))
     } else if !plans.iter().all(mixer) {
-        Some("an attention layer is not the gated one of 256-value heads")
+        Some((
+            "attention-kind",
+            "an attention layer is not the gated one of 256-value heads",
+        ))
     } else if plans.iter().any(|p| ffn(p) != [true; 3]) {
-        Some("a dense matrix is of a type with no NVFP4 twin")
+        Some((
+            "dense-type",
+            "a dense matrix is of a type with no NVFP4 twin",
+        ))
     } else if !Gemm32Kernels::gate_up_fused_takes(d.ff, BlockOrder::Rows) {
-        Some("the fused gate and up does not take the dense blocks' width")
+        Some((
+            "ff-width",
+            "the fused gate and up does not take the dense blocks' width",
+        ))
     } else if ubatch.min(d.ctx) < TWIN_ROWS {
-        Some("its prompt units are shorter than a twin is made for")
+        Some((
+            "short-units",
+            "its prompt units are shorter than a twin is made for",
+        ))
     } else {
         None
     }
+}
+
+/// The trunk whose prompts were scored over the twins, its layers and its rows' width: Qwen3.8-27B's. An unset
+/// `BLOOMERY_PASS_WEIGHTS` leaves any other at the file's values.
+const SCORED: (usize, usize) = (64, 5_120);
+
+/// What keeps an unset `BLOOMERY_PASS_WEIGHTS` of a whole load of `plans` from NVFP4, one word, `None` where nothing
+/// does: what the load lacks ([`twin_why_not`]), a site of a type finer than a prompt was scored at (`finer`), a card with
+/// no memory of its own (`integrated`), on which no twin was timed, and a trunk no prompt was scored on ([`SCORED`]).
+fn unset_held(
+    lacks: Option<(&'static str, &'static str)>,
+    finer: bool,
+    integrated: bool,
+    trunk: (usize, usize),
+) -> Option<&'static str> {
+    (lacks.map(|(word, _)| word))
+        .or(finer.then_some("fine-type"))
+        .or(integrated.then_some("integrated-card"))
+        .or((trunk != SCORED).then_some("unscored-model"))
 }
 
 /// The arena forms of a load of `plans` under `weights`: under [`PassWeights::Fp4`] each unit's rows
@@ -487,7 +604,11 @@ fn chain_twin(
     }
     let slots = twin_sites(weights, plans, d);
     let slots = slots.map(|s| s.into_iter().map(|(name, _)| name).collect());
-    let twin = Nvfp4Twin::new(gpu, w, &slots)?;
+    let mut twin = Nvfp4Twin::new(gpu, w, &slots)?;
+    if weights == PassWeights::Fp4 {
+        let late = late_sites(plans);
+        twin.set_late(|name| late.contains(&name));
+    }
     let need = twin_need(weights, plans, d);
     if twin.bytes() != need {
         return Err(GpuError::shape(
@@ -626,6 +747,8 @@ pub struct Body35 {
     /// Walks the last prompt call ran ([`Body35::prompt_walks`]): one a
     /// unit, counted from the call's start, whichever sequence ran it.
     prompt_walks: usize,
+    /// Where the prompt of the next prompt call ends, as the caller told ([`GpuModel::prompt_ends`]).
+    told: Option<u32>,
     /// The prompt call's host streaming (`BLOOMERY_XSTREAM`): off until a
     /// caller sets it ([`Body35::set_xstream`]).
     stream: PromptStream,
@@ -1168,9 +1291,12 @@ impl Pre35 {
         if weights != PassWeights::File {
             let why = match mode {
                 Read35::Whole => twin_why_not(&plans, &d, ubatch.get()),
-                Read35::Placed => Some("the load is placed: the host tier reads the file's values"),
+                Read35::Placed => Some((
+                    "host-layers",
+                    "the load is placed: the host tier reads the file's values",
+                )),
             };
-            if let Some(why) = why {
+            if let Some((_, why)) = why {
                 return Err(GpuError::shape(
                     WHAT,
                     format!(
@@ -1878,6 +2004,7 @@ impl Body35 {
             every,
             marks: false,
             prompt_walks: 0,
+            told: None,
             stream: PromptStream::default(),
         })
     }
@@ -1885,6 +2012,26 @@ impl Body35 {
     /// What the prompt arena's long units read of a low-bit matrix.
     fn pass_weights(&self) -> PassWeights {
         (self.u.wide.as_ref()).map_or(PassWeights::File, |w| w.weights)
+    }
+
+    /// [`least_unit`] of this load.
+    fn least_unit(&self) -> usize {
+        least_unit(self.pass_weights() != PassWeights::File, self.ubatch.get())
+    }
+
+    /// The units a run of `n` ids on `path` is walked as.
+    fn plan_of(&self, n: usize, path: PrefillPath) -> Result<PrefillPlan, GpuError> {
+        PrefillPlan::with_least(n, path, self.ubatch, self.least_unit())
+    }
+
+    /// The twin set to what the units of a prompt call of `n` ids from `pos0` read, by where its prompt ends
+    /// ([`prompt_end`], [`reads_all`]): all the call's units alike. The told end is taken, whatever the call comes to.
+    fn stand_twin(&mut self, pos0: u32, n: u32) -> Result<(), GpuError> {
+        let end = prompt_end(self.told.take(), pos0, n)?;
+        if let Some(twin) = self.u.wide.as_mut().and_then(|w| w.twin.as_mut()) {
+            twin.read_all(reads_all(end));
+        }
+        Ok(())
     }
 
     /// Every layer's kind, in order.
@@ -2110,13 +2257,14 @@ impl Body35 {
 
     /// The marks a prompt call from `from` to `to` takes a checkpoint at:
     /// [`Checkpoints::marks`] less every inner mark whose neighbouring run
-    /// would hold fewer than [`WIDE_FROM`] rows — a run that short runs the
-    /// gemv arm, whose bits are not a longer run's, so the rows a kept
-    /// prefix leaves behind would not be a whole fresh call's; the mark's
-    /// position keeps no checkpoint, and a cut there keeps the mark below
-    /// it. The call's own ends always stand.
+    /// would hold fewer rows than a wide unit ([`Body35::least_unit`]) — a
+    /// run that short runs the gemv arm, or reads the file's values where a
+    /// longer one reads NVFP4, and its bits are not a longer run's, so the
+    /// rows a kept prefix leaves behind would not be a whole fresh call's;
+    /// the mark's position keeps no checkpoint, and a cut there keeps the
+    /// mark below it. The call's own ends always stand.
     fn marked(&self, from: u32, to: u32) -> Vec<u32> {
-        let min = WIDE_FROM as u32;
+        let min = self.least_unit() as u32;
         let mut out = Vec::new();
         let mut last = from;
         for m in self.ckpt.marks(from, to) {
@@ -2271,7 +2419,7 @@ impl Body35 {
     /// can keep its last chunk out of the lanes ([`Arena::keep_last`]); false
     /// for a run the path refuses.
     fn ends_wide(&self, n: usize, path: PrefillPath) -> bool {
-        PrefillPlan::new(n, path, self.ubatch).is_ok_and(
+        self.plan_of(n, path).is_ok_and(
             |plan| matches!(plan.steps.last(), Some(&PrefillStep::Ubatch(t)) if t > GEMV_COLS),
         )
     }
@@ -2748,6 +2896,55 @@ impl GpuModel<Body35> {
         Ok(self.body("qwen35moe::pass_weights")?.pass_weights())
     }
 
+    /// What a whole load of `file` opened with `o` reads of a low-bit matrix in its prompt's long units, whatever
+    /// `o.weights` says, and why an unset word reads the file's values, one word ([`PassWeights::settle`]). `named` is
+    /// `BLOOMERY_PASS_WEIGHTS`' word, for the load to refuse where it cannot run it; `held` is what the caller has against
+    /// NVFP4 past the file: no room on the card. Unset is [`PassWeights::Fp4`] where neither the file nor the card
+    /// ([`unset_held`]) nor the caller keeps it from it. A file this body does not read keeps the file's values with no
+    /// word: the load's own read refuses it by name. Load-time only.
+    pub fn settle_weights(
+        file: &Split,
+        o: Open35,
+        named: Option<PassWeights>,
+        held: Option<&'static str>,
+    ) -> Result<(PassWeights, Option<&'static str>), GpuError> {
+        if named.is_some() {
+            return Ok(PassWeights::settle(named, None));
+        }
+        let weights = PassWeights::File;
+        let Ok(pre) = Pre35::read(file, Open35 { weights, ..o }, Read35::Whole) else {
+            return Ok((weights, None));
+        };
+        let lacks = twin_why_not(&pre.plans, &pre.d, pre.ubatch.get());
+        let finer = finer_site(&pre.plans, |name| file.find(name).map(|(_, t)| t.ty));
+        // Asked of the driver only for a file that could run it.
+        let integrated = lacks.is_none() && crate::device_integrated(0)?;
+        let own = unset_held(lacks, finer, integrated, (pre.plans.len(), pre.d.hidden));
+        Ok(PassWeights::settle(None, own.or(held)))
+    }
+
+    /// Tells the model where the prompt of its next prompt call ends: the positions held once every call of that prompt
+    /// has run. The call then reads its low-bit matrices as that end asks ([`TWIN_ALL_TO`]), whichever part of the prompt
+    /// it is, so a prompt cut into calls reads every row as the one call does. Taken by the next prompt call, which ends
+    /// its prompt itself where nothing was told and is refused where it runs past the end it was told.
+    pub fn prompt_ends(&mut self, end: u32) -> Result<(), GpuError> {
+        self.body_parts("qwen35moe::prompt_ends")?.2.told = Some(end);
+        Ok(())
+    }
+
+    /// The sites the last prompt call read as NVFP4 in its long units, and all the load can; `None` on a load with no
+    /// twin.
+    pub fn twin_reads(&self) -> Result<Option<(usize, usize)>, GpuError> {
+        let wide = self.body("qwen35moe::twin_reads")?.u.wide.as_ref();
+        Ok(wide.and_then(|w| w.twin.as_ref()).map(Nvfp4Twin::reads))
+    }
+
+    /// The fewest ids each run of a cut prompt call holds for its rows to keep the uncut call's bits: a wide unit's rows
+    /// ([`least_unit`]).
+    pub fn wide_from(&self) -> Result<usize, GpuError> {
+        Ok(self.body("qwen35moe::wide_from")?.least_unit())
+    }
+
     /// Run the prompt call in ubatches of up to `u` tokens from here on: the
     /// ubatch arena reallocated for them, after [`Open35::ubatch`]'s checks
     /// (the new arena is allocated before the old one is freed, so a refusal
@@ -2769,7 +2966,7 @@ impl GpuModel<Body35> {
         let size = ubatch_of(&d, u)?;
         let weights = body.pass_weights();
         if weights != PassWeights::File
-            && let Some(why) = twin_why_not(&body.plans, &d, u)
+            && let Some((_, why)) = twin_why_not(&body.plans, &d, u)
         {
             return Err(GpuError::shape(
                 "qwen35moe::set_ubatch",
@@ -2791,7 +2988,7 @@ impl GpuModel<Body35> {
     /// by `path`, at this model's ubatch size.
     pub fn prefill_plan(&self, tokens: usize, path: PrefillPath) -> Result<PrefillPlan, GpuError> {
         let body = self.body("qwen35moe::prefill_plan")?;
-        PrefillPlan::new(tokens, path, body.ubatch)
+        body.plan_of(tokens, path)
     }
 
     /// The marks of a prompt call of `n` ids on `path` from where the model
@@ -2928,6 +3125,7 @@ impl GpuModel<Body35> {
             }
             super::refuse_past_vocab(WHAT_P, tokens, body.vocab)?;
             body.prompt_walks = 0;
+            body.stand_twin(pos0, n)?;
         }
         let (marks, keep, fold) = self.call_marks(tokens.len(), path, end)?;
         // A call that continues a sequence holding decode heat ends with each
@@ -3118,10 +3316,8 @@ impl GpuModel<Body35> {
         }
         let pos0 = self.pos();
         self.body(WHAT_H)?.refuse_inside_image(WHAT_H, pos0)?;
-        self.check_pos(
-            pos0 + launch_u32(WHAT_H, "tokens", tokens.len())? - 1,
-            WHAT_H,
-        )?;
+        let n = launch_u32(WHAT_H, "tokens", tokens.len())?;
+        self.check_pos(pos0 + n - 1, WHAT_H)?;
         let plan = self.prefill_plan(tokens.len(), path)?;
         let hidden = {
             let (gpu, _, body) = self.body_parts(WHAT_H)?;
@@ -3133,6 +3329,7 @@ impl GpuModel<Body35> {
             }
             super::refuse_past_vocab(WHAT_H, tokens, body.vocab)?;
             body.prompt_walks = 0;
+            body.stand_twin(pos0, n)?;
             body.img.write(gpu.stream(), tokens, pos0)?;
             body.u.dims.hidden
         };
@@ -3342,6 +3539,7 @@ impl ChainBody for Body35 {
         self.ckpt.clear();
         self.held = 0;
         self.pending = None;
+        self.told = None;
         if let Some(rope) = self.seq_rope.as_mut() {
             rope.restore(stream, MropeSeq::new())?;
         }
@@ -3647,11 +3845,18 @@ impl Instrumented for Body35 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Flash, GqaKind, Kind35, checkpoint_lens, placed_split, whole_origin};
+    use super::super::plan::{FfnPlan, GqaPlan, MixerPlan, ResidualPlan};
+    use super::{
+        DeltaPlan, FfnRoute, Flash, GqaKind, Kind35, LayerPlan, PrefillPath, PrefillPlan,
+        PrefillStep, SCORED, TWIN_ALL_TO, TWIN_ROWS, WIDE_FROM, checkpoint_lens, finer_site,
+        late_sites, least_unit, placed_split, prompt_end, reads_all, unset_held, whole_origin,
+    };
     use crate::checkpoint::{point_bytes, price};
     use crate::folder::{Folder, Model};
     use crate::linear::{KHeadMap, LinearShape};
     use crate::model::CardBytes;
+    use crate::site::SiteTy;
+    use gguf::GgmlType as T;
     use gguf::Split;
     use gguf::Value;
     use gguf::write::{Layout, TensorDecl};
@@ -3693,6 +3898,222 @@ mod tests {
 
     fn folder() -> Model {
         Folder::new(header(), NoParts).into()
+    }
+
+    /// Every part of a prompt reads the twin by the prompt's end, not by its own: the parts of a prompt of 40,000 ids
+    /// leave the late sites from the first one on, those of one of 16,384 none. A call told nothing ends its prompt, and
+    /// so does one after a prompt told to end before it; one past the end it was told is refused by name.
+    #[test]
+    fn a_prompt_reads_the_twin_by_where_it_ends_in_every_part() {
+        let reads = |told, pos0, n| prompt_end(told, pos0, n).map(reads_all);
+        for (told, at, n, all) in [
+            (None, 0, TWIN_ALL_TO, true),
+            (None, 0, TWIN_ALL_TO + 1, false),
+            (None, TWIN_ALL_TO - 200, 200, true),
+            (None, TWIN_ALL_TO - 200, 201, false),
+            (Some(40_000), 0, 4_096, false),
+            (Some(40_000), 36_864, 3_136, false),
+            (Some(TWIN_ALL_TO), 0, 4_096, true),
+            (Some(TWIN_ALL_TO), 12_288, 4_096, true),
+            (Some(TWIN_ALL_TO + 1), 12_288, 4_096, false),
+            (Some(100), 100, 40, true),
+            (Some(20_000), 20_000, 40, false),
+        ] {
+            assert_eq!(
+                reads(told, at, n).unwrap(),
+                all,
+                "{told:?} from {at}, {n} ids"
+            );
+        }
+        let past = prompt_end(Some(4_095), 0, 4_096).unwrap_err().to_string();
+        assert!(
+            past.contains("0..4096 of a prompt told to end at 4095"),
+            "{past}"
+        );
+    }
+
+    /// Each unit of a wide call of a twin's least rows or more holds that many, whatever its length and wherever it is
+    /// cut, so no row of it reads the file's values for its unit's sake; a load with no twin keeps the wide arm's least,
+    /// and so does a ubatch too small to lend a tail that many.
+    #[test]
+    fn a_wide_call_on_twins_holds_no_unit_under_a_twins_least() {
+        assert_eq!(least_unit(false, 4_096), WIDE_FROM);
+        assert_eq!(least_unit(true, 2 * TWIN_ROWS - 1), WIDE_FROM);
+        for ub in [2 * TWIN_ROWS, 512, 4_096] {
+            let least = least_unit(true, ub);
+            assert_eq!(least, TWIN_ROWS, "{ub}");
+            let size = std::num::NonZeroUsize::new(ub).unwrap();
+            for n in TWIN_ROWS..3 * ub + 2 {
+                let plan = PrefillPlan::with_least(n, PrefillPath::Wide, size, least).unwrap();
+                let rows = plan.steps.iter().map(|s| match *s {
+                    PrefillStep::Ubatch(t) => t,
+                    PrefillStep::Pass(t) => panic!("a pass of {t} rows in a wide call of {n}"),
+                });
+                assert!(
+                    rows.clone().all(|t| (least..=ub).contains(&t)),
+                    "{n} at {ub}: {plan}"
+                );
+                assert_eq!(rows.sum::<usize>(), n, "{n} at {ub}");
+            }
+        }
+    }
+
+    /// An unset word is held off by the first of what the load lacks, a finer type, an integrated card and a trunk no
+    /// prompt was scored on, and by nothing on the scored trunk.
+    #[test]
+    fn an_unset_word_is_held_by_its_first_reason() {
+        let lacks = Some(("dense-type", "in words"));
+        let small = (32, 2_560);
+        for (lacks, finer, integrated, trunk, held) in [
+            (None, false, false, SCORED, None),
+            (None, false, false, small, Some("unscored-model")),
+            (
+                None,
+                false,
+                false,
+                (SCORED.0, small.1),
+                Some("unscored-model"),
+            ),
+            (None, false, true, small, Some("integrated-card")),
+            (None, true, true, small, Some("fine-type")),
+            (lacks, true, true, small, Some("dense-type")),
+        ] {
+            assert_eq!(unset_held(lacks, finer, integrated, trunk), held);
+        }
+    }
+
+    fn ffn(l: usize) -> FfnPlan {
+        let name = |stem: &str| format!("blk.{l}.{stem}.weight");
+        FfnPlan {
+            ffn_norm: name("ffn_norm"),
+            route: FfnRoute::Dense,
+            gate: name("ffn_gate"),
+            up: name("ffn_up"),
+            down: name("ffn_down"),
+            gate_ty: SiteTy::Q4K,
+            up_ty: SiteTy::Q4K,
+            down_ty: SiteTy::Q4K,
+        }
+    }
+
+    /// A delta layer then an attention layer, as the names of their sites.
+    fn trunk() -> [LayerPlan; 2] {
+        let name = |l: usize, stem: &str| format!("blk.{l}.{stem}.weight");
+        let delta = DeltaPlan {
+            attn_norm: name(0, "attn_norm"),
+            qkv: name(0, "attn_qkv"),
+            gate: name(0, "attn_gate"),
+            beta: name(0, "ssm_beta"),
+            alpha: name(0, "ssm_alpha"),
+            conv: name(0, "ssm_conv1d"),
+            dt_bias: name(0, "ssm_dt"),
+            ssm_a: name(0, "ssm_a"),
+            ssm_norm: name(0, "ssm_norm"),
+            ssm_out: name(0, "ssm_out"),
+            shape: LinearShape {
+                n_k: 16,
+                n_v: 48,
+                map: KHeadMap::Tiled,
+            },
+            qkv_ty: SiteTy::Q4K,
+            gate_ty: SiteTy::Q4K,
+            beta_ty: SiteTy::Q4K,
+            alpha_ty: SiteTy::Q4K,
+            out_ty: SiteTy::Q4K,
+        };
+        let gqa = GqaPlan {
+            kind: GqaKind::Gated256,
+            flash: Flash::Pairs,
+            attn_norm: name(1, "attn_norm"),
+            attn_q: name(1, "attn_q"),
+            attn_k: name(1, "attn_k"),
+            attn_v: name(1, "attn_v"),
+            attn_q_norm: name(1, "attn_q_norm"),
+            attn_k_norm: name(1, "attn_k_norm"),
+            attn_output: name(1, "attn_output"),
+            q_ty: SiteTy::Q4K,
+            k_ty: SiteTy::Q4K,
+            v_ty: SiteTy::Q4K,
+            o_ty: SiteTy::Q4K,
+            window: None,
+            gate: None,
+            rope_freqs: None,
+            bias: None,
+        };
+        [
+            LayerPlan {
+                mixer: MixerPlan::Delta(delta),
+                ffn: ffn(0),
+                residual: ResidualPlan::Plain,
+            },
+            LayerPlan {
+                mixer: MixerPlan::Gqa(gqa),
+                ffn: ffn(1),
+                residual: ResidualPlan::Plain,
+            },
+        ]
+    }
+
+    /// A long prompt leaves the delta layer's three products and the attention layer's k and v at the file's values, and
+    /// keeps q, the output and the dense blocks.
+    #[test]
+    fn the_late_sites_are_the_delta_products_and_the_attention_keys_and_values() {
+        assert_eq!(
+            late_sites(&trunk()),
+            [
+                "blk.0.attn_qkv.weight",
+                "blk.0.attn_gate.weight",
+                "blk.0.ssm_out.weight",
+                "blk.1.attn_k.weight",
+                "blk.1.attn_v.weight",
+            ]
+        );
+    }
+
+    /// One site finer than Q4_K, or of no type the file gives, holds an unset word off, at every site NVFP4 stands in
+    /// for; an attention k or v of Q8_0 does not, nor a type of a tensor that is no such site.
+    #[test]
+    fn one_finer_site_of_the_trunk_is_enough() {
+        let plans = trunk();
+        let with = |at: &str, ty: Option<T>| {
+            finer_site(
+                &plans,
+                |name| if name == at { ty } else { Some(T::IQ3_XXS) },
+            )
+        };
+        assert!(!with("", None));
+        for stem in [
+            "0.attn_qkv",
+            "0.attn_gate",
+            "0.ssm_out",
+            "0.ffn_gate",
+            "0.ffn_up",
+            "0.ffn_down",
+            "1.attn_q",
+            "1.attn_k",
+            "1.attn_v",
+            "1.attn_output",
+            "1.ffn_gate",
+            "1.ffn_up",
+            "1.ffn_down",
+        ] {
+            let at = format!("blk.{stem}.weight");
+            let kv = stem == "1.attn_k" || stem == "1.attn_v";
+            for (ty, finer) in [
+                (Some(T::Q4_K), false),
+                (Some(T::Q6_K), true),
+                (Some(T::Q8_0), !kv),
+                (None, true),
+            ] {
+                assert_eq!(with(&at, ty), finer, "{at} {ty:?}");
+            }
+        }
+        for stem in ["0.ssm_beta", "0.ssm_alpha", "1.attn_norm"] {
+            assert!(
+                !with(&format!("blk.{stem}.weight"), Some(T::BF16)),
+                "{stem}"
+            );
+        }
     }
 
     /// A placed load reads a GGUF file's mapped tensors, so a checkpoint folder handed to it is

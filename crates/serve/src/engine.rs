@@ -870,6 +870,17 @@ pub trait Engine: Send {
         let _ = (first, end, marks);
         Vec::new()
     }
+    /// The prompt whose next call follows ends at position `end`: the
+    /// positions the slot holds once every call of that prompt ran and the
+    /// step of its last id. Told before every prompt call of the server's, each part
+    /// of a prompt and a call run again included, for an engine whose prompt
+    /// call reads its weights by how long the prompt is: every part then reads
+    /// them as the one call of the whole prompt would. A prompt call with none
+    /// told before it ends its prompt itself. The default reads nothing.
+    fn prompt_ends(&mut self, end: usize) -> Result<(), EngineError> {
+        let _ = end;
+        Ok(())
+    }
     /// The call the server runs for every part of a prompt call: `ids` from
     /// the current position, carrying `media` as [`Engine::prefill_media`]'s
     /// feeds, with the prompt call's `marks` that fall in this part (the

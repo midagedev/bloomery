@@ -24,10 +24,19 @@ use crate::tensor::{DeviceTensor, TensorWindow};
 use crate::weights::Weights;
 use crate::{Gpu, GpuError};
 use cuda_core::DeviceBuffer;
+use gguf::GgmlType;
 
 /// The fewest rows a unit reads twins at. A layer's re-encoding costs the time of its low-bit GEMMs over
 /// about a hundred rows [derived from an RTX 5090's launches at 512 rows, Glimmer's widths].
 pub const TWIN_ROWS: usize = 128;
+
+/// Whether an unset `BLOOMERY_PASS_WEIGHTS` leaves a matrix of type `ty` at the file's values: a type finer than Q4_K, or
+/// one this build cannot size. Q4_K takes as many bits a value as NVFP4 itself and is the finest type a prompt was scored
+/// at; a finer matrix loses to the rounding what its file was made to keep.
+#[must_use]
+pub fn finer_than_twin(ty: GgmlType) -> bool {
+    ty.finer_than(GgmlType::Q4_K) != Some(false)
+}
 
 /// Values an NVFP4 scale word covers.
 const STEP: usize = 64;
@@ -50,6 +59,8 @@ struct Site {
     k: usize,
     /// The slot its planes stand in.
     slot: usize,
+    /// Whether a walk may leave it at the file's values ([`Nvfp4Twin::read_all`]).
+    late: bool,
     /// The power of two under the site's block scales: `2^(e - 7)` for a largest block scale of exponent
     /// `e`, whose UE4M3 field is then 14.
     #[cfg_attr(
@@ -71,6 +82,8 @@ pub struct Nvfp4Twin {
     #[cfg(bloomery_nvfp4_mma)]
     kernels: entries::Kernels,
     sites: Vec<Site>,
+    /// Whether the walks read every site, or leave the late ones at the file's values ([`Nvfp4Twin::read_all`]).
+    all: bool,
     slots: Vec<Slot>,
     /// [`Site::frame`] of each site: the products' tensor scale.
     frames: DeviceBuffer<f32>,
@@ -124,6 +137,7 @@ impl Nvfp4Twin {
                     rows,
                     k,
                     slot: made.len(),
+                    late: false,
                     frame: 1.0,
                 });
             }
@@ -181,8 +195,35 @@ impl Nvfp4Twin {
             frames: DeviceBuffer::from_host(stream, &frames)?,
             peaks,
             sites,
+            all: true,
             slots,
         })
+    }
+
+    /// Names the sites a walk may leave at the file's values ([`Nvfp4Twin::read_all`]): those `late` holds.
+    pub(crate) fn set_late(&mut self, late: impl Fn(&str) -> bool) {
+        for s in &mut self.sites {
+            s.late = late(&s.name);
+        }
+    }
+
+    /// The walks from here on read every site, or with `all` false every site but the late ones
+    /// ([`Nvfp4Twin::set_late`]), whose products then read the file's values. No device work: each walk writes what it
+    /// reads.
+    pub(crate) fn read_all(&mut self, all: bool) {
+        self.all = all;
+    }
+
+    /// The sites a walk reads as NVFP4 now, and all of them.
+    #[must_use]
+    pub fn reads(&self) -> (usize, usize) {
+        let now = self.sites.iter().filter(|s| self.stands(s)).count();
+        (now, self.sites.len())
+    }
+
+    /// Whether a walk reads site `s` now ([`Nvfp4Twin::read_all`]).
+    fn stands(&self, s: &Site) -> bool {
+        self.all || !s.late
     }
 
     /// Device bytes of the slots, and of a frame and a peak a site.
@@ -203,10 +244,11 @@ impl Nvfp4Twin {
             .ok_or_else(|| GpuError::tensor(what, name, "a site of the NVFP4 twin"))
     }
 
-    /// Whether `name` is one of the twin's sites.
+    /// Whether a walk reads `name` from the twin now: one of its sites, and not one it leaves at the file's values
+    /// ([`Nvfp4Twin::read_all`]).
     #[must_use]
     pub fn holds(&self, name: &str) -> bool {
-        self.sites.iter().any(|s| s.name == name)
+        (self.sites.iter()).any(|s| s.name == name && self.stands(s))
     }
 
     /// Write site `name`'s planes into its slot: one launch on the engine stream, no allocation, no wait,

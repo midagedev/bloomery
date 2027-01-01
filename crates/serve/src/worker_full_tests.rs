@@ -70,6 +70,8 @@ pub(crate) struct Paged {
     pub(super) lies: bool,
     /// The calls refused since one ran, at most [`REFUSED_IN_A_ROW`].
     refusals: usize,
+    /// Where the prompt of the next prompt call ends ([`Engine::prompt_ends`]), which that call takes, refused or not.
+    told: Option<usize>,
     /// Set, no call is refused: the positions past the pool lie in host memory.
     pub(super) host: Option<HostMemory>,
 }
@@ -143,6 +145,7 @@ impl Paged {
             in_two: false,
             lies: false,
             refusals: 0,
+            told: None,
             host: None,
         };
         (paged, pool, log)
@@ -251,6 +254,11 @@ impl Engine for Paged {
         self.at[self.cur] += 1;
         self.inner.next(last, out)
     }
+    fn prompt_ends(&mut self, end: usize) -> Result<(), EngineError> {
+        self.told = Some(end);
+        Ok(())
+    }
+    /// A prompt's last call, which the server told its end however often it makes it.
     fn prefill_next(
         &mut self,
         ids: &[u32],
@@ -258,6 +266,8 @@ impl Engine for Paged {
         marks: &[usize],
         out: Option<&mut [f32]>,
     ) -> Result<u32, EngineError> {
+        let end = self.at[self.cur] + ids.len();
+        assert_eq!(self.told.take(), Some(end), "the prompt's end, told again");
         if self.in_two {
             let (&last, run) = ids.split_last().expect("a prompt's last id");
             self.prefill(run)?;

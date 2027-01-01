@@ -118,7 +118,7 @@ pub use route::{BlockOrder, GemmRoute, GemmTile, RouteSet};
 pub(crate) use swiglu::q8_planes;
 pub use swiglu32::SwigluSlots;
 pub(crate) use twin::TwinPlanes;
-pub use twin::{Nvfp4Twin, TWIN_ROWS, slot_bytes as twin_slot_bytes};
+pub use twin::{Nvfp4Twin, TWIN_ROWS, finer_than_twin, slot_bytes as twin_slot_bytes};
 pub use wide::DenseForm;
 
 /// Slots one route table and one GEMM take: an 8,192-token unit at sixteen

@@ -1794,6 +1794,8 @@ enum Cmd {
     },
     /// The next prompt call's marks ([`Seat::marks`]).
     Marks(Vec<usize>),
+    /// Where the prompt of the next prompt call ends ([`Seat::prompt_ends`]).
+    PromptEnds(usize),
     /// Where the next part, from `at`, of a prompt call of positions `call` told `marks` ends
     /// ([`Seat::prompt_part`]).
     Part {
@@ -2315,6 +2317,16 @@ pub trait Seat: 'static {
     /// The next prompt call's marks (`serve::Engine::prefill_marked`): where it opens a message, absolute
     /// positions, ascending. Told before every such call of a seat that takes them, with none too.
     fn marks(&mut self, _marks: &[usize]) {}
+    /// Whether the seat's prompt calls are told where their prompt ends ([`Seat::prompt_ends`]), read once at the load. The
+    /// default is no: no row the seat's prompt writes depends on how long the prompt is.
+    fn takes_prompt_end(&self) -> bool {
+        false
+    }
+    /// Where the prompt of the next prompt call ends (`serve::Engine::prompt_ends`). Told before every such call of a seat
+    /// that takes it, a call made again included.
+    fn prompt_ends(&mut self, _end: usize) -> Result<(), GateError> {
+        Ok(())
+    }
     /// The sequence state as a value the server's prompt cache holds. A
     /// refusal by name — a `bloomery_gpu::GpuError` of kind `State` (the
     /// model does not hold what the call needs) or `Shape` (a call or a
@@ -2473,6 +2485,8 @@ pub struct SeatEngine {
     has_giveback: bool,
     /// The seat's prompt calls are told their marks ([`Seat::takes_marks`]).
     takes_marks: bool,
+    /// The seat's prompt calls are told where their prompt ends ([`Seat::takes_prompt_end`]).
+    takes_prompt_end: bool,
 }
 
 /// The handle's side of the engine thread: its channels and the logits buffer
@@ -2533,7 +2547,7 @@ impl SeatEngine {
                     Option<String>,
                     (Option<NonZeroUsize>, Option<NonZeroUsize>),
                     EngineProps,
-                    (bool, bool),
+                    (bool, bool, bool),
                 ),
                 String,
             >,
@@ -2565,7 +2579,11 @@ impl SeatEngine {
                         g.media_refusal(),
                         (g.prompt_quantum(), g.prompt_passes()),
                         g.props(props),
-                        (g.gave_back_bytes().is_some(), g.takes_marks()),
+                        (
+                            g.gave_back_bytes().is_some(),
+                            g.takes_marks(),
+                            g.takes_prompt_end(),
+                        ),
                     )))
                     .is_err()
                 {
@@ -2833,7 +2851,7 @@ impl SeatEngine {
                     return Err("the engine thread ended during the load".into());
                 }
             };
-        let (has_giveback, takes_marks) = more;
+        let (has_giveback, takes_marks, takes_prompt_end) = more;
         let (quantum, passes) = cuts;
         // The seat counts its rounds and serves several slots: its `slots round` and `slot call`
         // records print from now on.
@@ -2868,6 +2886,7 @@ impl SeatEngine {
             reply: None,
             has_giveback,
             takes_marks,
+            takes_prompt_end,
         })
     }
 
@@ -3649,6 +3668,10 @@ fn serve_cmd<S: Seat>(
             g.marks(&marks);
             Ok(0)
         }
+        Cmd::PromptEnds(end) => g
+            .prompt_ends(end)
+            .map(|()| 0)
+            .map_err(|e| format!("the end {end} of the prompt at position {at}: {e}").into()),
         Cmd::Part {
             call,
             at: from,
@@ -4561,6 +4584,14 @@ impl Engine for SeatEngine {
         self.link
             .call(Cmd::PrefillMedia(ids.to_vec(), media.to_vec()))
             .map(|_| ())
+    }
+
+    /// One command on the engine thread, for a seat that takes it ([`Seat::takes_prompt_end`]).
+    fn prompt_ends(&mut self, end: usize) -> Result<(), EngineError> {
+        if !self.takes_prompt_end {
+            return Ok(());
+        }
+        self.link.call(Cmd::PromptEnds(end)).map(|_| ())
     }
 
     /// [`Engine::prefill`] or [`Engine::prefill_media`], the seat told the marks first where it takes them
@@ -6908,6 +6939,8 @@ mod tests {
             Pass,
             /// A prompt call of this many ids.
             Prompt(usize),
+            /// Where the next prompt call's prompt ends.
+            Ends(usize),
             Step,
             Yield(usize),
             Covers(RoomAsk, Vec<usize>),
@@ -6922,6 +6955,8 @@ mod tests {
         struct Short {
             short: Option<usize>,
             resets: bool,
+            /// Whether its prompt calls are told where their prompt ends.
+            takes_end: bool,
             selected: usize,
             did: Arc<Mutex<Vec<Did>>>,
         }
@@ -6980,6 +7015,13 @@ mod tests {
             }
             fn refused_put_resets(&self) -> bool {
                 self.resets
+            }
+            fn takes_prompt_end(&self) -> bool {
+                self.takes_end
+            }
+            fn prompt_ends(&mut self, end: usize) -> Result<(), GateError> {
+                self.note(Did::Ends(end));
+                Ok(())
             }
             fn prefill(&mut self, ids: &[u32]) -> Result<u32, GateError> {
                 self.note(Did::Prompt(ids.len()));
@@ -7047,6 +7089,15 @@ mod tests {
 
         /// [`engine`] over a seat whose refused resume its reset clears, or not (`resets`).
         fn engine_of(short: usize, resets: bool) -> (SeatEngine, Arc<Mutex<Vec<Did>>>) {
+            engine_that(short, resets, false)
+        }
+
+        /// [`engine_of`] over a seat whose prompt calls are told where their prompt ends, or not (`takes_end`).
+        fn engine_that(
+            short: usize,
+            resets: bool,
+            takes_end: bool,
+        ) -> (SeatEngine, Arc<Mutex<Vec<Did>>>) {
             let s = |t: &str| Value::String(t.to_owned());
             let k = |k: &str, v: Value| (format!("tokenizer.ggml.{k}"), v);
             let keys = [
@@ -7066,6 +7117,7 @@ mod tests {
             let seat = Short {
                 short: Some(short),
                 resets,
+                takes_end,
                 selected: 0,
                 did: Arc::clone(&did),
             };
@@ -7109,6 +7161,25 @@ mod tests {
                 .collect();
             engine.advance_slots(&mut rows).map_err(|e| e.to_string())?;
             Ok(outs)
+        }
+
+        /// Where a prompt ends reaches the seat ahead of the prompt call it is told for, and only a seat that takes it.
+        /// Mutants: [`SeatEngine`] left to the trait's own `prompt_ends`, which tells nobody; the command sent whether the
+        /// seat takes it or not.
+        #[test]
+        fn a_prompts_end_reaches_a_seat_that_takes_it() {
+            let grow = Did::Grow(vec![0], Upcoming::Rows(3));
+            for takes in [true, false] {
+                let (mut e, did) = engine_that(1, true, takes);
+                e.prompt_ends(40).expect("the end");
+                e.prefill_marked(&[7, 8, 9], &[], &[])
+                    .expect("a prompt call");
+                let told = takes.then_some(Did::Ends(40));
+                let ran: Vec<Did> = (told.into_iter())
+                    .chain([grow.clone(), Did::Prompt(3)])
+                    .collect();
+                assert_eq!(taken(&did), ran, "takes {takes}");
+            }
         }
 
         /// The refusal of slot 1's growth before anything of the call ran.

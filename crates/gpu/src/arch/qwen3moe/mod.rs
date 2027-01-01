@@ -60,7 +60,7 @@ mod wide38;
 
 pub use body::{Body, DecodeInput, FlashKind, OpenOpts};
 pub use body35::{
-    Body35, DecodeInput35, LayerKind35, Open35, PLACED_NO_VERIFY, checkpoint_budget35,
+    Body35, DecodeInput35, LayerKind35, Open35, PLACED_NO_VERIFY, TWIN_ALL_TO, checkpoint_budget35,
     checkpoint_price35,
 };
 pub use body38::{

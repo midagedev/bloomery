@@ -49,7 +49,7 @@ use bloomery_gpu_gates::qwen_seat::{self, Family, TileLoad, TilePick, decode_mma
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::residency38::{checkpoints_pinned, reserve_checkpoints};
 use bloomery_gpu_gates::ubatch_pick::{self, Ask, Rule, Step};
-use bloomery_levers::{HostCfg, Levers};
+use bloomery_levers::{HostCfg, Levers, PassWeights};
 use gguf::Split;
 use model::arch::models::{Ffn, Mixer, ModelSpec};
 use model::arch::qwen3moe::place as q3;
@@ -1221,6 +1221,35 @@ impl PlaceQ3 {
         })
     }
 
+    /// [`PlaceQ3::whole_card_qwen35`] with what the load's prompt reads settled first ([`PassRead`]): `at`'s weights are
+    /// not read. The weights an unset word settles on give way where the card does not hold the whole load with them, so
+    /// that no unasked word puts a layer on the host; a load the card holds under neither runs the placed body, which reads
+    /// the file's values.
+    pub fn whole_read_qwen35(
+        &self,
+        file: &Split,
+        plan: &Plan<'_>,
+        (ctx, slots): (usize, usize),
+        (at, draft): (Open35, bool),
+    ) -> Result<(Option<CardSpec>, PassRead), GateError> {
+        let named = pass_named()?;
+        let whole = |weights| {
+            let at = Open35 { weights, ..at };
+            self.whole_card_qwen35(file, plan, (ctx, slots), (at, draft))
+        };
+        let asked = pass_read(file, at, named, None)?;
+        let held = held_for_room(asked, named, || match whole(asked.weights) {
+            Ok(card) => Ok(card.is_some()),
+            Err(e) => short_or(e).map(|_| false),
+        })?;
+        let read = match held {
+            Some(_) => pass_read(file, at, named, held)?,
+            None => asked,
+        };
+        let card = whole(read.weights)?;
+        Ok((card, read))
+    }
+
     /// The card of the whole load when `plan` holds no host expert and the verdict `whole` reads takes it.
     fn whole_card(
         &self,
@@ -1309,8 +1338,9 @@ fn unplaced_qwen35_records(
             record_rows,
             None,
             Rule::Open,
+            Some(o.weights),
         )
-        .map(|(card, _, need)| Unplaced::Whole(card, need));
+        .map(|on| Unplaced::Whole(on.card, on.need));
     }
     let at = share(o, o.ctx, seqs.slots);
     let probe = PlaceQ3::qwen35_records(
@@ -1378,7 +1408,58 @@ pub enum ServeLoad {
         total: usize,
         why: Option<&'static str>,
         whole: Option<CardSpec>,
+        /// What the load's prompt reads of a low-bit matrix.
+        pass: PassRead,
     },
+}
+
+/// What the long units of a load's prompt read of a low-bit matrix: `BLOOMERY_PASS_WEIGHTS`' word, or the one an unset
+/// lever settles on with why it is the file's values, one word ([`GpuModel::settle_weights`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassRead {
+    pub weights: PassWeights,
+    pub why: Option<&'static str>,
+}
+
+impl PassRead {
+    /// What a body whose prompt has no other weights to read reads.
+    const FILE: PassRead = PassRead {
+        weights: PassWeights::File,
+        why: None,
+    };
+}
+
+/// Why an unset `BLOOMERY_PASS_WEIGHTS` reads the file's values where the card holds the load only so.
+const NO_ROOM: &str = "no-room";
+
+/// `BLOOMERY_PASS_WEIGHTS`' word, `None` unset.
+fn pass_named() -> Result<Option<PassWeights>, GateError> {
+    Ok(Levers::from_env()?.pass_weights())
+}
+
+/// What a whole load of `file` opened with `o`, whose own weights are not read, reads of a low-bit matrix: `named`, or
+/// what an unset word settles on with `held` against NVFP4 ([`GpuModel::settle_weights`]).
+fn pass_read(
+    file: &Split,
+    o: Open35,
+    named: Option<PassWeights>,
+    held: Option<&'static str>,
+) -> Result<PassRead, GateError> {
+    let (weights, why) = Qwen35moeModel::settle_weights(file, o, named, held)?;
+    Ok(PassRead { weights, why })
+}
+
+/// What holds the NVFP4 an unset word settled on (`asked`) off a load: [`NO_ROOM`] where the card does not hold the load
+/// with it, `None` where it does, and for a `named` word and the file's values, which give way to nothing. `fits` asks the
+/// card quietly: the log shows one verdict a context, the one of the weights the load takes. It is asked before anything else of
+/// the load gives way: a draft nobody named, the context, a layer.
+fn held_for_room(
+    asked: PassRead,
+    named: Option<PassWeights>,
+    fits: impl FnOnce() -> Result<bool, GateError>,
+) -> Result<Option<&'static str>, GateError> {
+    let gives = named.is_none() && asked.weights != PassWeights::File;
+    Ok((gives && !ubatch_pick::quietly(fits)?).then_some(NO_ROOM))
 }
 
 /// A whole-card load decided before the open: the card, and for a file with no routed expert,
@@ -1394,6 +1475,8 @@ pub struct WholeOn {
     /// The bytes the whole-fit verdict asked of the card ([`WholeNeed::need`]): what a start by
     /// name says this load takes ([`WholeOn::noted`]).
     pub need: u64,
+    /// What the load's prompt reads of a low-bit matrix, which the verdict counted.
+    pub pass: PassRead,
 }
 
 impl WholeOn {
@@ -1412,21 +1495,29 @@ impl WholeOn {
 }
 
 impl ServeLoad {
-    /// `o`, a Body35 serve open, with the ubatch this load's verdict settled when it settled one.
+    /// `o`, a Body35 serve open, with the ubatch this load's verdict settled when it settled one, and what it settled the
+    /// prompt's long units read.
     #[allow(
         dead_code,
         reason = "the serve seat opens through it; the routed legs and the types gate only decide"
     )]
     pub fn open35(&self, o: Open35) -> Open35 {
+        Open35 {
+            ubatch: self.ubatch().unwrap_or(o.ubatch),
+            weights: self.pass().weights,
+            ..o
+        }
+    }
+
+    /// What this load's prompt reads of a low-bit matrix.
+    #[allow(
+        dead_code,
+        reason = "the serve seat opens and records by it; the routed legs and the types gate only decide"
+    )]
+    pub fn pass(&self) -> PassRead {
         match self {
-            ServeLoad::Whole(WholeOn {
-                ubatch: Some(ubatch),
-                ..
-            }) => Open35 {
-                ubatch: *ubatch,
-                ..o
-            },
-            _ => o,
+            ServeLoad::Whole(w) => w.pass,
+            ServeLoad::Placed { pass, .. } => *pass,
         }
     }
 
@@ -1445,7 +1536,8 @@ impl ServeLoad {
 
 /// What a Body35 file's serve load opens at with a `ctx`-row cache: the
 /// decode flash selected from its head shape, the levers' ubatch and the `kv` planes, as
-/// `generate_qwen3moe` opens it, with `media`'s rotation tables.
+/// `generate_qwen3moe` opens it, with `media`'s rotation tables. Its weights are the lever's word, the file's values
+/// unset: what an unset word settles on is the load's ([`ServeLoad::open35`], [`dense_open35`]).
 ///
 /// # Errors
 /// The file's head shape or the ubatch lever's refusal.
@@ -1470,9 +1562,7 @@ pub fn serve_open35(split: &Split, ctx: usize, kv: KvQ8, media: bool) -> Result<
         ubatch: bloomery_gpu::arch::qwen3moe::ubatch::ubatch_size()?,
         kv,
         media,
-        weights: bloomery_levers::Levers::from_env()?
-            .pass_weights()
-            .unwrap_or(bloomery_levers::PassWeights::File),
+        weights: pass_named()?.unwrap_or(PassWeights::File),
     })
 }
 
@@ -1531,7 +1621,7 @@ pub fn flash35(m: &mut Qwen35moeModel, levers: &Levers) -> Result<Option<String>
 /// holds the NVFP4 twins: refused by name for `arch`.
 pub fn refuse_pass_weights(levers: &Levers, arch: &str) -> Result<(), GateError> {
     if let Some(word) = levers.pass_weights()
-        && word != bloomery_levers::PassWeights::File
+        && word != PassWeights::File
     {
         return Err(format!(
             "{}={} on a {arch} file: its prompt reads the file's values alone",
@@ -1557,6 +1647,9 @@ fn attention_only(spec: &ModelSpec) -> bool {
 /// [`seqs_qwen35`]) and its delta layers with `record_rows` record rows ([`delta_planes`]), else the verdict's
 /// refusal with its terms. The verdict's line goes to stderr, as [`PlaceQ3::unplaced`] prints it.
 ///
+/// Each size is priced with what its prompt reads of a low-bit matrix ([`PassRead`]): `named`, or what an unset word settles
+/// on, which gives way where the card holds the load at none of the sizes with it ([`held_for_room`]).
+///
 /// # Errors
 /// An image input on a trunk of attention layers alone (it has no rotation table for one), the
 /// verdict's refusal, or the plan's or the load's own refusal of the file.
@@ -1566,7 +1659,8 @@ fn whole_dense(
     record_rows: usize,
     place: Option<Place>,
     rule: Rule,
-) -> Result<(CardSpec, usize, u64), GateError> {
+    named: Option<PassWeights>,
+) -> Result<WholeOn, GateError> {
     if o.media && attention_only(&model::arch::spec(file)?.spec) {
         return Err("a trunk of attention layers alone takes no image input".into());
     }
@@ -1574,33 +1668,52 @@ fn whole_dense(
         Some(p) => p,
         None => PlaceQ3::unplaced_on(census)?,
     };
-    let (ubatch, whole, probe) = settle(rule, (o.ubatch, o.ctx, slots), |u| {
-        let at = share(&Open35 { ubatch: u, ..*o }, o.ctx, slots);
-        let mut probe = PlaceQ3::qwen35_records(
-            file,
-            place,
-            census,
-            at,
-            seqs_qwen35(file, u, slots)?,
-            beside,
-            record_rows,
-        )?;
-        if draft {
-            probe.media.draft = Some(probe.mtp_cost(file)?);
-        }
-        let whole = probe.whole_at(u64::try_from(o.ctx)?, slots, qwen35_whole(file, at))?;
-        Ok((whole, probe))
+    let verdict = |held: Option<&'static str>| {
+        settle(rule, (o.ubatch, o.ctx, slots), |u| {
+            let at = share(&Open35 { ubatch: u, ..*o }, o.ctx, slots);
+            let pass = pass_read(file, at, named, held)?;
+            let at = Open35 {
+                weights: pass.weights,
+                ..at
+            };
+            let mut probe = PlaceQ3::qwen35_records(
+                file,
+                place,
+                census,
+                at,
+                seqs_qwen35(file, u, slots)?,
+                beside,
+                record_rows,
+            )?;
+            if draft {
+                probe.media.draft = Some(probe.mtp_cost(file)?);
+            }
+            let whole = probe.whole_at(u64::try_from(o.ctx)?, slots, qwen35_whole(file, at))?;
+            Ok((whole, (probe, pass)))
+        })
+    };
+    let asked = pass_read(file, share(o, o.ctx, slots), named, None)?;
+    let held = held_for_room(asked, named, || {
+        verdict(None).map(|(_, whole, _)| !matches!(whole, Whole::Short(_)))
     })?;
+    let (ubatch, whole, (probe, pass)) = verdict(held)?;
     match probe.unplaced(o.ctx, &whole)? {
-        Unplaced::Whole(card, need) => Ok((card, ubatch, need)),
+        Unplaced::Whole(card, need) => Ok(WholeOn {
+            card,
+            ubatch: Some(ubatch),
+            need,
+            pass,
+        }),
         Unplaced::Placed(_) => Err("a trunk with no routed expert was given a placed plan".into()),
     }
 }
 
 /// `o`, a one-sequence Body35 open of the CLI, with the ubatch a file with no routed expert settles
 /// for its whole load ([`Rule`]): `BLOOMERY_QWEN3_UBATCH` as asked, else the largest of
-/// [`ubatch_pick::LADDER`] the card holds at `o.ctx`; `o` as it stands for any other file. `place` is
-/// `--place`'s word, `None` for the unset default.
+/// [`ubatch_pick::LADDER`] the card holds at `o.ctx`; the ubatch as it stands for any other file. `place` is
+/// `--place`'s word, `None` for the unset default. With it what the load's prompt reads of a low-bit matrix, which a settled
+/// open holds too; a file with recurrent state under `--place` settles both where its plan is made
+/// ([`PlaceQ3::whole_read_qwen35`]).
 ///
 /// # Errors
 /// The verdict's refusal, as [`whole_dense`]'s.
@@ -1608,22 +1721,33 @@ fn whole_dense(
     dead_code,
     reason = "the CLI opens through it; the serve seat settles in serve_load and the e2e gates name their size"
 )]
-pub fn dense_open35(file: &Split, o: Open35, place: Option<Place>) -> Result<Open35, GateError> {
+pub fn dense_open35(
+    file: &Split,
+    o: Open35,
+    place: Option<Place>,
+) -> Result<(Open35, PassRead), GateError> {
     let read = model::arch::spec(file)?;
     let attention = attention_only(&read.spec);
+    let named = pass_named()?;
     if !dense_ffn(&read.spec) || !(attention || place.is_none()) {
-        return Ok(o);
+        return Ok((o, pass_read(file, o, named, None)?));
     }
     let census = census()?;
     let rule = ubatch_rule(None)?;
-    let (_, ubatch, _) = whole_dense(
+    let on = whole_dense(
         (file, &census),
         (&o, 1, Beside::default(), false),
         1,
         place,
         rule,
+        named,
     )?;
-    Ok(Open35 { ubatch, ..o })
+    let o = Open35 {
+        ubatch: on.ubatch.unwrap_or(o.ubatch),
+        weights: on.pass.weights,
+        ..o
+    };
+    Ok((o, on.pass))
 }
 
 /// The card a one-sequence load of `file` under `--place`'s `place` takes whole, when `file` is an
@@ -1652,8 +1776,9 @@ pub fn whole_card_attention(
         1,
         Some(place),
         Rule::Open,
+        Some(o.weights),
     )
-    .map(|(card, ..)| Some(card))
+    .map(|on| Some(on.card))
 }
 
 /// The serve seat's load of `slots` resident sequences at `total` positions,
@@ -1682,36 +1807,34 @@ pub fn serve_load(
     o: ServeOpts<'_>,
     record_rows: usize,
 ) -> Result<ServeLoad, GateError> {
-    let unplaced = match (Family::of(split)?, o.place) {
+    let (unplaced, pass) = match (Family::of(split)?, o.place) {
         (Family::Qwen35moe | Family::Qwen35, Some(p)) => {
             let open = serve_open35(split, total, o.kv, o.media)?;
             let seqs = seqs_qwen35(split, open.ubatch, slots)?;
             let read = model::arch::spec(split)?;
             if attention_only(&read.spec) {
                 let rule = ubatch_rule(o.ubatch)?;
-                let (card, ubatch, need) = whole_dense(
+                return whole_dense(
                     (split, census),
                     (&open, slots, o.beside, o.draft),
                     record_rows,
                     Some(p),
                     rule,
-                )?;
-                return Ok(ServeLoad::Whole(WholeOn {
-                    card,
-                    ubatch: Some(ubatch),
-                    need,
-                }));
+                    pass_named()?,
+                )
+                .map(ServeLoad::Whole);
             }
             refuse_flag(o.ubatch, "a file placed by the plan")?;
             let at = share(&open, total, slots);
             let q = PlaceQ3::qwen35_records(split, p, census, at, seqs, o.beside, record_rows)?;
             let plan = q.plan(total, o.levers)?;
-            let whole = q.whole_card_qwen35(split, &plan, (total, slots), (at, o.draft))?;
+            let (whole, pass) = q.whole_read_qwen35(split, &plan, (total, slots), (at, o.draft))?;
             return Ok(ServeLoad::Placed {
                 q: Box::new(q),
                 total,
                 why: None,
                 whole,
+                pass,
             });
         }
         (Family::Qwen35moe | Family::Qwen35, None) => {
@@ -1720,21 +1843,22 @@ pub fn serve_load(
             let read = model::arch::spec(split)?;
             if dense_ffn(&read.spec) {
                 let rule = ubatch_rule(o.ubatch)?;
-                let (card, ubatch, need) = whole_dense(
+                return whole_dense(
                     (split, census),
                     (&open, slots, o.beside, o.draft),
                     record_rows,
                     None,
                     rule,
-                )?;
-                return Ok(ServeLoad::Whole(WholeOn {
-                    card,
-                    ubatch: Some(ubatch),
-                    need,
-                }));
+                    pass_named()?,
+                )
+                .map(ServeLoad::Whole);
             }
             refuse_flag(o.ubatch, "a routed file")?;
-            unplaced_qwen35_records(split, census, &open, seqs, o.beside, (record_rows, o.draft))?
+            let draft = (record_rows, o.draft);
+            (
+                unplaced_qwen35_records(split, census, &open, seqs, o.beside, draft)?,
+                pass_read(split, open, pass_named()?, None)?,
+            )
         }
         (Family::Qwen3moe, Some(p)) => {
             refuse_flag(o.ubatch, "a qwen3moe file")?;
@@ -1746,11 +1870,15 @@ pub fn serve_load(
                 total,
                 why: None,
                 whole,
+                pass: PassRead::FILE,
             });
         }
         (Family::Qwen3moe, None) => {
             refuse_flag(o.ubatch, "a qwen3moe file")?;
-            unplaced_qwen3_slots(split, census, total, slots, (o.kv, o.beside))?
+            (
+                unplaced_qwen3_slots(split, census, total, slots, (o.kv, o.beside))?,
+                PassRead::FILE,
+            )
         }
     };
     Ok(match unplaced {
@@ -1758,12 +1886,14 @@ pub fn serve_load(
             card,
             ubatch: None,
             need,
+            pass,
         }),
         Unplaced::Placed(q) => ServeLoad::Placed {
             q,
             total,
             why: Some(WHY_NOT_WHOLE),
             whole: None,
+            pass,
         },
     })
 }
@@ -2396,6 +2526,39 @@ pub(super) mod tests {
         );
     }
 
+    /// An unset word's NVFP4 gives way to the card's room, and nothing else does: a named word stands whatever the card
+    /// holds, the file's values have nothing to give, and neither asks the card. A refusal of the ask is the caller's.
+    /// Mutants: `held_for_room` without `named.is_none()` (the named row is held and its card asked); `fits` read the
+    /// other way round (the room that is there holds it).
+    #[allow(
+        dead_code,
+        reason = "`generate_qwen3moe`'s test calls it; every other bin that includes this file leaves it unused"
+    )]
+    pub(crate) fn an_unset_words_twins_give_way_to_the_cards_room() {
+        let read = |weights| PassRead { weights, why: None };
+        let (fp4, file) = (PassWeights::Fp4, PassWeights::File);
+        for (asked, named, fits, held, asks) in [
+            (fp4, None, true, None, true),
+            (fp4, None, false, Some(NO_ROOM), true),
+            (fp4, Some(fp4), false, None, false),
+            (file, None, false, None, false),
+            (file, Some(file), false, None, false),
+        ] {
+            let mut asked_card = false;
+            let got = held_for_room(read(asked), named, || {
+                asked_card = true;
+                Ok(fits)
+            });
+            assert_eq!(
+                (got.unwrap(), asked_card),
+                (held, asks),
+                "{asked:?} named {named:?}, the card holds it: {fits}"
+            );
+        }
+        let refused = held_for_room(read(fp4), None, || Err("a tensor no card loads".into()));
+        assert!(refused.is_err_and(|e| e.to_string() == "a tensor no card loads"));
+    }
+
     /// The verdict that takes the whole load hands over the bytes it asked of the card, its `need`
     /// (not its budget, a part of it, or none); a verdict that does not take the load hands over
     /// nothing. Mutant: `taken` returns the verdict's `budget`.
@@ -2450,6 +2613,7 @@ pub(super) mod tests {
             card: workstation::A6000,
             ubatch: None,
             need: 21_817_574_836,
+            pass: PassRead::FILE,
         };
         assert_eq!(
             on.noted(),
@@ -2509,6 +2673,7 @@ pub(super) mod tests {
                         card: workstation::A6000,
                         ubatch: None,
                         need: need.need,
+                        pass: PassRead::FILE,
                     })));
                 }
                 let error = Whole::Short(need.clone()).dense_refusal(ctx as usize);

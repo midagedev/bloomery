@@ -21,7 +21,9 @@ use bloomery_gpu::DeviceBufferRaw;
 use bloomery_gpu::attention_h128::Binding;
 use bloomery_gpu::draft_taps::{CardTapsSink, TapRowsSink};
 use bloomery_gpu::flash_gqa::window_segments;
-use bloomery_gpu::gemm::{BlockOrder, Gemm32Kernels, Nvfp4Twin, TWIN_ROWS, twin_slot_bytes};
+use bloomery_gpu::gemm::{
+    BlockOrder, Gemm32Kernels, Nvfp4Twin, TWIN_ROWS, finer_than_twin, twin_slot_bytes,
+};
 use bloomery_gpu::model::{SlotRange, refuse_reserve_past};
 use bloomery_gpu::pass_call::{PassCall, Unit};
 use bloomery_gpu::raw_a16::A16_COLS;
@@ -56,10 +58,6 @@ pub const PASS_ROWS: usize = runtime::stores::PROMPT_BATCH as usize;
 /// in chunks of the rows a ring keeps, and every GEMM runs over all its rows. At 512 rows a down product is 416 blocks and
 /// a key projection 16 on a card that runs 340 at a time; at 2,048 they are 1,664 and 64.
 pub const PASS_ROWS_MAX: usize = 4 * PASS_ROWS;
-
-/// The finest type an unset `BLOOMERY_PASS_WEIGHTS` makes NVFP4 of ([`finer_site`]): as many bits a value as NVFP4 itself, and
-/// the finest a file was scored at. A finer matrix loses to the rounding what its file was made to keep.
-const TWIN_FINEST: GgmlType = GgmlType::Q4_K;
 
 /// The rows a wider unit's partial attention segments hold ([`bloomery_gpu::attention_h128::Scratch::new_prompt`]): past the
 /// tensor-core walk's least rows, so only a tail or a load on `BLOOMERY_PASS_ATTN=rows` writes them.
@@ -113,7 +111,7 @@ impl PassShape {
     /// itself, past its description, has against NVFP4: host layers, no room.
     ///
     /// Unset weights are [`PassWeights::Fp4`] where the load can run it ([`twin_missing`]) and no site it would round is of a
-    /// type finer than [`TWIN_FINEST`] ([`finer_site`]), on a card with memory of its own ([`fused_unset`]), unless a named
+    /// type finer than a prompt was scored at ([`finer_site`]), on a card with memory of its own ([`fused_unset`]), unless a named
     /// `dense` is [`DenseArm::Split`] or `held` says otherwise ([`PassWeights::settle`]).
     /// Unset `dense` is the fused launch over [`PassWeights::Fp4`] and, over the file's values, where the build and every
     /// dense block take it ([`fused_why_not`]) on such a card; else the split launches. Unset `rows` is [`PASS_ROWS_MAX`]
@@ -332,7 +330,7 @@ fn twin_missing(inputs: &PlanInputs) -> Result<Option<(&'static str, &'static st
 }
 
 /// Whether tensor `name` of `role` and type `ty` keeps an unset `BLOOMERY_PASS_WEIGHTS` on the file's values: a dense block's
-/// matrix or an attention projection of a type finer than [`TWIN_FINEST`], or of none a file names. A k or v projection of
+/// matrix or an attention projection of a type [`finer_than_twin`] holds. A k or v projection of
 /// Q8_0 does not: it has no twin, and a file of coarser matrices holds the two so.
 fn finer_site(role: Role, name: &str, ty: GgmlType) -> bool {
     let is = |stems: &[&str]| stems.iter().any(|stem| name.ends_with(stem));
@@ -342,7 +340,7 @@ fn finer_site(role: Role, name: &str, ty: GgmlType) -> bool {
         Role::Attention => is(&[names::ATTN_Q, names::ATTN_GATE, names::ATTN_OUTPUT]),
         _ => false,
     };
-    read && ty.finer_than(TWIN_FINEST) != Some(false)
+    read && finer_than_twin(ty)
 }
 
 /// Why an unset `BLOOMERY_PASS_MLP` of a load of `inputs` runs `split`, one word; `None` where it runs `fused`: the device

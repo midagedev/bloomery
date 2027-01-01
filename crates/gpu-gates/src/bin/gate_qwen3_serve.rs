@@ -1699,7 +1699,8 @@ mod gate {
     /// whole-fit line at `n` counts the arena the load itself holds. A
     /// qwen35moe or qwen35 file's line names `arena A B + reserve past it R B`, the
     /// pair `Qwen35moeModel::whole_load` hands the verdict for this file at
-    /// `n` rows and the load's own ubatch, read here from the file; a
+    /// `n` rows, the load's own ubatch and what its prompt reads of a low-bit
+    /// matrix (the load record's `pass_weights`), read here from the file; a
     /// qwen3moe body allocates its arena with no fit check and has no
     /// formula for it, so its line names the margin in the arena's place.
     /// The terms are the file's, so the clause holds on every card, where
@@ -1733,6 +1734,16 @@ mod gate {
                 {
                     Some(ubatch) => Open35 { ubatch, ..o },
                     None => o,
+                };
+                let loaded = log.lines().find(|l| l.starts_with("load arch="));
+                let twins = loaded.is_some_and(|l| l.contains(" pass_weights=fp4 "));
+                let o = Open35 {
+                    weights: if twins {
+                        bloomery_levers::PassWeights::Fp4
+                    } else {
+                        o.weights
+                    },
+                    ..o
                 };
                 let WholeLoad::Checked { arena, reserve } = Qwen35moeModel::whole_load(split, o)?
                 else {

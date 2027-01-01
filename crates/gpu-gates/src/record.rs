@@ -2528,7 +2528,7 @@ pub static LISTENING_DECIDE: Kind = Kind {
 pub static LOAD_QWEN3: Kind = Kind {
     name: "load_qwen3",
     head: "load",
-    doc: "The Qwen3 seat's model on device 0: its architecture, resident bytes (every resident sequence's), the K/V planes' format and what chose it (`cache_from`: flag, lever or default, as `setup38`'s), the cache rows the model was loaded with (`ctx`; `slot_ctx` the same number, each resident sequence's), the resident sequences it holds (`slots`; 1 when the server's slots take one sequence in turns), layers, the prompt ubatch, what the prompt's long units read of a low-bit matrix (`pass_weights`, `BLOOMERY_PASS_WEIGHTS`'s word) and the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's pin took (`pinned`), and the load's wall.",
+    doc: "The Qwen3 seat's model on device 0: its architecture, resident bytes (every resident sequence's), the K/V planes' format and what chose it (`cache_from`: flag, lever or default, as `setup38`'s), the cache rows the model was loaded with (`ctx`; `slot_ctx` the same number, each resident sequence's), the resident sequences it holds (`slots`; 1 when the server's slots take one sequence in turns), layers, the prompt ubatch, what the prompt's long units read of a low-bit matrix (`pass_weights`, `BLOOMERY_PASS_WEIGHTS`'s word; `pass_weights_why` why an unset one reads the file's values: `fine-type`, `integrated-card`, `unscored-model`, `no-room` or what the load lacks) and the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's pin took (`pinned`), and the load's wall.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2540,6 +2540,7 @@ pub static LOAD_QWEN3: Kind = Kind {
         key("layers", U64, ""),
         key("ubatch", U64, "positions"),
         opt("pass_weights", Word, ""),
+        opt("pass_weights_why", Word, ""),
         key("graph_nodes", U64, ""),
         key("pin_main", Word, ""),
         key("pinned", Bool, ""),
