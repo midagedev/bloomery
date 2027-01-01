@@ -913,6 +913,13 @@ mod gate {
         Ok((opened.header, Some(opened.source)))
     }
 
+    /// The card's room for a load, behind the frees of the model dropped before it: a drop gives its card bytes back on
+    /// another thread, and a load that does not wait meets them still held.
+    fn settled_room() -> Result<workstation::CardSpec, GateError> {
+        bloomery_gpu::Gpu::new()?.settle_frees()?;
+        gate_card::room()
+    }
+
     /// The placed load of `file` at the workstation's plan, its experts capped at `cap` a load, ordered by the shipped
     /// rank when `ranked` (refused by name when the rank does not fit the file); the plan's card experts a block.
     fn open(
@@ -929,7 +936,7 @@ mod gate {
     ) -> Result<(GpuModel<Body>, Vec<u64>), GateError> {
         let mut inputs = model::arch::mistral5::place::plan_inputs(&header, PASS_ROWS)?;
         inputs.room = workstation::host_available_read()?;
-        let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
+        let machine = workstation::plan_on(settled_room()?, inputs.model.layers);
         let mut place = PlanLevers {
             card_experts_cap: cap,
             ..PlanLevers::default()
@@ -1033,7 +1040,7 @@ mod gate {
         let (header, source) = header_at(file)?;
         let mut inputs = model::arch::mistral5::place::plan_inputs(&header, PASS_ROWS)?;
         inputs.room = workstation::host_available_read()?;
-        let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
+        let machine = workstation::plan_on(settled_room()?, inputs.model.layers);
         let plan = inputs.plan(&machine, CTX as u64, &PlanLevers::default())?;
         let picked = mistral5_levers::pick((None, None), &plan, PASS_ROWS, false)?;
         ck.line(
@@ -1379,7 +1386,7 @@ mod gate {
         let mut inputs =
             model::arch::mistral5::place::plan_inputs_drafted(&header, PASS_ROWS, MTP_K + 1)?;
         inputs.room = workstation::host_available_read()?;
-        let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
+        let machine = workstation::plan_on(settled_room()?, inputs.model.layers);
         let plan = inputs.plan(&machine, CTX as u64, &PlanLevers::default())?;
         let host = bloomery_levers::at_main(&[])?.host();
         let load: Model = match source {
@@ -1687,7 +1694,7 @@ mod gate {
         let mut inputs =
             model::arch::mistral5::place::plan_inputs_drafted(&header, rows, MTP_K + 1)?;
         inputs.room = workstation::host_available_read()?;
-        let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
+        let machine = workstation::plan_on(settled_room()?, inputs.model.layers);
         let plan = inputs.plan(&machine, ctx as u64, &PlanLevers::default())?;
         let picked = mistral5_levers::pick((None, None), &plan, rows, false)?;
         let host = bloomery_levers::at_main(&[])?.host();
