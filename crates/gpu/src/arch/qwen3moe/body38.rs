@@ -1471,14 +1471,6 @@ struct WalkSide38<'a> {
     plant: &'a mut Option<Plant>,
 }
 
-/// An open end mark's take, and where its copies run: on the engine stream,
-/// each behind the layer that wrote the store, for a unit of a walk of whole
-/// layers; else on the marker's ([`EndMarker`]).
-struct EndMark {
-    open: checkpoint::Pending,
-    inline: bool,
-}
-
 /// Where a gate plants a call's failure ([`Body38::plant_before_launch`],
 /// [`Body38::plant_after_launch`]): once its plan and copies are made and
 /// before its launch, or once its chain has run and its host legs been
@@ -1760,7 +1752,7 @@ pub struct Body38 {
     /// A prompt call's checkpoint at the end of a ubatch, opened before the
     /// ubatch walks ([`Body38::open_end_mark`]) and sealed at the mark
     /// ([`Body38::take_mark`]).
-    end_mark: Option<EndMark>,
+    end_mark: Option<checkpoint::Pending>,
     /// Where an open end mark's copies run, made at its first use.
     marker: Option<EndMarker>,
     /// What a sequence state of this load belongs to.
@@ -4104,23 +4096,19 @@ impl Body38 {
             return Ok(());
         }
         self.settle(stream)?;
-        let Some(open) = self.open_mark(stream, to)? else {
-            return Ok(());
-        };
-        if self.marker.is_none() {
-            match EndMarker::new(stream, self.plans.len()) {
-                Ok(m) => self.marker = Some(m),
-                Err(e) => {
-                    self.ckpt.abandon(stream, open)?;
-                    return Err(e);
-                }
-            }
-        }
-        self.end_mark = Some(EndMark {
-            open,
-            inline: false,
-        });
+        self.copy_stream(stream)?;
+        self.end_mark = self.open_mark(stream, to)?;
         Ok(())
+    }
+
+    /// The stream a prompt's checkpoints leave the card on, the marker's ([`EndMarker`]), which the first
+    /// call makes.
+    fn copy_stream(&mut self, stream: &CudaStream) -> Result<Arc<CudaStream>, GpuError> {
+        let marker = match self.marker.take() {
+            Some(m) => m,
+            None => EndMarker::new(stream, self.plans.len())?,
+        };
+        Ok(Arc::clone(&self.marker.insert(marker).copy))
     }
 
     /// The take of a checkpoint at `to`, opened ahead of the walk that leaves
@@ -4172,8 +4160,7 @@ impl Body38 {
     /// open mark.
     fn copy_end_mark(&mut self) -> Result<(), GpuError> {
         let owners = self.mark_owners()?;
-        let (Some(EndMark { open, .. }), Some(m)) = (self.end_mark.as_mut(), self.marker.as_ref())
-        else {
+        let (Some(open), Some(m)) = (self.end_mark.as_mut(), self.marker.as_ref()) else {
             return Ok(());
         };
         let lane = self.lane.lane();
@@ -4209,12 +4196,11 @@ impl Body38 {
         &mut self,
         stream: &CudaStream,
         pos: u32,
-        EndMark { open, inline }: EndMark,
+        open: checkpoint::Pending,
         hist: History,
         edit: impl FnOnce(&mut [&mut [f32]]) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
-        let marker = self.marker.as_ref().filter(|_| !inline);
-        let copy = marker.map_or(stream, |m| &*m.copy);
+        let copy = self.marker.as_ref().map_or(stream, |m| &*m.copy);
         if open.at() != pos {
             let at = open.at();
             self.ckpt.abandon(copy, open)?;
@@ -4267,11 +4253,11 @@ impl Body38 {
     /// An open end mark given back ([`Checkpoints::abandon`]): its ubatch
     /// failed before the mark, or the mark was refused.
     fn drop_end_mark(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
-        let Some(EndMark { open, inline }) = self.end_mark.take() else {
+        let Some(open) = self.end_mark.take() else {
             return Ok(());
         };
-        let marker = self.marker.as_ref().filter(|_| !inline);
-        self.ckpt.abandon(marker.map_or(stream, |m| &*m.copy), open)
+        let copy = self.marker.as_ref().map_or(stream, |m| &*m.copy);
+        self.ckpt.abandon(copy, open)
     }
 
     /// The target's final hidden row at `pos` ([`Hidden::Target`]'s
@@ -9223,8 +9209,9 @@ fn lost(what: &'static str, pos: u32) -> GpuError {
     )
 }
 
-/// Where an end mark's copies run ([`Body38::copy_end_mark`]): a stream of
-/// their own and an event a layer the walk records ([`WideParts::done`]).
+/// Where a prompt's checkpoints leave the card: a stream of their own, and for
+/// a ubatch's end mark ([`Body38::copy_end_mark`]) an event a layer its walk
+/// records ([`WideParts::done`]).
 struct EndMarker {
     copy: Arc<CudaStream>,
     done: Vec<CudaEvent>,

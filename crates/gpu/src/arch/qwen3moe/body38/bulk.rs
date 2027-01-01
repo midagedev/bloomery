@@ -12,8 +12,8 @@
 //! rows ([`Gemm38::whole_layer`]). What a unit's layers leave for the layers after them lies in room lent
 //! beside the segments ([`Carried38`]) and stands in the arena's place while the unit runs. A recurrent store
 //! passes the units in order within its layer, so its state at a unit's end is there only until the next
-//! unit's launch: a checkpoint inside the call copies each store on the engine stream between the two
-//! ([`Body38::copy_layer`]). A walk's first unit brings every unit's layers but the last, and each unit its
+//! unit's launch: a checkpoint inside the call copies each store on the engine stream between the two, card to
+//! card, and from there to the host under the launches behind it ([`CopyStage`]). A walk's first unit brings every unit's layers but the last, and each unit its
 //! own last layer, so that a tap, a checkpoint and the head find the arena as a ubatch leaves it.
 //!
 //! The experts run behind a layer's last unit, over the rows of all of them at once ([`Routed38`]), in runs
@@ -50,13 +50,12 @@ use model::arch::qwen35moe::bulk::{
 use runtime::bulk::{beside, even_walks};
 use runtime::reseat::{Policy, TOKENS};
 
-use super::{
-    Body38, EndMark, LOST, Plant, TargetRows, Unit38, WHAT, WalkRows38, dense_rows, geo, planted,
-};
+use super::{Body38, LOST, Plant, TargetRows, Unit38, WHAT, WalkRows38, dense_rows, geo, planted};
 use crate::arch::qwen3moe::card38::Walk38;
 use crate::arch::qwen3moe::scratch38::final_res;
 use crate::arch::qwen3moe::wide38::{Carried38, KeepIds, RouteBy};
 use crate::checkpoint::Pending;
+use crate::checkpoint::stage::CopyStage;
 use crate::head::Head;
 use crate::host::bulk::{BulkCfg, HeldFailure, LoanLayer, LoanStep, Rooms};
 use crate::host::bulk_layers::{BulkCall, BulkLayers, LayersCfg, Seats};
@@ -173,6 +172,8 @@ struct Beside {
     stage: usize,
     /// The buffers of the route's runs; 0 where each unit routes its own rows.
     route: usize,
+    /// What a checkpoint copies of one layer ([`CopyStage`]).
+    marks: usize,
 }
 
 impl Beside {
@@ -180,6 +181,7 @@ impl Beside {
     fn bytes(self) -> usize {
         Rooms::taken::<u32>(self.carry.div_ceil(4))
             + Rooms::taken::<u32>(self.stage.div_ceil(4))
+            + Rooms::taken::<u32>(self.marks.div_ceil(4))
             + self.route
     }
 }
@@ -191,6 +193,8 @@ struct Open38 {
     walks: Vec<Range<usize>>,
     /// The room of the carried buffers, cut again for each walk.
     carry: DeviceBuffer<u32>,
+    /// Where a layer's stores wait for the link; `None` on a load whose checkpoints copy none.
+    leaving: Option<CopyStage>,
     walk: Option<Walk>,
     /// The PLE history behind the last unit named.
     named: History,
@@ -347,10 +351,11 @@ impl Body38 {
             did: None,
         }));
         Ok(Ok(format!(
-            "lent_bytes={need} wide_bytes={} kv_bytes={} route_bytes={} walk_rows={} route_rows={} {said}",
+            "lent_bytes={need} wide_bytes={} kv_bytes={} route_bytes={} mark_bytes={} walk_rows={} route_rows={} {said}",
             beside.carry,
             beside.stage,
             beside.route,
+            beside.marks,
             arm.most,
             route.map_or_else(|| "own".to_owned(), |run| run.to_string())
         )))
@@ -398,8 +403,26 @@ impl Body38 {
             carry: Carried38::bytes(self.geo, rows, run.is_some()),
             stage,
             route,
+            marks: self.layer_mark_bytes()?,
         };
         Ok((run, beside))
+    }
+
+    /// The bytes of the stores a checkpoint copies of a layer, the most of any.
+    fn layer_mark_bytes(&self) -> Result<usize, GpuError> {
+        let lens = self.ckpt.lens();
+        if lens.is_empty() {
+            return Ok(0);
+        }
+        let owners = self.mark_owners()?;
+        let of = |l: usize| {
+            let own = lens
+                .iter()
+                .zip(&owners)
+                .filter(move |&(_, &owner)| owner == l);
+            CopyStage::bytes(own.map(|(&len, _)| len))
+        };
+        Ok((0..self.plans.len()).map(of).max().unwrap_or(0))
     }
 
     /// The fewest ids a walk of a call that streams whole layers, its K/V on the card; `None` where none is
@@ -683,6 +706,15 @@ impl Body38 {
         )?;
         let cut = (|| {
             let carry = room.take::<u32>(beside.carry.div_ceil(4))?;
+            let leaving = match beside.marks {
+                0 => None,
+                bytes => {
+                    let span = room.take::<u32>(bytes.div_ceil(4))?;
+                    // SAFETY: the span is the call's until `give_back`, which ends the stage on the engine
+                    // stream ahead of the experts' way back.
+                    Some(unsafe { CopyStage::over(span, self.copy_stream(gpu.stream())?) }?)
+                }
+            };
             if let (Some(stage), 1..) = (self.kv_stage.as_mut(), beside.stage) {
                 let span = room.take::<u32>(beside.stage.div_ceil(4))?;
                 // SAFETY: the span is the call's until `give_back`, which takes the stage's views before the
@@ -694,13 +726,14 @@ impl Body38 {
                 // Each row is written by its run before it is read; `give_back` takes the views.
                 card.open_runs(gpu.stream(), &mut room, &self.card, run)?;
             }
-            Ok(carry)
+            Ok((carry, leaving))
         })();
         match cut {
-            Ok(carry) => Ok(Open38 {
+            Ok((carry, leaving)) => Ok(Open38 {
                 call,
                 walks,
                 carry,
+                leaving,
                 walk: None,
                 named: self.ple.hist.clone(),
             }),
@@ -781,8 +814,7 @@ impl Body38 {
         self.whole_layer((gpu, w), bulk, open, &here, &ring, Some(head))?;
         planted(&mut self.plant, Plant::AfterLaunch)?;
         let walk = open.walk.as_mut().ok_or(NONE)?;
-        let mark = walk.marks.get_mut(k).and_then(Option::take);
-        self.end_mark = mark.map(|open| EndMark { open, inline: true });
+        self.end_mark = walk.marks.get_mut(k).and_then(Option::take);
         if i + 1 < at.end {
             walk.last = Some(ring);
             return Ok(());
@@ -915,7 +947,10 @@ impl Body38 {
             walk.filled = None;
         }
         match walk.marks.get_mut(k) {
-            Some(Some(mark)) => self.copy_layer(stream, mark, l),
+            Some(Some(mark)) => {
+                let leaving = open.leaving.as_mut().ok_or(NONE)?;
+                self.copy_layer(stream, leaving, mark, l)
+            }
             _ => Ok(()),
         }
     }
@@ -959,11 +994,12 @@ impl Body38 {
         prog.whole_route((l, rows), routed, ring, keep)
     }
 
-    /// The copies `mark` takes of the stores layer `l` writes, on `stream` behind the layer's launches of the
-    /// unit the checkpoint ends, and ahead of the next unit's.
+    /// The copies `mark` takes of the stores layer `l` writes: into `leaving` on `stream`, behind the layer's
+    /// launches of the unit the checkpoint ends and ahead of the next unit's, and from there to the host.
     fn copy_layer(
         &mut self,
         stream: &CudaStream,
+        leaving: &mut CopyStage,
         mark: &mut Pending,
         l: usize,
     ) -> Result<(), GpuError> {
@@ -977,12 +1013,14 @@ impl Body38 {
             None,
             None,
         )?;
-        for (i, store) in c.list().into_iter().enumerate() {
-            if owners.get(i) == Some(&l) {
-                self.ckpt.copy(stream, mark, i, store)?;
-            }
-        }
-        Ok(())
+        let own = |&(i, _): &(usize, _)| owners.get(i) == Some(&l);
+        let (at, stores): (Vec<usize>, Vec<&DeviceBuffer<f32>>) =
+            (c.list().into_iter().enumerate().filter(own))
+                .map(|(i, store)| (i, &*store))
+                .unzip();
+        leaving.take(stream, stores, |on, i, copied| {
+            self.ckpt.copy(on, mark, at[i], copied)
+        })
     }
 
     /// End the open call that came to `ran`, its launches enqueued: no view of the borrowed room outlives it,
@@ -996,7 +1034,11 @@ impl Body38 {
         ran: Result<(), GpuError>,
     ) -> Result<(), GpuError> {
         let Some(Open38 {
-            call, carry, walk, ..
+            call,
+            carry,
+            leaving,
+            walk,
+            ..
         }) = bulk.open.take()
         else {
             return ran;
@@ -1005,9 +1047,11 @@ impl Body38 {
         let from = bulk.asked.take().map_or(0, |a| a.from);
         self.close_views();
         let marks = walk.map_or_else(Vec::new, |walk| walk.marks);
-        let mut dropped = Ok(());
+        // Ahead of the way back, which fills the room the copies to the host read.
+        let mut dropped = leaving.map_or(Ok(()), |stage| stage.end(gpu.stream()));
         for mark in marks.into_iter().flatten() {
-            dropped = dropped.and(self.ckpt.abandon(gpu.stream(), mark));
+            let copy = self.copy_stream(gpu.stream());
+            dropped = dropped.and(copy.and_then(|copy| self.ckpt.abandon(&copy, mark)));
         }
         drop(carry);
         let ran = bulk.layers.close(gpu, call, ran).and(dropped);
