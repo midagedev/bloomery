@@ -89,6 +89,7 @@ use crate::gemm::{
     STAGE_FLOATS, STAGES, TileRows, bf16_mma_body, bf16_mma_launch, bf16_mma_tile, form_col,
     land_values, mma_launch_words, mma_tile_origin, store_refused,
 };
+use crate::host::bulk::Cells;
 use crate::linear::{sigmoid, silu};
 use crate::q8f32::{
     Bf16Words, LANE_UNROLL, Q8F32Kernels, RowValues, f32_lane_partial_1col, f32_lane_partials_view,
@@ -3305,16 +3306,33 @@ impl HcWideScratch {
         cols: usize,
         bf16_xn: bool,
     ) -> Result<HcWideScratch, GpuError> {
+        HcWideScratch::of(stream, &mut Cells::own(stream), geo, cols, bf16_xn)
+    }
+
+    /// [`HcWideScratch::new`]'s scratch from `cells`, which a room's other scratches may hold
+    /// between two mixes: each mix writes what it reads there first. The combine weights alone, a
+    /// mix's word to the next one, are an allocation of their own.
+    pub(crate) fn of(
+        stream: &CudaStream,
+        cells: &mut Cells<'_>,
+        geo: Geometry,
+        cols: usize,
+        bf16_xn: bool,
+    ) -> Result<HcWideScratch, GpuError> {
         let z = geo.sizes(cols);
+        let act = |cells: &mut Cells<'_>, k: usize| match cells.room() {
+            Some(room) => GemmAct32::cut(room, cols, k),
+            None => GemmAct32::new(stream, cols, k),
+        };
         Ok(HcWideScratch {
-            xn: DeviceBuffer::zeroed(stream, if bf16_xn { z.xn.div_ceil(2) } else { z.xn })?,
-            xq: GemmAct32::new(stream, cols, geo.wide())?,
-            down: DeviceBuffer::zeroed(stream, z.lo + z.wgt)?,
-            lo: DeviceBuffer::zeroed(stream, z.lo)?,
-            lo_words: DeviceBuffer::zeroed(stream, z.lo / 2)?,
-            lo_refused: DeviceBuffer::zeroed(stream, cols)?,
-            loq: GemmAct32::new(stream, cols, geo.r())?,
-            g: DeviceBuffer::zeroed(stream, z.xn)?,
+            xn: cells.take(if bf16_xn { z.xn.div_ceil(2) } else { z.xn })?,
+            xq: act(cells, geo.wide())?,
+            down: cells.take(z.lo + z.wgt)?,
+            lo: cells.take(z.lo)?,
+            lo_words: cells.take(z.lo / 2)?,
+            lo_refused: cells.take(cols)?,
+            loq: act(cells, geo.r())?,
+            g: cells.take(z.xn)?,
             wgt: DeviceBuffer::zeroed(stream, z.wgt)?,
             cols,
             geo,

@@ -131,8 +131,8 @@ use super::program38::{
 };
 use super::scratch::{Io, KvPlanes, LANE, LaneWord, PassRecord, RecStore, RopeRows, StepParams};
 use super::scratch38::{
-    Arena38, KvLevers, LANES, PASS_ROWS, Ple38, Store38, Taps38, VERIFY_ROWS, WideRecord, dims,
-    final_res, no_carry, store_rule_bytes_rows,
+    Arena38, KvLevers, LANES, PASS_ROWS, Ple38, Store38, Taps38, VERIFY_ROWS, WalkRoom38,
+    WideRecord, dims, final_res, no_carry, store_rule_bytes_rows,
 };
 use super::slot_pass::SlotIn;
 use super::swap38::{self, DEADLINE, LIVE_DELAY, Qwen38Stacks};
@@ -203,6 +203,7 @@ use engram::hash::{History, Window};
 use gguf::{GgmlType, Split, TensorInfo};
 use model::arch::Arch;
 use model::arch::dflash2::FeatureTap;
+use model::arch::qwen35moe::place::WalkRoute;
 use model::part::StoredRows;
 use model::placement::{Device, Plan};
 use runtime::hostread::{CardCopy, PromptRead};
@@ -1501,6 +1502,8 @@ pub struct Body38 {
     wr: WideRecord,
     wide_hsum: DeviceBuffer<f32>,
     wide: Wide38,
+    /// The room the sets of `wa` and `wide` are cut from, dropped after both.
+    walk_room: WalkRoom38,
     /// The ubatch walk's dense sites by weight type and tile ([`WideForms::tiles`]).
     prompt_tiles: String,
     /// The ubatch walk's timing, when a caller armed it
@@ -2412,16 +2415,6 @@ impl Body38 {
         )?;
         let rp = PassRecord::new(stream)?;
         let pass_hsum = DeviceBuffer::zeroed(stream, PASS_ROWS * g.hidden)?;
-        // The ubatch walk runs every dense site on its wide GEMM: its arena
-        // holds no by-name state.
-        let wa = Arena38::wide(
-            stream,
-            g,
-            router_dims,
-            (ub, UBATCH_MOST, final_res(&plans)),
-            ctx,
-            (by_none()?, by_none()?),
-        )?;
         let wr = WideRecord::new(stream, ub)?;
         let wide_hsum = DeviceBuffer::zeroed(stream, ub * g.hidden)?;
         let host_cols = usize::try_from(runtime::stores::reader_columns(ub as u64))
@@ -2478,9 +2471,37 @@ impl Body38 {
                 .map_err(|e| GpuError::shape(WHAT, e.to_string()))
         })?;
         let wide_forms = WideForms::of(gpu, w, &plans, forms > 0)?;
-        let mut wide = Wide38::new(stream, g, ub, route_run, &card, tier.is_some(), &wide_forms)?;
+        let mut walk_room = WalkRoom38::new(
+            stream,
+            ub,
+            (card.card_layers() > 0).then_some(WalkRoute {
+                run: route_run as u64,
+                form: inputs.route_form(crate::NATIVE_FP4),
+                tiered: tier.is_some(),
+            }),
+        )?;
+        // SAFETY: the body drops `wa` and `wide` before `walk_room`, which this fn declares before
+        // them and `Body38` behind them; the walk runs a layer's parts in turn on the engine stream.
+        let (wa, mut wide) = unsafe {
+            // The ubatch walk runs every dense site on its wide GEMM: its arena
+            // holds no by-name state.
+            let wa = Arena38::wide(
+                stream,
+                g,
+                router_dims,
+                (ub, UBATCH_MOST, final_res(&plans)),
+                &mut walk_room,
+                ctx,
+                (by_none()?, by_none()?),
+            )?;
+            let tiered = tier.is_some();
+            let room = &mut walk_room;
+            let wide = Wide38::new(stream, room, g, ub, route_run, &card, tiered, &wide_forms)?;
+            (wa, wide)
+        };
         let prompt_tiles = wide_forms.tiles(gpu, w, &plans);
-        let wide_bytes = (wa.bytes() + wr.bytes() + wide_hsum.num_bytes() + wide.bytes()) as u64;
+        let wide_bytes =
+            (walk_room.with(wa.bytes() + wide.bytes()) + wr.bytes() + wide_hsum.num_bytes()) as u64;
         let counted = counted + forms;
         if wide_bytes > counted {
             return Err(GpuError::shape(
@@ -2645,6 +2666,7 @@ impl Body38 {
             wr,
             wide_hsum,
             wide,
+            walk_room,
             prompt_tiles,
             wide_timing: None,
             stream: PromptStream::default(),
@@ -8142,11 +8164,10 @@ impl ChainBody for Body38 {
             + self.a.by_bytes()
             + self.rp.bytes()
             + self.pass_hsum.num_bytes()
-            + self.wa.bytes()
+            + self.walk_room.with(self.wa.bytes() + self.wide.bytes())
             + self.wa.by_bytes()
             + self.wr.bytes()
             + self.wide_hsum.num_bytes()
-            + self.wide.bytes()
             + self.wide.taps.as_ref().map_or(0, WideTaps::bytes)
             + self.slots.buf().num_bytes()
             + self.card.bytes()
