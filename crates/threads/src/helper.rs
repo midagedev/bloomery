@@ -290,15 +290,35 @@ pub fn caller_sibling() -> Option<usize> {
     sibling_of(sole_cpu().ok()??)
 }
 
+/// Why [`free_beside_caller`] has no cpu to give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoCpu {
+    /// The calling thread is not pinned to one cpu.
+    CallerFloats,
+    /// The pool's workers are not pinned, so no cpu is known to be free.
+    PoolFloats,
+    /// Every cpu of the process has a thread of the engine's: a machine without SMT, whose pool takes each core.
+    AllHeld,
+}
+
+impl std::fmt::Display for NoCpu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NoCpu::CallerFloats => "its cpu is not pinned",
+            NoCpu::PoolFloats => "the pool's workers are not pinned, so no cpu is known to be free",
+            NoCpu::AllHeld => "every cpu of the process has a thread of the engine's",
+        })
+    }
+}
+
 /// The cpu for a helper that works for the calling thread and may take none from another thread of the engine's: of the
 /// process's cpus, the nearest to the caller's that no worker of the pool, no planned link pump and no running pinned
-/// helper holds ([`nearest_free`]). Why there is none, in words, for a caller not pinned to one cpu, a pool whose workers
-/// float, or a process whose every cpu is held. Builds the pool.
-pub fn free_beside_caller() -> Result<usize, &'static str> {
-    let near = sole_cpu().ok().flatten().ok_or("its cpu is not pinned")?;
+/// helper holds ([`nearest_free`]), or why there is none. Builds the pool.
+pub fn free_beside_caller() -> Result<usize, NoCpu> {
+    let near = sole_cpu().ok().flatten().ok_or(NoCpu::CallerFloats)?;
     let pool = crate::pool();
     if pool.pin_failed() {
-        return Err("the pool's workers are not pinned, so no cpu is known to be free");
+        return Err(NoCpu::PoolFloats);
     }
     let plan = pool.plan();
     let planned = plan.pump.iter().flat_map(|p| &p.cpus);
@@ -306,8 +326,7 @@ pub fn free_beside_caller() -> Result<usize, &'static str> {
         .map(|&c| c as usize)
         .collect();
     held.extend(SEATED.lock().unwrap_or_else(PoisonError::into_inner).iter());
-    nearest_free(near, pool.topology(), sibling_of, &held)
-        .ok_or("every cpu of the process has a thread of the engine's")
+    nearest_free(near, pool.topology(), sibling_of, &held).ok_or(NoCpu::AllHeld)
 }
 
 /// Of the cpus `groups` lists by L3, the nearest to `near` that is not in `held`: the other cpu of `near`'s own core, then

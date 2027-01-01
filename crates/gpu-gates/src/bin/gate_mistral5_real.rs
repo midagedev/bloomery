@@ -2610,6 +2610,11 @@ mod gate {
             moe > FORCED.update_moe_l2,
             &format!("the host tier's slots unrun: E update l2 {moe:.3e} red"),
         );
+        ck.line(
+            "launches_as_served",
+            bloomery_gpu_gates::launches_as_served(model.gpu()),
+            "the counts are on the line above",
+        );
         drop(model);
         // Split invariance: smaller card shares, and the plan's share ordered by the shipped rank, give the plan's ids and
         // its logits within the band, free and with the boundary routes forced.

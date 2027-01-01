@@ -3333,8 +3333,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               `cuGraphLaunch` from a thread of its own on the nearest cpu to the step thread's that \
               no other thread of the engine holds, the SMT sibling first, so the first layer's \
               service does not wait for the call to return; `0` issues it from the step's thread, \
-              as does a step thread that is not pinned or a process with no such cpu. No value depends on it. The load says which on its `graph launch:` \
-              line, and a drafted round's `host_launch_us` is then the hand-over alone.",
+              as does a step thread that is not pinned, a process with no such cpu and a load whose host \
+              serves no layer, which starts no thread. No value depends on it. The load says which on its `graph launch:` \
+              line, and a drafted round's `host_launch_us` is then the hand-over alone and its `host_answer_us` the wait for the \
+              call behind the service.",
         site: Site::Direct {
             at: &[InPlace {
                 file: LAUNCHER,

@@ -279,8 +279,8 @@ pub trait ChainBody: Sized {
 
 /// A body whose chain holds host work: a host tier computes part of the
 /// captured step, and a replay of the chain is served on the calling thread
-/// beside its launch ([`GpuModel::step`], [`GpuModel::step_rows`],
-/// [`GpuModel::step_slots`]): under the launch call where the card has a
+/// beside its launch ([`GpuModel::step`], [`GpuModel::step_ahead`],
+/// [`GpuModel::step_rows`], [`GpuModel::step_slots`]): under the launch call where the card has a
 /// launch thread ([`launcher::Launcher`]), behind it otherwise.
 pub trait HostServed {
     /// Serve the host's share of the chain `chain` a graph replay just
@@ -358,7 +358,7 @@ pub trait HostServed {
     /// boundary runs after the last launched pass's host service has
     /// returned, so every host word the engine stream's enqueued work waits
     /// on is written, and after that pass's kept rows
-    /// ([`HostServed::keep_rows`]). The callers: `launch_served` (every
+    /// ([`HostServed::keep_rows`]). The callers: `launch_around` (every
     /// replay), and through [`GpuModel::pass_boundary`] an eager step or
     /// pass (`GpuModel::run_tokens`, `GpuModel::run_pass`, a pass of
     /// several slots) and a prompt call, whose caller makes one before it
@@ -1660,14 +1660,15 @@ impl<B: ChainBody> GpuModel<B> {
         } = self;
         let head = heads.first_mut().ok_or(no_head(what))?;
         load_progress::step(Step::Graphs);
-        launch_beside(gpu, body.as_mut())?;
-        try_card_room(
+        let graph = try_card_room(
             body.as_mut(),
             what,
             "capture",
             crate::room::elastic::CARD_ROOM_ASK,
             |body| gpu.capture(|_| body.enqueue_chain(gpu, weights, head)),
-        )
+        )?;
+        launch_beside(gpu, body.as_mut(), Chain::Step)?;
+        Ok(graph)
     }
 
     /// Whether the chain of `rows` rows runs as a replay: graph mode with its
@@ -1929,10 +1930,14 @@ impl<B: ChainBody> GpuModel<B> {
     /// The step at `pos` chained behind the one just launched, in graph
     /// mode: its input from the head's argmax on the card
     /// ([`ChainBody::refresh_chained`]), the head's readback copied behind
-    /// the step before ([`Head::copy_tokens`]), its replay launched, then the
-    /// answer read back and handed to the body ([`ChainBody::chained_token`])
-    /// before the replay's host service, its kept row and the next pass's
-    /// boundary; the model stands past it, marked as launched ahead. Returns
+    /// the step before ([`Head::copy_tokens`]), its replay launched, and
+    /// beside that launch ([`launch_around`]) the answer read back and handed
+    /// to the body ([`ChainBody::chained_token`]), then the replay's host
+    /// service; its kept row and the next pass's boundary follow, and the
+    /// model stands past it, marked as launched ahead. The copy and its event
+    /// are on the stream ahead of the launch, so the read waits for nothing of
+    /// it, and the rows the answer names arrive for a flag that the stream
+    /// lowered ahead of the copy. Returns
     /// the answer, or `None` when the body stages nothing or the slot's caches
     /// have no page for the step ([`ChainBody::grow`]). Once the replay
     /// is launched the body hears of the answer on every path, a failed
@@ -1962,20 +1967,13 @@ impl<B: ChainBody> GpuModel<B> {
         let graph = graphs
             .get(1)
             .ok_or(GpuError::state(WHAT, "no captured chain"))?;
-        if let Some(host) = body.host() {
-            gpu.hold_frees_for_call()?;
-            host.at_boundary(gpu.stream(), BoundaryAt::Launch { reads: *reads })?;
-        }
-        gpu.part_rounds();
-        graph.launch(gpu.stream())?;
-        let answer = head.copied_token();
-        let named = body.chained_token(answer.as_ref().ok().copied());
-        let served = match body.host() {
-            Some(host) => host.serve_captured(Chain::Step),
-            None => Ok(()),
-        };
+        let (answer, served) =
+            launch_around(graph, body.as_mut(), gpu, *reads, Chain::Step, |body| {
+                let answer = head.copied_token();
+                let named = body.chained_token(answer.as_ref().ok().copied());
+                answer.and_then(|a| named.map(|()| a))
+            })?;
         let answer = answer?;
-        named?;
         self.name_host_refusal(served)?;
         self.keep_rows(
             runtime::swaprule::KeptRows::prefix(1),
@@ -2801,12 +2799,27 @@ impl<B: ChainBody> GpuModel<B> {
     }
 }
 
-/// Launch `graph`, a capture of `body`'s, on the engine stream and serve the
-/// host's share of the replay, as `chain`, when the body has a host service
-/// (`GpuModel::replay`, a pass of several slots). `GpuModel::launch_chained`
-/// replays the step in these steps by hand, reading the answer between the
-/// launch and the serve: a change to the order here is one there. The host
-/// service's residency boundary runs first, stamped with `reads`
+/// [`launch_around`] with nothing ahead of the host's service
+/// (`GpuModel::replay`, a pass of several slots).
+fn launch_served<B: ChainBody>(
+    graph: &Graph,
+    body: &mut B,
+    gpu: &Gpu,
+    reads: u64,
+    chain: Chain,
+) -> Result<(), GpuError> {
+    launch_around(graph, body, gpu, reads, chain, |_| ())?.1
+}
+
+/// Launch `graph`, a capture of `body`'s, on the engine stream, run `ahead` on
+/// the calling thread and then serve the host's share of the replay, as
+/// `chain`, when the body has a host service: every replay of a body's chain
+/// leaves from here. Returns what `ahead` returned and the service's outcome;
+/// an error is the launch's own or of what comes before it. `ahead` is what
+/// the service needs and the launch need not wait for
+/// (`GpuModel::launch_chained` reads the answer of the step before there): it
+/// enqueues nothing on the stream, and it runs whichever thread launches. The
+/// host service's residency boundary runs first, stamped with `reads`
 /// ([`HostServed::at_boundary`] at [`BoundaryAt::Launch`]): the caller has
 /// looked `graph` up, so the boundary runs once the chain is known to exist.
 /// Before it, cuda-core's frees are held to the guarded call's end
@@ -2815,46 +2828,72 @@ impl<B: ChainBody> GpuModel<B> {
 ///
 /// Where the host has a service in the chain the launch call runs on the
 /// card's launch thread ([`launcher::Launcher`]) and the service starts under
-/// it: the host's clock then reads the hand-over as the launch, and the
-/// stream's mark of the verify's end is recorded once the call has answered.
-fn launch_served<B: ChainBody>(
+/// it: the host's clock then reads the hand-over as the launch and the wait
+/// for the call behind the service as its own part, and the stream's mark of
+/// the verify's end is recorded once the call has answered. One replay is under
+/// way at a time: this returns behind both, so the next hand-over finds the
+/// launch thread free.
+fn launch_around<B: ChainBody, T>(
     graph: &Graph,
     body: &mut B,
     gpu: &Gpu,
     reads: u64,
     chain: Chain,
-) -> Result<(), GpuError> {
+    ahead: impl FnOnce(&mut B) -> T,
+) -> Result<(T, Result<(), GpuError>), GpuError> {
     if let Some(host) = body.host() {
         gpu.hold_frees_for_call()?;
         host.at_boundary(gpu.stream(), BoundaryAt::Launch { reads })?;
     }
     gpu.round_mark(Mark::Launch)?;
-    match (gpu.launcher(), body.host()) {
-        (Some(thread), Some(host)) if host.serves(chain) => {
-            thread.beside(graph, || {
-                gpu.round_read(Mark::Launched);
-                host.serve_captured(chain)
-            })??;
-            gpu.round_event(Mark::Launched)?;
+    let thread = match body.host() {
+        Some(host) => {
+            let thread = gpu.launcher().filter(|_| host.serves(chain));
+            gpu.count_launch(thread.is_some());
+            thread
         }
-        (_, host) => {
-            graph.launch(gpu.stream())?;
-            gpu.round_mark(Mark::Launched)?;
-            if let Some(host) = host {
-                host.serve_captured(chain)?;
+        None => None,
+    };
+    let serve = |body: &mut B| {
+        gpu.round_read(Mark::Launched);
+        let first = ahead(body);
+        let served = match body.host() {
+            Some(host) => host.serve_captured(chain),
+            None => Ok(()),
+        };
+        gpu.round_read(Mark::Served);
+        (first, served)
+    };
+    let done = match thread {
+        Some(thread) => {
+            let done = thread.beside(graph, || serve(body))?;
+            if done.1.is_ok() {
+                gpu.round_event(Mark::Launched)?;
             }
+            done
         }
-    }
-    gpu.round_mark(Mark::Served)
+        None => {
+            graph.launch(gpu.stream())?;
+            gpu.round_event(Mark::Launched)?;
+            serve(body)
+        }
+    };
+    gpu.round_read(Mark::Answered);
+    Ok(done)
 }
 
-/// Have the replays of `body`'s chains launched on a thread of their own where its host serves them and the calling
-/// thread, the one that steps the model, leaves such a thread a place ([`Gpu::start_launcher`]). Run by every capture;
-/// the first starts the thread.
-fn launch_beside<B: ChainBody>(gpu: &Gpu, body: &mut B) -> Result<(), GpuError> {
-    if let Some(host) = body.host()
-        && let Some(thread) = gpu.start_launcher()?
-    {
+/// Have the replays of `chain`, which `body` has just captured, launched on a thread of their own where its host serves
+/// them and the calling thread, the one that steps the model, leaves such a thread a place ([`Gpu::start_launcher`]).
+/// Run behind every capture: the first of a chain with a service starts the thread, and a load with none has no thread.
+fn launch_beside<B: ChainBody>(gpu: &Gpu, body: &mut B, chain: Chain) -> Result<(), GpuError> {
+    let Some(host) = body.host() else {
+        return Ok(());
+    };
+    if !host.serves(chain) {
+        gpu.no_service_to_launch_beside();
+        return Ok(());
+    }
+    if let Some(thread) = gpu.start_launcher()? {
         host.watch_launch(thread.failed());
     }
     Ok(())
@@ -3906,14 +3945,15 @@ impl<B: Rows> GpuModel<B> {
             ..
         } = self;
         let heads = pass_slice(heads, pass_heads, M, B::HEADS, what)?;
-        launch_beside(gpu, body.as_mut())?;
-        try_card_room(
+        let graph = try_card_room(
             body.as_mut(),
             what,
             "capture",
             crate::room::elastic::CARD_ROOM_ASK,
             |body| gpu.capture(|_| body.enqueue_rows(gpu, weights, heads)),
-        )
+        )?;
+        launch_beside(gpu, body.as_mut(), B::chain_of(M))?;
+        Ok(graph)
     }
 
     /// Every node of the captured pass of `M` rows, as the driver lists them.

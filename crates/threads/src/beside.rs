@@ -18,7 +18,7 @@ const HANDED: u32 = 1;
 const ANSWERED: u32 = 2;
 const EXIT: u32 = 3;
 
-/// How long the owner, its own work done, waits for an answer before it gives the helper up.
+/// How long the owner, its own work done, waits for an answer before it ends the process.
 const ANSWER: Duration = Duration::from_secs(10);
 
 /// What the owner and the helper share.
@@ -39,22 +39,17 @@ pub enum BesideError<E> {
     Setup(E),
 }
 
-/// A call that was handed over and not answered.
-struct Silent {
-    /// The helper's thread has ended, its call with it; else the call may still run.
-    ended: bool,
-    waited: Duration,
-}
+/// The helper's thread has ended, its call with it: that call gave no answer, and this helper makes no other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ended;
 
-impl std::fmt::Display for Silent {
+impl std::fmt::Display for Ended {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Silent { ended, waited } = self;
-        write!(
-            f,
-            "a helper did not answer the call handed to it (ended: {ended}, waited {waited:?})"
-        )
+        f.write_str("the helper's thread has ended: its call panicked")
     }
 }
+
+impl std::error::Error for Ended {}
 
 /// A helper thread and the one call it makes, joined on drop.
 pub struct Beside {
@@ -63,8 +58,6 @@ pub struct Beside {
     cpu: Option<usize>,
     /// [`ANSWER`], but for the tests.
     patience: Duration,
-    /// A call was not answered: no other is handed over, and the drop does not wait for the one that may still run.
-    lost: bool,
 }
 
 impl Beside {
@@ -102,7 +95,6 @@ impl Beside {
             thread: Some(thread),
             cpu,
             patience: ANSWER,
-            lost: false,
         };
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(beside),
@@ -117,40 +109,36 @@ impl Beside {
         self.cpu
     }
 
-    /// Whether a call was not answered ([`Beside::run`]): this helper makes no other.
-    #[must_use]
-    pub fn lost(&self) -> bool {
-        self.lost
-    }
-
     /// Have the helper make its call with `arg` and run `own` meanwhile: what `own` returned and the call's answer,
     /// once both are done. The call is over when this returns and when `own` unwinds through it, so `arg` may point at
-    /// what the caller holds across it; a helper that does not answer in [`ANSWER`] is the one exception.
+    /// what the caller holds across it.
+    ///
+    /// A call that panics ends the helper's thread: [`Ended`], for it and for every later one, which runs no `own`. What
+    /// the call holds is dropped as the thread ends, so a guard in it can tell `own` at once.
     ///
     /// One call at a time: `&mut self` is what says so.
     ///
-    /// # Panics
+    /// # Aborts
     ///
-    /// Panics by name when the helper has ended or does not answer, whose call may then still hold `arg`, and on a helper
-    /// lost that way before ([`Beside::lost`]). Where `own` unwound, its panic is the one that comes out, and a helper
-    /// that did not answer is named on stderr.
-    pub fn run<R>(&mut self, arg: *mut (), own: impl FnOnce() -> R) -> (R, u32) {
-        assert!(
-            !self.lost,
-            "a helper lost to an earlier call makes no other"
-        );
+    /// Ends the process, naming the helper on stderr, when the call has not returned [`ANSWER`] after `own` has,
+    /// returned or unwound: the call may still read what `arg` points at, and no caller could free that.
+    pub fn run<R>(&mut self, arg: *mut (), own: impl FnOnce() -> R) -> Result<(R, u32), Ended> {
+        if self.ended() {
+            return Err(Ended);
+        }
         self.shared.arg.store(arg, Ordering::Relaxed);
         self.shared.state.store(HANDED, Ordering::Release);
         self.wake();
         let call = Handed { beside: self };
         let own = own();
         let answer = call.beside.answer();
-        // Before the panic below: the call is given up, and the guard's drop would wait for it again.
+        // The answer is read: the guard's drop would wait for it again.
         std::mem::forget(call);
-        match answer {
-            Ok(answer) => (own, answer),
-            Err(silent) => panic!("{silent}"),
-        }
+        Ok((own, answer?))
+    }
+
+    fn ended(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     fn wake(&self) {
@@ -159,18 +147,18 @@ impl Beside {
         }
     }
 
-    /// The answer of the call handed over, waited for; a helper that has ended or gives none in time is lost.
-    fn answer(&mut self) -> Result<u32, Silent> {
+    /// The answer of the call handed over, waited for.
+    fn answer(&mut self) -> Result<u32, Ended> {
         let from = Instant::now();
         let mut spins = 0u32;
         while self.shared.state.load(Ordering::Acquire) != ANSWERED {
             spins = spins.wrapping_add(1);
             if spins.is_multiple_of(1 << 12) {
-                let ended = self.thread.as_ref().is_none_or(JoinHandle::is_finished);
-                let waited = from.elapsed();
-                if ended || waited >= self.patience {
-                    self.lost = true;
-                    return Err(Silent { ended, waited });
+                if self.ended() {
+                    return Err(Ended);
+                }
+                if from.elapsed() >= self.patience {
+                    self.end_over_a_silent_call(from.elapsed());
                 }
             }
             std::hint::spin_loop();
@@ -179,17 +167,25 @@ impl Beside {
         self.shared.state.store(RESTING, Ordering::Relaxed);
         Ok(answer)
     }
+
+    /// The process ended by name over a call that does not return ([`Beside::run`]).
+    fn end_over_a_silent_call(&self, waited: Duration) -> ! {
+        let name = self.thread.as_ref().and_then(|t| t.thread().name());
+        eprintln!(
+            "{}: the call handed to this helper has not returned {waited:?} after its owner's work, and what it reads \
+             cannot be freed under it: the process ends here",
+            name.unwrap_or("a helper")
+        );
+        std::process::abort()
+    }
 }
 
 impl Drop for Beside {
     fn drop(&mut self) {
         self.shared.state.store(EXIT, Ordering::Release);
         self.wake();
-        if let Some(t) = self.thread.take()
-            && (!self.lost || t.is_finished())
-        {
-            // A call that panicked has said so; the join is for the thread's end. A lost helper whose call still runs
-            // ends behind it, on its own.
+        if let Some(t) = self.thread.take() {
+            // A call that panicked has said so; the join is for the thread's end.
             let _ = t.join();
         }
     }
@@ -202,9 +198,9 @@ struct Handed<'a> {
 
 impl Drop for Handed<'_> {
     fn drop(&mut self) {
-        // The owner's panic is on its way out, and a second one here would end the process.
-        if let Err(silent) = self.beside.answer() {
-            eprintln!("{silent}, and its owner unwound");
+        // The owner's panic is on its way out and is the one reported.
+        if let Err(ended) = self.beside.answer() {
+            eprintln!("{ended}, and its owner unwound");
         }
     }
 }
@@ -216,13 +212,7 @@ fn serve(shared: &Shared, mut call: impl FnMut(*mut ()) -> u32) {
             HANDED => {
                 let answer = call(shared.arg.load(Ordering::Relaxed));
                 shared.answer.store(answer, Ordering::Relaxed);
-                // An owner that gave the answer up and dropped the helper has written `EXIT` over the call: it stays.
-                let _ = shared.state.compare_exchange(
-                    HANDED,
-                    ANSWERED,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
+                shared.state.store(ANSWERED, Ordering::Release);
             }
             EXIT => return,
             // The owner's store comes before its unpark, so a store this load missed ends the park.
@@ -233,7 +223,7 @@ fn serve(shared: &Shared, mut call: impl FnMut(*mut ()) -> u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Beside, BesideError};
+    use super::{Beside, BesideError, Ended};
     use crate::helper::Placement;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -274,11 +264,11 @@ mod tests {
             if i > 3 {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let (own, answer) = beside.run((&raw const word).cast_mut().cast(), || {
+            let done = beside.run((&raw const word).cast_mut().cast(), || {
                 begun.store(true, Ordering::Release);
                 i
             });
-            assert_eq!((own, answer), (i, 7 + i), "call {i}");
+            assert_eq!(done, Ok((i, 7 + i)), "call {i}");
         }
         assert_eq!(word.load(Ordering::Relaxed), 13);
     }
@@ -302,69 +292,101 @@ mod tests {
         }));
         assert!(unwound.is_err());
         assert_eq!(word.load(Ordering::Relaxed), 1, "the call had ended");
-        assert_eq!(beside.run(arg, || ()), ((), 1));
+        assert_eq!(beside.run(arg, || ()), Ok(((), 1)));
     }
 
-    /// What `run` unwound with: a formatted panic's text, or the word a test threw.
-    fn thrown(r: std::thread::Result<((), u32)>) -> String {
-        let p = r.expect_err("the run unwinds");
-        match p.downcast::<String>() {
-            Ok(s) => *s,
-            Err(p) => (*p.downcast::<&str>().expect("a word")).to_owned(),
+    /// Raises its word when it is dropped: what a call holds to tell the owner's work that its thread has ended.
+    struct Raise(Arc<AtomicBool>);
+
+    impl Drop for Raise {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
         }
     }
 
-    /// A helper that gives no answer, its thread ended by a call that panicked or its call still running past the owner's
-    /// patience, is one panic with its name; where the owner's own work unwound, that panic comes out. Either way the
-    /// helper is lost: the next call is refused by name, and the drop does not wait for the call that still runs.
-    /// Mutants: a panic in the guard's drop (the process aborts); the loss not kept (the next call is handed over, and the
-    /// drop waits for the one that runs).
+    /// A call that panics is told at once, to the owner's work by what the call held and to the owner by [`Ended`], and so
+    /// is every later call; where the owner's work unwound, that panic comes out. Mutant: an `answer` that does not ask
+    /// whether the thread has ended ends this process ten seconds later.
     #[test]
-    fn a_helper_without_an_answer_is_one_named_panic() {
-        for (dies, unwinds) in [(true, false), (true, true), (false, false), (false, true)] {
-            let case = format!("dies: {dies}, unwinds: {unwinds}");
-            let go_on = Arc::new(AtomicBool::new(false));
-            let left = Arc::new(AtomicBool::new(false));
-            let (until, leaves) = (Arc::clone(&go_on), Arc::clone(&left));
+    fn a_helper_whose_call_panics_is_told_at_once() {
+        for unwinds in [false, true] {
+            let gone = Arc::new(AtomicBool::new(false));
+            let raise = Raise(Arc::clone(&gone));
             let mut beside = Beside::spawn("beside-test", Placement::Float, move || {
                 Ok::<_, ()>(move |_: *mut ()| {
-                    assert!(!dies, "the call's own panic");
-                    let met = sees(&until);
-                    leaves.store(true, Ordering::Release);
-                    u32::from(met)
+                    let _held = &raise;
+                    panic!("the call's own panic")
                 })
             })
             .expect("a helper");
-            if !dies {
-                beside.patience = Duration::from_millis(30);
+            let from = Instant::now();
+            let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                beside.run(std::ptr::null_mut(), || {
+                    assert!(sees(&gone), "the owner's work was not told");
+                    if unwinds {
+                        std::panic::resume_unwind(Box::new("the owner's"));
+                    }
+                })
+            }));
+            match first {
+                Ok(r) => assert!(!unwinds && r == Err(Ended), "{r:?}"),
+                Err(p) => assert_eq!(p.downcast_ref::<&str>(), Some(&"the owner's")),
             }
-            let run = |beside: &mut Beside, unwinds: bool| {
-                thrown(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || {
-                        beside.run(std::ptr::null_mut(), || {
-                            if unwinds {
-                                std::panic::resume_unwind(Box::new("the owner's"));
-                            }
-                        })
-                    },
-                )))
-            };
-            let first = run(&mut beside, unwinds);
-            if unwinds {
-                assert_eq!(first, "the owner's", "{case}");
-            } else {
-                let name = format!("a helper did not answer the call handed to it (ended: {dies}");
-                assert!(first.starts_with(&name), "{case}: {first}");
-            }
-            assert!(beside.lost(), "{case}");
-            let again = run(&mut beside, false);
-            assert!(
-                again.starts_with("a helper lost to an earlier call"),
-                "{case}: {again}"
-            );
+            assert_eq!(beside.run(std::ptr::null_mut(), || ()), Err(Ended));
             drop(beside);
-            assert!(!left.load(Ordering::Acquire), "{case}: the drop waited");
-            go_on.store(true, Ordering::Release);
+            let took = from.elapsed();
+            assert!(took < Duration::from_secs(2), "unwinds {unwinds}: {took:?}");
+        }
+    }
+
+    /// A call that does not return ends the process by the helper's name, whether its owner's work returned or unwound:
+    /// each in a process of its own. Mutant: an `answer` that waits without end leaves the child standing, which this test
+    /// ends after twenty seconds.
+    #[test]
+    fn a_call_that_does_not_return_ends_the_process_by_name() {
+        const CASE: &str = "BESIDE_TEST_SILENT";
+        if let Some(case) = std::env::var_os(CASE) {
+            let mut beside = Beside::spawn("beside-silent", Placement::Float, || {
+                Ok::<_, ()>(|_: *mut ()| {
+                    loop {
+                        std::thread::park();
+                    }
+                })
+            })
+            .expect("a helper");
+            beside.patience = Duration::from_millis(30);
+            let _ = beside.run(std::ptr::null_mut(), || {
+                assert!(case != "unwinds", "the owner's");
+            });
+            unreachable!("the run came back over a call that runs");
+        }
+        for case in ["returns", "unwinds"] {
+            let mut child = std::process::Command::new(std::env::current_exe().expect("this test"))
+                .args([
+                    "--exact",
+                    "beside::tests::a_call_that_does_not_return_ends_the_process_by_name",
+                    "--nocapture",
+                ])
+                .env(CASE, case)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("the child starts");
+            let from = Instant::now();
+            while child.try_wait().expect("the child's state").is_none() {
+                if from.elapsed() > Duration::from_secs(20) {
+                    child.kill().expect("the child ends");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let out = child.wait_with_output().expect("the child's output");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{case}: {said}");
+            assert!(
+                said.contains("beside-silent: the call handed to this helper has not returned"),
+                "{case}: {said}"
+            );
         }
     }
 

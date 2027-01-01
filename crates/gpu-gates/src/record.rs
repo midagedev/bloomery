@@ -3197,8 +3197,9 @@ pub static STAT_ROUND: Kind = Kind {
           copies are in it), each draft, the last draft's end to the verify's launch, the verify, launch latencies and waits \
           for the host included. `host_*` are the engine thread's wall: the last round's end to this one's begin (the \
           reply, the server's turn, this record), the begin to the first draft's launch, the drafts' launches, the wait for \
-          their ids, those ids to the verify's launch call, that call, the rows and legs the host delivers after it, the \
-          wait for the verify's ids, and the kept rows' commit. Either set sums to one round. The spans from the last \
+          their ids, those ids to the verify's launch call, that call (its hand-over alone where a thread of its own makes \
+          it), the rows and legs the host delivers after it, the wait for a call handed over that has not answered by \
+          then, the wait for the verify's ids, and the kept rows' commit. Either set sums to one round. The spans from the last \
           round are absent where other work ran between; a block draft (DFlash 2) runs on a stream of its own, so it has no \
           `card_draft_us` and lies in `card_to_verify_us`, while the host's parts hold it as a chain's. `left_out` counts the rounds since the last record that were no such round \
           (a plain step, the round that captures a verify's graph).",
@@ -3216,6 +3217,7 @@ pub static STAT_ROUND: Kind = Kind {
         key("host_plan_us", F64(1), "us"),
         key("host_launch_us", F64(1), "us"),
         key("host_serve_us", F64(1), "us"),
+        key("host_answer_us", F64(1), "us"),
         key("host_read_wait_us", F64(1), "us"),
         key("host_keep_us", F64(1), "us"),
         key("left_out", U64, ""),
@@ -5139,6 +5141,7 @@ pub fn stat_round(
         .f("host_plan_us", us(host.plan))
         .f("host_launch_us", us(host.launch))
         .f("host_serve_us", us(host.serve))
+        .f("host_answer_us", us(host.answer))
         .f("host_read_wait_us", us(host.read_wait))
         .f("host_keep_us", us(host.keep))
         .u("left_out", r.left_out)
@@ -6550,6 +6553,7 @@ mod tests {
                 plan: 4_000,
                 launch: 5_000,
                 serve: 6_000,
+                answer: 6_500,
                 read_wait: 7_000,
                 keep: 8_000,
             },
@@ -6562,7 +6566,7 @@ mod tests {
             left_out: 3,
         };
         let host = "host_propose_us=1.0 host_queue_us=2.0 host_draft_wait_us=3.0 host_plan_us=4.0 \
-                    host_launch_us=5.0 host_serve_us=6.0 host_read_wait_us=7.0 host_keep_us=8.0 left_out=3";
+                    host_launch_us=5.0 host_serve_us=6.0 host_answer_us=6.5 host_read_wait_us=7.0 host_keep_us=8.0 left_out=3";
         assert_eq!(
             stat_round(2, 1, &r).line(),
             format!(

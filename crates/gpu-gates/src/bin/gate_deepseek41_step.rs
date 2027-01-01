@@ -553,6 +553,7 @@ mod gate {
             crate::ds41_tier::sc("--structure: the route trace is the step's routing")?;
             pass &= route_trace_case(&mut m, &mut head, &hp, &path)?;
             pass &= route_trace_recover_case(&mut m, &hp, &path)?;
+            pass &= bloomery_gpu_gates::launches_as_served(m.gpu());
         }
         // The sets' clauses compare the engine with ik's dump of the fixture file, one
         // fixture-oracle clause a set; the real tier leaves them to the fixture tier.

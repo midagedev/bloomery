@@ -193,6 +193,7 @@ pub use graph::{
     MappedHost, NodeInfo, StagedRows, VariantCensus, capture_template, capturing, histogram,
     mem_batch, node_info, op_add, op_barrier_sys, op_wait_geq, op_write, variant_census,
 };
+pub use model::launcher::{HostLaunches, OnStep};
 pub use model::{GpuModel, Slots};
 pub use replay_scratch::{POISON, ReplayLeft, ReplayScratch, ReplaySpan, ReplayStep};
 pub use room::elastic::{
@@ -2889,9 +2890,8 @@ pub struct Gpu {
     card_pages_kept: Option<bool>,
     /// The clock of drafted rounds; empty until [`Gpu::clock_rounds`] starts it.
     rounds: OnceLock<Mutex<round_clock::Clock>>,
-    /// The thread that launches the replays a host serves; empty until [`Gpu::start_launcher`], then `None` where the
-    /// step's thread launches them itself.
-    launcher: OnceLock<Option<model::launcher::Launcher>>,
+    /// The thread that launches the replays a host serves ([`Gpu::start_launcher`]), and how each was launched.
+    launches: model::launcher::Launches,
 }
 
 /// The sink over a `Gpu`'s fault allocation ([`Gpu::fault_word`]), for
@@ -3393,7 +3393,7 @@ impl Gpu {
             opened_free,
             card_pages_kept: None,
             rounds: OnceLock::new(),
-            launcher: OnceLock::new(),
+            launches: model::launcher::Launches::default(),
         })
     }
 

@@ -909,13 +909,14 @@ mod gate {
         /// host's cores.
         fn apply_abs(&self, x: &[f64], rows: std::ops::Range<usize>) -> (Vec<f64>, Vec<f64>) {
             let n = rows.len();
-            let lanes = std::thread::available_parallelism().map_or(1, |p| p.get());
+            let lanes = bloomery_gpu_gates::host_lanes();
             let chunk = n.div_ceil(lanes).max(1);
             let mut out = vec![(0.0f64, 0.0f64); n];
             std::thread::scope(|s| {
                 for (c, part) in out.chunks_mut(chunk).enumerate() {
                     let first = rows.start + c * chunk;
                     s.spawn(move || {
+                        bloomery_gpu_gates::float_lane();
                         for (i, o) in part.iter_mut().enumerate() {
                             *o = self.dot_abs(first + i, x);
                         }
@@ -968,10 +969,11 @@ mod gate {
         /// Every row against `x` in f64 over the dequantized values, split over the host's cores.
         fn apply(&self, x: &[f64]) -> Result<Vec<f64>, GateError> {
             let mut y = vec![0.0f64; self.bytes.len() / self.row_bytes];
-            let lanes = std::thread::available_parallelism().map_or(1, |p| p.get());
+            let lanes = bloomery_gpu_gates::host_lanes();
             let chunk = y.len().div_ceil(lanes).max(1);
             std::thread::scope(|s| {
                 let lane = |part: &mut [f64], rows: &[u8]| -> Result<(), QuantError> {
+                    bloomery_gpu_gates::float_lane();
                     let mut w = vec![0.0f32; self.k];
                     for (o, row) in part.iter_mut().zip(rows.chunks(self.row_bytes)) {
                         dequant_row(self.ty, row, &mut w)?;
@@ -8278,6 +8280,7 @@ mod gate {
         tier::sc("(sl) a save on a lane copies the draft's store rows of the state's positions")?;
         let (model, sl_ok) = lane_save(model, &prompt, draft_kv)?;
         ok &= sl_ok;
+        ok &= bloomery_gpu_gates::launches_as_served(model.gpu());
         drop(model);
         tier::sc("(fr) a prompt call of several ubatches feeds the draft final rows")?;
         ok &= final_rows_ubatches(&inputs, &mtp, &prompt, &one_unit)?;

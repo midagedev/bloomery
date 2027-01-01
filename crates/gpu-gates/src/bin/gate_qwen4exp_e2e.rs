@@ -8080,7 +8080,6 @@ mod gate {
         let mut m = open(Experts::Host)?;
         tier::sc("(s) structure: the header's layer kinds, store bytes and node counts")?;
         ok &= structure(&mut m, nodes_decode())?;
-        ok &= bloomery_gpu_gates::launches_as_served(m.gpu());
         let (man, _) = input_manifest(BATCH)?;
         let (_, toks, _) = man.step()?;
         let toks = toks.to_vec();
@@ -8091,6 +8090,7 @@ mod gate {
         tier::sc("(p) one program: graph = eager = pass, reset clears")?;
         let (paths_ok, eager) = paths(&mut m, &toks)?;
         ok &= paths_ok;
+        ok &= bloomery_gpu_gates::launches_as_served(m.gpu());
         let vocab = m.body("run")?.vocab();
         tier::sc("(c) free: every route tap the top ten of its own logits")?;
         let (free_ok, firsts) = free(&man, &eager, vocab)?;
@@ -8138,6 +8138,8 @@ mod gate {
         ok &= snapshot_prefix(&mut m, &prefill_of(D1K)?)?;
         tier::sc("(r) refusals")?;
         ok &= refusals(&mut m)?;
+        // Every replay of the load, the steps launched ahead among them.
+        ok &= bloomery_gpu_gates::launches_as_served(m.gpu());
         drop(m);
         tier::sc(KV_CLAUSE)?;
         ok &= kv_q8(&toks, &mut ties)?;

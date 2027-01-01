@@ -233,7 +233,7 @@ mod tests {
             if verify {
                 gpu.round_mark(Mark::Launch)?;
                 fill(32 << 20)?;
-                for m in [Mark::Launched, Mark::Served] {
+                for m in [Mark::Launched, Mark::Served, Mark::Answered] {
                     gpu.round_mark(m)?;
                 }
                 stream.synchronize()?;

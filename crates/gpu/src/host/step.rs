@@ -180,6 +180,8 @@ pub struct Boundary {
     aside: Result<Aside, &'static str>,
     /// The chain being enqueued takes `aside` ([`Boundary::beside`]).
     beside: bool,
+    /// The last go of that chain did; `false` ahead of its first.
+    went_beside: AtomicBool,
 }
 
 /// The lever of [`Boundary::beside`].
@@ -322,6 +324,7 @@ impl Boundary {
             aside: aside(ctx, &word_ops)?,
             words: word_ops,
             beside: false,
+            went_beside: AtomicBool::new(false),
         })
     }
 
@@ -335,6 +338,7 @@ impl Boundary {
     /// failed before that would leave a wait on the card that nobody answers.
     fn beside(&mut self, may: bool) {
         self.beside = may && self.aside.is_ok();
+        *self.went_beside.get_mut() = false;
         if let Ok(a) = &self.aside {
             a.clear();
         }
@@ -447,7 +451,8 @@ impl Boundary {
     }
 
     /// Enqueue layer `layer`'s handoff: the region's image into row 0's
-    /// image (one copy node), then the go batch ([`Boundary::enqueue_go`]).
+    /// image (one copy node), then the go batch ([`Boundary::enqueue_go`]),
+    /// both on the chain's stream whatever [`Boundary::beside`] says.
     pub(crate) fn enqueue_out(&self, stream: &CudaStream, layer: usize) -> Result<(), GpuError> {
         let what = "Boundary::enqueue_out";
         let layer = u32::try_from(layer).map_err(|_| GpuError::shape(what, "layer passes u32"))?;
@@ -466,6 +471,7 @@ impl Boundary {
             )
         };
         crate::graph::cu(rc, "cuMemcpyDtoHAsync_v2 (hybrid handoff)")?;
+        self.went_beside.store(false, Ordering::Relaxed);
         self.go_batch(stream, layer, 0)
     }
 
@@ -480,6 +486,19 @@ impl Boundary {
     }
 
     /// [`Boundary::enqueue_go`] of row `row`: its layer word takes the layer.
+    ///
+    /// The image is whole in the page before the generation moves, whichever path the go takes, because the launch that
+    /// wrote it has ended before any operation of the go starts:
+    /// - On the chain's stream that is stream order. Beside it, it is the edge [`Aside::run`] makes from the chain's last
+    ///   node, that launch, to the go: "An operation may be scheduled at any time once the nodes on which it depends are
+    ///   complete" (CUDA Programming Guide, Graph Structure).
+    /// - The go's barrier orders the go's own writes, the layer word ahead of the generation. The driver's header gives a
+    ///   stream operation's fence the reach of its stream (`CU_STREAM_WRITE_VALUE_NO_MEMORY_BARRIER`: "similar semantics
+    ///   to `__threadfence_system()` but is scoped to the stream"), so for a go beside the chain's stream nothing here
+    ///   leans on it for the image: that go rests on its edge.
+    ///
+    /// That the writes of a launch that has ended are in host memory for a thread that polls the page is in neither
+    /// document: `hw_the_host_reads_the_image_of_its_own_go` shows it on the card it runs on, on both paths.
     pub fn enqueue_go_of(
         &self,
         stream: &CudaStream,
@@ -489,12 +508,14 @@ impl Boundary {
         let what = "Boundary::enqueue_go";
         let layer = u32::try_from(layer).map_err(|_| GpuError::shape(what, "layer passes u32"))?;
         self.page_of(row, what)?;
-        match &self.aside {
-            Ok(aside) if self.beside => aside.run(stream, |s| {
+        let aside = self.aside.as_ref().ok().filter(|_| self.beside);
+        self.went_beside.store(aside.is_some(), Ordering::Relaxed);
+        match aside {
+            Some(aside) => aside.run(stream, |s| {
                 self.go_batch(s, layer, row)?;
                 self.enqueue_wait(s, row)
             }),
-            _ => self.go_batch(stream, layer, row),
+            None => self.go_batch(stream, layer, row),
         }
     }
 
@@ -1056,15 +1077,20 @@ impl StepPort {
 
     /// Whether the chain being enqueued is a capture; if so, note that
     /// `(layer, row)` is enqueued, which a replay then asks the host for.
-    /// A chain's first capture with a service says where its goes run.
+    /// A chain's first capture with a service says where its goes run, read off the go just enqueued.
     pub(super) fn note(&mut self, layer: usize, row: usize) -> bool {
         if self.capturing {
             let (chain, at) = (self.chain, self.chain.index());
             if self.said >> at & 1 == 0 {
                 self.said |= 1 << at;
-                match self.goes {
-                    Ok(()) => eprintln!("host goes of {chain:?}: beside the card's experts"),
-                    Err(why) => eprintln!("host goes of {chain:?}: on the card's path ({why})"),
+                let why = match self.goes {
+                    _ if self.boundary.went_beside.load(Ordering::Relaxed) => None,
+                    Ok(()) => Some("the chain's handoff is a copy and its go follows that there"),
+                    Err(why) => Some(why),
+                };
+                match why {
+                    None => eprintln!("host goes of {chain:?}: beside the card's experts"),
+                    Some(why) => eprintln!("host goes of {chain:?}: on the card's path ({why})"),
                 }
             }
             self.captured[at].push((layer, row));
@@ -1960,6 +1986,146 @@ mod tests {
                 let x = x.to_host_vec(stream)?;
                 assert_eq!((x[0], x[16], x[63]), (2, 12, 12), "beside: {beside}");
             }
+        }
+        Ok(())
+    }
+
+    /// The image the host reads behind a go is that go's own, whole: every word of every column's ids, weights and
+    /// activation and the sequence, over 256 replays of two layers whose every word changes from go to go, with the goes
+    /// on the chain's stream and beside it. The image is read as soon as the generation moves, its last word first.
+    /// Mutant: [`crate::graph::Aside::run`] without its edge past a capture's first go: the second layer's go runs beside
+    /// its handoff, and the host reads the first layer's image under it.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_host_reads_the_image_of_its_own_go() -> Result<(), crate::GpuError> {
+        use crate::graph::Aside;
+        use crate::host::handoff::{Handoff, HandoffKernels};
+        use crate::host::page::Word;
+        use crate::{DeviceBufferRaw, Gpu};
+        use cuda_core::DeviceBuffer;
+        use std::time::{Duration, Instant};
+        const LAYERS: usize = 2;
+        const COLS: usize = 8;
+        const EXPERTS: usize = 4096;
+        const REPLAYS: usize = 256;
+        let gpu = Gpu::new()?;
+        let stream = gpu.stream();
+        let shape = BoundaryShape {
+            hidden: 2048,
+            n_used: 10,
+        };
+        let (slots, width) = (COLS * shape.n_used, COLS * shape.hidden);
+        // What go `g` hands over: no word of it is the same word of the go before.
+        let ids_of =
+            |g: usize| -> Vec<u32> { (0..slots).map(|i| ((7 * g + i) % EXPERTS) as u32).collect() };
+        let wts_of = |g: usize| -> Vec<f32> {
+            (0..slots)
+                .map(|i| ((131 * g + i) % (1 << 16)) as f32)
+                .collect()
+        };
+        let x_of = |g: usize| -> Vec<f32> {
+            (0..width)
+                .map(|i| ((40_503 * g + i) % (1 << 23)) as f32)
+                .collect()
+        };
+        let kernels = HandoffKernels::load(stream.context())?;
+        for beside in [false, true] {
+            let mut b = Boundary::with_cols(stream.context(), stream, shape, 1, COLS)?;
+            b.aside = match beside {
+                true => Ok(Aside::new(stream.context())?),
+                false => Err("the other arm"),
+            };
+            b.beside(true);
+            let map = DeviceBuffer::<u32>::zeroed(stream, EXPERTS)?;
+            let mut sel = DeviceBuffer::<u32>::zeroed(stream, slots)?;
+            let mut given = Vec::with_capacity(LAYERS);
+            for _ in 0..LAYERS {
+                given.push((
+                    DeviceBuffer::<u32>::zeroed(stream, slots)?,
+                    DeviceBuffer::<f32>::zeroed(stream, slots)?,
+                    DeviceBuffer::<f32>::zeroed(stream, width)?,
+                ));
+            }
+            let graph = gpu.capture(|s| {
+                for (layer, (ids, weights, x)) in given.iter().enumerate() {
+                    b.normed.copy_from_device_raw(x, s)?;
+                    let h = Handoff {
+                        ids,
+                        weights,
+                        map: &map,
+                        row_off: 0,
+                        n_expert: EXPERTS,
+                    };
+                    let target = b.handoff_target_of(0)?;
+                    let fault = gpu.layer_sink(layer)?;
+                    kernels.enqueue_handoff_cols(
+                        s,
+                        &h,
+                        shape.n_used,
+                        COLS,
+                        target,
+                        fault,
+                        &mut sel,
+                    )?;
+                    b.enqueue_go_of(s, layer, 0)?;
+                    b.enqueue_back_of(s, 0, layer)?;
+                }
+                Ok(())
+            })?;
+            assert_eq!(b.went_beside.load(Ordering::Relaxed), beside);
+            let (lay, words) = (b.layout.handoff(), b.layout.image_words());
+            let at = b.page_of(0, "the image")?.image_off;
+            let mut seen = vec![0u32; words];
+            let mut off = Vec::new();
+            for replay in 0..REPLAYS {
+                let goes = |layer: usize| LAYERS * replay + layer;
+                for (layer, (ids, weights, x)) in given.iter_mut().enumerate() {
+                    ids.copy_from_host(stream, &ids_of(goes(layer)))?;
+                    weights.copy_from_host(stream, &wts_of(goes(layer)))?;
+                    x.copy_from_host(stream, &x_of(goes(layer)))?;
+                }
+                graph.launch(stream)?;
+                for layer in 0..LAYERS {
+                    let (g, from) = (goes(layer), Instant::now());
+                    while super::word(&b.page, Word::Gen).load(Ordering::Acquire) as usize != g + 1
+                    {
+                        if from.elapsed() > Duration::from_secs(5) {
+                            // A wait left on the card would hold the page's drop, and this test with it.
+                            b.release();
+                            panic!("beside {beside}: go {g} did not land");
+                        }
+                        std::hint::spin_loop();
+                    }
+                    for i in (0..words).rev() {
+                        seen[i] = super::payload_word(&b.page, at, i, words).expect("in the image");
+                    }
+                    super::word(&b.page, Word::Cnt(0)).fetch_add(1, Ordering::Release);
+                    // The words of each field that are not go `g`'s, asserted once no wait is left on the card.
+                    let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                    let fields = [
+                        ("sequence", lay.seq, vec![g as u32]),
+                        ("ids", lay.ids, ids_of(g)),
+                        ("weights", lay.weights, bits(wts_of(g))),
+                        ("activation", lay.x, bits(x_of(g))),
+                    ];
+                    for (name, first, want) in fields {
+                        let n = (seen[first..].iter().zip(&want))
+                            .filter(|(a, b)| a != b)
+                            .count();
+                        if n > 0 {
+                            off.push(format!("go {g}: {n} of {} words of its {name}", want.len()));
+                        }
+                    }
+                }
+                stream.synchronize()?;
+            }
+            assert!(gpu.fault()?.is_none(), "every id has an expert");
+            assert!(
+                off.is_empty(),
+                "beside {beside}: {} images the host read are not the go's own: {:?}",
+                off.len(),
+                &off[..off.len().min(8)]
+            );
         }
         Ok(())
     }

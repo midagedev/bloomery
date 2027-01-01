@@ -2051,6 +2051,7 @@ mod gate {
             without.bytes(),
             verdict(without_bytes == without.bytes() as u64)
         );
+        ok &= bloomery_gpu_gates::launches_as_served(m.gpu());
         drop(m);
 
         // The NextN load.
@@ -2169,6 +2170,7 @@ mod gate {
             verdict(state_ok)
         );
         m.reset()?;
+        ok &= bloomery_gpu_gates::launches_as_served(m.gpu());
         // (z) on a load of its own: this one's plan counts one sequence, and
         // the card holds one load.
         drop(m);
