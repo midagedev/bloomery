@@ -310,6 +310,10 @@
 //!   reset gives back slot 1's host pages too where the card may hold them, and
 //!   none where the lever keeps every plane on the host. A call of two ids with
 //!   host rows takes the copy only where that costs the link less than its reads.
+//!   A load whose card memory is held down runs the calls twice: the driver takes
+//!   pages of its own at a load's first launches, so the first round's planes lie on
+//!   the sides its arm names, and the second's, from slots given back whole, hold
+//!   every page the hold left past the margin, the pooled keys and the copy.
 //! - (kvg) a slot whose caches the card has no page for (`GpuModel::grow`), on two
 //!   slots of a load with its K/V on the card and no machine to free expert bytes,
 //!   the card's memory held to under one page: the growth of slot 1's next row,
@@ -1244,9 +1248,9 @@ mod gate {
     enum StageArm {
         Card,
         Host,
-        /// The card held down to what slot 0's first call takes of it and a quarter of the copy
-        /// past its margin: the second call finds the room under the copy's bytes and sends the
-        /// first's pages to the host for it, so a key head's rows cross from the host to the card.
+        /// The card held down to what slot 0's first call takes of it and half the copy past its
+        /// margin: the second call finds the room under the copy's bytes and sends the first's
+        /// pages to the host for it, so a key head's rows cross from the host to the card.
         Both,
         /// The planes on the host, the card held down to half the copy past its margin until the
         /// reset.
@@ -1254,8 +1258,8 @@ mod gate {
         /// The card held down to slot 0's planes and half the copy past its margin: slot 0 holds
         /// the room, slot 1's planes lie on the host past that half.
         OtherSlot,
-        /// The card held down to slot 0's planes, the copy and a quarter of it past its margin:
-        /// slot 1's call takes the copy, and slot 0 never reads one.
+        /// The card held down to slot 0's planes, the copy and half of it past its margin: slot 1's
+        /// call takes the copy, and slot 0 never reads one.
         Beside,
     }
 
@@ -1268,16 +1272,37 @@ mod gate {
             }
         }
 
-        /// The bytes past the margin the arm leaves the card, `whole` one layer's planes, which the
-        /// copy takes too. Slot 0's first call takes half of a slot's ([`STAGE_CUT`]).
+        /// The bytes past the margin the arm leaves the card, `whole` one layer's planes, four pages,
+        /// which the copy takes too. Slot 0's first call takes half of a slot's ([`STAGE_CUT`]).
+        ///
+        /// Past its first terms an arm's layout holds over a range of pages. Where the copy is to
+        /// find no room, any number under the copy's four does. Where it is to be taken, the planes
+        /// need one to keep beside it, and with four those of a file of two selecting layers all fit,
+        /// and nothing spills. [`hold_card_to`] leaves up to a page more than it is asked, so each
+        /// arm asks for two: a page the driver takes after the hold leaves the layout as it is.
         fn room(self, whole: usize) -> Option<usize> {
             let slot = n_qsa() * whole;
+            let first = match self {
+                StageArm::Card | StageArm::Host => return None,
+                StageArm::Both => slot / 2,
+                StageArm::HostNoRoom => 0,
+                StageArm::OtherSlot => slot,
+                StageArm::Beside => slot + whole,
+            };
+            Some(first + whole / 2)
+        }
+
+        /// The card bytes of each slot's planes where the card had `have` bytes of whole pages past
+        /// its margin and the pooled keys and nothing but the calls' stores took any: all of them but
+        /// the copy's, which the planes never count as theirs.
+        fn card(self, whole: usize, have: usize) -> [usize; 2] {
+            let slot = n_qsa() * whole;
             match self {
-                StageArm::Card | StageArm::Host => None,
-                StageArm::Both => Some(slot / 2 + whole / 4),
-                StageArm::HostNoRoom => Some(whole / 2),
-                StageArm::OtherSlot => Some(slot + whole / 2),
-                StageArm::Beside => Some(slot + whole + whole / 4),
+                StageArm::Card => [slot; 2],
+                StageArm::Host | StageArm::HostNoRoom => [0; 2],
+                StageArm::Both => [have.saturating_sub(whole), 0],
+                StageArm::OtherSlot => [slot, have.saturating_sub(slot)],
+                StageArm::Beside => [slot, have.saturating_sub(slot + whole)],
             }
         }
 
@@ -1317,8 +1342,9 @@ mod gate {
     /// What one `kvstage` arm read: each call's logits row, as bits, and id; what each read host
     /// K/V from; the two slots' planes' (card, host) bytes, each after its last call before the
     /// cut, and slot 1's after both slots' resets; the copy after slot 0's reset, after the calls
-    /// and after a reset of both slots and a call of one id, whose row reads the planes once; the
-    /// copy's card bytes after a call of two ids, where the arm makes it ([`short_turn`]).
+    /// and after a reset of both slots and a call of one id, whose row reads the planes once, its
+    /// counts the round's own; the copy's card bytes after a call of two ids, where the arm makes it
+    /// ([`short_turn`]).
     struct StageRun {
         calls: Vec<(Vec<u32>, u32)>,
         reads: Vec<Option<&'static str>>,
@@ -1326,6 +1352,14 @@ mod gate {
         rest: (usize, usize),
         stage: [Option<KvStage38>; 3],
         turn: Option<usize>,
+        /// The card's free bytes as the round begins, its memory held as the arm says.
+        free: usize,
+        /// The bytes of whole pages among them past the margin and the pooled keys' promise, in a
+        /// round whose arm holds the card's memory down.
+        have: Option<usize>,
+        /// The card's free bytes as each call asks for its pages, and the bytes the call took of
+        /// them that no store of the model holds: the driver's own, or a leak.
+        card: Vec<(usize, i64)>,
     }
 
     /// Card memory held until about `leave` bytes are free, a page more at most.
@@ -1349,16 +1383,43 @@ mod gate {
     /// The clause's calls on `m`: `ids` to [`STAGE_CUT`], past [`ONSET`] and 400 more on slot 0,
     /// `other` on slot 1, `other` from the cut on slot 0, and `other` on slot 0 after a reset,
     /// before which the card memory in `held` is given back: a copy the card had no room for
-    /// finds it then. Every other call's pages are asked for ahead of it, which changes nothing. After them both slots are reset, and slot 1 runs one id.
+    /// finds it then. Every other call's pages are asked for ahead of it, which changes nothing.
+    /// After them both slots are reset, and slot 1 runs one id. The slots begin with no page.
     fn stage_calls(
         m: &mut Qwen38Model,
         held: Vec<DeviceBuffer<u32>>,
         ids: &[u32],
         other: &[u32],
     ) -> Result<StageRun, GateError> {
+        let free = m.gpu().mem_info()?.0;
+        let base = m.body("kvstage")?.kv_stage();
+        // The round's own counts: the body's run from its load.
+        let stage = |m: &Qwen38Model| -> Result<Option<KvStage38>, GateError> {
+            let now = m.body("kvstage")?.kv_stage();
+            Ok(now.zip(base).map(|(now, b)| KvStage38 {
+                visits: now.visits - b.visits,
+                in_place: now.in_place - b.in_place,
+                calls: now.calls - b.calls,
+                ..now
+            }))
+        };
+        // The card's free bytes once every buffer let go is freed, and a count that stands still
+        // while the live slot's stores and the copy alone take pages: each page is counted here
+        // when it is no longer free, a pooled key's by the promise it leaves.
+        let card_of = |m: &Qwen38Model| -> Result<(usize, i64), GateError> {
+            m.gpu().settle_frees()?;
+            let free = m.gpu().mem_info()?.0;
+            let body = m.body("kvstage")?;
+            let copy = body.kv_stage().map_or(0, |s| s.mapped);
+            let counted = i64::try_from(free + body.kv_planes_room().0 + copy)?;
+            let to_come = i64::try_from(body.held_growth().unwrap_or(0))?;
+            Ok((free, counted - to_come))
+        };
         let mut calls: Vec<(Vec<u32>, u32)> = Vec::new();
         let mut reads = Vec::new();
+        let mut card = Vec::new();
         let mut call = |m: &mut Qwen38Model, ids: &[u32]| -> Result<(usize, usize), GateError> {
+            let (free, counted) = card_of(m)?;
             let before = m.body("kvstage")?.kv_stage();
             if calls.len() % 2 == 1 {
                 // As the server asks, ahead of the call.
@@ -1366,6 +1427,7 @@ mod gate {
             }
             let id = m.prompt38(ids, Prompt38::Gemm)?;
             calls.push((m.logits()?.iter().map(|v| v.to_bits()).collect(), id));
+            card.push((free, counted - card_of(m)?.1));
             let body = m.body("kvstage")?;
             reads.push(body.kv_stage().zip(before).map(|(now, b)| now.since(b)));
             Ok(body.kv_planes_room())
@@ -1382,9 +1444,9 @@ mod gate {
         drop(held);
         m.gpu().settle_frees()?;
         m.reset()?;
-        let reset = m.body("kvstage")?.kv_stage();
+        let reset = stage(m)?;
         call(m, &other[..2_500])?;
-        let after = m.body("kvstage")?.kv_stage();
+        let after = stage(m)?;
         for slot in [0, 1] {
             m.select_slot(slot)?;
             m.reset()?;
@@ -1396,8 +1458,11 @@ mod gate {
             reads,
             planes: [zero, one],
             rest,
-            stage: [reset, after, m.body("kvstage")?.kv_stage()],
+            stage: [reset, after, stage(m)?],
             turn: None,
+            free,
+            have: None,
+            card,
         })
     }
 
@@ -1426,13 +1491,15 @@ mod gate {
 
     /// One arm of the `kvstage` clause: a load of two slots with checkpoints on, planned with no
     /// card budget, which would count the card's room for it, its experts where `experts` says, its
-    /// planes and the card's room as `arm` says, and its calls ([`stage_calls`]).
+    /// planes and the card's room as `arm` says, and its rounds of calls ([`stage_calls`]): one, or
+    /// two where the card's memory is held down. What the driver takes of the card at a load's first
+    /// launches, a page here or none there by what the process ran before, is taken by the second.
     fn stage_arm(
         arm: StageArm,
         experts: Experts,
         ids: &[u32],
         other: &[u32],
-    ) -> Result<StageRun, GateError> {
+    ) -> Result<Vec<StageRun>, GateError> {
         let card = card()?;
         let kv_host = arm.word();
         let levers = PlanLevers {
@@ -1464,15 +1531,35 @@ mod gate {
             body.held_growth().unwrap_or(0),
         );
         let margin = usize::try_from(card.margin())?;
-        let held = match arm.room(whole) {
-            Some(room) => hold_card_to(m.gpu(), margin + keys + room)?,
-            None => Vec::new(),
+        let Some(room) = arm.room(whole) else {
+            return Ok(vec![stage_calls(&mut m, Vec::new(), ids, other)?]);
         };
-        let mut run = stage_calls(&mut m, held, ids, other)?;
-        if arm == StageArm::Both {
-            run.turn = Some(short_turn(&mut m, (margin + whole / 4, keys), other)?);
+        let page = bloomery_gpu::host_page(m.gpu().context().ordinal())?;
+        let round = |m: &mut Qwen38Model| -> Result<StageRun, GateError> {
+            let keep = margin + m.body("kvstage")?.held_growth().unwrap_or(0);
+            let held = hold_card_to(m.gpu(), keep + room)?;
+            let mut run = stage_calls(m, held, ids, other)?;
+            run.have = Some(run.free.saturating_sub(keep) / page * page);
+            Ok(run)
+        };
+        let first = round(&mut m)?;
+        for slot in [0, 1] {
+            emptied(&mut m, slot)?;
+            let body = m.body("kvstage")?;
+            let left = (body.kv_planes_room(), body.held_growth().unwrap_or(0));
+            if left.0 != (0, 0) || left.1 < keys {
+                return Err(format!(
+                    "kvstage {arm:?}: slot {slot} given back whole holds {left:?} (want no page of \
+                     its planes, and the load's {keys} B of pooled keys to come or more)"
+                )
+                .into());
+            }
         }
-        Ok(run)
+        let mut again = round(&mut m)?;
+        if arm == StageArm::Both {
+            again.turn = Some(short_turn(&mut m, (margin + whole / 4, keys), other)?);
+        }
+        Ok(vec![first, again])
     }
 
     /// The `kvgrow` clause's steps a slot, the first over the last row of the planes' first page.
@@ -2094,8 +2181,11 @@ mod gate {
     /// pages taken without reading the card's room, no page sent to the host for it, a copy that
     /// ends where a head's rows change sides, its pages given back while the other slot has rows
     /// on the host, kept when no slot has, taken for a call that reads its rows once, or for one
-    /// whose reads do not pay for the pages it sends to the host, and the planes' host pages kept
-    /// over the reset that leaves no slot rows there.
+    /// whose reads do not pay for the pages it sends to the host, the planes' host pages kept over
+    /// the reset that leaves no slot rows there, a page of the card taken by every prompt from
+    /// position 0 and kept (the second round's planes lack it), and planes that count the copy's
+    /// bytes as free (`CardKeep::floor` less the copy: more of them on the card than the hold left,
+    /// on the sides the arm names all the same).
     fn kv_stage() -> Result<bool, GateError> {
         let ids = prose_ids("qwen4exp", CTX)?;
         let other: Vec<u32> = ids.iter().rev().copied().collect();
@@ -2122,62 +2212,92 @@ mod gate {
         let mut want: Option<Vec<(Vec<u32>, u32)>> = None;
         let mut ok = true;
         for &arm in arms {
-            let run = stage_arm(arm, experts, &ids, &other)?;
-            let want = want.get_or_insert_with(|| run.calls.clone());
-            let parted: Vec<usize> = (0..STAGE_CALLS)
-                .filter(|&i| run.calls.get(i) != want.get(i))
-                .collect();
-            let reads = match integrated {
-                true => [None; STAGE_CALLS],
-                false => arm.reads(),
-            };
-            let copied = Some("copied");
-            let copy = match run.stage {
-                [None, None, None] => integrated || arm == StageArm::Card,
-                [Some(reset), Some(s), Some(end)] => {
-                    let holds = |read: bool| if read { s.whole } else { 0 };
-                    let visited = arm != StageArm::Host || s.visits >= every;
-                    // Slot 1's rows, read from the copy by the fourth call, still stand there.
-                    reset.mapped == holds(reads[3] == copied)
-                        && s.mapped == holds(reads.contains(&copied))
-                        && end.mapped == 0
-                        && visited
-                }
-                _ => false,
-            };
-            // Slot 1's rows are over and the card has room for its pages.
-            let hosted = match arm.word() {
-                KvHost::All => run.planes[1].1,
-                KvHost::Off | KvHost::Spill => 0,
-            };
-            // Two ids read their rows twice, so the copy pays where the host holds over twice the
-            // bytes it takes of the planes' on the card, a quarter of it free.
-            let turn = run.turn.map(|_| {
+            let runs = stage_arm(arm, experts, &ids, &other)?;
+            let last = runs.len() - 1;
+            for (i, run) in runs.iter().enumerate() {
+                let want = want.get_or_insert_with(|| run.calls.clone());
+                let parted: Vec<usize> = (0..STAGE_CALLS)
+                    .filter(|&i| run.calls.get(i) != want.get(i))
+                    .collect();
+                let reads = match integrated {
+                    true => [None; STAGE_CALLS],
+                    false => arm.reads(),
+                };
+                let copied = Some("copied");
+                let copy = match run.stage {
+                    [None, None, None] => integrated || arm == StageArm::Card,
+                    [Some(reset), Some(s), Some(end)] => {
+                        let holds = |read: bool| if read { s.whole } else { 0 };
+                        let visited = arm != StageArm::Host || s.visits >= every;
+                        // Slot 1's rows, read from the copy by the fourth call, still stand there.
+                        reset.mapped == holds(reads[3] == copied)
+                            && s.mapped == holds(reads.contains(&copied))
+                            && end.mapped == 0
+                            && visited
+                    }
+                    _ => false,
+                };
+                // Slot 1's rows are over and the card has room for its pages.
+                let hosted = match arm.word() {
+                    KvHost::All => run.planes[1].1,
+                    KvHost::Off | KvHost::Spill => 0,
+                };
                 let whole = run.stage[1].map_or(0, |s| s.whole);
-                let (host, short) = (n_qsa() * whole / 2 - whole / 4, whole - whole / 4);
-                if host > 2 * short { whole } else { 0 }
-            });
-            let one = parted.is_empty()
-                && run.turn == turn
-                && arm.placed(run.planes)
-                && run.reads[..] == reads
-                && copy
-                && run.rest.1 == hosted;
-            println!(
-                "kvstage {arm:?}: calls apart from the card load's {parted:?} of {STAGE_CALLS}, \
-                 the slots' planes (card, host) {:?}, slot 1's after both resets {:?} (want \
-                 {hosted} B on the host), host K/V read by call {:?} (want {reads:?}), \
-                 the copy after slot 0's reset, after the calls (at least {every} visits on the \
-                 host arm) and after both slots' and a call of one id {:?}, its card bytes after a \
-                 call of two ids {:?} (want {turn:?}) {}",
-                run.planes,
-                run.rest,
-                run.reads,
-                run.stage,
-                run.turn,
-                verdict(one)
-            );
-            ok &= one;
+                // Two ids read their rows twice, so the copy pays where the host holds over twice
+                // the bytes it takes of the planes' on the card, a quarter of it free.
+                let turn = run.turn.map(|_| {
+                    let (host, short) = (n_qsa() * whole / 2 - whole / 4, whole - whole / 4);
+                    if host > 2 * short { whole } else { 0 }
+                });
+                // The planes' card bytes the hold left room for: the first round may find fewer,
+                // the driver's pages taken from under it, and the last finds every one.
+                let most = run.have.map(|have| arm.card(whole, have));
+                let filled = most.is_none_or(|most| {
+                    run.planes.iter().zip(most).all(|(&(card, host), most)| {
+                        let fits = if i == last {
+                            card == most
+                        } else {
+                            card <= most
+                        };
+                        fits && card + host == n_qsa() * whole
+                    })
+                });
+                let one = parted.is_empty()
+                    && run.turn == turn
+                    && arm.placed(run.planes)
+                    && filled
+                    && run.reads[..] == reads
+                    && copy
+                    && run.rest.1 == hosted;
+                if let (Some(have), Some(most)) = (run.have, most) {
+                    println!(
+                        "kvstage {arm:?} card, round {} of {}: {} B free at the hold, {have} B in \
+                         whole pages past the margin and the pooled keys, the slots' planes' card \
+                         bytes of them {most:?} ({}); free as each call asked for its pages, and \
+                         what the call took that no store holds: {:?}",
+                        i + 1,
+                        runs.len(),
+                        run.free,
+                        if i == last { "want" } else { "want at most" },
+                        run.card
+                    );
+                }
+                println!(
+                    "kvstage {arm:?}: calls apart from the card load's {parted:?} of \
+                     {STAGE_CALLS}, the slots' planes (card, host) {:?}, slot 1's after both \
+                     resets {:?} (want {hosted} B on the host), host K/V read by call {:?} (want \
+                     {reads:?}), the copy after slot 0's reset, after the calls (at least {every} \
+                     visits on the host arm) and after both slots' and a call of one id {:?}, its \
+                     card bytes after a call of two ids {:?} (want {turn:?}) {}",
+                    run.planes,
+                    run.rest,
+                    run.reads,
+                    run.stage,
+                    run.turn,
+                    verdict(one)
+                );
+                ok &= one;
+            }
         }
         Ok(ok)
     }
