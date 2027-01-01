@@ -4221,6 +4221,7 @@ mod gate {
                     || nvfp4_gemm_arm(gpu, arm)?
                     || nvfp4_gate_up_arm(gpu, arm)?
                     || q4k_gate_up_arm(gpu, arm)?
+                    || twin_arms(gpu, arm)?
                     || kq_dense_arm(gpu, arm)?
                 {
                     Ok(())
@@ -4436,6 +4437,226 @@ mod gate {
                 ops / r.0 / 1e6
             );
             Ok(true)
+        }
+
+        /// `twin` and `twin_<shape>_<type>`: a product over the file's blocks beside the same matrix written on the
+        /// card as NVFP4 or MXFP8 and the product over that, for a long prompt's rows (docs/cards/twin-gemm.card).
+        /// Every burst takes [`TWIN_SLOTS`] seeded matrices in turn, each with a place of its own to be written to, and
+        /// the file's product runs again at the end.
+        ///
+        /// `moe`: 64 experts of 640 × 2560, 1,024 rows of ten slots each, 160 slots an expert. The NVFP4 product is the
+        /// routed tile over the same route; the MXFP8 one is [`TwinArm::gemm_fp8`]'s stand-in for a routed tile, which
+        /// the crate does not have. `q` and `qkv`: one matrix of 12288 or 10240 × 2560 under 4,096 rows.
+        ///
+        /// A `write_gemm` row enqueues a write and its product in turn. `rel_rms` is an output's distance from the
+        /// file's product over the same matrix and rows.
+        fn twin_arms(gpu: &bloomery_gpu::Gpu, arm: &str) -> Result<bool, GateError> {
+            use super::{GemmWeight, GgmlType};
+            const CASES: [(&str, &str, GgmlType); 9] = [
+                ("moe", "iq3xxs", GgmlType::IQ3_XXS),
+                ("moe", "iq2s", GgmlType::IQ2_S),
+                ("moe", "iq2xs", GgmlType::IQ2_XS),
+                ("moe", "iq2xxs", GgmlType::IQ2_XXS),
+                ("moe", "iq3s", GgmlType::IQ3_S),
+                ("q", "iq4xs", GgmlType::IQ4_XS),
+                ("q", "q6k", GgmlType::Q6_K),
+                ("qkv", "iq4xs", GgmlType::IQ4_XS),
+                ("qkv", "q6k", GgmlType::Q6_K),
+            ];
+            let mut ran = false;
+            for (shape, word, ggml) in CASES {
+                if arm == "twin" || arm == format!("twin_{shape}_{word}") {
+                    ran = true;
+                    twin_case(gpu, shape, word, (ggml, GemmWeight::from_ggml(ggml)?))?;
+                }
+            }
+            Ok(ran)
+        }
+
+        /// One case of [`twin_arms`].
+        fn twin_case(
+            gpu: &bloomery_gpu::Gpu,
+            shape: &str,
+            word: &str,
+            (ggml, ty): (super::GgmlType, super::GemmWeight),
+        ) -> Result<(), GateError> {
+            use bloomery_gpu::gemm::{
+                Gemm32Kernels, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels, GemmRoute,
+                MmaForm, TWIN_SLOTS, TwinArm,
+            };
+            let (experts, rows, k, cols, top_k) = match shape {
+                "moe" => (64usize, 640usize, 2560usize, 1024usize, 10usize),
+                "q" => (1, 12288, 2560, 4096, 1),
+                _ => (1, 10240, 2560, 4096, 1),
+            };
+            let (slots, n_sb) = (cols * top_k, experts * rows * k / 256);
+            // Columns each expert reads: the stand-in's product has one set of them for all.
+            let per = slots / experts;
+            let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+            let gk = GemmKernels::load(gpu.context())?;
+            let g32 = Gemm32Kernels::load(gpu.context())?;
+            let words = k / 256 * ty.block_bytes() / 4;
+            let mut ws = Vec::with_capacity(TWIN_SLOTS);
+            for seed in 0..TWIN_SLOTS as u64 {
+                let v = super::bytes_to_words(&super::synthetic(ty, n_sb, 0x7e11 + seed));
+                ws.push(DeviceTensor::<u32>::upload(
+                    stream,
+                    &v,
+                    experts * rows,
+                    words,
+                )?);
+            }
+            let xs = DeviceBuffer::<f32>::from_host(stream, &fill_pattern_f32(cols * k))?;
+            let mut act = GemmAct::new(stream, cols, k)?;
+            let mut act4 = GemmAct32::new_routed(stream, cols, k)?;
+            let mut act8 = GemmAct32::new(stream, per, k)?.with_form(stream, MmaForm::Mxfp8)?;
+            let mut route = GemmRoute::new(stream, slots, experts)?;
+            let input = if experts == 1 {
+                gk.enqueue_route_dense(stream, slots, &mut route, sink)?;
+                GemmInput::PerSlot
+            } else {
+                // Row t's ten experts are 10t .. 10t + 10 over the stack: `per` slots an expert exactly.
+                let ids: Vec<u32> = (0..slots).map(|s| (s % experts) as u32).collect();
+                let ids = DeviceBuffer::<u32>::from_host(stream, &ids)?;
+                gk.enqueue_route(stream, &ids, slots, &mut route, sink)?;
+                GemmInput::Shared { top_k }
+            };
+            let rows_us = [
+                burst(stream, &mut |_| {
+                    gpu.enqueue_quantize_gemm(&xs, cols, &mut act, sink)
+                })?,
+                burst(stream, &mut |s| {
+                    g32.enqueue_quantize_gemm32(s, &xs, cols, &mut act4, sink)
+                })?,
+                burst(stream, &mut |s| {
+                    g32.enqueue_mxfp8_cols(s, &xs, per, &mut act8)
+                })?,
+            ];
+            let mut y = DeviceBuffer::<f32>::zeroed(stream, slots * rows)?;
+            let mut twin = TwinArm::new(gpu, experts, (rows, k))?;
+            let file = |s: &CudaStream, at: usize, y: &mut DeviceBuffer<f32>| {
+                gk.enqueue_gemm(
+                    s,
+                    GemmArgs {
+                        ty,
+                        w: &ws[at],
+                        rows_per_expert: rows,
+                        act: &act,
+                        route: &route,
+                        input,
+                        y,
+                    },
+                )
+            };
+            // The matrices in turn, across a case's bursts.
+            let turn = std::cell::Cell::new(0usize);
+            let next = || {
+                let at = turn.get();
+                turn.set((at + 1) % TWIN_SLOTS);
+                at
+            };
+            let (fp4_in, fp8_in) = ((&act4, &route, input), (&xs, &act8, per));
+            let us = [
+                ("file", burst(stream, &mut |s| file(s, next(), &mut y))?),
+                (
+                    "fp4_write",
+                    burst(stream, &mut |_| {
+                        let at = next();
+                        twin.write_fp4(gpu, at, (ggml, &ws[at]))
+                    })?,
+                ),
+                (
+                    "fp4_gemm",
+                    burst(stream, &mut |s| {
+                        twin.gemm_fp4((&g32, s), next(), fp4_in, &mut y)
+                    })?,
+                ),
+                (
+                    "fp4_write_gemm",
+                    burst(stream, &mut |s| {
+                        let at = next();
+                        twin.write_fp4(gpu, at, (ggml, &ws[at]))?;
+                        twin.gemm_fp4((&g32, s), at, fp4_in, &mut y)
+                    })?,
+                ),
+                (
+                    "fp8_write",
+                    burst(stream, &mut |_| {
+                        let at = next();
+                        twin.write_fp8(gpu, at, (ggml, &ws[at]))
+                    })?,
+                ),
+                (
+                    "fp8_gemm",
+                    burst(stream, &mut |s| {
+                        twin.gemm_fp8((&g32, s), next(), fp8_in, &mut y)
+                    })?,
+                ),
+                (
+                    "fp8_write_gemm",
+                    burst(stream, &mut |s| {
+                        let at = next();
+                        twin.write_fp8(gpu, at, (ggml, &ws[at]))?;
+                        twin.gemm_fp8((&g32, s), at, fp8_in, &mut y)
+                    })?,
+                ),
+                (
+                    "file_again",
+                    burst(stream, &mut |s| file(s, next(), &mut y))?,
+                ),
+            ];
+            let op = format!("twin_{shape}_{word}");
+            let macs = (slots * rows * k) as f64;
+            for (what, (lo, mean, hi)) in us {
+                println!(
+                    "bench op={op} arm={what} us_min={lo:.1} us_mean={mean:.1} us_max={hi:.1} tmac_s={:.1}",
+                    if what.ends_with("write") {
+                        0.0
+                    } else {
+                        macs / mean / 1e6
+                    }
+                );
+            }
+            // The same matrix and rows three ways. Slot s of expert e reads row t = s / top_k; the stand-in holds that
+            // cell in its column t, which it has for t < per.
+            file(stream, 0, &mut y)?;
+            let want = y.to_host_vec(stream)?;
+            twin.write_fp4(gpu, 0, (ggml, &ws[0]))?;
+            twin.gemm_fp4((&g32, stream), 0, fp4_in, &mut y)?;
+            let fp4 = y.to_host_vec(stream)?;
+            twin.write_fp8(gpu, 0, (ggml, &ws[0]))?;
+            twin.gemm_fp8((&g32, stream), 0, fp8_in, &mut y)?;
+            let fp8 = y.to_host_vec(stream)?;
+            let rel = |cell: &dyn Fn(usize, usize) -> f32| {
+                let (mut d, mut n) = (0.0f64, 0.0f64);
+                for s in 0..slots.min(per * top_k).min(1024) {
+                    for r in 0..rows {
+                        let w = f64::from(want[s * rows + r]);
+                        d += (f64::from(cell(s, r)) - w).powi(2);
+                        n += w * w;
+                    }
+                }
+                (d / n).sqrt()
+            };
+            let rel4 = rel(&|s, r| fp4[s * rows + r]);
+            let rel8 = rel(&|s, r| fp8[(s / top_k * experts + s % experts) * rows + r]);
+            let mean = |i: usize| us[i].1.1;
+            let today = (mean(0) + mean(7)) / 2.0;
+            println!(
+                "bench op={op} slots={slots} experts={experts} rows={rows} k={k} rel_rms_fp4={rel4:.4} rel_rms_fp8={rel8:.4} \
+                 rows_us={:.1}/{:.1}/{:.1} x_fp4_once={:.3} x_fp4_half={:.3} x_fp8_once={:.3} x_fp8_half={:.3}",
+                rows_us[0].1,
+                rows_us[1].1,
+                rows_us[2].1,
+                today / mean(3),
+                today / (mean(3) - mean(1) / 2.0),
+                today / mean(6),
+                today / (mean(6) - mean(4) / 2.0),
+            );
+            if let Some(fault) = gpu.take_fault()? {
+                return Err(format!("{op}: a launch raised {fault:?}").into());
+            }
+            Ok(())
         }
 
         /// The i-quant arms of the two GEMM families at the Qwen3.8 card

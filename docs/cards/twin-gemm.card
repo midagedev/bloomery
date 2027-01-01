@@ -1,0 +1,22 @@
+# A long prompt's products over matrices the card writes anew as NVFP4 or MXFP8, beside the file's blocks (gate_gemm --bench-kernels --bench-arm twin, RTX 5090).
+# Cases: twin_moe_<type>, 64 experts of 640 x 2560 with 160 slots each (a route of 8,192 rows over 512 experts of ten a row gives an expert 160);
+#   twin_q_<type> and twin_qkv_<type>, 12288 and 10240 x 2560 under 4,096 rows. Three seeded matrices in turn in every burst; the file's product first and last.
+# Basis, a 38,972-id prompt's trace (u29): the whole prompt's expert products by type, both launches of a route counted, are 42.0 TMAC/s for IQ2_S, 53.0 IQ2_XS,
+#   63.8 IQ2_XXS, 40.8 IQ3_S, 58.7 IQ3_XXS; 16.8 G MAC a case here, so 400, 317, 263, 411 and 286 us, less where 160 an expert fills the tiles better.
+# Predicted [derived], us: fp4_gemm 55..75 (the routed tile's measured 249 to 306 TMAC/s); fp4_write 75..120 (two launches, 0.32 to 0.43 B read twice and 0.56
+#   written a value, 105 M values: 126 to 149 MB, 75 to 89 us at 1,671 GB/s); fp8_gemm 120..150 (640 blocks of the W8A8 tile, whose 128 columns 160 slots fill to 62 %); fp8_write 90..140 (one launch, 1.03 B written).
+#   x_fp4_once / x_fp4_half / x_fp8_once / x_fp8_half: IQ3_XXS 1.7 / 2.4 / 1.1 / 1.4, IQ2_S 2.4 / 3.4 / 1.6 / 2.0, IQ3_S 2.5 / 3.5 / 1.6 / 2.1. `half` is a write shared by
+#   a walk's two routes. Dense: file 1,034..1,613 (trace), fp4_gemm 230..300, fp8_gemm 480..620, writes 30..60: x_fp8_once 1.9..2.8, x_fp4_once 3.5..5.
+# fp8_gemm of the moe cases is a stand-in: the crate has no routed MXFP8-weight tile, so the dense W8A8 product runs all 40,960 rows over one set of 160 columns, the
+#   same blocks and weight bytes as a routed tile of 128 columns without the columns' own bytes (26 MB, up to 16 us). A ratio under 1.7 there closes that tile.
+# rel_rms against the file's product: fp4 0.10..0.16, fp8 0.03..0.05. Outside 0.05..0.25 or 0.01..0.10 a write or a product is wrong and no time counts.
+# The whole run is under 30 s of card: nine cases, eleven bursts of 512 launches each.
+kind: profile
+question: is a product over a matrix the card has just written as NVFP4 or MXFP8 at least 1.7x the file's i-quant product at a long prompt's shapes?
+term: x_fp4_half of twin_moe_iq3xxs (the file's mean launch time over a routed NVFP4 product and half a write), 64 experts of 640 x 2560, 160 slots each, RTX 5090
+unit: ratio
+predict: 1.7..2.8
+condition: the timing lease, no other compute process on the card, 7 bursts of 64 launches after a warm-up burst, file and file_again within 3 % of each other
+decide-in: wire the experts as NVFP4 for the types whose x_fp4_half is 1.7 or more, and ask the user with the KLD of kldprobe's fp4 arms beside it
+decide-below: read fp4_write against its bytes first; with the write at its bytes and the ratio still under 1.7 the experts stay at the file's values and the row goes to docs/perf-tried.md
+decide-above: check rel_rms and the file's rate against the trace's 58.7 TMAC/s before crediting it; a slow file arm is the bench's shape, not a gain
