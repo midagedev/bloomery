@@ -34,6 +34,7 @@ use super::q35_clauses::{
     self as q35, Geometry35, PathRun, Slots35, fresh, lcg_ids, same_run, stores, uncut_call,
 };
 use super::qwen35_open;
+use bloomery_gpu::Gpu;
 use bloomery_gpu::arch::qwen3moe::{Body35, Open35, Qwen35moeModel};
 use bloomery_gpu::kv_format::KvQ8;
 use bloomery_gpu::model::StepMode;
@@ -114,6 +115,9 @@ fn options(mma: bool) -> Open35 {
 }
 
 fn load(path: &Path, mma: bool) -> Result<(Qwen35moeModel, Split), GateError> {
+    // The model a clause before this one dropped gives its card bytes back on another thread, and the plan reads the free
+    // bytes: settled first, or a file of more than half the card does not fit beside what is on its way back.
+    Gpu::new()?.settle_frees()?;
     qwen35_open::open_options(path, options(mma), &|_| {})
 }
 
