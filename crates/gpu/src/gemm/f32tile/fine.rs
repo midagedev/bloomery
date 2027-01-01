@@ -1,5 +1,6 @@
 //! The dense BF16 product in blocks of [`FINE_ROWS`] rows by [`FINE_COLS`] columns, for a weight of few, long rows:
-//! [`bf16_mma_body`]'s values bit for bit. The hyper-connections' wide down runs it (`hc_gated_down_mma_4`).
+//! [`bf16_mma_body`]'s values bit for bit. The hyper-connections' wide down runs it (`hc_gated_down_mma_4`), and the gated
+//! router's prompt logits (`qwen35moe_router_logits_bf16_mma`, `qwen35moe_router_logits_512_bf16_mma`).
 //!
 //! Why finer. While a launch has fewer blocks than the card has multiprocessors it lasts as long as one block, and a
 //! block lasts as long as its own products: one of [`MMA_ROWS`] by [`MMA_COLS`] gives each tensor core 64 `m16n8k16` for
@@ -9,7 +10,9 @@
 //! blocks. The price is reads: a line of the weight is read once every 64 columns instead of 128, a column once every 32
 //! rows instead of 128, all but the first out of L2. So the whole tile is the better one where its own blocks fill the
 //! card. The down never gets there: at 4,096 columns, the widest walk, its 96 whole blocks and the 704 here take the
-//! same time [measured: prompts of 9.5 to 130 thousand ids on a server].
+//! same time [measured: prompts of 9.5 to 130 thousand ids on a server]. Nor does the router, whose launches take 2,048
+//! columns at most: 513 rows are 80 whole blocks there, and five for up to 128 columns, a quarter of the down's chain in
+//! each, 87 us [derived from the down's 348]. The 34 here hold an eighth of a tensor core's products each.
 //!
 //! A cell is one `m16n8k16` chain from zero over K in increasing order, whatever the tile around it, and the cells that go
 //! to the exact owner are those whose row or column holds an operand [`mma_fits`] refuses, a fact of the two lines alone.

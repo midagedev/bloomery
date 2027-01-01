@@ -1,21 +1,20 @@
-//! The gated router's routing warp in each form of its pick ([`Arm`]), and the logits of a BF16 weight from a block that no
-//! engine entry has ([`Block::Split`]), for the pick bench (`bench_picks --arm router_`) and the test that holds the forms
-//! to the contract's bits. No engine path launches it.
+//! The gated router's routing warp in each form of its pick ([`Arm`]), for the pick bench (`bench_picks --arm router_`) and
+//! the test that holds the forms to the contract's bits. No engine path launches it.
 //!
 //! An entry takes the arm as a launch argument and is otherwise the engine's: the routing alone at
 //! 128, 256 and 512 experts (`qwen35moe_router_route`; the engine has no 128), and the two fused
 //! launches the served files run, 512 experts over a BF16 weight
 //! (`qwen35moe_router_fused_512_bf16_mma`, Qwen3.8-Flash-Next) and 256 over an F32 weight and BF16
-//! pairs (`qwen35moe_router_pairs`, Qwen4-35B-A3B). [`Arm::Unrouted`] leaves the routing out, so a
-//! fused launch less it is the routing's share of that launch.
+//! pairs (`qwen35moe_router_pairs`, Qwen4-35B-A3B), at any count of weight rows a block and set up
+//! behind the launch before them. [`Arm::Unrouted`] leaves the routing out, so a fused launch less
+//! it is the routing's share of that launch.
 
 use super::router::gated::RouterWeight;
 use super::router::{
-    Bf16Vecs, F32Vecs, RouteForm, gated_mma_fused_body, gated_pairs_body, gated_route_body,
+    Bf16Vecs, F32Vecs, FRAGMENT_ROWS, RouteForm, gated_pairs_body, gated_route_body,
     route_warp_gated,
 };
 use crate::fault::{FaultSink, FaultSite};
-use crate::gemm::{NARROW_ROWS, NARROW_WORDS};
 use crate::route_core::{sigmoid, take};
 use crate::route_pick::RouteOut;
 use crate::route_softmax::{FUSED_THREADS_U32, FUSED_WARPS, MAX_TOKENS, RouterBufs};
@@ -65,22 +64,6 @@ impl Arm {
             Arm::Unrouted => "unrouted",
         }
     }
-}
-
-/// The block that computes a fused launch's logits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Block {
-    /// `gated_mma_fused_body`'s, the engine's for a BF16 weight: sixteen rows, a row's `k / 16` products one after another
-    /// in one warp, an operand the tensor cores refuse replayed.
-    Chain,
-    /// `gated_pairs_body`'s, the engine's for an F32 weight and pairs: so many rows, a power of two up to sixteen, a row's
-    /// products split over the eight warps and their partial sums added.
-    ///
-    /// Over a BF16 weight and F32 activations no engine entry has it. Its logits are not the chain's bits: the same
-    /// products of the same rounded operands, added in another order. They are one token's bits at every token count and
-    /// every grid, and nothing is replayed: a replay keeps the chain's bits to the exact tile's, which a split sum leaves
-    /// anyway, and an operand past BF16 gives a logit that is not finite, which the routing refuses by its fault.
-    Split(usize),
 }
 
 /// The gated router's contract for one token, one operation after another: a walk of the lane's entries out of shared
@@ -250,7 +233,6 @@ impl RouteForm for Form {
 
 // The entries' launch contracts and bodies spell these out.
 const _: () = assert!(MAX_TOKENS == 8 && FUSED_WARPS == 8 && FUSED_THREADS_U32 == 256);
-const _: () = assert!(MAX_TOKENS * 512 <= NARROW_WORDS);
 
 #[cuda_module]
 mod probe_kernels {
@@ -396,70 +378,6 @@ mod probe_kernels {
         }
     }
 
-    /// `qwen35moe_router_fused_512_bf16_mma` in the form `arm`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
-    )]
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(
-        domain = 1,
-        block = (256, 1, 1),
-        requires = (
-            m_cols >= 1,
-            m_cols <= 8,
-            used >= 1,
-            used <= 32,
-            2 * w.len() >= 513 * k,
-            x.len() >= m_cols * k,
-            logits.len() >= 513 * m_cols,
-            probs.len() >= 512 * m_cols,
-            ids.len() >= (used + 1) * m_cols,
-            weights.len() >= (used + 1) * m_cols,
-            done.len() >= 1
-        )
-    )]
-    pub fn gated_route_probe_fused_512(
-        arm: u32,
-        w: &[u32],
-        x: &[f32],
-        k: u32,
-        m_cols: u32,
-        used: u32,
-        mut logits: DisjointSlice<f32>,
-        mut probs: DisjointSlice<f32>,
-        mut ids: DisjointSlice<u32>,
-        mut weights: DisjointSlice<f32>,
-        mut done: DisjointSlice<u32>,
-        fault: FaultSink,
-    ) {
-        static mut STAGE: SharedArray<u32, NARROW_WORDS, 16> = SharedArray::UNINIT;
-        static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
-        // SAFETY: STAGE and LAST are this block's own shared allocations, STAGE 16-byte aligned;
-        // every thread arrives converged on the launcher's grid of ⌈513 / 16⌉ blocks of 256; the
-        // launcher checks k and both alignments, the launch contract bounds m_cols, used and every
-        // slice, and `done[0]` is zero before the launch.
-        unsafe {
-            gated_mma_fused_body::<16, false>(
-                Form(arm),
-                w,
-                x,
-                k,
-                m_cols,
-                used,
-                SharedArray::as_raw_mut_ptr(&raw mut LAST),
-                SharedArray::as_raw_mut_ptr(&raw mut STAGE),
-                &mut logits,
-                &mut probs,
-                &mut ids,
-                &mut weights,
-                &mut done,
-                fault,
-            );
-        }
-    }
-
     /// `qwen35moe_router_pairs` in the form `arm`, set up behind the launch before it and not while
     /// that one runs: a launch of a chain is then its own time.
     #[allow(
@@ -528,8 +446,8 @@ mod probe_kernels {
         }
     }
 
-    /// `qwen35moe_router_fused_512_bf16_mma`'s launch with the products of a row split over the block's warps
-    /// ([`Block::Split`]), in the form `arm`. A warp's twenty products of 2,560 values load in one trip to memory.
+    /// `qwen35moe_router_fused_512_bf16_mma` in the form `arm`, set up as
+    /// [`gated_route_probe_pairs`] is.
     #[allow(
         clippy::too_many_arguments,
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -553,7 +471,7 @@ mod probe_kernels {
             done.len() >= 1
         )
     )]
-    pub fn gated_route_probe_split_512(
+    pub fn gated_route_probe_fused_512(
         arm: u32,
         w: &[u32],
         x: &[f32],
@@ -698,9 +616,9 @@ impl RouteProbe {
         Ok(())
     }
 
-    /// Enqueue the fused router of `m` tokens in the form `arm`, its logits from a `block`: a BF16
-    /// weight's at 512 experts, `x` the activations, or an F32 weight's at 256 (split blocks alone),
-    /// `x` their BF16 pairs, as
+    /// Enqueue the fused router of `m` tokens in the form `arm`, `per` of its weight's rows a block
+    /// (a power of two up to sixteen): a BF16 weight's at 512 experts, `x` the activations, or an
+    /// F32 weight's at 256, `x` their BF16 pairs, as
     /// [`RouterKernels::enqueue_fused`](super::router::gated::RouterKernels::enqueue_fused) and
     /// [`RouterKernels::enqueue_pairs`](super::router::gated::RouterKernels::enqueue_pairs) take
     /// them.
@@ -711,7 +629,7 @@ impl RouteProbe {
     pub fn enqueue_fused(
         &self,
         stream: &CudaStream,
-        (arm, block): (Arm, Block),
+        (arm, per): (Arm, usize),
         w: RouterWeight<'_>,
         x: &DeviceBuffer<f32>,
         m: usize,
@@ -722,10 +640,6 @@ impl RouteProbe {
         let (experts, rows, k, per_word) = match w {
             RouterWeight::Bf16 { w } => (512, w.rows(), 2 * w.cols(), 1),
             RouterWeight::F32(w) => (256, w.rows(), w.cols(), 2),
-        };
-        let (per, unit) = match block {
-            Block::Chain => (NARROW_ROWS, 32),
-            Block::Split(per) => (per, 512),
         };
         let dims = out.dims();
         if !dims.gated() || dims.experts() != experts || rows != experts + 1 {
@@ -738,24 +652,24 @@ impl RouteProbe {
             ));
         }
         if k == 0
-            || !k.is_multiple_of(unit)
+            || !k.is_multiple_of(512)
             || !(1..=MAX_TOKENS.min(out.tokens())).contains(&m)
             || per_word * x.len() < m * k
         {
             return Err(GpuError::shape(
                 what,
                 format!(
-                    "{m} tokens of {k} (a multiple of {unit}) in {} words of activations, buffers \
+                    "{m} tokens of {k} (a multiple of 512) in {} words of activations, buffers \
                      for {}",
                     x.len(),
                     out.tokens()
                 ),
             ));
         }
-        if !per.is_power_of_two() || per > NARROW_ROWS {
+        if !per.is_power_of_two() || per > FRAGMENT_ROWS {
             return Err(GpuError::shape(
                 what,
-                format!("{per} rows a block, want a power of two up to {NARROW_ROWS}"),
+                format!("{per} rows a block, want a power of two up to {FRAGMENT_ROWS}"),
             ));
         }
         check_alignment::<U32x4, _>(what, "x", x)?;
@@ -785,25 +699,17 @@ impl RouteProbe {
                 )?;
             }};
         }
-        match (w, block) {
-            (RouterWeight::Bf16 { w }, Block::Chain) => launch!(
+        match w {
+            RouterWeight::Bf16 { w } => launch!(
                 prepare_gated_route_probe_fused_512,
                 gated_route_probe_fused_512,
                 w.buf()
             ),
-            (RouterWeight::Bf16 { w }, Block::Split(_)) => launch!(
-                prepare_gated_route_probe_split_512,
-                gated_route_probe_split_512,
-                w.buf()
-            ),
-            (RouterWeight::F32(w), Block::Split(_)) => launch!(
+            RouterWeight::F32(w) => launch!(
                 prepare_gated_route_probe_pairs,
                 gated_route_probe_pairs,
                 w.buf()
             ),
-            (RouterWeight::F32(_), Block::Chain) => {
-                return Err(GpuError::shape(what, "no chain block over an F32 weight"));
-            }
         }
         Ok(())
     }

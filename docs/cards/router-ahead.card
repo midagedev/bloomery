@@ -11,6 +11,11 @@
 # The split block (router-split.card) saves more where it holds, and can be set up early as it is; then this form goes.
 # The run: `--arm router_fnext_fused` is four rows of nine graphs, 64 launches a graph, 126 replays: under 60 s with the uploads. It goes
 # into the sitting of router-split.card, whose rows it shares.
+# RESULT (2027-01-01, just bench-picks --arm router_, RTX 5090, bits=equal, A/A within 0.04) [measured]: 0.50, 0.52, 0.50 and 0.50 us a
+# launch at 1, 3, 4 and 8 rows, a third of the prediction's middle: three of the chain's twenty stages stood ahead of the wait, and
+# the chain is as long behind them.
+# OUTCOME: split_saved_us is 4.91, so the entry, its lever and its arm are gone. The split block is set up early instead: it asks for all
+# its weights before the wait. [measured, the same run] on Qwen4's split block the early start hides 1.38, 1.41, 1.43 and 1.35 us.
 kind: profile
 question: how much of a router launch behind a launch of a graph is its set-up and its first weights' way, which an early start hides?
 term: ahead_saved_us in `kcal routed label=router_fnext_fused_u10_m3`, RTX 5090 (just bench-picks --arm router_fnext_fused)

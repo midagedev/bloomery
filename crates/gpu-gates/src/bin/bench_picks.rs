@@ -47,10 +47,9 @@
 //!   (`runtime::hc_gated::MixForm`). The `_warm` rows read one weight copy over and over, out of L2: what a mix costs
 //!   without the way from memory. A `kcal hcmix` row gives the µs a mix and a pass that `ahead` saves.
 //! - `router_<model>_<part>_u<used>_m<m>`: what is open about the gated router, its pick's two forms, its weight's rows a
-//!   block and its logits split over the warps of a block, as the routing launch alone (`route`) and inside the launch that
-//!   computes the logits (`fused`), with inputs of its own a launch. Its instrument, its arms and its rows (`kcal router`,
-//!   `kcal routed`, `kcal spread`, `kcal distance`) are `shared/route_arms.rs`'s, and so is what its split arms, whose
-//!   logits are another order's sums, are held to.
+//!   block and its early start, as the routing launch alone (`route`) and inside the launch that computes the logits
+//!   (`fused`), with inputs of its own a launch. Its instrument, its arms and its rows (`kcal router`, `kcal routed`,
+//!   `kcal spread`) are `shared/route_arms.rs`'s.
 //!
 //! - `qsascore_n<n>`: the selection of a prompt chunk of 152 rows behind `n` cache rows over a cache of 131,072, four heads
 //!   and 512 pools kept (Qwen3.8-Flash-Next's): the score pass over every pool of the cache (`grid`,

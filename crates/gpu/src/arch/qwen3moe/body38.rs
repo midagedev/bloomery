@@ -130,8 +130,8 @@ use super::narrow_tap::{NarrowSite, NarrowTaps38};
 use super::plan::beta_alpha;
 use super::plan38::{self, GDN, Geo38, Kind38, Layer38, Shape38, geo, router};
 use super::program38::{
-    Arrival38, Ctx38, HeadSide, Kernels38, PLE_ARRIVAL_NODES, Parts38, Pass38, RowsCopy,
-    STEP_MEMOPS, Seqs38, SlotSeq38, Step38, Verify38, seq_launches, step_launches, verify_launches,
+    Ctx38, HeadSide, Kernels38, PLE_ARRIVAL_NODES, Parts38, Pass38, RowsCopy, STEP_MEMOPS, Seqs38,
+    SlotSeq38, Step38, Verify38, seq_launches, step_launches, verify_launches,
 };
 use super::scratch::{Io, KvPlanes, LANE, LaneWord, PassRecord, RecStore, RopeRows, StepParams};
 use super::scratch38::{
@@ -1567,8 +1567,6 @@ pub struct Body38 {
     k: Kernels38,
     /// The stream every walk's shared expert runs on beside its card leg.
     branch: Branch,
-    /// The stream a step's or a verify's PLE rows arrive on, and their products run on, ahead of the PLE layer.
-    ple_branch: Branch,
     /// The slot map's card copy, and the card leg over its card experts. The
     /// host tier holds the host copy, and its residency machine, when it runs
     /// one, this `Arc`: the buffer lives until both let go.
@@ -2791,7 +2789,6 @@ impl Body38 {
             pass_hsum,
             k: Kernels38::load(gpu, by_any)?,
             branch: Branch::new(gpu.stream_handle())?,
-            ple_branch: Branch::new(gpu.stream_handle())?,
             slots,
             card,
             tier,
@@ -5535,7 +5532,6 @@ impl Body38 {
                 card,
                 tier: None,
                 each: false,
-                arrival: None,
             },
         };
         let mut leg = BatchLeg::new(gpu.stream(), hybrid, pass_hsum, PASS_ROWS);
@@ -8379,7 +8375,6 @@ impl ChainBody for Body38 {
             ctx,
             plant,
             ple_arrival,
-            ple_branch,
             ..
         } = self;
         let prog = Step38 {
@@ -8410,12 +8405,9 @@ impl ChainBody for Body38 {
                 card,
                 tier: tier.as_mut(),
                 each: false,
-                arrival: Some(Arrival38 {
-                    rows: ple_arrival,
-                    branch: ple_branch.walk(),
-                }),
             },
             head,
+            arrival: &*ple_arrival,
         };
         let mut leg = StepLeg::new(gpu.stream(), hybrid);
         prog.walk(&mut leg)?;
@@ -9092,7 +9084,6 @@ impl Body38 {
             stores,
             ple_ring,
             ple_arrival,
-            ple_branch,
             rope,
             seq_rope,
             a,
@@ -9136,13 +9127,10 @@ impl Body38 {
                 card,
                 tier: tier.as_mut(),
                 each: true,
-                arrival: Some(Arrival38 {
-                    rows: ple_arrival,
-                    branch: ple_branch.walk(),
-                }),
             },
             head,
             copies: Vec::new(),
+            arrival: Some(&*ple_arrival),
         };
         let mut leg = StepLeg::new(gpu.stream(), hybrid);
         prog.walk(&mut leg)?;
@@ -9718,10 +9706,10 @@ impl Body38 {
                 card,
                 tier: tier.as_mut(),
                 each: !kept_whole(rows),
-                arrival: None,
             },
             head,
             copies,
+            arrival: None,
         };
         let mut leg = StepLeg::new(gpu.stream(), hybrid);
         prog.walk(&mut leg)?;

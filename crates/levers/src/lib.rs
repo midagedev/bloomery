@@ -52,8 +52,8 @@ pub use registry::{
     PREFILL_BULK_DEFAULT, PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP,
     PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX, PROMPT_ATTENTION, PROMPT_ATTENTION_UNSET,
     PROMPT_LAST, PROMPT_LAST_UNSET, QWEN3_KV, QWEN35_FLASH, QWEN35_TILE, QWEN35_TILE_MAX,
-    QWEN38_EXPERTS, QWEN38_HC, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, ROUTER_AHEAD, SCREEN,
-    SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
+    QWEN38_EXPERTS, QWEN38_HC, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS,
+    THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
 };
 
 /// The trunk (layers, hidden width) whose DFlash 2 loads take the BF16 arm with
@@ -1451,8 +1451,7 @@ pub(crate) enum Scope<'a> {
     Cols8,
     /// Whether the gated hyper-connection mixes have their weights on their way
     /// before they wait ([`hc_ahead`]), read where the mix's kernels are loaded,
-    /// and whether the fused router has ([`router_ahead`]), read where the
-    /// router's are, both below every binary's `main`.
+    /// below every binary's `main`.
     HcAhead,
     /// How a Hy4 prompt pass runs ([`prompt_attention`], [`prompt_last`]), read
     /// where the pass's shape is picked, below every binary's `main`.
@@ -1518,7 +1517,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
     let early = |name: &str| name == OVERLAP || name == KV_BESIDE;
     let behind = |name: &str| name == BEHIND;
     let cols8 = |name: &str| name == COLS8;
-    let mixes = |name: &str| name == HC_AHEAD || name == ROUTER_AHEAD;
+    let mixes = |name: &str| name == HC_AHEAD;
     let prompt = |name: &str| name == PROMPT_ATTENTION || name == PROMPT_LAST;
     let lend = |name: &str| name == NODE_LEND;
     let fp4 = |name: &str| name == FP4_DENSE;
@@ -5155,19 +5154,6 @@ fn hc_ahead_of(levers: &Levers) -> Option<bool> {
         Some(Value::Flag(on)) => Some(*on),
         v => panic!("{HC_AHEAD} holds {v:?}, not on or off"),
     }
-}
-
-/// `BLOOMERY_ROUTER_AHEAD` from the process environment ([`ROUTER_AHEAD`]), read
-/// as [`hc_ahead`] is: whether the fused router of 512 experts has its weight on
-/// its way before it waits, false when unset.
-pub fn router_ahead() -> Result<bool, LeverError> {
-    let env = process_env();
-    Ok(router_ahead_of(&read(&env, Scope::HcAhead)?))
-}
-
-/// [`router_ahead`] of a reading that holds the row.
-fn router_ahead_of(levers: &Levers) -> bool {
-    levers.flag(ROUTER_AHEAD)
 }
 
 /// `BLOOMERY_COLS8` from the process environment ([`COLS8`]), parsed as

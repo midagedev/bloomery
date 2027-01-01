@@ -14,6 +14,12 @@
 # The bench stops at a difference past 2 x gamma(2560) x |w| |x|, and the `kcal distance` rows print what it is.
 # The run: 4 routing rows of 4 graphs and 4 fused rows of 8 for Flash-Next, 4 and 4 of 9 for Qwen4, 64 launches a graph, 126 replays:
 # under 90 s with the uploads. `--arm router_fnext_fused_u10_m3` runs the deciding row alone.
+# RESULT (2027-01-01, just bench-picks --arm router_, RTX 5090, bits=equal, A/A within 0.04) [measured], us a launch saved at 1, 3, 4, 8
+# rows: split_r16 4.60, 4.46, 4.35, 3.49; split_r8 4.97, 4.91, 4.85, 4.30; split_r4 4.89, 4.68, 4.58, 3.88. Distance from the chain's
+# logits: most 1.2e-5, rms 1.9e-6, 0.001 of its bound; no token of the run changed a set or an order, 27 to 31 sets a million [derived].
+# OUTCOME: inside the band. The block is the engine's fused entry of a BF16 weight, at eight rows a block: four read the activations twice
+# as often and save nothing for it. The chain, its tile and the split arms are gone. The entry over 256 experts has the same block,
+# unmeasured: its chain was 128 products, so about 3.8 us [derived]. The ubatch's five whole tiles became fine ones, the same bits.
 kind: profile
 question: does a router's logit launch wait for its bytes and no longer for its products once a row's products are split over warps?
 term: split_r8_saved_us in `kcal routed label=router_fnext_fused_u10_m3`, RTX 5090 (just bench-picks --arm router_)

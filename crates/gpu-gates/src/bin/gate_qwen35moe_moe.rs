@@ -105,21 +105,28 @@
 //!   routing alone, and the ubatch pair over 70 against the fused launch
 //!   per token, all BIT-EQUAL. Then a BF16 weight's words (LCG values cut
 //!   to BF16, a subnormal in one row and in one token's activations): the
-//!   fused launch at m = 1, 5, 8 and the ubatch pair over 70 BIT-EQUAL to
-//!   the F32 entries over the same values widened, or on a compute capability
-//!   12 device to the dense MMA tile over the same words then the routing alone; the
-//!   ubatch pair BIT-EQUAL to the fused launch per token.
+//!   ubatch pair over 70 BIT-EQUAL to the F32 entries over the same values
+//!   widened, or on a compute capability 12 device to the dense MMA tile over
+//!   the same words then the routing alone; the fused launch of each token
+//!   alone BIT-EQUAL to the routing alone over its own logits and, at m = 1,
+//!   5 and 8, to itself; and against the ubatch pair per token BIT-EQUAL, or
+//!   on a compute capability 12 device, where the two add the same products in
+//!   two orders, every logit within the rounding of two such sums
+//!   ([`order_bound`]).
 //! - `pairs`: the launch over the activations as BF16 pairs
-//!   (`RouterKernels::enqueue_pairs`), synthetic, at both instances (256
-//!   experts over 2048 values, 512 over 2560) and both weight forms: on
+//!   (`RouterKernels::enqueue_pairs`) under both weight forms, and the fused
+//!   launch of a BF16 weight over F32 activations, which on a compute
+//!   capability 12 device is the same block; synthetic, at both instances (256
+//!   experts over 2048 values, 512 over 2560): on
 //!   `wide512`'s kind of values, exact in BF16 and in any sum order, every
 //!   output at m = 1, 5 and 8 BIT-EQUAL to the fused launch's over the F32
 //!   rows, the ticket count zero; on values that round, each token of m = 8
 //!   BIT-EQUAL to its own launch at one token and each logit within the BF16
 //!   operands' bound of the f64 dot; a NaN in one token's pairs refuses that
-//!   token at the labelled layer and leaves the others' bits; pairs of half a
-//!   token refused by name.
-//! - `shape`: the fifteen entries compile with no local depot.
+//!   token at the labelled layer and leaves the others' bits; the activations
+//!   of half a token refused by name, and on a compute capability 12 device a
+//!   fused width that is no multiple of 512.
+//! - `shape`: the entries compile with no local depot.
 //!
 //! Tiers (`BLOOMERY_TIER`): `shape`, `wide512`, `pairs`, `picks`, `join` and `routing`'s constructed ties read no set of ik's
 //! and run on either file (`tier::sc`). Every other case takes its inputs from ik's sets (the logits, `ffn_inp_normed`,
@@ -182,6 +189,7 @@ mod gate {
     use model::arch::models::shape::{MoeShape, rules};
     use refset::arch::qwen35moe as oracle;
     use refset::arch::qwen35moe::fixture as fx;
+    use std::collections::BTreeSet;
 
     /// The narrow instance's experts, its row's; the routed slots the
     /// clauses run at, Qwen3.6's `expert_used_count` (`run` holds the file
@@ -880,15 +888,42 @@ mod gate {
         let mut out = RouterOut::with_tokens(stream, dims(experts, used)?, MAX_TOKENS)?;
         let mut one = RouterOut::with_tokens(stream, dims(experts, used)?, 1)?;
         let mut ok = true;
+        if bloomery_gpu::dense_mma(c.gpu.context())? {
+            let w = DeviceTensor::<u32>::zeroed(stream, rows, 256 / 2)?;
+            let x = DeviceBuffer::<f32>::zeroed(stream, 256)?;
+            let weight = RouterWeight::Bf16 { w: &w };
+            let named = c
+                .router
+                .enqueue_fused(stream, weight, &x, 1, sink, &mut one)
+                .is_err_and(|e| e.to_string().contains("a positive multiple of 512"));
+            println!(
+                "pairs {experts} bf16 over f32 rows of 256 values refused by name {}",
+                verdict(named)
+            );
+            ok &= named;
+        }
         for (inputs, w, x) in [("exact", &we, &xe), ("rounding", &wr, &xr)] {
             let wf = DeviceTensor::upload(stream, w, rows, k)?;
             let words: Vec<u32> = pack_pairs(w).iter().map(|v| v.to_bits()).collect();
             let wb = DeviceTensor::upload(stream, &words, rows, k / 2)?;
-            for (form, weight) in [
-                ("f32", RouterWeight::F32(&wf)),
-                ("bf16", RouterWeight::Bf16 { w: &wb }),
+            let wb = RouterWeight::Bf16 { w: &wb };
+            for (form, weight, fused) in [
+                ("f32", RouterWeight::F32(&wf), false),
+                ("bf16", wb, false),
+                ("bf16 over f32 rows", wb, true),
             ] {
-                let xb = DeviceBuffer::from_host(stream, &pack_pairs(x))?;
+                // The form's launch of `m` tokens over `x`'s values.
+                let launch = |x: &[f32], m: usize, sink: FaultSink, out: &mut RouterOut| {
+                    if fused {
+                        let x = DeviceBuffer::from_host(stream, x)?;
+                        c.router.enqueue_fused(stream, weight, &x, m, sink, out)?;
+                    } else {
+                        let xb = DeviceBuffer::from_host(stream, &pack_pairs(x))?;
+                        c.router.enqueue_pairs(stream, weight, &xb, m, sink, out)?;
+                    }
+                    stream.synchronize()?;
+                    Ok::<_, GateError>(())
+                };
                 if inputs == "exact" {
                     let xd = DeviceBuffer::from_host(stream, x)?;
                     for m in [1usize, 5, MAX_TOKENS] {
@@ -896,9 +931,7 @@ mod gate {
                             .enqueue_fused(stream, &wf, &xd, m, sink, &mut out)?;
                         stream.synchronize()?;
                         let want = read_wide(stream, &out)?;
-                        c.router
-                            .enqueue_pairs(stream, weight, &xb, m, sink, &mut out)?;
-                        stream.synchronize()?;
+                        launch(x, m, sink, &mut out)?;
                         let (got, tickets) = (read_wide(stream, &out)?, out.tickets(stream)?);
                         let same = (0..m)
                             .filter(|&t| routed_equal(&token(&got, t), &token(&want, t)))
@@ -913,17 +946,12 @@ mod gate {
                     }
                     continue;
                 }
-                c.router
-                    .enqueue_pairs(stream, weight, &xb, MAX_TOKENS, sink, &mut out)?;
-                stream.synchronize()?;
+                launch(x, MAX_TOKENS, sink, &mut out)?;
                 let all = read_wide(stream, &out)?;
                 let (mut same, mut worst) = (0usize, 0.0f64);
                 for t in 0..MAX_TOKENS {
                     let col = &x[t * k..(t + 1) * k];
-                    let xt = DeviceBuffer::from_host(stream, &pack_pairs(col))?;
-                    c.router
-                        .enqueue_pairs(stream, weight, &xt, 1, sink, &mut one)?;
-                    stream.synchronize()?;
+                    launch(col, 1, sink, &mut one)?;
                     let alone = token(&read_wide(stream, &one)?, 0);
                     let got = token(&all, t);
                     same += usize::from(routed_equal(&got, &alone));
@@ -947,14 +975,11 @@ mod gate {
                     verdict(pass)
                 );
                 ok &= pass;
-                // Token 3's pairs hold a NaN; the others' do not.
-                let mut bad = pack_pairs(x);
-                bad[(3 * k + 40) / 2] = f32::from_bits(0x7fc0_7fc0);
-                let bad = DeviceBuffer::from_host(stream, &bad)?;
+                // Token 3's activations hold two NaNs, a pair; the others' do not.
+                let mut bad = x.clone();
+                bad[3 * k + 40..3 * k + 42].fill(f32::NAN);
                 let labelled = c.gpu.layer_sink(LABEL_LAYER)?;
-                c.router
-                    .enqueue_pairs(stream, weight, &bad, MAX_TOKENS, labelled, &mut out)?;
-                stream.synchronize()?;
+                launch(&bad, MAX_TOKENS, labelled, &mut out)?;
                 let got = read_wide(stream, &out)?;
                 let fault = c.gpu.take_fault()?;
                 let site = fault == Some(Fault::at(u32::try_from(LABEL_LAYER)?, FaultSite::Router));
@@ -970,13 +995,11 @@ mod gate {
                     verdict(pass)
                 );
                 ok &= pass;
-                let half = DeviceBuffer::from_host(stream, &pack_pairs(&x[..k / 2]))?;
-                let named = c
-                    .router
-                    .enqueue_pairs(stream, weight, &half, 1, sink, &mut one)
-                    .is_err_and(|e| e.to_string().contains("words of pairs"));
+                let want = if fused { "x.len()" } else { "words of pairs" };
+                let named = launch(&x[..k / 2], 1, sink, &mut one)
+                    .is_err_and(|e| e.to_string().contains(want));
                 println!(
-                    "pairs {experts} {form} half a token's pairs refused by name {}",
+                    "pairs {experts} {form} half a token's activations refused by name {}",
                     verdict(named)
                 );
                 ok &= named;
@@ -1460,35 +1483,55 @@ mod gate {
         Ok(ok)
     }
 
+    /// The router row and the token of [`wide_bf16`] that hold a subnormal.
+    const REFUSED_ROW: usize = 300;
+    const REFUSED_TOKEN: usize = 3;
+
+    /// How far apart two f32 sums in two orders of the products of a BF16 row `w` and a token's `x` rounded to BF16 may lie:
+    /// each is within `γ_k · Σ|w·x|` of the exact one, and a rounded `x` is at most `1 + u` times as large. A `replayed` one
+    /// of the two rounds its k products in f32 too, and not the activations, whose rounding is `u · Σ|w·x|` in the other.
+    fn order_bound(w: &[f32], x: &[f32], replayed: bool) -> f64 {
+        let products = w.iter().zip(x);
+        let mag: f64 = products
+            .map(|(&a, &b)| (f64::from(a) * f64::from(b)).abs())
+            .sum();
+        let (sums, rounding) = (gamma(w.len()) + gamma(w.len() + 1), U_BF16);
+        (sums * (1.0 + U_BF16) + if replayed { rounding } else { 0.0 }) * mag
+    }
+
     /// The wide instance over a BF16 joined router weight, as Qwen3.8's
     /// checkpoint stores it and the card holds it (`DevWeight::Bf16`'s
     /// words): LCG values cut to BF16, full mantissas, with a subnormal in
-    /// router row 300 and in token 3's activations, values the tensor cores
-    /// refuse. The reference: on a device whose dense prompt products run on
-    /// BF16 tensor cores (compute capability 12) the dense MMA tile
-    /// (`enqueue_bf16_mma`, its refused row and column replayed on the exact
-    /// owner) over the same words and activations, then the routing alone
-    /// per token; on any other device the F32 entries over the same values
-    /// widened. The fused launch at m = 1, 5, 8 and the ubatch pair over
-    /// [`WIDE_UB`] tokens against it, and the ubatch pair against the fused
-    /// launch per token: logits, probabilities, ids and weights BIT-EQUAL,
-    /// the fused ticket count zero. Both launchers refuse an activation row
-    /// with only half the weight's values.
+    /// router row [`REFUSED_ROW`] and in token [`REFUSED_TOKEN`]'s
+    /// activations, values the tile's tensor cores refuse. The reference: on a
+    /// device whose dense prompt products run on BF16 tensor cores (compute
+    /// capability 12) the dense MMA tile (`enqueue_bf16_mma`, its refused row
+    /// and column replayed on the exact owner) over the same words and
+    /// activations, then the routing alone per token; on any other device the
+    /// F32 entries over the same values widened. The ubatch pair over
+    /// [`WIDE_UB`] tokens leaves its logits, probabilities, ids and weights
+    /// BIT-EQUAL. The fused launch of each token alone routes as the routing
+    /// alone over its own logits and leaves the bits of its launch at m = 1, 5
+    /// and 8, the ticket count zero; its logits are the reference's bits, or
+    /// on a device with the tile within [`order_bound`] of them. Both
+    /// launchers refuse an activation row with only half the weight's values.
     fn wide_bf16(c: &Ctx) -> Result<bool, GateError> {
         let stream = c.stream();
         let sink = c.gpu.unlabelled_sink();
-        // PIN(2026-10-24): on a compute capability 12 device the BF16 entries run the dense
-        // MMA tile's arithmetic (activations rounded to BF16), so there the
-        // fused launch and the ubatch pair are held to that tile then the
-        // routing alone, not to the F32 entries over the widened values,
+        // PIN(2026-10-24): on a compute capability 12 device the BF16 ubatch entry runs the
+        // dense MMA tile (activations rounded to BF16), so there the pair is held to that
+        // tile then the routing alone, not to the F32 entries over the widened values,
         // which other devices keep.
+        // PIN(2027-01-01): there the fused entry adds the tile's products split over a block's
+        // warps, so its logits are held to the tile's by `order_bound` and no longer by their
+        // bits [derived: two f32 sums of the same k products].
         let mma = bloomery_gpu::dense_mma(c.gpu.context())?;
         let mut s = 0x0b16_0512_u64;
         let mut val = |scale: f32| ((lcg(&mut s) % 4001) as f32 - 2000.0) * scale;
         let mut halves: Vec<u32> = (0..WIDE_ROWS * WIDE_K)
             .map(|_| val(1.3e-5).to_bits() >> 16)
             .collect();
-        halves[300 * WIDE_K + 7] = 0x0001;
+        halves[REFUSED_ROW * WIDE_K + 7] = 0x0001;
         let wh: Vec<f32> = halves.iter().map(|&h| f32::from_bits(h << 16)).collect();
         let words: Vec<u32> = halves
             .as_chunks::<2>()
@@ -1497,12 +1540,11 @@ mod gate {
             .map(|[lo, hi]| lo | hi << 16)
             .collect();
         let mut cols: Vec<f32> = (0..WIDE_UB * WIDE_K).map(|_| val(7.1e-4)).collect();
-        cols[3 * WIDE_K + 11] = f32::from_bits(0x0000_1234);
+        cols[REFUSED_TOKEN * WIDE_K + 11] = f32::from_bits(0x0000_1234);
         let w = DeviceTensor::upload(stream, &wh, WIDE_ROWS, WIDE_K)?;
         let wb = DeviceTensor::upload(stream, &words, WIDE_ROWS, WIDE_K / 2)?;
         let bf = RouterWeight::Bf16 { w: &wb };
         let mut one = RouterOut::with_tokens(stream, wide()?, 1)?;
-        let mut want = RouterOut::with_tokens(stream, wide()?, MAX_TOKENS)?;
         let mut got = RouterOut::with_tokens(stream, wide()?, MAX_TOKENS)?;
         let mut ub_want = RouterOut::for_ubatch(stream, wide()?, WIDE_UB)?;
         let mut ub_got = RouterOut::for_ubatch(stream, wide()?, WIDE_UB)?;
@@ -1524,36 +1566,28 @@ mod gate {
             verdict(refused)
         );
         let mut ok = refused;
+        // Each token's own fused launch, and the routing alone over its logits.
+        let (mut alone, mut routes) = (Vec::with_capacity(WIDE_UB), 0usize);
+        for t in 0..WIDE_UB {
+            let xt = DeviceBuffer::from_host(stream, &cols[t * WIDE_K..(t + 1) * WIDE_K])?;
+            c.router.enqueue_fused(stream, bf, &xt, 1, sink, &mut one)?;
+            stream.synchronize()?;
+            let got = wide_token(&read_wide(stream, &one)?, 0);
+            let routed = wide_token(&wide_route(c, &got.logits, 1, sink, &mut one)?, 0);
+            routes += usize::from(routed_equal(&got, &routed));
+            alone.push(got);
+        }
+        let pass = routes == WIDE_UB;
+        println!(
+            "wide512 bf16 fused per token vs the routing alone over its logits: {routes}/{WIDE_UB} \
+             bit-identical {}",
+            verdict(pass)
+        );
+        ok &= pass;
         let reference = if mma {
             "the dense MMA tile + route_512"
         } else {
             "the f32 weight widened"
-        };
-        // The reference's routing of the first n tokens of x, one Routed a token.
-        let mut expect = |x: &DeviceBuffer<f32>, n: usize| -> Result<Vec<Routed>, GateError> {
-            if mma {
-                let mut y = DeviceBuffer::<f32>::zeroed(stream, WIDE_ROWS * n)?;
-                c.gpu.q8f32().enqueue_bf16_mma(stream, &wb, x, n, &mut y)?;
-                stream.synchronize()?;
-                let y = y.to_host_vec(stream)?;
-                return (0..n)
-                    .map(|t| {
-                        let col = &y[t * WIDE_ROWS..(t + 1) * WIDE_ROWS];
-                        Ok(wide_token(&wide_route(c, col, 1, sink, &mut one)?, 0))
-                    })
-                    .collect();
-            }
-            let out = if n <= MAX_TOKENS {
-                c.router.enqueue_fused(stream, &w, x, n, sink, &mut want)?;
-                &want
-            } else {
-                c.router
-                    .enqueue_ubatch(stream, &w, x, n, sink, &mut ub_want)?;
-                &ub_want
-            };
-            stream.synchronize()?;
-            let all = read_wide(stream, out)?;
-            Ok((0..n).map(|t| wide_token(&all, t)).collect())
         };
         for m in [1usize, 5, MAX_TOKENS] {
             let x = DeviceBuffer::from_host(stream, &cols[..m * WIDE_K])?;
@@ -1561,26 +1595,41 @@ mod gate {
             stream.synchronize()?;
             let a = read_wide(stream, &got)?;
             let tickets = got.tickets(stream)?;
-            let b = expect(&x, m)?;
             let same = (0..m)
-                .filter(|&t| routed_equal(&wide_token(&a, t), &b[t]))
+                .filter(|&t| routed_equal(&wide_token(&a, t), &alone[t]))
                 .count();
             let pass = same == m && tickets == 0;
             println!(
-                "wide512 bf16 fused m={m} vs {reference}: {same}/{m} tokens bit-identical \
-                 tickets={tickets} {}",
+                "wide512 bf16 fused m={m} vs each token's own launch: {same}/{m} tokens \
+                 bit-identical tickets={tickets} {}",
                 verdict(pass)
             );
             ok &= pass;
         }
         let x = DeviceBuffer::from_host(stream, &cols)?;
+        // The reference's routing, one Routed a token.
+        let want: Vec<Routed> = if mma {
+            let mut y = DeviceBuffer::<f32>::zeroed(stream, WIDE_ROWS * WIDE_UB)?;
+            let tile = c.gpu.q8f32();
+            tile.enqueue_bf16_mma(stream, &wb, &x, WIDE_UB, &mut y)?;
+            stream.synchronize()?;
+            let y = y.to_host_vec(stream)?;
+            (y.as_chunks::<WIDE_ROWS>().0.iter())
+                .map(|col| Ok(wide_token(&wide_route(c, col, 1, sink, &mut one)?, 0)))
+                .collect::<Result<_, GateError>>()?
+        } else {
+            c.router
+                .enqueue_ubatch(stream, &w, &x, WIDE_UB, sink, &mut ub_want)?;
+            stream.synchronize()?;
+            let all = read_wide(stream, &ub_want)?;
+            (0..WIDE_UB).map(|t| wide_token(&all, t)).collect()
+        };
         c.router
             .enqueue_ubatch(stream, bf, &x, WIDE_UB, sink, &mut ub_got)?;
         stream.synchronize()?;
         let a = read_wide(stream, &ub_got)?;
-        let b = expect(&x, WIDE_UB)?;
         let same = (0..WIDE_UB)
-            .filter(|&t| routed_equal(&wide_token(&a, t), &b[t]))
+            .filter(|&t| routed_equal(&wide_token(&a, t), &want[t]))
             .count();
         let pass = same == WIDE_UB;
         println!(
@@ -1588,18 +1637,25 @@ mod gate {
             verdict(pass)
         );
         ok &= pass;
-        let mut same = 0usize;
-        for t in 0..WIDE_UB {
-            let xt = DeviceBuffer::from_host(stream, &cols[t * WIDE_K..(t + 1) * WIDE_K])?;
-            c.router.enqueue_fused(stream, bf, &xt, 1, sink, &mut one)?;
-            stream.synchronize()?;
-            let fused = wide_token(&read_wide(stream, &one)?, 0);
-            same += usize::from(routed_equal(&wide_token(&a, t), &fused));
+        let (mut same, mut worst, mut past, mut sets) = (0usize, 0.0f64, 0usize, 0usize);
+        let tokens = cols.as_chunks::<WIDE_K>().0;
+        for (t, (fused, x)) in alone.iter().zip(tokens).enumerate() {
+            let want = &want[t];
+            same += usize::from(routed_equal(fused, want));
+            for (r, (&y, &v)) in fused.logits.iter().zip(&want.logits).enumerate() {
+                let replayed = r == REFUSED_ROW || t == REFUSED_TOKEN;
+                let bound = order_bound(&wh[r * WIDE_K..(r + 1) * WIDE_K], x, replayed);
+                let off = (f64::from(y) - f64::from(v)).abs() / bound;
+                worst = worst.max(off);
+                past += usize::from(off.is_nan() || off > 1.0);
+            }
+            let picks = |r: &Routed| -> BTreeSet<u32> { r.ids.iter().copied().collect() };
+            sets += usize::from(picks(fused) != picks(want));
         }
-        let pass = same == WIDE_UB;
+        let pass = if mma { past == 0 } else { same == WIDE_UB };
         println!(
-            "wide512 bf16 ubatch n={WIDE_UB} vs the fused launch per token: {same}/{WIDE_UB} \
-             bit-identical {}",
+            "wide512 bf16 fused per token vs {reference}: {same}/{WIDE_UB} bit-identical, {past} \
+             logits past the two orders' bound, the worst {worst:.3e} of it, {sets} sets of picks differ {}",
             verdict(pass)
         );
         ok &= pass;
@@ -3428,8 +3484,9 @@ mod gate {
                 "qwen35moe_router_fused_512_bf16",
                 "qwen35moe_router_logits_512_bf16",
                 "qwen35moe_router_fused_512_bf16_mma",
-                "qwen35moe_router_fused_512_bf16_mma_ahead",
                 "qwen35moe_router_logits_512_bf16_mma",
+                "qwen35moe_router_fused_bf16_mma",
+                "qwen35moe_router_logits_bf16_mma",
                 "qwen35moe_router_pairs",
                 "qwen35moe_router_pairs_bf16",
                 "qwen35moe_router_pairs_512",

@@ -140,7 +140,8 @@ const EARLY: &[Early] = &[
     early("q6_k_cols8", &[0], &[1, 3]),
     early("q6_k_cols8_two", &[0], &[1, 3]),
     early("q8_0_w8a16", &[0, 1], &[2]),
-    early("qwen35moe_router_fused_512_bf16_mma_ahead", &[0], &[1]),
+    early("qwen35moe_router_fused_512_bf16_mma", &[0], &[1]),
+    early("qwen35moe_router_fused_bf16_mma", &[0], &[1]),
     early("qwen35moe_router_pairs", &[0], &[1]),
     early("qwen35moe_router_pairs_512", &[0], &[1]),
     early("qwen35moe_router_pairs_512_bf16", &[0], &[1]),
@@ -673,9 +674,9 @@ pub(crate) mod tests {
         )
     }
 
-    /// The narrow Q8_0 product, the four pairs routers and the chain's early router behind a slow launch
-    /// ([`behind_a_slow_launch`]). Mutants: the wait of `w8a16_walk`, and of `gated_pairs_body`, moved behind its first
-    /// products; the one of `bf16_mma_narrow` behind its stages' columns.
+    /// The narrow Q8_0 product, the four pairs routers and, on a card with the dense MMA tile, the two fused ones over F32
+    /// activations behind a slow launch ([`behind_a_slow_launch`]). Mutants: the wait of `w8a16_walk`, and of
+    /// `gated_pairs_body`, moved behind its first products.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_the_narrow_product_and_the_routers_wait_for_the_launch_before_them() {
@@ -698,6 +699,7 @@ pub(crate) mod tests {
             );
         }
         let kernels = RouterKernels::load(gpu.context()).expect("the routers");
+        let tiles = crate::dense_mma(gpu.context()).expect("the card's compute capability");
         for (experts, used, k) in [(256usize, 8u32, 2048usize), (512, 10, 2560)] {
             let (rows, m) = (experts + 1, 8);
             let w: Vec<f32> = (0..rows * k)
@@ -712,12 +714,12 @@ pub(crate) mod tests {
                 .collect();
             let wb = DeviceTensor::upload(stream, &words, rows, k / 2).expect("the bf16 weight");
             let wb = RouterWeight::Bf16 { w: &wb };
-            for (form, weight, chain) in [
+            for (form, weight, fused) in [
                 ("f32", RouterWeight::F32(&wf), false),
                 ("bf16", wb, false),
-                ("bf16 in a chain", wb, true),
+                ("bf16 and f32 activations", wb, true),
             ] {
-                if chain && experts != 512 {
+                if fused && !tiles {
                     continue;
                 }
                 let dims = RouterDims::of(MoeShape {
@@ -732,8 +734,8 @@ pub(crate) mod tests {
                     &format!("the router of {experts} over {form}"),
                     &|s, x| {
                         let (out, sink) = (&mut out.borrow_mut(), gpu.unlabelled_sink());
-                        if chain {
-                            kernels.enqueue_fused_ahead(s, weight, x, m, sink, out)
+                        if fused {
+                            kernels.enqueue_fused(s, weight, x, m, sink, out)
                         } else {
                             kernels.enqueue_pairs(s, weight, x, m, sink, out)
                         }
@@ -1235,8 +1237,8 @@ pub(crate) mod tests {
     /// The loads of the entry `text`, from its name to the end of its body, in order, a `cp.async` one of what it copies
     /// from, and what the address of each of its stores to the card's memory is made of ([`Load::of`]). An address is
     /// followed back over the 64-bit registers to the parameters it comes from: over the last assignment ahead of it in
-    /// its own block, or over every one of a register that the block does not assign. (A refused vector view's pointer is copied from one
-    /// slice's register into another's before the first is given its own.)
+    /// its own block, or over every one of a register that the block does not assign. (A refused vector view's pointer is
+    /// copied from one slice's register into another's before the first is given its own.)
     fn traced(text: &str) -> (Vec<Load>, Vec<u64>) {
         let (signature, body) = text.split_once("\n{").expect("an entry's body");
         let slices: Vec<&str> = signature
