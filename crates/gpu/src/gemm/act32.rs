@@ -442,6 +442,38 @@ impl GemmAct32 {
         Self::cut_native_input(stream, room, cols, k)?.for_gate_up(stream)
     }
 
+    /// [`GemmAct32::new_gate_up_output`]'s scratch as views of `room`, the frames and the arrivals too:
+    /// no card memory of its own. [`GemmAct32::clear_arrivals`] goes ahead of its first launch, and no
+    /// other scratch uses the room's bytes from there to its last.
+    pub(crate) fn lend_gate_up_output(
+        stream: &CudaStream,
+        room: &mut Rooms,
+        cols: usize,
+        k: usize,
+    ) -> Result<Self, GpuError> {
+        #[cfg(bloomery_nvfp4_mma)]
+        if k.is_multiple_of(64) {
+            let mut act = Self::with_planes(stream, cols, k, false)?;
+            act.native = Some(super::nvfp4mma::Act::cut_gate_up(room, cols, k)?);
+            return Ok(act);
+        }
+        #[cfg(not(bloomery_nvfp4_mma))]
+        let _ = stream;
+        Self::cut(room, cols, k)
+    }
+
+    /// The fused gate and up launch's arrivals at 0 on `stream`, for a scratch lent them
+    /// ([`GemmAct32::lend_gate_up_output`]). Nothing on any other.
+    pub(crate) fn clear_arrivals(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        #[cfg(bloomery_nvfp4_mma)]
+        if let Some(native) = &mut self.native {
+            native.clear_arrivals(stream)?;
+        }
+        #[cfg(not(bloomery_nvfp4_mma))]
+        let _ = stream;
+        Ok(())
+    }
+
     /// This scratch with the frames the fused gate and up launch keeps, where it has the native FP4
     /// form.
     fn for_gate_up(self, stream: &CudaStream) -> Result<Self, GpuError> {

@@ -11,8 +11,9 @@
 //! growth within them never evicts what was just filled, and a fill waits
 //! [`FILL_HOLD`] quiet boundaries (a sequence's end) after a give-back before it runs, so a card that
 //! oscillates between the two settles instead of thrashing. A K/V fit that
-//! would leave the card under its margin takes back what the fill holds first
-//! ([`fill_first`]), never a planned expert.
+//! would leave the card under its margin takes the bytes off the experts
+//! first ([`yield_first`]): what the fill holds, and where the planes would
+//! lie on the host otherwise, planned experts down to [`planes_slots`].
 //!
 //! A *reset give-back* ([`GiveBackRule`]) is the same fill at the one boundary where a long
 //! request's K/V ends: the experts a request past the K/V floor demoted for its pages come
@@ -20,6 +21,10 @@
 //! nothing ([`GiveBackRule::RESET`], a hold of 0 boundaries: the demotion it undoes was made
 //! by the sequence that just ended) and keeps only the floor's own unbacked pages free, since
 //! the plan already counted them.
+//!
+//! Experts that made room for the planes ([`planes_slots`]) lent it ([`LentRoom`]): the room stays the
+//! K/V's over the sequences that follow, and goes back once they have run [`LENT_STEPS`] steps
+//! without it.
 
 use super::{ModelTensors, PlacementError, Plan, Role, per_expert};
 
@@ -30,6 +35,21 @@ pub const FILL_KEEP_QUANTA: u64 = 2;
 /// the stacks of a layer keep up to a page each past the slots they lost, and a fit's last page passes its
 /// last row: both together are less than one slot a layer on every model with experts of some megabytes.
 pub const GROWTH_KEEP_SLOTS: u64 = 1;
+
+/// The share of a layer's experts the card keeps from K/V planes that can lie on the host: one in this
+/// many ([`planes_slots`]). [derived] A page of planes on the host costs every row its picks over the
+/// link, and an expert off the card costs the rows that route to it, which are the more the fewer the card
+/// holds: on Qwen3.8-Flash-Next a GB of planes is worth 0.45 ms a round at the least, a GB of experts 0.12
+/// with 290 of 512 a layer on the card and 0.24 with 185, so the two meet near 64.
+pub const PLANES_KEEP: usize = 8;
+
+/// The slots a layer with `live` experts on the card, `pinned` of them never a victim, gives to K/V planes
+/// that would lie on the host otherwise: all past one in [`PLANES_KEEP`] of the layer's `n_expert`, and
+/// past the machine's own floor of one live expert beside the pinned ones.
+#[must_use]
+pub fn planes_slots(live: usize, pinned: usize, n_expert: usize) -> usize {
+    live.saturating_sub(n_expert.div_ceil(PLANES_KEEP).max(pinned + 1))
+}
 
 /// Quiet boundaries (a sequence's end) after a give-back before a fill may run.
 pub const FILL_HOLD: u64 = 16;
@@ -164,25 +184,25 @@ pub fn fill_slots(free: u64, margin: u64, layers: u64, slot_bytes: u64, withdraw
     usize::try_from(room / q).map_or(withdrawn, |k| k.min(withdrawn))
 }
 
-/// The bytes a K/V fit takes back from the fill before it backs its pages
-/// (fill first): 0 while the `asks` bytes of new pages leave the card `margin`
-/// of its `free` bytes, else the shortfall below the margin plus a `page`,
-/// at most the `held` bytes the fill holds above the plan. The fill is bytes
-/// the plan never counted, taken from the room past the margin the K/V would
-/// otherwise grow into, so the K/V takes it back first; a planned expert is
-/// never asked for (past `held` the fit spills or refuses as its room does).
+/// The bytes a K/V fit takes off the experts before it backs its pages: 0
+/// while the `asks` bytes of new pages leave the card `margin` of its `free`
+/// bytes, else the shortfall below the margin plus a `page`, at most the
+/// `gives` bytes the experts give up for it. Those are what the fill holds
+/// above the plan, which took the room the K/V would otherwise grow into, and
+/// where the planes would lie on the host otherwise also planned experts'
+/// ([`planes_slots`]). Past `gives` the fit spills or refuses as its room does.
 /// A card already under its margin counts that deficit in the shortfall; a
-/// fit that asks no page takes nothing back.
+/// fit that asks no page takes nothing.
 #[must_use]
-pub fn fill_first(asks: u64, free: u64, margin: u64, page: u64, held: u64) -> u64 {
-    if asks == 0 || held == 0 {
+pub fn yield_first(asks: u64, free: u64, margin: u64, page: u64, gives: u64) -> u64 {
+    if asks == 0 || gives == 0 {
         return 0;
     }
     let need = asks.saturating_add(margin);
     if free >= need {
         return 0;
     }
-    (need - free).saturating_add(page).min(held)
+    (need - free).saturating_add(page).min(gives)
 }
 
 /// Whether a fill may run at boundary `boundary`: no give-back yet, or the
@@ -208,6 +228,8 @@ pub fn fill_allowed_after(boundary: u64, last_give_back: Option<u64>, hold: u64)
 pub struct GiveBackRule {
     /// Quiet boundaries after a give-back before this rule restores.
     pub hold: u64,
+    /// The device bytes a restore backs at most.
+    pub most: u64,
 }
 
 impl GiveBackRule {
@@ -226,7 +248,20 @@ impl GiveBackRule {
     /// it asks [`GiveBackRule::due`], and every give-back that stamped `last_give_back` (a K/V
     /// fit) ran at an earlier boundary, so the gap is 1 or more there. The rule itself waits for
     /// none, which `due` at a gap of 0 shows.
-    pub const RESET: GiveBackRule = GiveBackRule { hold: 0 };
+    pub const RESET: GiveBackRule = GiveBackRule {
+        hold: 0,
+        most: u64::MAX,
+    };
+
+    /// The rule of a room that was lent: at once, and no more than the `bytes` still out, so that
+    /// what the machine gave up for another reason stays the card's.
+    #[must_use]
+    pub const fn lent(bytes: u64) -> GiveBackRule {
+        GiveBackRule {
+            hold: 0,
+            most: bytes,
+        }
+    }
 
     /// Whether the boundary `stats` stands at restores: a layer has a `withdrawn` slot and the
     /// hold after the last give-back is over. False costs nothing: no stream sync, no card
@@ -243,7 +278,77 @@ impl GiveBackRule {
     /// past the plan are not asked of it. 0 when `free` does not pass `keep`.
     #[must_use]
     pub fn room(self, free: u64, keep: u64) -> u64 {
-        free.saturating_sub(keep)
+        free.saturating_sub(keep).min(self.most)
+    }
+}
+
+/// The steps a load runs without the room its experts lent the K/V planes before the room goes
+/// back: what giving it back costs against what a step gains by it. [derived] A 2 MiB page the
+/// reset took from the planes is backed for the experts in some 0.12 ms and filled in 0.13
+/// (Qwen3.8-Flash-Next on a 5090), and its experts are worth 0.24 us a step there: some 1,050 steps,
+/// whatever the count of pages, since both sides grow with it. Given back at that point, a room
+/// that is asked for again right after has cost the load at most twice what the best choice would.
+pub const LENT_STEPS: u64 = 1_024;
+
+/// The card room the experts lent the K/V planes and has not come back, and the steps the load has
+/// run since a sequence last needed it. Pure: the body says what it lends, runs and ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LentRoom {
+    bytes: u64,
+    /// Steps run since a sequence last ended.
+    ran: u64,
+    /// Steps of the sequences that have done without the room since one needed it.
+    without: u64,
+    /// The most positions one of those reached.
+    reach: u64,
+}
+
+impl LentRoom {
+    /// The bytes out.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The steps the load has done without them.
+    #[must_use]
+    pub fn without(&self) -> u64 {
+        self.without
+    }
+
+    /// The experts lent `bytes` more: the room is needed now.
+    pub fn took(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.start_over();
+    }
+
+    /// A step ran.
+    pub fn ran(&mut self) {
+        self.ran = self.ran.saturating_add(1);
+    }
+
+    /// A sequence of `reach` positions ends with `spare` card bytes no row lies on, free ones past
+    /// the margin and pages past its rows alike. Where they cover the room that is out, the
+    /// sequence ran without it. The answer is the positions the K/V keeps its pages of when the
+    /// room goes back now, `None` while it stays: fewer than [`LENT_STEPS`] steps without it.
+    pub fn ended(&mut self, reach: u64, spare: u64) -> Option<u64> {
+        if self.bytes == 0 || spare < self.bytes {
+            self.start_over();
+            return None;
+        }
+        self.without = self.without.saturating_add(std::mem::take(&mut self.ran));
+        self.reach = self.reach.max(reach);
+        (self.without >= LENT_STEPS).then_some(self.reach)
+    }
+
+    /// `bytes` of the room went back. What is still out waits its time again.
+    pub fn back(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_sub(bytes);
+        self.start_over();
+    }
+
+    fn start_over(&mut self) {
+        (self.ran, self.without, self.reach) = (0, 0, 0);
     }
 }
 
@@ -441,7 +546,7 @@ mod tests {
     /// and no more; a card under its margin counts the deficit; a fit asking no page takes
     /// nothing whatever the card reads.
     ///
-    /// FAIL-first: a `fill_first` that drops the margin term (`asks > free`) returns 0 on the
+    /// FAIL-first: a `yield_first` that drops the margin term (`asks > free`) returns 0 on the
     /// first assertion; one that drops the `held` cap returns 2,100,428,800 B on the fourth,
     /// which only demoting planned experts could make.
     #[test]
@@ -449,21 +554,105 @@ mod tests {
         const MIB: u64 = 1 << 20;
         let (free, margin, page, held) = (1_122_893_824, 1 << 30, 2 * MIB, 230_686_720);
         assert_eq!(
-            fill_first(117_440_512, free, margin, page, held),
+            yield_first(117_440_512, free, margin, page, held),
             70_385_664
         );
-        assert_eq!(fill_first(49_152_000, free, margin, page, held), 0);
+        assert_eq!(yield_first(49_152_000, free, margin, page, held), 0);
         assert_eq!(
-            fill_first(49_152_000 + 1, free, margin, page, held),
+            yield_first(49_152_000 + 1, free, margin, page, held),
             1 + page
         );
-        assert_eq!(fill_first(2 << 30, free, margin, page, held), held);
+        assert_eq!(yield_first(2 << 30, free, margin, page, held), held);
         assert_eq!(
-            fill_first(page, margin - 10, margin, page, held),
+            yield_first(page, margin - 10, margin, page, held),
             page + 10 + page
         );
-        assert_eq!(fill_first(0, margin - 10, margin, page, held), 0);
-        assert_eq!(fill_first(117_440_512, free, margin, page, 0), 0);
+        assert_eq!(yield_first(0, margin - 10, margin, page, held), 0);
+        assert_eq!(yield_first(117_440_512, free, margin, page, 0), 0);
+    }
+
+    /// The room the experts lent stays the planes' over the sequences that need it and for
+    /// [`LENT_STEPS`] steps past the last one, then goes back at a sequence's end with the pages
+    /// those sequences used kept; a sequence that needs it, or a new ask, starts the count over.
+    ///
+    /// FAIL-first: an `ended` that answers at once gives `Some(8192)` where the first short sequence
+    /// ends; one that leaves the count over a sequence that needs the room answers in the third
+    /// block; one that answers for a room that is not out answers last.
+    #[test]
+    fn a_lent_room_goes_back_once_the_kv_has_done_without_it() {
+        let run = |l: &mut LentRoom, steps: u64| (0..steps).for_each(|_| l.ran());
+        let mut l = LentRoom::default();
+        run(&mut l, 2 * LENT_STEPS);
+        l.took(100);
+        run(&mut l, 2 * LENT_STEPS);
+        assert_eq!(l.ended(128_000, 99), None, "the rows lie on the room");
+        run(&mut l, 1_000);
+        assert_eq!(l.ended(8_192, 100), None, "a short one does not pay for it");
+        run(&mut l, LENT_STEPS - 1_001);
+        assert_eq!((l.ended(12_000, 100), l.without()), (None, LENT_STEPS - 1));
+        let one_more = |mut l: LentRoom, reach, spare| {
+            run(&mut l, 1);
+            l.ended(reach, spare)
+        };
+        assert_eq!(
+            one_more(l, 9_000, 100),
+            Some(12_000),
+            "the most one reached"
+        );
+
+        let mut needed = l;
+        assert_eq!(needed.ended(128_000, 0), None);
+        assert_eq!(one_more(needed, 9_000, 100), None, "over again");
+        let mut more = l;
+        more.took(50);
+        assert_eq!((one_more(more, 9_000, 150), more.bytes()), (None, 150));
+
+        l.back(60);
+        assert_eq!((l.bytes(), l.without()), (40, 0), "a part went back");
+        l.back(60);
+        run(&mut l, 2 * LENT_STEPS);
+        assert_eq!((l.ended(9_000, 1 << 40), l.bytes()), (None, 0), "none out");
+    }
+
+    /// A restore of a lent room backs what is out and no more; a reset's has no such bound.
+    ///
+    /// FAIL-first: a `room` that leaves out `most` answers 700 on the first assertion.
+    #[test]
+    fn a_lent_rooms_restore_is_bounded_by_what_is_out() {
+        assert_eq!(GiveBackRule::lent(300).room(1_000, 300), 300);
+        assert_eq!(GiveBackRule::lent(900).room(1_000, 300), 700);
+        assert_eq!(GiveBackRule::RESET.room(1_000, 300), 700);
+    }
+
+    /// The card keeps one in eight of a layer's experts from the planes, or the pinned ones and one
+    /// more where those are more, and a layer at or under that gives nothing.
+    ///
+    /// FAIL-first: a `planes_slots` of `live - pinned - 1` alone gives 293 on the first assertion.
+    #[test]
+    fn the_planes_leave_a_layer_an_eighth_of_its_experts() {
+        assert_eq!(planes_slots(294, 0, 512), 230);
+        assert_eq!(planes_slots(294, 99, 512), 194);
+        assert_eq!(planes_slots(65, 0, 512), 1);
+        assert_eq!(planes_slots(64, 0, 512), 0);
+        assert_eq!(planes_slots(40, 0, 512), 0);
+        assert_eq!(planes_slots(9, 0, 60), 1, "the share rounds up");
+    }
+
+    /// Qwen3.8-Flash-Next's planes at 8,423 positions on a 32 GB card [the log's numbers; the ask
+    /// derived]: 1,253,113,856 B free past the first step and 201,326,592 B of new pages fall
+    /// 21,954,560 B under a margin of 1 GiB, so the fit asks that and a page, which one slot off each
+    /// of 48 layers covers; with no expert to give it asks nothing and its room spills.
+    ///
+    /// FAIL-first: a `yield_first` that asks for the planes' whole bytes asks 203,423,744.
+    #[test]
+    fn a_fit_of_planes_asks_the_experts_for_its_shortfall_alone() {
+        let (asks, free, page) = (201_326_592, 1_253_113_856, 2 << 20);
+        let slot = 1_746_002;
+        let gives = |live| (planes_slots(live, 0, 512) * 48) as u64 * slot;
+        let ask = yield_first(asks, free, 1 << 30, page, gives(293));
+        assert_eq!(ask, 21_954_560 + page);
+        assert!(ask <= 48 * slot, "one slot a layer");
+        assert_eq!(yield_first(asks, free, 1 << 30, page, gives(64)), 0);
     }
 
     /// A fill waits `FILL_HOLD` boundaries after a give-back.
@@ -494,7 +683,10 @@ mod tests {
             "the reset restores at once"
         );
         assert!(!fill_allowed(stats.boundary, stats.last_give_back));
-        let held = GiveBackRule { hold: FILL_HOLD };
+        let held = GiveBackRule {
+            hold: FILL_HOLD,
+            ..GiveBackRule::RESET
+        };
         assert!(!held.due(&stats, 2), "a hold of FILL_HOLD waits");
         for _ in 0..FILL_HOLD - 2 {
             stats.tick();
@@ -523,7 +715,11 @@ mod tests {
         s.gave_back(1);
         assert_eq!(s.boundary, s.last_give_back.unwrap());
         assert!(GiveBackRule::RESET.due(&s, 1), "a gap of 0 boundaries");
-        assert!(!GiveBackRule { hold: 1 }.due(&s, 1));
+        let one = GiveBackRule {
+            hold: 1,
+            ..GiveBackRule::RESET
+        };
+        assert!(!one.due(&s, 1));
     }
 
     /// Nothing withdrawn is nothing due, whatever the hold; the restore's room is the free

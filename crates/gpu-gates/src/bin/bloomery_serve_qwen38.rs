@@ -465,6 +465,7 @@ mod tests {
             }),
             Some(&beside),
             (6_028_328_960, 0),
+            None,
         )
         .line();
         assert_eq!(
@@ -484,13 +485,15 @@ mod tests {
             }),
             None,
             (6_028_328_960, 0),
+            Some(2_264_924_160),
         )
         .line();
         assert_eq!(
             short,
             format!(
                 "kv spill cache=f16 slot_ctx=262144 card_free=6028328960 draft_grow=0 \
-                 on_card_positions=167936 host_bytes_at_ctx=1927168000 q8_0=spills at 229376 \
+                 experts_give=2264924160 on_card_positions=167936 host_bytes_at_ctx=1927168000 \
+                 q8_0=spills at 229376 \
                  (past about 167936 positions of a slot K/V pages go to the host: the prompt and \
                  the decode read them there; --cache-type-k q8_0 keeps 229376 positions of a slot \
                  {cost}"
@@ -530,6 +533,8 @@ mod tests {
     /// Every accessor the seat calls on `Levers`, with the levers it reads.
     const READS: &[(&str, &[&str])] = &[
         ("autotune", &[bloomery_levers::AUTOTUNE]),
+        ("bulk_prompt", &[bloomery_levers::BULK_PROMPT]),
+        ("bulk_route", &[bloomery_levers::BULK_ROUTE]),
         ("draft", &[bloomery_levers::DRAFT]),
         ("draft_word", &[bloomery_levers::DRAFT]),
         ("draft_store_cap", &[bloomery_levers::DRAFT_STORE_CAP]),
@@ -544,6 +549,7 @@ mod tests {
             ],
         ),
         ("host_lanes", &[bloomery_levers::HOST_LANES]),
+        ("kv_host_set", &[bloomery_levers::KV_HOST]),
         ("mtp_draft", &[bloomery_levers::MTP_DRAFT]),
         ("mtp_head_rows", &[bloomery_levers::MTP_HEAD_ROWS]),
         ("mtp_width", &[bloomery_levers::MTP_WIDTH]),

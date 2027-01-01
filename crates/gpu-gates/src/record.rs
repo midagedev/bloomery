@@ -349,7 +349,7 @@ pub static TP_TEXT: Kind = Kind {
 pub static PLAN38: Kind = Kind {
     name: "plan38",
     head: "plan",
-    doc: "A qwen3moe-family placement the engine is about to load by: its card, the architecture (a placed qwen3moe or qwen35moe file names it; a qwen4exp line does not), the expert rule (host or card), the context, the positions a plan's expert spread runs at when BLOOMERY_KV_FLOOR moves them below the context (kv_floor; absent when the spread runs at the context itself), where a qwen4exp plan's           selecting stores back their K/V planes (kv_host, off, spill or all; absent on another           family's line), under a floor with host-backed planes the host K/V's growth as the plan line of the other families states it (host_kv_floor, host_kv_grow, grow, grow_why, grow_yield, grow_experts; absent on a plan with no floor, under kv_host=off or on a family whose loads yield nothing), where the routed experts sit (each layer's id prefix on the card, a placed line stating as n_l the fewest and the most one layer keeps; under plan (b′) the expert tier card and the next ids it holds), each plan card's device as the plan record names them, the card's free bytes at plan time when the census read them, the host room's reading the plan was made at (room) and the plan room it was held to (plan_room, the reading less the drift margin) when it was made at one, and — on the placed plan a run with --place unset took because the whole file did not fit the free bytes — why it did not; the cap on the cards' routed experts the plan was made under when BLOOMERY_CARD_EXPERTS_CAP set one (card_experts_cap; the cards then hold exactly that many); for a file with a row-gathered table (a qwen4exp file's PLE table), the tier the plan reads it from (rows, host or nvme) and the host room's reading that chose it (read), and, when the card holds a file tensor in another quantization than its file's (a BF16 head in MXFP8 planes), each such tensor as tensor:file type:card format (requantized; absent when there is none). A plan that holds the MTP draft beside the target also prints the rows of the draft's store walk its arena is made for (mtp_rows, 64 or 512) and why (mtp_rows_why: room, the plan with the 512-row arena holds and keeps every card expert the 64-row one keeps; displaces:N, it leaves the card N fewer experts; short, the card cannot hold it; reserve, a plan (b′) machine's reserve row names the smaller arena; asked, the inputs named the rows).",
+    doc: "A qwen3moe-family placement the engine is about to load by: its card, the architecture (a placed qwen3moe or qwen35moe file names it; a qwen4exp line does not), the expert rule (host or card), the context, the positions a plan's expert spread runs at when BLOOMERY_KV_FLOOR moves them below the context (kv_floor; absent when the spread runs at the context itself), where a qwen4exp plan's           selecting stores back their K/V planes (kv_host, off, spill, experts or all; absent on another           family's line), under a floor with host-backed planes the host K/V's growth as the plan line of the other families states it (host_kv_floor, host_kv_grow, grow, grow_why, grow_yield, grow_experts; absent on a plan with no floor, under kv_host=off or on a family whose loads yield nothing), where the routed experts sit (each layer's id prefix on the card, a placed line stating as n_l the fewest and the most one layer keeps; under plan (b′) the expert tier card and the next ids it holds), each plan card's device as the plan record names them, the card's free bytes at plan time when the census read them, the host room's reading the plan was made at (room) and the plan room it was held to (plan_room, the reading less the drift margin) when it was made at one, and — on the placed plan a run with --place unset took because the whole file did not fit the free bytes — why it did not; the cap on the cards' routed experts the plan was made under when BLOOMERY_CARD_EXPERTS_CAP set one (card_experts_cap; the cards then hold exactly that many); for a file with a row-gathered table (a qwen4exp file's PLE table), the tier the plan reads it from (rows, host or nvme) and the host room's reading that chose it (read), and, when the card holds a file tensor in another quantization than its file's (a BF16 head in MXFP8 planes), each such tensor as tensor:file type:card format (requantized; absent when there is none). A plan that holds the MTP draft beside the target also prints the rows of the draft's store walk its arena is made for (mtp_rows, 64 or 512) and why (mtp_rows_why: room, the plan with the 512-row arena holds and keeps every card expert the 64-row one keeps; displaces:N, it leaves the card N fewer experts; short, the card cannot hold it; reserve, a plan (b′) machine's reserve row names the smaller arena; asked, the inputs named the rows).",
     parts: &[
         key("place", Word, ""),
         key("card", Word, ""),
@@ -747,7 +747,7 @@ pub static ELASTIC_GIVE_BACK: Kind = Kind {
 pub static ELASTIC_FILL: Kind = Kind {
     name: "elastic_fill",
     head: "elastic fill",
-    doc: "Withdrawn expert slots filled from the card's free bytes above its margin by the settle at `site` (warm: after the open; quiet: at a sequence's end after a give-back's hold) at quiet boundary `boundary`: the free bytes read, the margin kept, the slots a layer, the layers and the device bytes backed.",
+    doc: "Withdrawn expert slots filled from the card's free bytes above its margin by the settle at `site` (warm: after the open; quiet: at a sequence's end after a give-back's hold; lent: at the sequence's end that gives the experts back the room they made for the K/V planes under BLOOMERY_KV_HOST=experts, the margin with the floors' pages still to come) at quiet boundary `boundary`: the free bytes read, the margin kept, the slots a layer, the layers and the device bytes backed.",
     parts: &[
         key("site", Word, ""),
         key("boundary", U64, ""),
@@ -1316,7 +1316,7 @@ pub static TIER_CENSUS: Kind = Kind {
 pub static KV_ROOM: Kind = Kind {
     name: "kv_room",
     head: "kv room",
-    doc: "A slot's room-backed stores (a family that declares rooms prints it) by position on the card when the bytes they hold moved since the slot's last line: the slot, its positions, the bytes its pages with memory of their own hold (the rows its sequence reached, by pages), the bytes of those pages another slot's stores map too (a prefix one took from the other), the host bytes its K/V planes' pages hold where BLOOMERY_KV_HOST backs them off the card (kv_host_bytes; 0 under off, and absent on a line older than the lever), where the slot's last prompt call read those host bytes from (kv_stage: copied, a card copy brought over once a ubatch and layer; no-room, the host in place, because the card had no room for that copy past its margin and sending K/V pages to the host for it was not possible or would have cost the call more than the copy saves; unused, no layer read them more often than a copy brings them; absent from a seat with no such copy), and the bytes the plan counts the stores at.",
+    doc: "A slot's room-backed stores (a family that declares rooms prints it) by position on the card when the bytes they hold moved since the slot's last line: the slot, its positions, the bytes its pages with memory of their own hold (the rows its sequence reached, by pages), the bytes of those pages another slot's stores map too (a prefix one took from the other), the host bytes its K/V planes' pages hold where BLOOMERY_KV_HOST backs them off the card (kv_host_bytes; 0 under off, and absent on a line older than the lever), where the slot's last prompt call read those host bytes from (kv_stage: copied, a card copy brought over once a layer of a ubatch or of a walk of whole layers; no-room, the host in place, because the card had no room for that copy past its margin and sending K/V pages to the host for it was not possible or would have cost the call more than the copy saves; unused, no layer read them more often than a copy brings them; absent from a seat with no such copy), and the bytes the plan counts the stores at.",
     parts: &[
         key("slot", U64, ""),
         key("positions", U64, ""),
@@ -1995,7 +1995,7 @@ pub static STAT_SUMMARY: Kind = Kind {
 pub static STAT_BULK: Kind = Kind {
     name: "stat_bulk",
     head: "stat bulk",
-    doc: "BLOOMERY_STEP_STATS: a prompt call whose long walks streamed whole layers of experts (BLOOMERY_BULK_PROMPT; the hybrid seat of bloomery-serve on GLM-5.4 and Ling 3.3): the ids those walks took, 0 where every walk was under the least length, the experts and bytes the copy lane moved, its threads' time staging them summed over the threads and how much of it they slept for the file's pages, and the host's walls until the first copy was asked for, over the walks, and until the lent slots' way back was asked for. Of the walks short enough that the host shares each layer (BLOOMERY_BULK_SHARE), all 0 where none was: the layers split, the host experts no row reached, the ones the host summed and their slots, and the calling thread's time waiting for the layers' picks, splitting, and in the host's sums.",
+    doc: "BLOOMERY_STEP_STATS: a prompt call whose long walks streamed whole layers of experts (BLOOMERY_BULK_PROMPT; the hybrid seat of bloomery-serve on GLM-5.4, Ling 3.3 and Hy4-flash, and the qwen38 seat): the ids those walks took, 0 where every walk was under the least length, the experts and bytes the copy lane moved, its threads' time staging them summed over the threads and how much of it they slept for the file's pages, and the host's walls until the first copy was asked for, over the walks, and until the lent slots' way back was asked for. Of the walks short enough that the host shares each layer (BLOOMERY_BULK_SHARE), all 0 where none was: the layers split, the host experts no row reached, the ones the host summed and their slots, and the calling thread's time waiting for the layers' picks, splitting, and in the host's sums.",
     parts: &[
         key("ids", U64, ""),
         key("experts", U64, ""),
@@ -2014,6 +2014,33 @@ pub static STAT_BULK: Kind = Kind {
         key("serve_us", U64, "us"),
     ],
 };
+
+/// The `stat bulk` record of what the walks of whole layers `took`, on a family whose host shares none of
+/// their layers.
+#[cfg(feature = "gpu")]
+pub fn stat_bulk(took: &bloomery_gpu::host::bulk_prompt::BulkTook) -> Record {
+    let us = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    let row = Record::new(&STAT_BULK)
+        .u("ids", took.ids as u64)
+        .u("experts", took.lane.experts)
+        .u("bytes", took.lane.bytes)
+        .u("fill_us", took.lane.fill_us)
+        .u("asleep_us", took.lane.asleep_us)
+        .u("open_us", us(took.open))
+        .u("walk_us", us(took.walk))
+        .u("back_us", us(took.back));
+    [
+        "split_layers",
+        "idle",
+        "hosted",
+        "host_slots",
+        "wait_us",
+        "split_us",
+        "serve_us",
+    ]
+    .into_iter()
+    .fold(row, |row, share| row.u(share, 0))
+}
 
 /// The pick of the card's experts behind a prompt call.
 pub static STAT_RESEAT: Kind = Kind {
@@ -2460,12 +2487,13 @@ pub static SETUP38: Kind = Kind {
 pub static KV_SPILL38: Kind = Kind {
     name: "kv_spill38",
     head: "kv spill",
-    doc: "Printed once at the load, before the expert stream starts, only where the K/V planes are backed `spill` (`BLOOMERY_KV_HOST`, the server's default), the user set no cache format (neither `--cache-type-k` nor `BLOOMERY_QWEN3_KV`) and the default f16 cache does not stay on the card for a whole slot: the cache format (cache, f16), a slot's context (slot_ctx), the card's free bytes the figures are read from (card_free), what the draft's stores may still take of them as the sequences grow (draft_grow, 0 with no draft), the positions of a slot the card holds before a K/V page is backed on the host (on_card_positions), the host bytes the slots' pages hold once every slot reaches its context (host_bytes_at_ctx, those of the card copy the `kv stage` line names counted: the planes give up its bytes of the card), and whether `--cache-type-k q8_0` keeps a whole slot on the card (q8_0: fits, or spills at the position it would hold), then in plain words where the prompt and the decode read those pages and the positions the card holds beside that copy. The positions are read from the card's free bytes with the load's buffers made, less the draft's growth, against the margin the K/V room keeps free and, on a load with no residency machine, the pooled keys' growth to the context the room holds for, at the bytes a position takes in each format past the plan's floor; q8_0 is priced against the same free bytes. A prompt's buffers the first request makes are not in the reading and take a few positions off every figure.",
+    doc: "Printed once at the load, before the expert stream starts, only where the K/V planes are backed `spill` or `experts` (`BLOOMERY_KV_HOST`; `spill` is the server's default), the user set no cache format (neither `--cache-type-k` nor `BLOOMERY_QWEN3_KV`) and the default f16 cache does not stay on the card for a whole slot: the cache format (cache, f16), a slot's context (slot_ctx), the card's free bytes the figures are read from (card_free), what the draft's stores may still take of them as the sequences grow (draft_grow, 0 with no draft), under `experts` what the residency machine gives up of its experts for the planes before a page goes to the host (experts_give; absent under `spill`, which takes none), the positions of a slot the card holds before a K/V page is backed on the host (on_card_positions), the host bytes the slots' pages hold once every slot reaches its context (host_bytes_at_ctx, those of the card copy the `kv stage` line names counted: the planes give up its bytes of the card), and whether `--cache-type-k q8_0` keeps a whole slot on the card (q8_0: fits, or spills at the position it would hold), then in plain words where the prompt and the decode read those pages and the positions the card holds beside that copy. The positions are read from the card's free bytes with the load's buffers made, less the draft's growth and with what the experts give, against the margin the K/V room keeps free and, on a load with no residency machine, the pooled keys' growth to the context the room holds for, at the bytes a position takes in each format past the plan's floor; q8_0 is priced against the same free bytes. A prompt's buffers the first request makes are not in the reading and take a few positions off every figure.",
     parts: &[
         key("cache", Word, ""),
         key("slot_ctx", U64, "positions"),
         key("card_free", U64, "B"),
         key("draft_grow", U64, "B"),
+        opt("experts_give", U64, "B"),
         key("on_card_positions", U64, "positions"),
         key("host_bytes_at_ctx", U64, "B"),
         key("q8_0", Text, ""),
@@ -2479,7 +2507,7 @@ pub static KV_SPILL38: Kind = Kind {
 pub static KV_STAGE38: Kind = Kind {
     name: "kv_stage38",
     head: "kv stage",
-    doc: "Printed once at the load, only where the K/V planes may lie on the host (`BLOOMERY_KV_HOST` `spill` or `all`) on a card with memory of its own: the card bytes of the copy a prompt reads a selecting layer's K/V from while rows of it lie on the host (layer_bytes, one layer's planes at a slot's context, held by no load before such a prompt), then in plain words when it takes them and what a prompt does without them. The `kv room` record's kv_stage says what each call did.",
+    doc: "Printed once at the load, only where the K/V planes may lie on the host (`BLOOMERY_KV_HOST` `spill`, `experts` or `all`) on a card with memory of its own: the card bytes of the copy a prompt reads a selecting layer's K/V from while rows of it lie on the host (layer_bytes, one layer's planes at a slot's context, held by no load before such a prompt), then in plain words when it takes them and what a prompt does without them. The `kv room` record's kv_stage says what each call did.",
     parts: &[
         key("layer_bytes", U64, "B"),
         lit(" ("),
@@ -3917,7 +3945,7 @@ pub static BLOOMERY_SERVE_QWEN38: &[&Kind] = kinds![
     &[&DRAFT_YIELD],
     groups::host_tier::ARENA,
     groups::host_tier::CENSUS,
-    &[&KV_ROOM],
+    &[&STAT_BULK, &STAT_RESEAT, &KV_ROOM],
     groups::elastic::GROUP,
     groups::card_bytes::WATCH,
 ];
@@ -6137,32 +6165,41 @@ mod tests {
         }
     }
 
-    /// The `kv spill` line reads back whole in both forms of its text key (`fits`, `spills at N`)
-    /// with its sentence: the line the server prints is the line a gate reads.
+    /// The `kv spill` line reads back whole in both forms of its text key (`fits`, `spills at N`),
+    /// with what the experts give and without it, and with its sentence: the line the server prints is the line a gate reads.
     #[test]
     fn the_kv_spill_line_reads_back_in_both_forms() {
-        for q8 in ["fits", "spills at 180224"] {
-            let line = Record::new(&KV_SPILL38)
+        for (q8, gives) in [
+            ("fits", None),
+            ("spills at 180224", Some(2_264_924_160_u64)),
+        ] {
+            let head = Record::new(&KV_SPILL38)
                 .w("cache", "f16")
                 .u("slot_ctx", 262_144)
                 .u("card_free", 6_028_328_960_u64)
-                .u("draft_grow", 0)
+                .u("draft_grow", 0);
+            let (head, gave) = match gives {
+                Some(b) => (head.u("experts_give", b), "experts_give=2264924160 "),
+                None => (head, ""),
+            };
+            let line = head
                 .u("on_card_positions", 167_936)
                 .u("host_bytes_at_ctx", 1_927_168_000)
                 .w("q8_0", q8)
                 .w("hint", "past 167936 positions the prompt slows")
                 .line();
             assert!(
-                line.starts_with(
+                line.starts_with(&format!(
                     "kv spill cache=f16 slot_ctx=262144 card_free=6028328960 draft_grow=0 \
-                     on_card_positions=167936 "
-                ),
+                     {gave}on_card_positions=167936 "
+                )),
                 "{line}"
             );
             let f = Log::of(&line, BLOOMERY_SERVE_QWEN38)
                 .one(&KV_SPILL38)
                 .unwrap();
             assert_eq!(f.text("q8_0").unwrap(), q8, "{line}");
+            assert_eq!(f.opt_u64("experts_give").unwrap(), gives, "{line}");
             assert_eq!(f.u64("host_bytes_at_ctx").unwrap(), 1_927_168_000);
             assert_eq!(
                 f.text("hint").unwrap(),

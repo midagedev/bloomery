@@ -1,0 +1,22 @@
+# A whole-layer prompt walk finds its experts through rows of places in mapped host memory, which every route of 8,192 rows reads
+# across PCIe: ds41_ffn_places once a slot and gemm_route_remap twice.
+# [measured, trace fnext-p39k-u29, RTX 5090] the same ds41_ffn_places launch over 320 blocks takes 2.1 us where its places are the
+# card's (141 launches) and 390 us where they are the host's (423); all of them 324 ms of the 39k prompt. gemm_route_remap takes
+# 186 us at 81,920 slots, 99 at the least, with the expert copies on the link beside it, 80 ms in all.
+# [derived] the route on a card map: two walks of 80 passes over 1,024 threads, each a read of ids, one of the map and a count or a
+# store, at 0.2 to 0.55 us a pass: 30..90 us. The host arms run with the link to themselves here, so they come out under the trace.
+# The copy that puts a layer's three rows (6 KB) on the card takes 1.1 to 1.3 us [measured, 5 KB copies of the trace], once a layer and
+# walk: 144 of them.
+# The run: 2 shapes, 3 graphs of 64 launches each, about 60 replays a graph of up to 25 ms: under 12 s.
+kind: profile
+question: what does the route table of a long route cost once the places it reads are on the card?
+term: card_us_mean in `kcal places label=placemap_route`, RTX 5090 (just bench-picks --arm placemap_)
+unit: us
+predict: 30..90
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and both sides give
+  the same places and the same table (a mismatch ends the run)
+decide-in: BulkLayers::landed copies a layer's rows to the card and hands out card addresses (one owner, all four families), and the
+  39k prompt is timed
+decide-below: as inside the band; the remap needs no other form
+decide-above: the copy goes in for ds41_ffn_places alone, whose gain is already measured, and the route table gets a form over more
+  than one block on paper

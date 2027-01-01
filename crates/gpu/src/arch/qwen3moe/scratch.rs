@@ -458,6 +458,43 @@ impl KvPlanes {
         KvPlanes::roomed_backed(stream, (n_kv, ctx, head), kv, what, Backing::Card)
     }
 
+    /// These planes' format and lengths over other memory: each buffer at the address `to` gives its own.
+    /// They free nothing.
+    ///
+    /// # Safety
+    /// The memory there holds each buffer, aligned as it is here, and outlives the planes.
+    pub(super) unsafe fn moved(&self, to: &dyn Fn(u64) -> u64) -> KvPlanes {
+        fn at<T>(b: &DeviceBuffer<T>, to: &dyn Fn(u64) -> u64) -> DeviceBuffer<T> {
+            // SAFETY: the contract of `moved`, which alone calls this.
+            unsafe { crate::tensor::borrowed(to(b.cu_deviceptr()), b.len(), b.context()) }
+        }
+        match self {
+            KvPlanes::F16 { k, v } => KvPlanes::F16 {
+                k: at(k, to),
+                v: at(v, to),
+            },
+            KvPlanes::Q8 { kq, kd, vq, vd } => KvPlanes::Q8 {
+                kq: at(kq, to),
+                kd: at(kd, to),
+                vq: at(vq, to),
+                vd: at(vd, to),
+            },
+            KvPlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            } => KvPlanes::Quant {
+                fmt: *fmt,
+                kq: at(kq, to),
+                kd: at(kd, to),
+                vq: at(vq, to),
+                vd: at(vd, to),
+            },
+        }
+    }
+
     /// The layer's planes of `d`'s shape in the `kv` format. Load-time only.
     pub(super) fn new(stream: &CudaStream, d: &Dims, kv: KvQ8) -> Result<KvPlanes, GpuError> {
         KvPlanes::zeroed(stream, (d.n_kv, d.ctx, d.head), kv)
@@ -2451,6 +2488,7 @@ pub(super) const SP_LANE: usize = IN_IDS + 1;
 /// the unit is position `pos0 + first + t`; and on a chain with recurrent
 /// layers the record's lane word, the state lane a delta launch reads and
 /// writes.
+#[derive(Clone, Copy)]
 pub(super) struct Io<'a> {
     pub(super) ids: &'a DeviceBuffer<u32>,
     pub(super) pos0: &'a DeviceBuffer<u32>,

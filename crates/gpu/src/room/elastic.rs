@@ -22,7 +22,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-pub use ::model::placement::elastic::ElasticStats;
+pub use ::model::placement::elastic::{ElasticStats, LentRoom};
 use ::model::placement::elastic::{GiveBackRule, fill_allowed, fill_slots};
 
 use super::is_out_of_memory;
@@ -291,6 +291,22 @@ pub enum Elastic {
     /// Nothing moved at the settle at `site`, and why (a quiet settle is not a failure).
     Held { site: &'static str, why: String },
 }
+
+impl Elastic {
+    /// Where the move was made, or held.
+    #[must_use]
+    pub fn site(&self) -> &'static str {
+        match self {
+            Elastic::GiveBack { site, .. }
+            | Elastic::Fill { site, .. }
+            | Elastic::Held { site, .. } => site,
+        }
+    }
+}
+
+/// The site of the move that gives the experts back the card room they lent the K/V planes
+/// ([`LentRoom`]).
+pub const LENT_SITE: &str = "lent";
 
 /// Default minimum bytes asked of an elastic residency machine when a lazy
 /// non-K/V card allocation (a CUDA graph instantiation, a pass head, or a
@@ -966,7 +982,10 @@ mod tests {
                 ..
             }]
         ));
-        let held = GiveBackRule { hold: FILL_HOLD };
+        let held = GiveBackRule {
+            hold: FILL_HOLD,
+            ..GiveBackRule::RESET
+        };
         let mut c = body(0, true);
         c.stats.tick();
         c.stats.gave_back(1_000);

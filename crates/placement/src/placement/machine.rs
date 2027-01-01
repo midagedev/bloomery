@@ -614,6 +614,14 @@ pub trait KvBytes {
     fn host_yields(&self) -> bool {
         false
     }
+    /// Whether this model's loads have card experts make room for its K/V planes
+    /// (`BLOOMERY_KV_HOST=experts`: their body's `KvRoomBody::fit_yield`). The default is no, and
+    /// the word is refused by name there ([`PlacementError::KvHostExperts`]).
+    ///
+    /// [`PlacementError::KvHostExperts`]: crate::placement::PlacementError::KvHostExperts
+    fn experts_give(&self) -> bool {
+        false
+    }
     /// Bytes the stage that runs layer 0 holds at `ctx_max` positions beside
     /// its cache, one copy for every resident sequence: the rope rows its
     /// body copies to the card, one row a position (`gpu::rope_table::RopeRows`).

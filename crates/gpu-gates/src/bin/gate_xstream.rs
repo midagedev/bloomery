@@ -24,7 +24,14 @@
 //!   the layer's record says so (tail, streamed, the union's columns).
 //! - rows: the half's ring row holds slot `i` for the `i`-th streamed expert
 //!   and HOST for every other; its union row the stage map's places with
-//!   `n_card + i` for the `i`-th.
+//!   `n_card + i` for the `i`-th; a landing batch's row the ring row's places
+//!   of its own experts alone.
+//! - tables: with the engine stream held by a host flag ahead of a reading of
+//!   the half's rows, the half's next stream (two later) writes and copies
+//!   its own, and its rows are read behind it: each reading holds its own
+//!   stream's tables (mutants: the rows' copy on the copy stream, which lands
+//!   under the held reading; no copy, after which the second reading holds
+//!   the first's).
 //! - landed: with every fill thread held [`LANE_HOLD`] a job, the stream's
 //!   copies record one event a batch, a third of them ([`land_batch_size`]):
 //!   a snapshot of the whole half behind the first batch's event alone reads
@@ -108,7 +115,8 @@ mod gate {
     use bloomery_gpu::host::slots::HOST;
     use bloomery_gpu::host::swap::{Piece, SwapSource, Transform};
     use bloomery_gpu::host::xstream::{
-        Costs, GROUP_WALK_ORDER, PARTS, RingLayer, XCfg, XSTREAM_ROOM, XStream, land_batch_size,
+        Costs, GROUP_WALK_ORDER, LAND_BATCHES, PARTS, RingLayer, XCfg, XSTREAM_ROOM, XStream,
+        land_batch_size,
     };
     use bloomery_gpu::{Gpu, GpuError, HostFlags};
     use bloomery_gpu_gates::{GateError, checks_failed, verdict};
@@ -399,18 +407,45 @@ mod gate {
         true
     }
 
-    /// The `u32` words at mapped address `ptr`, `n` of them, read on `stream`.
-    fn words(stream: &CudaStream, ptr: sys::CUdeviceptr, n: usize) -> Result<Vec<u32>, GateError> {
-        let buf = DeviceBuffer::<u32>::zeroed(stream, n)?;
-        // SAFETY: `ptr` is the stream's mapped row of `n` words, alive while
-        // the stream lives; `buf` holds `n` words; the copy is drained below.
-        let rc = unsafe {
-            sys::cuMemcpyDtoDAsync_v2(buf.cu_deviceptr(), ptr, 4 * n, stream.cu_stream())
-        };
-        if rc != sys::cudaError_enum_CUDA_SUCCESS {
-            return Err(format!("cuMemcpyDtoDAsync rc {rc}").into());
+    /// The rows a card route of `r` reads, on `stream`, into `out`: the ring
+    /// row, the union row, then each landing batch's.
+    fn tables(
+        stream: &CudaStream,
+        r: &RingLayer,
+        out: &DeviceBuffer<u32>,
+    ) -> Result<(), GateError> {
+        let rows: Vec<_> = [r.ring_map, r.union_map]
+            .into_iter()
+            .chain(r.batches.iter().map(|b| b.map))
+            .collect();
+        if out.len() < rows.len() * E {
+            return Err(format!("{} rows of {E} words into {}", rows.len(), out.len()).into());
         }
-        Ok(buf.to_host_vec(stream)?)
+        for (i, &row) in rows.iter().enumerate() {
+            let to = out.cu_deviceptr() + (4 * i * E) as u64;
+            // SAFETY: `row` is `E` words of the stream's card rows, alive while
+            // it lives; `out` holds `E` words at `to`, and its reader drains
+            // the stream.
+            let rc = unsafe { sys::cuMemcpyDtoDAsync_v2(to, row, 4 * E, stream.cu_stream()) };
+            if rc != sys::cudaError_enum_CUDA_SUCCESS {
+                return Err(format!("cuMemcpyDtoDAsync rc {rc}").into());
+            }
+        }
+        Ok(())
+    }
+
+    /// What [`tables`] reads of a stream of `want`, in rank order.
+    fn want_tables(want: &[u32]) -> Vec<u32> {
+        let per = land_batch_size(want.len());
+        let mut rows = vec![HOST; (2 + want.len().div_ceil(per)) * E];
+        rows[E..2 * E].copy_from_slice(&stage());
+        for (i, &id) in want.iter().enumerate() {
+            let id = id as usize;
+            rows[id] = i as u32;
+            rows[E + id] = (N_CARD + i) as u32;
+            rows[(2 + i / per) * E + id] = i as u32;
+        }
+        rows
     }
 
     pub fn run() -> Result<(), GateError> {
@@ -510,19 +545,21 @@ mod gate {
             verdict(set_ok)
         );
         ok &= set_ok;
-        let ring_row = words(stream, r.ring_map, E)?;
-        let union_row = words(stream, r.union_map, E)?;
-        let rows_ok = (0..E as u32).all(|id| {
-            let rank = want_a.iter().position(|&w| w == id);
-            let ring_want = rank.map_or(HOST, |i| i as u32);
-            let union_want = match rank {
-                Some(i) => (N_CARD + i) as u32,
-                None => stage()[id as usize],
-            };
-            ring_row[id as usize] == ring_want && union_row[id as usize] == union_want
-        });
+        // A reading of each of two streams' rows, made before the engine
+        // stream is held.
+        let read = [
+            DeviceBuffer::<u32>::zeroed(stream, (2 + LAND_BATCHES) * E)?,
+            DeviceBuffer::<u32>::zeroed(stream, (2 + LAND_BATCHES) * E)?,
+        ];
+        tables(stream, &r, &read[0])?;
+        let rows = read[0].to_host_vec(stream)?;
+        let rows_ok = rows == want_tables(&want_a);
         println!(
-            "rows: ring row {ring_row:?}, union row {union_row:?} {}",
+            "rows: ring row {:?}, union row {:?}, {} landing batches' {:?} {}",
+            &rows[..E],
+            &rows[E..2 * E],
+            r.batches.len(),
+            &rows[2 * E..],
             verdict(rows_ok)
         );
         ok &= rows_ok;
@@ -559,8 +596,11 @@ mod gate {
             .ring_layer(0)
             .ok_or("a ring view of a layer that streamed")?;
         let want_b = want_set(&x, 0, &cb)?;
+        // The rows' copy has run before the host writes the half's again.
+        stream.synchronize()?;
         flags.enqueue_wait(stream, 0)?;
         snapshot(stream, &r0, r0.n, &snap)?;
+        tables(stream, &r0, &read[0])?;
         x.read(0, stream)?;
         // Layer 1's next stream takes half 1, layer 0's after it half 0
         // again: its copies must wait for the held read.
@@ -568,9 +608,17 @@ mod gate {
         x.read(1, stream)?;
         let ca3 = counts(UNIT_A);
         let _ = unit(&mut x, stream, 0, &ca3)?;
+        let r3 = x
+            .ring_layer(0)
+            .ok_or("a ring view of a layer that streamed")?;
+        tables(stream, &r3, &read[1])?;
         std::thread::sleep(HOST_WAIT);
         flags.raise(0)?;
         let held = snap.to_host_vec(stream)?;
+        let own = [
+            read[0].to_host_vec(stream)? == want_tables(&want_b),
+            read[1].to_host_vec(stream)? == want_tables(&want_a),
+        ];
         x.read(0, stream)?;
         let reuse_ok = first.streamed > 0
             && rec0.streamed > 0
@@ -582,6 +630,16 @@ mod gate {
             verdict(reuse_ok)
         );
         ok &= reuse_ok;
+        let same_half = r3.ring_map == r0.ring_map;
+        let tables_ok = same_half && want_b != want_a && own == [true; 2];
+        println!(
+            "tables: in the one half {same_half}, the held reading of its rows holds its own \
+             stream's {} and the one behind the next stream that stream's {} {}",
+            own[0],
+            own[1],
+            verdict(tables_ok)
+        );
+        ok &= tables_ok;
 
         // end
         let cd = counts(UNIT_B);

@@ -197,7 +197,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ::model::placement::elastic::seed_tail;
+use ::model::placement::elastic::{planes_slots, seed_tail};
 use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, sys};
 use runtime::swaprule::{CountRows, Flip, KeptRows, Shape, SwapParams, SwapRule};
 
@@ -2765,7 +2765,7 @@ impl SwapMachine {
         let call_returned = (0..layers.len())
             .map(|_| ctx.new_event_with_flags(None))
             .collect::<Result<Vec<_>, _>>()?;
-        let land = LandRows::new(ctx, layers.len(), n_expert)?;
+        let land = LandRows::new(stream, layers.len(), n_expert)?;
         // The lane starts last: from here the machine's drop owns it, and
         // nothing can fail between. A lending machine's lane also starts the
         // threads that hint the expert reads it issues.
@@ -4266,14 +4266,8 @@ impl SwapMachine {
         phases: &mut ResetPhases,
     ) -> Result<(), GpuError> {
         const WHAT: &str = "SwapMachine::reset";
-        for &(l, id, spare) in placed {
-            self.queue_tier_words(slots, l, Some(id), None)?;
-            admit_card(slots, self.lend, l, id, spare)?;
-            self.ledger.row_mut(l)[spare as usize] = SlotState::Live(id);
-            self.changed.push((l, id, spare));
-            report.dropped_bytes += self.shared.source.release_host(l, id)?;
-            phases.released += 1;
-        }
+        report.dropped_bytes += self.place(slots, placed)?;
+        phases.released += placed.len();
         for f in cancelled {
             let l = f.layer_of(self.layers.start);
             if matches!(slots.slot(l, f.evict), Some(Slot::Card(_))) {
@@ -4299,6 +4293,25 @@ impl SwapMachine {
             self.agree(l, slots, WHAT)?;
         }
         Ok(())
+    }
+
+    /// The copied experts of `placed` live in the host map and the ledger, their words queued for
+    /// the card's copy ([`SwapMachine::write_changed`]) and their host pages released: the bytes of
+    /// those.
+    fn place(
+        &mut self,
+        slots: &mut SlotMap,
+        placed: &[(usize, u32, u32)],
+    ) -> Result<u64, GpuError> {
+        let mut dropped = 0;
+        for &(l, id, spare) in placed {
+            self.queue_tier_words(slots, l, Some(id), None)?;
+            admit_card(slots, self.lend, l, id, spare)?;
+            self.ledger.row_mut(l)[spare as usize] = SlotState::Live(id);
+            self.changed.push((l, id, spare));
+            dropped += self.shared.source.release_host(l, id)?;
+        }
+        Ok(dropped)
     }
 
     /// The refusals of a release of layer `layer`'s top `k` slots, as `what`
@@ -4653,7 +4666,6 @@ impl SwapMachine {
         if bytes == 0 {
             return Err(GpuError::shape(WHAT, "0 bytes: name the bytes to free"));
         }
-        let source = Arc::clone(&self.shared.source);
         let held = self.held_layers();
         if held.is_empty() {
             return Err(GpuError::shape(
@@ -4661,23 +4673,11 @@ impl SwapMachine {
                 "no layer of the machine holds stage stacks",
             ));
         }
-        let mut most = usize::MAX;
-        for &l in &held {
-            let live = self.ledger.row(l).map_or(0, |row| {
-                row.iter()
-                    .filter(|s| matches!(s, SlotState::Live(_)))
-                    .count()
-            });
-            most = most.min(live.saturating_sub(self.pinned(l)? + 1));
-        }
+        let most = self.most_slots(&held, |live, pinned| live.saturating_sub(pinned + 1))?;
         let mut freed = 0u64;
         let mut found = None;
         for k in 1..=most {
-            freed = 0;
-            for &l in &held {
-                let row = self.ledger.row(l).map_or(0, <[SlotState]>::len);
-                freed += source.stack_tail_bytes(l, row - self.ledger.withdrawn(l) - k)?;
-            }
+            freed = self.tail_bytes(&held, k)?;
             if freed >= bytes {
                 found = Some(k);
                 break;
@@ -4692,47 +4692,7 @@ impl SwapMachine {
                 ),
             ));
         };
-        if !self.rule.in_flight().is_empty() {
-            let filling: usize = self
-                .layers
-                .clone()
-                .map(|l| {
-                    self.ledger.row(l).map_or(0, |r| {
-                        r.iter()
-                            .filter(|s| matches!(s, SlotState::Filling { .. }))
-                            .count()
-                    })
-                })
-                .sum();
-            let pending = self.rule.in_flight().len();
-            if filling != pending {
-                return Err(GpuError::protocol(
-                    WHAT,
-                    format!(
-                        "the rule has {pending} flips in flight and the slot ledger {filling} \
-                         filling slots"
-                    ),
-                ));
-            }
-            self.drain_copies(WHAT)?;
-            self.refuse_staging_failure(WHAT, None)?;
-            let cancelled = self.rule.cancel_in_flight();
-            for l in self.layers.clone() {
-                for st in self.ledger.row_mut(l).iter_mut() {
-                    if let SlotState::Filling { event, .. } = *st {
-                        *st = SlotState::Spare;
-                        self.free.push(event);
-                    }
-                }
-            }
-            for f in &cancelled {
-                let l = f.layer_of(self.layers.start);
-                if matches!(slots.slot(l, f.evict), Some(Slot::Card(_))) {
-                    self.shared.source.release_host(l, f.evict)?;
-                }
-            }
-            self.mirror_landing();
-        }
+        self.drop_flips(slots, WHAT)?;
         for &l in &held {
             self.tail_checked(l, k, WHAT)?;
         }
@@ -4746,6 +4706,105 @@ impl SwapMachine {
             out.layers.push((l, r));
         }
         Ok(out)
+    }
+
+    /// The flips in flight dropped at a quiet boundary, as `what` asks: their copies drained, their
+    /// slots spare again, and the host pages of the victims still on the card released. Nothing with
+    /// none in flight. Refused by name, the machine unchanged: a ledger that holds another count of
+    /// them than the rule, a copy stream that does not drain, and a staging failure.
+    fn drop_flips(&mut self, slots: &SlotMap, what: &'static str) -> Result<(), GpuError> {
+        if self.rule.in_flight().is_empty() {
+            return Ok(());
+        }
+        let filling: usize = self
+            .layers
+            .clone()
+            .map(|l| {
+                self.ledger.row(l).map_or(0, |r| {
+                    r.iter()
+                        .filter(|s| matches!(s, SlotState::Filling { .. }))
+                        .count()
+                })
+            })
+            .sum();
+        let pending = self.rule.in_flight().len();
+        if filling != pending {
+            return Err(GpuError::protocol(
+                what,
+                format!(
+                    "the rule has {pending} flips in flight and the slot ledger {filling} \
+                     filling slots"
+                ),
+            ));
+        }
+        self.drain_copies(what)?;
+        self.refuse_staging_failure(what, None)?;
+        let cancelled = self.rule.cancel_in_flight();
+        for l in self.layers.clone() {
+            for st in self.ledger.row_mut(l).iter_mut() {
+                if let SlotState::Filling { event, .. } = *st {
+                    *st = SlotState::Spare;
+                    self.free.push(event);
+                }
+            }
+        }
+        for f in &cancelled {
+            let l = f.layer_of(self.layers.start);
+            if matches!(slots.slot(l, f.evict), Some(Slot::Card(_))) {
+                self.shared.source.release_host(l, f.evict)?;
+            }
+        }
+        self.mirror_landing();
+        Ok(())
+    }
+
+    /// The device bytes K/V planes that would lie on the host otherwise may ask of
+    /// [`SwapMachine::free_bytes`]: what the top slots give back that every layer with stage
+    /// stacks may lose to them (`placement::elastic::planes_slots`), one count of slots a layer.
+    /// 0 for a machine with no stacks, and for one whose stacks give no page back.
+    ///
+    /// # Errors
+    ///
+    /// The source's refusal to count its stacks' pages.
+    pub fn planes_bytes(&self) -> Result<u64, GpuError> {
+        let held = self.held_layers();
+        if held.is_empty() {
+            return Ok(0);
+        }
+        match self.most_slots(&held, |live, pinned| {
+            planes_slots(live, pinned, self.n_expert)
+        })? {
+            0 => Ok(0),
+            k => self.tail_bytes(&held, k),
+        }
+    }
+
+    /// The most slots a give-back takes of every layer of `held`: the fewest `gives` allows one of
+    /// them, asked with its live experts and its pinned ones.
+    fn most_slots(
+        &self,
+        held: &[usize],
+        gives: impl Fn(usize, usize) -> usize,
+    ) -> Result<usize, GpuError> {
+        let mut most = usize::MAX;
+        for &l in held {
+            let live = self.ledger.row(l).map_or(0, |row| {
+                row.iter()
+                    .filter(|s| matches!(s, SlotState::Live(_)))
+                    .count()
+            });
+            most = most.min(gives(live, self.pinned(l)?));
+        }
+        Ok(most)
+    }
+
+    /// The device bytes the top `k` standing slots of every layer of `held` give back.
+    fn tail_bytes(&self, held: &[usize], k: usize) -> Result<u64, GpuError> {
+        let mut bytes = 0;
+        for &l in held {
+            bytes += (self.shared.source).stack_tail_bytes(l, self.standing_slots(l) - k)?;
+        }
+        Ok(bytes)
     }
 
     /// The layers whose stage stacks the machine holds: those the source
@@ -4912,6 +4971,78 @@ impl SwapMachine {
         phases.total = t0.elapsed();
         self.fill_phases = phases;
         Ok(out)
+    }
+
+    /// Experts copied into the empty slots a fill backed ([`SwapMachine::fill_bytes`]), on the
+    /// engine stream `stream` with the host map `slots`, at a quiet boundary: on every layer the
+    /// ones off the card the rule holds warmest ([`SwapRule::warmest_off`]), as many as its bound
+    /// leaves past its card set. Every expert on the card stays where it is and the rule keeps its
+    /// counts, where a reset ([`SwapMachine::reset`]) puts the whole card set back to the seed and
+    /// copies all that use moved. The flips in flight are dropped, as [`SwapMachine::free_bytes`]
+    /// drops them. Refused by name, the machine unchanged: what the reset refuses. An error after
+    /// the first change breaks the machine.
+    pub fn refill(
+        &mut self,
+        stream: &CudaStream,
+        slots: &mut SlotMap,
+    ) -> Result<ResetReport, GpuError> {
+        const WHAT: &str = "SwapMachine::refill";
+        self.reset_phases = ResetPhases::default();
+        self.refuse_if_broken(WHAT)?;
+        self.refuse_in_call(WHAT)?;
+        let t0 = Instant::now();
+        self.drain_copies(WHAT)?;
+        let mut phases = ResetPhases {
+            drain_in: t0.elapsed(),
+            ..ResetPhases::default()
+        };
+        self.refuse_staging_failure(WHAT, None)?;
+        let cancelled = self.rule.in_flight().len();
+        self.drop_flips(slots, WHAT)?;
+        let mut back = Vec::new();
+        for (i, l) in self.layers.clone().enumerate() {
+            let ids = self.rule.warmest_off(i).map_err(|e| rule_err(WHAT, e))?;
+            back.extend(ids.into_iter().map(|id| (l, id)));
+        }
+        let r = self.copy_in(stream, slots, &back, &mut phases);
+        let out = self.after_change(r, || "refill".to_string());
+        self.mirror_landing();
+        phases.total = t0.elapsed();
+        self.reset_phases = phases;
+        out.map(|dropped_bytes| ResetReport {
+            cancelled,
+            copies: back.len(),
+            diff: 0,
+            dropped_bytes,
+        })
+    }
+
+    /// The refill's changes ([`SwapMachine::refill`]): `back`'s experts copied into spare slots, then
+    /// live in the maps, the ledger and the rule, every layer's maps agreeing; the host bytes
+    /// released.
+    fn copy_in(
+        &mut self,
+        stream: &CudaStream,
+        slots: &mut SlotMap,
+        back: &[(usize, u32)],
+        phases: &mut ResetPhases,
+    ) -> Result<u64, GpuError> {
+        const WHAT: &str = "SwapMachine::refill";
+        let placed = self.copy_back(stream, slots, back, phases)?;
+        let t = Instant::now();
+        let dropped = self.place(slots, &placed)?;
+        phases.released += placed.len();
+        self.write_changed(stream)?;
+        for (i, l) in self.layers.clone().enumerate() {
+            let ids: Vec<u32> = (back.iter())
+                .filter(|&&(at, _)| at == l)
+                .map(|&(_, id)| id)
+                .collect();
+            self.rule.admit(i, &ids).map_err(|e| rule_err(WHAT, e))?;
+            self.agree(l, slots, WHAT)?;
+        }
+        phases.commit = t.elapsed();
+        Ok(dropped)
     }
 
     /// Where the last [`SwapMachine::fill_bytes`] spent its wall; all zero before the first and
@@ -5447,19 +5578,21 @@ impl SwapMachine {
             .ok_or_else(|| GpuError::protocol(WHAT, format!("layer {layer} outside the map")))?
             .store(order.len() as u64, Ordering::Release);
         {
-            let live = self.land.row_mut(i, 0);
+            let live = self.land.row_mut(i, 0)?;
             live.copy_from_slice(&places);
             for f in picks {
                 live[f.evict as usize] = HOST;
             }
             for b in 0..batches {
-                let row = self.land.row_mut(i, b + 1);
+                let row = self.land.row_mut(i, b + 1)?;
                 row.fill(HOST);
                 for &(j, s) in &order[b * per..order.len().min((b + 1) * per)] {
                     row[picks[j].admit as usize] = s;
                 }
             }
         }
+        // Behind the card routes of the layer's last walk, ahead of this one's.
+        self.land.publish(stream, i, batches)?;
         for (k, &(j, s)) in order.iter().enumerate() {
             let t = Instant::now();
             self.wait_backlog(WHAT)?;

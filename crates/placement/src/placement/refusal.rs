@@ -116,6 +116,13 @@ pub enum PlacementError {
          (or `off`)"
     )]
     KvUnroomed { lever: &'static str, value: String },
+    /// `BLOOMERY_KV_HOST=experts` on a family whose card experts make no room for its K/V planes
+    /// ([`KvBytes::experts_give`]): it would run as `spill` and say `experts`.
+    #[error(
+        "BLOOMERY_KV_HOST=experts is set, and this family's card experts make no room for its K/V \
+         planes (today Qwen3.8's do): set spill for the card first and the host past it"
+    )]
+    KvHostExperts,
     /// The K/V bytes `BLOOMERY_KV_HOST` puts on the host (`all`: the planes; `spill`: the pages
     /// past the floor) pass the plan's host room even with no routed expert left on the host:
     /// `headroom` is what the room leaves them past the plan's other host terms, 0 where those
@@ -437,7 +444,7 @@ pub enum PlacementError {
 fn kv_host_held(lever: KvHost) -> &'static str {
     match lever {
         KvHost::All => "the K/V planes",
-        KvHost::Spill => "the K/V planes' pages past the floor",
+        KvHost::Spill | KvHost::Experts => "the K/V planes' pages past the floor",
         KvHost::Off => "no K/V plane",
     }
 }
@@ -447,7 +454,7 @@ fn kv_host_held(lever: KvHost) -> &'static str {
 fn kv_host_instead(lever: KvHost) -> &'static str {
     match lever {
         KvHost::All => "off or spill",
-        KvHost::Spill | KvHost::Off => "off",
+        KvHost::Spill | KvHost::Experts | KvHost::Off => "off",
     }
 }
 

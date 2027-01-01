@@ -52,6 +52,7 @@ pub const ELASTIC: &str = "BLOOMERY_ELASTIC";
 pub const SPLIT_WALK: &str = "BLOOMERY_SPLIT_WALK";
 pub const BULK_PROMPT: &str = "BLOOMERY_BULK_PROMPT";
 pub const BULK_SHARE: &str = "BLOOMERY_BULK_SHARE";
+pub const BULK_ROUTE: &str = "BLOOMERY_BULK_ROUTE";
 pub const RESEAT: &str = "BLOOMERY_RESEAT";
 pub const ROUTE_TRACE: &str = "BLOOMERY_ROUTE_TRACE";
 pub const WARM_PROFILE: &str = "BLOOMERY_WARM_PROFILE";
@@ -161,6 +162,10 @@ pub const PREFILL_BULK_MAX: u64 = 65_536;
 
 /// The largest `BLOOMERY_BULK_SHARE`: the ids of the widest walk.
 pub const BULK_SHARE_MAX: u64 = 16_384;
+/// The smallest and the largest `BLOOMERY_BULK_ROUTE`: a run of a ubatch's card route, and the most whole
+/// ones whose slots, ten a row, one route table takes.
+pub const BULK_ROUTE_MIN: u64 = 2_048;
+pub const BULK_ROUTE_MAX: u64 = 12_288;
 /// The largest `BLOOMERY_QWEN35_TILE`: the rows of the widest pass (`gpu::model::MAX_PASS_ROWS`).
 pub const QWEN35_TILE_MAX: u64 = 8;
 /// The largest `BLOOMERY_RESEAT`: past an answer's length a move pays for itself on any difference.
@@ -1913,7 +1918,13 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               Hy4-flash (the Hy4 seat) runs it on calls of 2,077 ids and more, beside any \
               `BLOOMERY_XSTREAM`, in walks of up to 16,384 rows; the rows past the prompt pass's own \
               lie in the borrowed room too, and where the card's experts lend room for the layers alone \
-              the walks are the pass's rows.",
+              the walks are the pass's rows. Qwen3.8-Flash-Next and Qwen4 (the qwen38 seat, a `qwen4exp` \
+              file with experts on the host) run it beside any `BLOOMERY_XSTREAM`, in walks of up to \
+              16,384 rows, on calls of 8,192 ids and more, or more where the host's experts take over \
+              1.1 s to cross the link (the load line's `least=`), and on shorter ones whose ubatches \
+              would read K/V on the host in place: no expert off the card, a second card's experts, a \
+              card that shares the host's memory, `BLOOMERY_PREFILL=steps` and too few card experts to \
+              lend leave it off there, and a call that holds an image runs as ubatches.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -1936,6 +1947,27 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               number past the default takes host memory for its rows that the plan does not count. \
               Refused by name: a number under the fewest ids the family shares a walk of (256), and any on a \
               family that prices no such split.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: BULK_ROUTE,
+        class: Class::A,
+        kind: Kind::Count {
+            min: BULK_ROUTE_MIN,
+            max: BULK_ROUTE_MAX,
+            trim: false,
+        },
+        default: Unset::Means("`8192`"),
+        doc: "How many rows of a walk of whole layers (`BLOOMERY_BULK_PROMPT`) go through the experts at once \
+              on Qwen3.8-Flash-Next and Qwen4 (the qwen38 seat): the more, the fewer of the products' tiles \
+              are part empty, and about 119 kB a row is borrowed of the card's experts for the call beside \
+              the layers, 1.0 GB at the default. `2048`, what a run of a ubatch takes, borrows none and runs \
+              each ubatch's rows on their own, the same-binary arm, as a call does by itself where the \
+              card's experts cannot lend the room; the server says so once. The answer's bits are the same \
+              at every number.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -2061,7 +2093,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     LeverSpec {
         name: KV_HOST,
         class: Class::A,
-        kind: Kind::Words(&["off", "spill", "all"]),
+        kind: Kind::Words(&["off", "spill", "experts", "all"]),
         default: Unset::Means(
             "the load's own default: the Qwen3.8 server spill, `generate_qwen3moe` and GLM-5.4's tools \
              off, the card's own memory; a family whose stores are not rooms reads it unset, and the \
@@ -2076,9 +2108,14 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               what the pooled keys may still back \
               — the plan is `off`'s, growth past the floor is host pages once that is \
               reached, and a fit that runs out of host bytes names them \
-              (`GpuError::NoRoom`); a host page is cheaper than the residency machine freeing \
-              expert stacks for it, so under `spill` the machine's demote-for-bytes never \
-              runs for the planes. Unset, the Qwen3.8 server takes `spill` and \
+              (`GpuError::NoRoom`); under `spill` the residency machine's demote-for-bytes never \
+              runs for the planes. `experts` is opt-in: it is `spill`, its plan too, but the \
+              machine gives up card experts for a page before the page goes to the host, all but \
+              one in eight of a layer's; once the K/V has run some 1,024 steps without the room \
+              they gave, the next reset gives it back to them. It is refused by name on a load \
+              whose experts cannot make that room (another family, `BLOOMERY_RESIDENCY=off`, a card \
+              that shares the host's memory, a host K/V that takes host experts' room). Unset, the \
+              Qwen3.8 server takes `spill` and \
               `generate_qwen3moe` takes `off`. `all` is opt-in: it holds every plane page on \
               the host: the plan counts the planes at no card position, so the expert spread \
               gets their bytes as `BLOOMERY_KV_FLOOR`'s floor does (the pooled keys and the \
@@ -2090,7 +2127,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               (the indexer scans the pooled keys every step). Set with a numeric \
               `BLOOMERY_KV_FLOOR`, `all` is refused by name (it already plans at a zero floor; \
               two levers saying where the spread runs is ambiguous), and every load that \
-              declares no rooms refuses a set `spill` or `all` \
+              declares no rooms refuses a set `spill`, `experts` or `all` \
               by name (`KvUnroomed`) where it refuses `BLOOMERY_KV_FLOOR`; unset and `off` pass. The `plan` line prints `kv_host=` beside `kv_floor=`, and \
               the seat's `kv room` line names the host bytes the planes hold \
               (`kv_host_bytes`).",

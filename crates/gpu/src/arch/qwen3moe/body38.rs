@@ -114,6 +114,10 @@
 //! recurrent stores one call on, so a call at that position is refused by
 //! name until `reset`: a delta layer keeps no earlier state to cut back to.
 
+mod bulk;
+
+use self::bulk::Bulk38;
+pub use self::bulk::BulkArm38;
 use super::card38::{Card38, MapCheck, Walk38};
 use super::image::{
     MediaCarrier, MediaRows, imrope_sections, media_call, section_order, window_spans,
@@ -192,9 +196,10 @@ use crate::tensor::{WindowMut, to_host};
 use crate::weights::{Weights, tensor_scales};
 use crate::{Branch, DeviceTensor, Gpu, GpuError, SharedPages, StagedRows, launch_u32, ple, qsa};
 use crate::{
-    CARD_ROOM_ASK, CardKeep, Elastic, ElasticBody, ElasticStats, FillHeld, FilledBytes, FreedBytes,
+    CARD_ROOM_ASK, CardKeep, Elastic, ElasticBody, ElasticStats, FilledBytes, FitYield, FreedBytes,
     GiveBackState, GivePhases, HostGrowBook, HostGrowStats, HostYieldMove, HostYielder, KvGiveback,
-    KvRoomBody, fit_rooms, free_for_card, give_back_at_reset, take_fill_first,
+    KvRoomBody, LENT_SITE, LentRoom, fit_rooms, free_for_card, give_back, give_back_at_reset,
+    take_yield_first,
 };
 use bloomery_levers::{BonusPick, ChurnHosting, HostCfg, KvHost};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, sys};
@@ -205,11 +210,12 @@ use model::arch::Arch;
 use model::arch::dflash2::FeatureTap;
 use model::arch::qwen35moe::place::WalkRoute;
 use model::part::StoredRows;
+use model::placement::elastic::GiveBackRule;
 use model::placement::{Device, Plan};
 use runtime::hostread::{CardCopy, PromptRead};
 use runtime::mtp::Backed;
 use runtime::prompt::{CallEnd, call_units, chunks, fold_units, heat_call};
-use runtime::seqstate::{Kept, Price, Take};
+use runtime::seqstate::{Kept, Price, Take, Why};
 use runtime::swaprule::KeptRows;
 use std::cell::RefCell;
 use std::ops::Range;
@@ -218,6 +224,10 @@ use std::time::Instant;
 use vision::mrope::MropeSeq;
 
 const WHAT: &str = "qwen4exp Body38";
+
+/// [`Body38::held`] of stores that stand nowhere ([`Body38::lose`]), past every
+/// position a context holds.
+const LOST: u32 = u32::MAX;
 /// The label of a share's refusals ([`GpuModel::seq_share_prefix`]).
 pub(super) const WHAT_SHARE: &str = "qwen4exp share";
 
@@ -1080,10 +1090,38 @@ impl PleHost {
         Ok(hist)
     }
 
+    /// [`PleHost::name_spanned`] for a unit whose rows come after those the
+    /// history `after` has passed, where the call's history has not yet: a walk
+    /// of whole layers names each of its units' rows before any launches.
+    /// [`PleHost::land`] takes them before the next are named.
+    fn name_after(
+        &mut self,
+        after: &History,
+        pos: u32,
+        tokens: &[u32],
+    ) -> Result<History, GpuError> {
+        let hist = self.name_rows_from(after.clone(), pos, tokens, &[])?;
+        if let Some(read) = &mut self.src.nvme {
+            read.start(pos, tokens.len(), &self.ids[..self.named])?;
+        }
+        Ok(hist)
+    }
+
     /// The rows of `tokens` at `pos` named into `ids` and the history past
     /// them returned, every refusal made.
     fn name_rows(
         &mut self,
+        pos: u32,
+        tokens: &[u32],
+        spans: &[Range<usize>],
+    ) -> Result<History, GpuError> {
+        self.name_rows_from(self.hist.clone(), pos, tokens, spans)
+    }
+
+    /// [`PleHost::name_rows`] from the history `hist`.
+    fn name_rows_from(
+        &mut self,
+        mut hist: History,
         pos: u32,
         tokens: &[u32],
         spans: &[Range<usize>],
@@ -1094,7 +1132,6 @@ impl PleHost {
             .ids
             .get_mut(..n * per_token)
             .ok_or_else(|| GpuError::shape(WHAT, format!("{n} PLE positions at once")))?;
-        let mut hist = self.hist.clone();
         self.named = 0;
         self.hash
             .ple_rows_media(&mut hist, u64::from(pos), tokens, spans, ids)
@@ -1393,6 +1430,47 @@ struct Staged38 {
     verify: Option<(Vec<u32>, bool)>,
 }
 
+/// A unit of a prompt call's passes or ubatches ([`GpuModel::feed38`]).
+#[derive(Clone, Copy, Debug)]
+struct Unit38 {
+    /// Its first id in the call, and its ids.
+    at: usize,
+    m: usize,
+    /// A checkpoint stands at its end.
+    marked: bool,
+    /// The head runs behind its last row.
+    headed: bool,
+    /// Its last rows something reads once it has walked ([`Body38::walk_gemm`]).
+    read: usize,
+    /// The position before its last id, where a closing call's end mark stands.
+    folded: Option<u32>,
+    /// Its delta layers keep their last chunk out of the state
+    /// ([`Body38::keep_last`]).
+    keep: bool,
+}
+
+/// The rows a ubatch's layers run ([`Body38::walk_parts`]), as [`WideParts`]
+/// names them.
+#[derive(Clone, Copy, Debug)]
+struct WalkRows38 {
+    m: usize,
+    pos0: usize,
+    dense: usize,
+    read: usize,
+    keep: bool,
+    whole: bool,
+}
+
+/// What a ubatch's walk reads of the body beside its [`Gemm38`].
+struct WalkSide38<'a> {
+    hybrid: &'a mut Hybrid<HostRun>,
+    hsum: &'a mut DeviceBuffer<f32>,
+    timing: Option<&'a mut PromptTiming>,
+    ple: &'a mut PleHost,
+    rows: &'a RowKernels,
+    plant: &'a mut Option<Plant>,
+}
+
 /// Where a gate plants a call's failure ([`Body38::plant_before_launch`],
 /// [`Body38::plant_after_launch`]): once its plan and copies are made and
 /// before its launch, or once its chain has run and its host legs been
@@ -1533,6 +1611,9 @@ pub struct Body38 {
     /// Production taps for block drafts (e.g. DFlash2), allocated by
     /// `GpuModel::<Body38>::set_draft_taps`.
     draft_taps: Option<DraftTaps>,
+    /// The first position whose tapped rows the prompt call being fed is asked
+    /// for ([`GpuModel::prefill_tapped`]).
+    tap_from: Option<u32>,
     /// Where the taps take a layer's row
     /// (`GpuModel::<Body38>::set_draft_tap_point`).
     tap_point: FeatureTap,
@@ -1549,6 +1630,7 @@ pub struct Body38 {
     /// ([`Body38::launch`]). The next position is the model's
     /// (`GpuModel::pos`); the two differ only after a call failed past its
     /// launch, and a call at the model's position is then refused.
+    /// [`LOST`] where no position of them is known.
     held: u32,
     /// The call planned and not yet launched.
     staged: Option<Staged38>,
@@ -1598,7 +1680,7 @@ pub struct Body38 {
     /// The prompt calls begun since the load ([`KvStage38::calls`]).
     prompt_calls: u64,
     /// The stage card's allocation granule (`Card::granule_bytes`): the page a K/V fit's
-    /// fill-first take-back adds past its shortfall ([`KvRoomBody::fill_held`]).
+    /// ask of the experts adds past its shortfall ([`KvRoomBody::fit_yield`]).
     card_page: u64,
     /// A pass of several slots' input records, on a load planned for more
     /// than one sequence.
@@ -1637,6 +1719,10 @@ pub struct Body38 {
     /// had a record to print, until [`ElasticBody::take_moves`]; `None` on a
     /// load that is not elastic (nothing would empty it).
     elastic_moves: Option<Vec<Elastic>>,
+    /// The card room the experts lent the planes, and whether the reset under way gives it back
+    /// ([`Body38::reset_within`], [`Body38::lent_back`]).
+    lent: LentRoom,
+    lent_ends: bool,
     /// The K/V floor the plan spread experts at (`Plan::kv_floor`), in positions.
     kv_floor: Option<usize>,
     /// The reset K/V give-back's mode, moves ring, seeded count, and phase wall timings.
@@ -1660,6 +1746,9 @@ pub struct Body38 {
     /// (`DeltaKernels::enqueue_delta_prompt`'s `keep`): the end mark one row
     /// short of the walk's end is then the lane and the carry less that row.
     keep_last: bool,
+    /// The long prompt's walks of whole layers, once a load armed them
+    /// ([`Body38::arm_bulk`]).
+    bulk: Option<Box<Bulk38>>,
     /// A prompt call's checkpoint at the end of a ubatch, opened before the
     /// ubatch walks ([`Body38::open_end_mark`]) and sealed at the mark
     /// ([`Body38::take_mark`]).
@@ -1710,6 +1799,32 @@ impl KvStage38 {
 /// `unmade`.
 fn floors_to_come(lacks: impl Iterator<Item = u64>, unmade: u64, floor: u64) -> u64 {
     lacks.fold(unmade.saturating_mul(floor), u64::saturating_add)
+}
+
+/// Refuse `BLOOMERY_KV_HOST=experts` by name on a load whose card experts cannot make room for the
+/// planes, and `why` says so: it would run as `spill` and say `experts`. Nothing for an empty `why`.
+fn experts_make_room(why: &str) -> Result<(), GpuError> {
+    if why.is_empty() {
+        return Ok(());
+    }
+    Err(GpuError::shape(
+        WHAT,
+        format!(
+            "{}={}: no card expert can make room for the K/V planes here ({why}); set spill, which \
+             keeps them on the card while it has room and on the host past that",
+            bloomery_levers::KV_HOST,
+            KvHost::Experts.name()
+        ),
+    ))
+}
+
+/// The positions a sequence that ends with its stores at `held` reached, the plan's `floor` at the least:
+/// stores that stand nowhere ([`LOST`]) hold no row a reset keeps pages for.
+fn reached(floor: usize, held: u32) -> usize {
+    match held {
+        LOST => floor,
+        held => floor.max(held as usize),
+    }
 }
 
 /// The last of the positions `from..to` that `holds` is true of, by bisection: it is true of `from`, and
@@ -2166,6 +2281,18 @@ impl Body38 {
                  them back",
             ));
         }
+        if plan.kv_host == KvHost::Experts {
+            let why = if residency == Residency::Off {
+                "the load runs no residency machine"
+            } else if !plan.host.grow.yields.is_empty() {
+                "the host K/V takes host experts' room as it grows, and has none for the card's"
+            } else if plan.machine.unified().is_some() {
+                "the card shares the host's memory"
+            } else {
+                ""
+            };
+            experts_make_room(why)?;
+        }
         let stacks = Arc::new(if elastic {
             swap38::elastic_stacks(&inputs.model, plan, card)?
         } else {
@@ -2370,6 +2497,9 @@ impl Body38 {
             .collect::<Result<Vec<_>, _>>()?;
         let staged =
             plan.kv_host != KvHost::Off && !crate::device_integrated(gpu.context().ordinal())?;
+        if plan.kv_host == KvHost::Experts && !staged {
+            experts_make_room("the card shares the host's memory")?;
+        }
         let kv_stage = staged
             .then(|| {
                 let planes = (geo::N_KV, ctx, geo::HEAD);
@@ -2681,6 +2811,8 @@ impl Body38 {
             )?,
             taps: None,
             draft_taps: None,
+            tap_from: None,
+            bulk: None,
             tap_point: FeatureTap::LayerInput,
             verify_rows,
             eps: spec.rms_eps,
@@ -2718,6 +2850,8 @@ impl Body38 {
             nvme_tier,
             elastic: ElasticStats::default(),
             elastic_moves: None,
+            lent: LentRoom::default(),
+            lent_ends: false,
             kv_floor: plan.kv_floor.and_then(|f| usize::try_from(f).ok()),
             giveback: GiveBackState::default(),
             ckpt,
@@ -3257,6 +3391,13 @@ impl Body38 {
         })
     }
 
+    /// A gate's: from now on no prompt call finds card memory for a copy of the
+    /// host's K/V ([`Body38::open_kv_stage`]), as on a card whose experts took
+    /// it all.
+    pub fn shut_kv_stage(&mut self) {
+        self.kv_levers.keep.margin = u64::MAX;
+    }
+
     /// The card bytes the planned slots' stores by position may still ask
     /// of the card as their sequences grow: every slot's pages at the load's
     /// context in the rooms only the card may back, less the pages of those
@@ -3342,6 +3483,7 @@ impl Body38 {
         if self.stream.streaming() {
             return Err(GpuError::state(WHAT_S, "no prompt call streaming"));
         }
+        self.settle_bulk()?;
         if mode != XMode::Off && self.hybrid.swap().is_none() {
             return Err(GpuError::state(
                 "BLOOMERY_XSTREAM",
@@ -3420,7 +3562,7 @@ impl Body38 {
     /// routed expert on the card. Gate use.
     #[must_use]
     pub fn card_route_run(&self) -> Option<usize> {
-        self.wide.card.as_ref().map(|c| c.run)
+        self.wide.card.as_ref().map(|c| c.run())
     }
 
     /// Whether a returning prompt call ([`super::wide38`]'s module doc) runs
@@ -3710,6 +3852,17 @@ impl Body38 {
         self.steer.as_ref().map_or(0, Steer::layers)
     }
 
+    /// The stores stand nowhere: a call from `from` that failed part-way wrote
+    /// them from wrong bytes, or not to its end. Every call and every cut is
+    /// refused until a reset ([`Body38::stores_at`], [`Body38::cut`]), and no
+    /// point the call took past `from` is left to restore or to share.
+    fn lose(&mut self, from: u32) -> Result<(), GpuError> {
+        self.held = LOST;
+        self.ple_points.retain(|&(p, _)| p <= from);
+        self.point_rows.retain(|&(p, _)| p <= from);
+        self.ckpt.by_position(from, LOST)
+    }
+
     /// Refused by name unless the stores hold `pos` positions: a call from
     /// `pos` that failed after its launch has already run the delta layers'
     /// recurrence and the conv ring over its rows, and running them again
@@ -3717,6 +3870,7 @@ impl Body38 {
     fn stores_at(&self, pos: u32) -> Result<(), GpuError> {
         match self.held {
             h if h == pos => Ok(()),
+            LOST => Err(lost(WHAT, pos)),
             h if h > pos => Err(GpuError::shape(
                 WHAT,
                 format!(
@@ -3743,10 +3897,18 @@ impl Body38 {
     /// but a copy. After a call failed past its launch the stores hold more
     /// than `pos`, which is no longer kept. On a media load a point inside an
     /// image grants nothing: the cut is asked again at the image's start.
-    /// Never past `pos`. The rule
-    /// [`Body38::commit`] takes.
+    /// Never past `pos`. Nothing where the stores stand nowhere ([`LOST`]).
+    /// The rule [`Body38::commit`] takes.
     #[must_use]
     pub fn kept(&self, n: u32, pos: u32) -> Kept {
+        if self.held == LOST {
+            return Kept {
+                asked: n,
+                held: pos,
+                at: 0,
+                why: Why::Missed { lost: None },
+            };
+        }
         let verify = self.pending.as_ref().map(|p| p.pos0);
         kept_rule(self.seq_rope.as_ref(), verify, self.held, n, |n| {
             if self.held == pos {
@@ -3933,6 +4095,30 @@ impl Body38 {
         if self.pending.is_some() || self.end_mark.is_some() {
             return Ok(());
         }
+        self.settle(stream)?;
+        self.copy_stream(stream)?;
+        self.end_mark = self.open_mark(stream, to)?;
+        Ok(())
+    }
+
+    /// The stream a prompt's checkpoints leave the card on, the marker's ([`EndMarker`]), which the first
+    /// call makes.
+    fn copy_stream(&mut self, stream: &CudaStream) -> Result<Arc<CudaStream>, GpuError> {
+        let marker = match self.marker.take() {
+            Some(m) => m,
+            None => EndMarker::new(stream, self.plans.len())?,
+        };
+        Ok(Arc::clone(&self.marker.insert(marker).copy))
+    }
+
+    /// The take of a checkpoint at `to`, opened ahead of the walk that leaves
+    /// the stores there ([`Checkpoints::open_take`]), no cut waiting; `None`
+    /// where no copy is due.
+    fn open_mark(
+        &mut self,
+        stream: &CudaStream,
+        to: u32,
+    ) -> Result<Option<checkpoint::Pending>, GpuError> {
         if self.stores.len() != self.plans.len() {
             return Err(GpuError::shape(
                 WHAT,
@@ -3943,7 +4129,6 @@ impl Body38 {
                 ),
             ));
         }
-        self.settle(stream)?;
         let lane = self.lane.lane();
         let mut c = Copied::of(
             self.geo,
@@ -3953,22 +4138,18 @@ impl Body38 {
             None,
             None,
         )?;
-        let open = self.ckpt.open_take(stream, to, &mut c.list());
-        drop(c);
-        let Some(open) = open? else {
-            return Ok(());
-        };
-        if self.marker.is_none() {
-            match EndMarker::new(stream, self.plans.len()) {
-                Ok(m) => self.marker = Some(m),
-                Err(e) => {
-                    self.ckpt.abandon(stream, open)?;
-                    return Err(e);
-                }
-            }
-        }
-        self.end_mark = Some(open);
-        Ok(())
+        self.ckpt.open_take(stream, to, &mut c.list())
+    }
+
+    /// The layer whose walk writes each store a checkpoint copies
+    /// ([`checkpoint_owners`]).
+    fn mark_owners(&self) -> Result<Vec<usize>, GpuError> {
+        let site = (self.plans.iter().position(|p| p.ple.is_some())).ok_or(GpuError::state(
+            WHAT,
+            "the PLE site the ring's copy waits for",
+        ))?;
+        let delta = (self.stores.iter()).map(|s| matches!(s, Store38::Rec(_)));
+        Ok(checkpoint_owners(delta, site))
     }
 
     /// An open end mark's copies, enqueued once its ubatch's walk is: each
@@ -3978,15 +4159,10 @@ impl Body38 {
     /// selecting layer's key ring behind the layer's. Nothing without an
     /// open mark.
     fn copy_end_mark(&mut self) -> Result<(), GpuError> {
+        let owners = self.mark_owners()?;
         let (Some(open), Some(m)) = (self.end_mark.as_mut(), self.marker.as_ref()) else {
             return Ok(());
         };
-        let site = (self.plans.iter().position(|p| p.ple.is_some())).ok_or(GpuError::state(
-            WHAT,
-            "the PLE site the ring's copy waits for",
-        ))?;
-        let delta = (self.stores.iter()).map(|s| matches!(s, Store38::Rec(_)));
-        let owners = checkpoint_owners(delta, site);
         let lane = self.lane.lane();
         let mut c = Copied::of(
             self.geo,
@@ -4187,10 +4363,13 @@ impl Body38 {
     /// cut there, the point's hidden row in the step arena,
     /// [`Body38::rejoin_draft`]) and its store forgotten where it cannot (its
     /// rows past `pos` belong to the branch the cut dropped), and a verify
-    /// waiting dropped. Refused by name, nothing moved, at 0 (a reset) and
-    /// where no point stands.
+    /// waiting dropped. Refused by name, nothing moved, at 0 (a reset),
+    /// where no point stands and where the stores stand nowhere ([`LOST`]).
     fn cut(&mut self, stream: &CudaStream, pos: u32) -> Result<(), GpuError> {
         const WHAT_C: &str = "qwen4exp cut";
+        if self.held == LOST {
+            return Err(lost(WHAT_C, pos));
+        }
         if pos == 0 {
             return Err(GpuError::shape(
                 WHAT_C,
@@ -4633,10 +4812,10 @@ impl Body38 {
         }
         let lane = self.lane.lane();
         // The reset preceding a put-back gave shared pages back; fit backs
-        // the prefix on memory no other sequence maps, the fill giving way first
-        // as it does for a call's rows.
+        // the prefix on memory no other sequence maps, the experts giving way
+        // first as they do for a call's rows.
         let kept = s.keep_point(ask) as usize;
-        take_fill_first(self, kept)?;
+        take_yield_first(self, kept)?;
         self.fit_state(kept)?;
         if let Some(d) = self.mtp.as_mut() {
             d.fit_store(kept)?;
@@ -4850,15 +5029,16 @@ impl Body38 {
     /// it writes from `pos` on this sequence's alone ([`Store38::fit`],
     /// [`Store38::own_from`]), through the common loop ([`fit_rooms`]).
     ///
-    /// The order is the rule. On an elastic load, a fit whose new pages
-    /// would leave the stage card under its margin (its free bytes under
-    /// the card budget) first takes back what the fill holds above the plan:
-    /// the shortfall plus a page, at most the fill (`fill_first`), the give-
-    /// back recorded at site `fit` and stamping the fill's hold. Then the
-    /// planes back on the card while it keeps its margin and, under
-    /// `BLOOMERY_KV_HOST=spill`, spill to the host past it; a planned expert
-    /// is never demoted for them, the order every family keeps by default
-    /// (host past the margin). A card that still runs out of its own bytes
+    /// The order is the rule. A fit whose new pages would leave the stage
+    /// card under its margin (its free bytes under the card budget) first
+    /// takes the shortfall plus a page off the experts there (`yield_first`),
+    /// recorded at site `fit` and stamping the fill's hold: at most what an
+    /// elastic load's fill holds above the plan, and under
+    /// `BLOOMERY_KV_HOST=experts` at most what the machine gives up for the
+    /// planes ([`Body38::planes_yield`]), since a decode reads a page of them
+    /// on the host every row and an expert there only where a row routes to
+    /// it. Then the planes back on the card while it keeps its margin and,
+    /// under either word, go to the host past it. A card that still runs out of its own bytes
     /// (a card room's, under `off`, and the pooled keys, on the card in
     /// every setting) is given expert bytes once: the residency machine
     /// releases the same top slots of every layer's stacks, enough to cover
@@ -4932,8 +5112,9 @@ impl Body38 {
     /// of `rows` rows from `start`, where rows of the planes lie on the host or
     /// that fit leaves some there, and a ubatch of the call moves fewer bytes over
     /// the link through a copy than it reads in place ([`pays_moving`]); a
-    /// sequence the card holds never opens it. The fill gives way first, as for
-    /// the fit ([`take_fill_first`]).
+    /// sequence the card holds never opens it. The experts give way first, as for
+    /// the fit ([`take_yield_first`]), so a call whose planes they make room for
+    /// opens none.
     ///
     /// The stage's bytes are the planes' own: a fit that spills takes the card to
     /// its margin with the stage or without it, so as many bytes of the planes
@@ -4945,12 +5126,12 @@ impl Body38 {
     /// the pages the plan's floor still lacks, the live sequence's and `others`
     /// ([`GpuModel::others_floor`]), so that the host never takes a page of the
     /// floor for it, and the pooled keys' (with every plane on the host, the
-    /// draft's store's too). No expert of the plan is asked for. Without that room
-    /// the planes are read in place, which the stage counts
+    /// draft's store's too). No expert is asked for the copy itself. Without that
+    /// room the planes are read in place, which the stage counts
     /// ([`KvStage38::in_place`]). Never inside a capture.
     fn open_kv_stage(&mut self, start: usize, rows: usize, others: u64) -> Result<(), GpuError> {
         let through = start + rows;
-        take_fill_first(self, through)?;
+        take_yield_first(self, through)?;
         let Some(stage) = self.kv_stage.as_ref().filter(|s| !s.is_open()) else {
             return Ok(());
         };
@@ -4969,7 +5150,7 @@ impl Body38 {
                 let draft = self.mtp.as_ref().map_or(0, |d| d.store_asks(through));
                 (hosted.saturating_add(planes), draft as u64)
             }
-            KvHost::Spill => {
+            KvHost::Spill | KvHost::Experts => {
                 let spills = match planes {
                     0 => 0,
                     _ => stage.lacks(keep, planes.saturating_add(keys))?.min(planes),
@@ -4995,6 +5176,14 @@ impl Body38 {
         Ok(())
     }
 
+    /// The K/V stage of a load whose planes go to the host past the card's room
+    /// ([`KvHost::spills`]).
+    fn spill_stage(&self) -> Option<&RoomStage<KvPlanes>> {
+        self.kv_stage
+            .as_ref()
+            .filter(|_| self.kv_levers.word.spills())
+    }
+
     /// The card bytes of the live sequence's planes past the first `at`
     /// positions, but for the pages another slot maps too.
     fn planes_past(&self, at: usize) -> u64 {
@@ -5010,7 +5199,8 @@ impl Body38 {
     /// and its K/V stage as [`GpuModel::prompt_room`] makes them, on a card that
     /// had the pages of the parked sequences `idle` back first, each reset after
     /// a [`ChainBody::yield_room`]. `others` as [`Body38::open_kv_stage`] takes
-    /// it. Nothing is moved. 0, and nothing asked of the driver, where every page
+    /// it, and the experts' bytes of the fit ([`KvRoomBody::fit_yield`]) count as
+    /// free. Nothing is moved. 0, and nothing asked of the driver, where every page
     /// the call's rows lie on is on the card, and on a load with no K/V stage or
     /// whose word is not to spill, where an idle sequence's pages change nothing.
     fn prompt_reads(
@@ -5020,7 +5210,7 @@ impl Body38 {
         others: u64,
         idle: &[&Slot38],
     ) -> Result<u64, GpuError> {
-        let (Some(stage), KvHost::Spill) = (&self.kv_stage, self.kv_levers.word) else {
+        let Some(stage) = self.spill_stage() else {
             return Ok(0);
         };
         let (mut hosted, mut planes) = (self.host_rows(through), self.host_asks(through));
@@ -5071,7 +5261,7 @@ impl Body38 {
                 None => self.planes_past(floor),
             },
         });
-        let filled = self.fill_held().map_or(0, |f| f.held);
+        let yielded = self.fit_yield()?.map_or(0, |y| y.gives);
         let closed = if closes { stage.mapped() as u64 } else { 0 };
         let (row, pages) = self.plane_bytes(through);
         let read = PromptRead {
@@ -5084,7 +5274,7 @@ impl Body38 {
             hosted,
             planes,
             page: card.page,
-            free: card.free + given.bytes() + filled + closed,
+            free: card.free + given.bytes() + yielded + closed,
             kept: card.kept.saturating_add(keys),
             copy,
         };
@@ -5122,7 +5312,7 @@ impl Body38 {
     /// `BLOOMERY_KV_HOST=all`, which keeps every plane on the host, and on a load
     /// with no K/V stage, whose pages went there for want of that room.
     fn host_pages_back(&mut self) -> Result<(), GpuError> {
-        let (Some(stage), KvHost::Spill) = (&self.kv_stage, self.kv_levers.word) else {
+        let Some(stage) = self.spill_stage() else {
             return Ok(());
         };
         let host = self.host_rows(self.ctx);
@@ -5466,10 +5656,61 @@ impl Body38 {
         planted(&mut self.plant, Plant::BeforeLaunch)?;
         self.launch(pos, m, read)?;
         let late = std::mem::take(&mut self.ple_late);
-        let io = Io {
-            lane: Some(self.lane.word()),
-            ..self.wr.io()
+        // Since the last walk a cut may have ended this sequence's rows, a
+        // put-back written them, or another slot's stores come live.
+        if let Some(stage) = self.kv_stage.as_mut() {
+            stage.close();
+        }
+        let walked = WalkRows38 {
+            m,
+            pos0: pos as usize,
+            dense,
+            read,
+            keep: std::mem::take(&mut self.keep_last),
+            whole: false,
         };
+        let (mut prog, side) = self.walk_parts(gpu, w, walked);
+        let WalkSide38 {
+            hybrid,
+            hsum,
+            timing,
+            ple,
+            rows,
+            plant,
+        } = side;
+        let mut rows_in = |arena: &mut Ple38| -> Result<(), GpuError> {
+            ple.land(gpu.stream(), rows, arena, 0, m)
+        };
+        prog.p.ple_rows = late.then_some(&mut rows_in as &mut PleRowsIn<'_>);
+        let cap = prog.p.x.rows;
+        let mut leg = BatchLeg::new(gpu.stream(), hybrid, hsum, cap);
+        leg.set_timer(timing);
+        prog.walk(&mut leg)?;
+        if prog.p.ple_rows.is_some() {
+            return Err(GpuError::state(
+                WHAT,
+                "a ubatch walk past its PLE rows' site with the rows not copied in",
+            ));
+        }
+        planted(plant, Plant::AfterLaunch)?;
+        if read > heads {
+            prog.finals(head.is_some())?;
+        }
+        match head {
+            Some(h) => prog.head(h),
+            None => Ok(()),
+        }
+    }
+
+    /// The batch port's program over the ubatch's arena and the rows `r` of
+    /// its plan, its PLE rows taken by no site, and what the walk reads of the
+    /// body beside it.
+    fn walk_parts<'a>(
+        &'a mut self,
+        gpu: &'a Gpu,
+        w: &'a Weights,
+        r: WalkRows38,
+    ) -> (Gemm38<'a>, WalkSide38<'a>) {
         let Body38 {
             hybrid,
             geo,
@@ -5481,6 +5722,8 @@ impl Body38 {
             rope,
             seq_rope,
             wa,
+            wr,
+            lane,
             wide_hsum,
             wide,
             wide_timing,
@@ -5495,23 +5738,15 @@ impl Body38 {
             plant,
             end_mark,
             marker,
-            keep_last,
             draft_taps,
             ..
         } = self;
-        // Since the last walk a cut may have ended this sequence's rows, a
-        // put-back written them, or another slot's stores come live.
-        if let Some(stage) = kv_stage.as_mut() {
-            stage.close();
-        }
+        let k: &Kernels38 = k;
         let done = marker
             .as_ref()
             .filter(|_| end_mark.is_some())
             .map(|m| m.done.as_slice());
-        let mut rows_in = |arena: &mut Ple38| -> Result<(), GpuError> {
-            ple.land(gpu.stream(), &k.rows, arena, 0, m)
-        };
-        let mut prog = Gemm38 {
+        let prog = Gemm38 {
             p: WideParts {
                 c: Ctx38 {
                     gpu,
@@ -5528,40 +5763,35 @@ impl Body38 {
                 ple_ring,
                 s: wa,
                 x: wide,
-                io: &io,
+                io: Io {
+                    lane: Some(lane.word()),
+                    ..wr.io()
+                },
                 slots,
                 card,
                 tier: tier.as_ref(),
-                m,
-                pos0: pos as usize,
-                dense,
-                read,
+                m: r.m,
+                pos0: r.pos0,
+                dense: r.dense,
+                read: r.read,
                 stream,
                 media: media.as_mut(),
-                ple_rows: late.then_some(&mut rows_in as &mut PleRowsIn<'_>),
+                ple_rows: None,
                 done,
-                keep: std::mem::take(keep_last),
+                keep: r.keep,
+                whole: r.whole,
                 draft_taps: draft_taps.as_mut(),
             },
         };
-        let cap = prog.p.x.rows;
-        let mut leg = BatchLeg::new(gpu.stream(), hybrid, wide_hsum, cap);
-        leg.set_timer(wide_timing.as_mut());
-        prog.walk(&mut leg)?;
-        if prog.p.ple_rows.is_some() {
-            return Err(GpuError::state(
-                WHAT,
-                "a ubatch walk past its PLE rows' site with the rows not copied in",
-            ));
-        }
-        planted(plant, Plant::AfterLaunch)?;
-        if read > heads {
-            prog.finals(head.is_some())?;
-        }
-        match head {
-            Some(h) => prog.head(h),
-            None => Ok(()),
-        }
+        let side = WalkSide38 {
+            hybrid,
+            hsum: wide_hsum,
+            timing: wide_timing.as_mut(),
+            ple,
+            rows: &k.rows,
+            plant,
+        };
+        (prog, side)
     }
 
     /// The path the one call of a whole prompt runs the positions
@@ -5992,13 +6222,18 @@ impl GpuModel<Body38> {
         // returns each layer in the call's last unit on it.
         let start = self.pos();
         let history = self.body_parts(WHAT_P)?.2.hybrid.call_history(start);
+        let tapped = sink.is_some();
+        // What a call of whole layers leaves behind it, the lent slots' way back and the pick of the
+        // card's experts, waits for the next call ([`Body38::settle_bulk`]), not for this one's token.
         heat_call(
             self,
             history,
-            |m, returns| m.stream_begin(resolved, tokens.len(), returns),
+            |m, returns| m.stream_begin(resolved, tokens.len(), (returns, tapped)),
             |m| m.feed_marked(tokens, resolved, sink, head),
             |m, kept, ok| {
-                let ended = m.stream_end(kept);
+                let (gpu, _, body) = m.body_parts(WHAT_P)?;
+                let back = body.end_whole(gpu, ok);
+                let ended = m.stream_end(kept).and(back);
                 if !ok {
                     // A unit that failed past its launch recorded rows its
                     // walk did not finish: no record from the model's
@@ -6109,7 +6344,8 @@ impl GpuModel<Body38> {
         if start == 0 && body.hosting == 0 {
             body.host_pages_back()?;
         }
-        if path == Prompt38::Gemm {
+        // Walks of whole layers read those rows in room they borrow.
+        if path == Prompt38::Gemm && !body.asks_whole(n) {
             body.open_kv_stage(start, n, others)?;
         }
         self.grow(n)
@@ -6122,18 +6358,34 @@ impl GpuModel<Body38> {
     /// the map's layers. A pass runs at most [`PASS_ROWS`] rows, under
     /// the floor, so no pass-fed call opens one. The stores are backed
     /// through the call's end first ([`GpuModel::grow`], whose fit runs
-    /// host-yield, elastic fill-first, and planned-expert demotion): the
+    /// host-yield, the experts' bytes first, and planned-expert demotion): the
     /// machine refuses a give-back while the call is open, and a slot whose
     /// pages the card does not have is refused before any unit of the call
     /// (`prompt_room`, which opens a ubatch call's K/V stage before them).
-    fn stream_begin(&mut self, path: Prompt38, n: usize, returns: bool) -> Result<(), GpuError> {
+    ///
+    /// A ubatch call that runs as walks of whole layers ([`Body38::begin_whole`])
+    /// opens none either: its walks read every expert, and pick behind the call.
+    /// `tapped` says whether a sink reads the call's units.
+    fn stream_begin(
+        &mut self,
+        path: Prompt38,
+        n: usize,
+        (returns, tapped): (bool, bool),
+    ) -> Result<(), GpuError> {
         const _: () = assert!(PASS_ROWS < STREAM_FLOOR as usize);
         const WHAT_B: &str = "qwen4exp prompt streaming";
-        let end = self.pos() as usize + n;
+        let start = self.pos();
+        let end = start as usize + n;
         self.body_parts(WHAT_B)?.2.prompt_calls += 1;
         self.prompt_room(path, n)?;
+        let others = self.others_floor()?;
         let (gpu, _, body) = self.body_parts(WHAT_B)?;
         body.note_host_rows(end);
+        let units = path == Prompt38::Gemm;
+        let whole = units && body.begin_whole(gpu.stream(), (start, n), (!returns, tapped))?;
+        if units && !whole && body.asks_whole(n) {
+            body.open_kv_stage(start as usize, n, others)?;
+        }
         // The card route's tail past a layer's last copy a card pick: a card
         // column's cost as the stream prices it on this device, none before
         // the stream started (no walk balances then).
@@ -6146,7 +6398,7 @@ impl GpuModel<Body38> {
         body.stream.begin(
             &mut body.hybrid,
             gpu.stream(),
-            path == Prompt38::Gemm,
+            units && !whole,
             n,
             end,
             returns,
@@ -6267,7 +6519,12 @@ impl GpuModel<Body38> {
     /// ([`Body38::keep_last`]), and the end mark opens on it and is sealed a
     /// row before where the walk stands ([`Body38::seal_close_mark`]), the
     /// point's row read with the head's.
-    /// Otherwise the mark cuts the call there as any mark does, and the last
+    ///
+    /// A call that runs as walks of whole layers ([`Body38::walk_whole`]) has
+    /// the same units, marks and sink calls: a walk's first unit brings with it
+    /// every layer but the last of them all, and each unit its own last layer.
+    ///
+    /// Without the fold the mark cuts the call there as any mark does, and the last
     /// id is a ubatch of its own that keeps its last delta chunk out of the
     /// lanes as the fold does: the same bits, each row's a function of its
     /// own inputs whatever ubatch holds it, and the same state after it.
@@ -6323,33 +6580,54 @@ impl GpuModel<Body38> {
         if marks.first() == Some(&pos0) {
             self.mark_here(WHAT_P)?;
         }
-        let (mut next, mut at) = (None, 0);
-        for (i, &(m, marked)) in units.iter().enumerate() {
-            let chunk = &tokens[at..at + m];
-            at += m;
+        let mut at = 0;
+        let units: Vec<Unit38> = (units.iter().enumerate())
+            .map(|(i, &(m, marked))| {
+                let last = i + 1 == units.len();
+                let headed = last && head;
+                let folded = fold.as_ref().filter(|_| last).map(|(e, _)| *e);
+                let read = match tapped {
+                    true => m,
+                    false => {
+                        usize::from(headed || marked && point_row)
+                            + usize::from(folded.is_some() && point_row)
+                    }
+                };
+                at += m;
+                Unit38 {
+                    at: at - m,
+                    m,
+                    marked,
+                    headed,
+                    read,
+                    folded,
+                    keep: folded.is_some() || last && alone,
+                }
+            })
+            .collect();
+        // Whole layers over several units, where the call runs so.
+        let whole = path == Prompt38::Gemm && self.body(WHAT_P)?.runs_whole();
+        let mut next = None;
+        for (i, &u) in units.iter().enumerate() {
+            let Unit38 {
+                m, marked, headed, ..
+            } = u;
             let last = i + 1 == units.len();
             let point = marked && !last;
-            let headed = last && head;
-            let folded = fold.as_ref().filter(|_| last).map(|(e, _)| *e);
-            let read = match tapped {
-                true => m,
-                false => {
-                    usize::from(headed || marked && point_row)
-                        + usize::from(folded.is_some() && point_row)
-                }
-            };
+            let chunk = &tokens[u.at..u.at + m];
             let pos = self.pos();
             {
                 let (gpu, _, body) = self.body_parts(WHAT_P)?;
                 match path {
+                    Prompt38::Gemm if whole => {}
                     Prompt38::Gemm => {
                         body.plan_gemm(gpu.stream(), chunk, pos)?;
-                        body.keep_last = folded.is_some() || last && alone;
+                        body.keep_last = u.keep;
                         if marked {
                             let to = launch_u32(WHAT_P, "positions", pos as usize + m)?;
                             body.open_end_mark(gpu.stream(), pos, to)?;
                         }
-                        if let Some(e) = folded {
+                        if let Some(e) = u.folded {
                             body.open_end_mark(gpu.stream(), pos, e)?;
                         }
                     }
@@ -6358,20 +6636,22 @@ impl GpuModel<Body38> {
             }
             let walked = self.run_rows(m, WHAT_P, |gpu, w, body, head, pos| {
                 let out = headed.then_some(head);
-                match path {
-                    Prompt38::Gemm => {
-                        body.walk_gemm(gpu, w, m, pos, out, read)?;
-                        body.stream.walk_done();
-                        body.copy_end_mark()?;
+                let ran = match path {
+                    Prompt38::Gemm if whole => {
+                        body.walk_whole((gpu, w), (&units, i), (tokens, pos), out)
                     }
-                    _ => body.walk_pass(gpu, w, m, pos, out, read > usize::from(headed))?,
-                }
-                if (point || last && !headed)
-                    && let Some(f) = gpu.fault()?
-                {
-                    return Err(GpuError::fault(WHAT_P, f));
-                }
-                Ok(headed)
+                    Prompt38::Gemm => body.walk_gemm(gpu, w, m, pos, out, u.read).and_then(|()| {
+                        body.stream.walk_done();
+                        body.copy_end_mark()
+                    }),
+                    _ => body.walk_pass(gpu, w, m, pos, out, u.read > usize::from(headed)),
+                };
+                let reads = point || last && !headed;
+                let ran = ran.and_then(|()| match reads.then(|| gpu.fault()).transpose()? {
+                    Some(Some(f)) => Err(GpuError::fault(WHAT_P, f)),
+                    Some(None) | None => Ok(headed),
+                });
+                body.whole_ran(gpu, WHAT_P, ran)
             });
             let r = walked.and_then(|n| {
                 next = n;
@@ -6886,7 +7166,7 @@ impl GpuModel<Body38> {
             let (gpu, _, body) = m.body_parts(WHAT_P)?;
             let taps = (body.draft_taps.as_mut())
                 .ok_or(GpuError::state(WHAT_P, "taps set (set_draft_taps)"))?;
-            sink(first, taps.on_card(gpu.stream(), rows)?.past(skip)?)
+            sink(first, taps.run_on_card(gpu.stream(), skip, rows - skip)?)
         })
     }
 
@@ -6911,7 +7191,10 @@ impl GpuModel<Body38> {
             let from = first.max(held);
             unit(m, from, (from - first) as usize, rows)
         };
-        self.prompt38_with(tokens, path, Some(&mut each))
+        self.body_parts(what)?.2.tap_from = Some(held);
+        let next = self.prompt38_with(tokens, path, Some(&mut each));
+        self.body_parts(what)?.2.tap_from = None;
+        next
     }
 }
 
@@ -7160,7 +7443,7 @@ impl GpuModel<Body38> {
         const WHAT_R: &str = "qwen4exp restore";
         let n = head.positions() as usize;
         let (gpu, _, body) = self.body_parts(WHAT_R).map_err(Fail::card)?;
-        take_fill_first(body, n).map_err(Fail::card)?;
+        take_yield_first(body, n).map_err(Fail::card)?;
         body.fit_state(n).map_err(Fail::card)?;
         if let Some(d) = body.mtp.as_mut() {
             d.fit_store(n).map_err(Fail::card)?;
@@ -7589,6 +7872,7 @@ impl KvRoomBody for Body38 {
     }
 
     fn free_expert_bytes(&mut self, want: u64) -> Result<FreedBytes, GpuError> {
+        self.settle_bulk()?;
         let engine = Arc::clone(&self.engine);
         let Some(ResidencyParts { glue, hybrid, .. }) = self.residency_parts() else {
             return Err(GpuError::state(
@@ -7606,56 +7890,52 @@ impl KvRoomBody for Body38 {
     }
 
     /// A K/V fit's give-back is counted on the tenant's clock like a settle's,
-    /// and kept for the seat's record when the load is elastic or has reset give-back on.
+    /// and kept for the seat's record ([`Body38::note_fit`]).
     fn gave_back(&mut self, asked: u64, freed: &FreedBytes) {
         self.elastic.gave_back(freed.bytes);
-        if let Some(moves) = self.elastic_moves.as_mut() {
-            moves.push(Elastic::GiveBack {
-                site: "fit",
-                asked,
-                freed: *freed,
-            });
+        if self.kv_levers.word == KvHost::Experts {
+            self.lent.took(freed.bytes);
         }
-        if self.giveback.mode() == KvGiveback::Reset {
-            self.giveback.push(Elastic::GiveBack {
-                site: "fit",
-                asked,
-                freed: *freed,
-            });
-        }
+        self.note_fit(Elastic::GiveBack {
+            site: "fit",
+            asked,
+            freed: *freed,
+        });
     }
 
-    /// On an elastic load, the bytes its fills backed past what every give-back returned: what
-    /// the fill holds above the plan, the stage card's keep and its granule.
-    fn fill_held(&self) -> Option<FillHeld> {
-        self.elastic_moves.as_ref()?;
-        Some(FillHeld {
-            held: self
-                .elastic
-                .fill_bytes
-                .saturating_sub(self.elastic.give_back_bytes),
+    /// The more of two: on an elastic load the bytes its fills backed past what every give-back
+    /// returned, what the fill holds above the plan; and what the machine gives up for planes that
+    /// would lie on the host ([`Body38::planes_yield`]), the fill's slots among them. Under the
+    /// stage card's keep and by its granule; `None` where neither is anything.
+    fn fit_yield(&self) -> Result<Option<FitYield>, GpuError> {
+        let filled = match self.elastic_moves {
+            Some(_) => (self.elastic.fill_bytes).saturating_sub(self.elastic.give_back_bytes),
+            None => 0,
+        };
+        let gives = filled.max(self.planes_yield()?);
+        Ok((gives > 0).then_some(FitYield {
+            gives,
             keep: self.kv_levers.keep,
             page: self.card_page,
-        })
+        }))
     }
 
     fn card_free(&self, keep: CardKeep) -> Result<u64, GpuError> {
         keep.free(self.engine.context())
     }
 
-    /// A refused fill-first take-back is kept for the seat's record as a hold at site `fit`.
-    fn fill_refused(&mut self, asked: u64, why: &GpuError) {
-        if let Some(moves) = self.elastic_moves.as_mut() {
-            moves.push(Elastic::Held {
-                site: "fit",
-                why: format!("the fill's take-back of {asked} B was refused: {why}"),
-            });
-        }
+    /// A refused ask of the experts is kept for the seat's record as a hold at site `fit`.
+    fn yield_refused(&mut self, asked: u64, why: &GpuError) {
+        self.note_fit(Elastic::Held {
+            site: "fit",
+            why: format!("the fit's ask of {asked} B off the experts was refused: {why}"),
+        });
     }
 }
 
 impl ElasticBody for Body38 {
     fn fill_expert_bytes(&mut self, room: u64) -> Result<FilledBytes, GpuError> {
+        self.settle_bulk()?;
         let t = Instant::now();
         let Some(ResidencyParts { glue, hybrid, .. }) = self.residency_parts() else {
             return Err(GpuError::state(
@@ -7664,6 +7944,8 @@ impl ElasticBody for Body38 {
             ));
         };
         let filled = glue.fill_bytes(hybrid, room)?;
+        // Whatever asked for them, slots that are back are lent no more.
+        self.lent.back(filled.bytes);
         self.giveback.phases.fill = t.elapsed();
         if let Some(m) = self.hybrid.swap() {
             self.giveback.phases.fill_phases = m.last_fill_phases();
@@ -7676,10 +7958,20 @@ impl ElasticBody for Body38 {
         })
     }
 
+    /// A reset's give-back ([`KvGiveback::Reset`]) puts the whole card set back to the seed; a lent
+    /// room's fills the slots that came back and moves no expert on the card.
     fn seed_filled(&mut self) -> Result<(), GpuError> {
         let stream = Arc::clone(&self.engine);
         let t = Instant::now();
-        let report = HostServed::residency_reset(self, &stream)?;
+        let report = match self.giveback.mode() {
+            KvGiveback::Reset => HostServed::residency_reset(self, &stream)?,
+            KvGiveback::Off => {
+                self.residency_ready()?;
+                let filled = self.hybrid.swap_refill(&stream);
+                self.residency_moved()?;
+                Some(filled?)
+            }
+        };
         self.giveback.phases.seed = t.elapsed();
         if let Some(m) = self.hybrid.swap() {
             self.giveback.phases.seed_phases = m.last_reset_phases();
@@ -7729,6 +8021,104 @@ impl ElasticBody for Body38 {
 }
 
 impl Body38 {
+    /// The stage card's bytes the residency machine gives up for planes that would lie on the host
+    /// otherwise ([`crate::host::swap::SwapMachine::planes_bytes`]): under
+    /// `BLOOMERY_KV_HOST=experts`, which a load that cannot is refused at its open
+    /// ([`experts_make_room`]); 0 under any other word. An expert that makes way takes on the host
+    /// the room the plan counted there for the pages it makes way for.
+    ///
+    /// # Errors
+    ///
+    /// The machine's refusal to count what it holds.
+    pub fn planes_yield(&self) -> Result<u64, GpuError> {
+        match self.hybrid.swap() {
+            Some(m) if self.kv_levers.word == KvHost::Experts => m.planes_bytes(),
+            _ => Ok(0),
+        }
+    }
+
+    /// The room the experts lent the planes and have not back.
+    #[must_use]
+    pub fn kv_lent(&self) -> LentRoom {
+        self.lent
+    }
+
+    /// The positions whose pages the reset of the live sequence, its rows still counted, keeps
+    /// backed: what the give-back's mode says ([`KvGiveback::keeps`]), less where the experts lent
+    /// the planes room. That goes back at this reset once the load has run long enough without it
+    /// ([`LentRoom::ended`]), and then the sequences since keep what they used. A load of several slots
+    /// keeps the plan's floor alone while the room is out: the pages of a slot that waits are seen
+    /// by no other slot's reset, and free they can go back at any.
+    ///
+    /// # Errors
+    ///
+    /// The card's free bytes unreadable.
+    fn reset_within(&mut self) -> Result<usize, GpuError> {
+        self.lent_ends = false;
+        let mode = self.giveback.mode();
+        let within = mode.keeps(self.kv_floor, self.ran_short);
+        if self.lent.bytes() == 0 || mode == KvGiveback::Reset {
+            return Ok(within);
+        }
+        let floor = self.kv_floor.unwrap_or(0).min(self.ctx);
+        let reach = reached(floor, self.held);
+        let past = self.planes_past(reach);
+        let free = self.card_free(self.kv_levers.keep)?;
+        let spare = past + free.saturating_sub(self.kv_levers.keep.margin);
+        // A sequence that ran short needs more than the card had.
+        let spare = if self.ran_short { 0 } else { spare };
+        let ends = self.lent.ended(reach as u64, spare);
+        self.lent_ends = ends.is_some();
+        let keeps = match ends {
+            _ if self.slots_planned > 1 => floor,
+            Some(used) => usize::try_from(used).unwrap_or(usize::MAX),
+            None => usize::MAX,
+        };
+        Ok(within.min(keeps))
+    }
+
+    /// The room the experts lent, back where this reset said so ([`Body38::reset_within`]): the
+    /// slots they gave up backed again from what the card has past its margin and the pages the
+    /// floors of the slots still ask, `parked_keep` the other ones', and the warmest experts off
+    /// the card copied in ([`ElasticBody::seed_filled`]). What finds no room stays lent and waits
+    /// its time again.
+    ///
+    /// # Errors
+    ///
+    /// The card's free bytes unreadable, and a copy's failure after the slots are backed.
+    fn lent_back(&mut self, parked_keep: u64) -> Result<(), GpuError> {
+        if !std::mem::take(&mut self.lent_ends) {
+            return Ok(());
+        }
+        let t = Instant::now();
+        let floor = self.kv_floor.unwrap_or(0).min(self.ctx);
+        let live_keep: u64 = self.stores.iter().map(|s| s.unbacked_within(floor)).sum();
+        let keep = (self.kv_levers.keep.margin)
+            .saturating_add(live_keep)
+            .saturating_add(parked_keep);
+        let free = self.card_free(self.kv_levers.keep)?;
+        let rule = GiveBackRule::lent(self.lent.bytes());
+        let mut moves = Vec::new();
+        let done = give_back(self, LENT_SITE, (free, keep), rule, |e| moves.push(e));
+        self.lent.back(0);
+        self.giveback.extend(moves);
+        self.giveback.phases.body += t.elapsed();
+        done
+    }
+
+    /// A K/V fit's move or refusal kept for the seat's record: an elastic load's with its settles',
+    /// and with the resets' ([`Body38::take_giveback_moves`]) under `--kv-giveback reset` and, on a
+    /// load that is not elastic, under the word whose experts lend the planes room.
+    fn note_fit(&mut self, e: Elastic) {
+        let lends = self.elastic_moves.is_none() && self.kv_levers.word == KvHost::Experts;
+        if lends || self.giveback.mode() == KvGiveback::Reset {
+            self.giveback.push(e.clone());
+        }
+        if let Some(moves) = self.elastic_moves.as_mut() {
+            moves.push(e);
+        }
+    }
+
     /// Whether a reset restores what the sequence it ends demoted ([`KvGiveback`]); the setting
     /// a load starts with is [`KvGiveback::Off`].
     #[must_use]
@@ -7780,7 +8170,8 @@ impl Body38 {
         self.giveback.seeded()
     }
 
-    /// The moves recorded for `--kv-giveback reset`, oldest first, emptied by the call.
+    /// The moves of the K/V fits and of the resets' give-backs ([`Body38::note_fit`]), oldest
+    /// first, emptied by the call.
     pub fn take_giveback_moves(&mut self) -> Vec<Elastic> {
         self.giveback.take_moves()
     }
@@ -7830,6 +8221,7 @@ impl ChainBody for Body38 {
 
     /// The stores' pages through the common loop ([`Body38::fit_stores`]).
     fn grow(&mut self, pos: usize, rows: usize) -> Result<(), GpuError> {
+        self.lent.ran();
         self.fit_stores(pos, rows)
     }
 
@@ -8032,10 +8424,10 @@ impl ChainBody for Body38 {
     /// step first; the pages of the planes and the pooled keys past the rows
     /// the ended sequence reached give their memory back, as do the draft
     /// store's ([`Store38::settle`]), every page past the plan's floor of a
-    /// sequence whose growth was refused ([`KvGiveback::keeps`]) and, once no
-    /// parked slot has rows on the host, every page of the K/V stage and the host
-    /// pages of this slot's planes the card then has room for
-    /// ([`Body38::host_pages_back`]).
+    /// sequence whose growth was refused and those of a room the experts have
+    /// back ([`Body38::reset_within`]) and, once no parked slot has rows on the
+    /// host, every page of the K/V stage and the host pages of this slot's planes
+    /// the card then has room for ([`Body38::host_pages_back`]).
     /// Synchronizes: the engine stream waited for within
     /// [`crate::host::ENGINE_BOUND`] before zeroing the stores and at
     /// the end ([`crate::host::await_done`]).
@@ -8045,10 +8437,11 @@ impl ChainBody for Body38 {
         self.giveback.phases = GivePhases::default();
         let stream = gpu.stream();
         let t_settle = Instant::now();
+        self.settle_bulk()?;
         self.hybrid.settle(stream)?;
         self.giveback.phases.settle = t_settle.elapsed();
         crate::host::await_done(WHAT, || stream.query()).map_err(|e| self.hybrid.noted(e))?;
-        let within = (self.giveback.mode()).keeps(self.kv_floor, self.ran_short);
+        let within = self.reset_within()?;
         let t_clear = Instant::now();
         for s in &mut self.stores {
             if let Store38::Rec(rec) = s {
@@ -8112,7 +8505,7 @@ impl ChainBody for Body38 {
 
     fn reset_tail(&mut self, gpu: &Gpu, parked_keep: u64) -> Result<(), GpuError> {
         if self.giveback.mode() != KvGiveback::Reset {
-            return Ok(());
+            return self.lent_back(parked_keep);
         }
         let Some(floor) = self.kv_floor else {
             return Ok(());
@@ -8563,6 +8956,12 @@ impl Body38 {
 impl TierBody for Body38 {
     type Experts = HostRun;
 
+    /// The slots the last long prompt lent hold their experts again, and the card's experts are those
+    /// it chose ([`Body38::settle_bulk`]).
+    fn residency_ready(&mut self) -> Result<(), GpuError> {
+        self.settle_bulk()
+    }
+
     /// An elastic load's live counts follow the map after a boundary, a reset or a reseed (a
     /// promotion into a withdrawn-then-filled slot and a reset both move the count a fill
     /// leaves alone); a load that is not elastic keeps the counts it loaded with.
@@ -8799,8 +9198,19 @@ impl Body38 {
     }
 }
 
-/// Where an end mark's copies run ([`Body38::copy_end_mark`]): a stream of
-/// their own and an event a layer the walk records ([`WideParts::done`]).
+/// The refusal of stores that stand nowhere ([`LOST`]), asked for position `pos`.
+fn lost(what: &'static str, pos: u32) -> GpuError {
+    GpuError::shape(
+        what,
+        format!(
+            "position {pos}: a prompt call failed part-way and the stores stand nowhere; reset"
+        ),
+    )
+}
+
+/// Where a prompt's checkpoints leave the card: a stream of their own, and for
+/// a ubatch's end mark ([`Body38::copy_end_mark`]) an event a layer its walk
+/// records ([`WideParts::done`]).
 struct EndMarker {
     copy: Arc<CudaStream>,
     done: Vec<CudaEvent>,
@@ -9611,6 +10021,26 @@ mod tests {
         for (lacks, unmade, want) in [(vec![0, 3], 0, 3), (vec![0, 3], 2, 19), (vec![], 1, 8)] {
             assert_eq!(floors_to_come(lacks.into_iter(), unmade, 8), want);
         }
+    }
+
+    /// The reset behind a walk that failed part-way gives the experts their room back like any other whose
+    /// sequence ran without it: its stores stand nowhere, which is no position past every one.
+    ///
+    /// FAIL-first: [`super::LOST`] read as a position reds the last row of the first check, and the room's
+    /// answer is then `u32::MAX` positions to keep the pages of.
+    #[test]
+    fn stores_that_stand_nowhere_reached_the_floor() {
+        use super::{LOST, LentRoom, reached};
+        use model::placement::elastic::LENT_STEPS;
+        for (held, want) in [(9_000, 9_000), (100, 4_096), (LOST, 4_096)] {
+            assert_eq!(reached(4_096, held), want, "the stores at {held}");
+        }
+        const PAGES: u64 = 64 << 21;
+        let mut lent = LentRoom::default();
+        lent.took(PAGES);
+        (0..LENT_STEPS).for_each(|_| lent.ran());
+        let keeps = lent.ended(reached(4_096, LOST) as u64, PAGES);
+        assert_eq!(keeps, Some(4_096));
     }
 
     /// The bisection stops at the last position its rule holds of: the first, one inside, the last.

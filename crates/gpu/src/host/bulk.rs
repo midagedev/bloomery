@@ -238,6 +238,8 @@ pub struct HeldFailure {
     /// The layer it took; `usize::MAX` before.
     layer: AtomicUsize,
     released: AtomicBool,
+    /// The passes ended with no failure of theirs since ([`BulkLane::end_pass`]).
+    ended: AtomicUsize,
 }
 
 impl HeldFailure {
@@ -246,6 +248,7 @@ impl HeldFailure {
             from,
             layer: AtomicUsize::new(usize::MAX),
             released: AtomicBool::new(false),
+            ended: AtomicUsize::new(0),
         }
     }
 
@@ -253,6 +256,13 @@ impl HeldFailure {
     #[must_use]
     pub fn layer(&self) -> Option<usize> {
         Some(self.layer.load(Ordering::Acquire)).filter(|&l| l != usize::MAX)
+    }
+
+    /// The passes that asked for a failure at their end and found none ([`BulkLane::end_pass`]): none of
+    /// them finds the one released behind this reading.
+    #[must_use]
+    pub fn ended(&self) -> usize {
+        self.ended.load(Ordering::Acquire)
     }
 
     /// Let the held copies fail; no later copy is held.
@@ -982,6 +992,9 @@ impl BulkLane {
     pub fn end_pass<T>(&self, gpu: &Gpu, ran: Result<T, GpuError>) -> Result<T, GpuError> {
         let failures = &self.shared.failures;
         if !failures.outrank(ran.as_ref().err()) {
+            if let Some(held) = &self.held {
+                held.ended.fetch_add(1, Ordering::AcqRel);
+            }
             return ran;
         }
         self.drain("BulkLane::end_pass")?;
@@ -1744,6 +1757,25 @@ impl Rooms {
     #[must_use]
     pub const fn taken<T>(len: usize) -> usize {
         (len * size_of::<T>()).next_multiple_of(ALIGN)
+    }
+
+    /// The bytes `cut` takes of a room, by cutting one of no memory.
+    ///
+    /// # Safety
+    /// `cut` enqueues nothing over its views and keeps none.
+    pub(crate) unsafe fn bytes_of<T>(
+        ctx: &Arc<CudaContext>,
+        cut: impl FnOnce(&mut Rooms) -> Result<T, GpuError>,
+    ) -> Result<usize, GpuError> {
+        let mut room = Rooms {
+            base: ALIGN as u64,
+            bytes: usize::MAX >> 1,
+            at: 0,
+            views: 0,
+            ctx: Arc::clone(ctx),
+        };
+        drop(cut(&mut room)?);
+        Ok(room.at)
     }
 
     /// Bytes left.
