@@ -1,0 +1,4 @@
+# FUNCTION: FROM @@ TO, one place of the code and what comes instead. tools/prove.py --broken expects a refusal.
+tail_bytes: n.div_ceil(2) @@ (n / 2)
+tail_bytes: .next_multiple_of(page) @@ 
+tail_room: .saturating_sub(from) @@ .saturating_sub(to)

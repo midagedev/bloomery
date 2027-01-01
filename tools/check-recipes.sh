@@ -158,6 +158,9 @@ smoke_tier_guard "$JF" "$HERE/tools/fixture-dirs.tsv" "$HERE/tools/ref/ref-paths
 python3 "$HERE/tools/check-device-index.py" --self-test > /dev/null
 python3 "$HERE/tools/check-device-index.py" >&2
 
+# The guards docs/guarantees.md names are all there.
+"$HERE/tools/check-guarantees.sh" >&2
+
 if command -v just > /dev/null 2>&1; then
   just --justfile "$JF" --summary > /dev/null
 fi

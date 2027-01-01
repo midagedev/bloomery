@@ -1,0 +1,44 @@
+5 passes of 107 launches over 4 layers; measured 828 us (mean)
+bound 1, bytes        432 us (721 MB)
+bound 2, path         414 us
+bound 3, schedule     603 us (0 of it waits for the host)
+
+role             launches     us  on path     MB   GB/s  gain at the rate, us
+attn_down               5     28       28     13    470                    20
+ffn_down                4     24       24      9    373                    19
+expert_gate_up          4     56       56     71   1268                    13
+router                  4     51       18      8    165                    13
+attn_up                 5     36       20     13    365                    12
+delta                   3     13       13      0      0                    11
+attend                  1     10       10      0      0                    10
+attn_norm               5     11       11      0     12                     8
+expert_down             4     66       34     44    663                     8
+ffn_norm                4      9        9      0     15                     7
+ffn_up                  4     35       12      9    255                     7
+qkv                     3     29       24     28    957                     7
+indexer                 1     18       11      7    389                     6
+norm_gate               3      8        8      0      0                     6
+out                     4     25       19     23    927                     6
+qsa                     4     11       11      0      0                     6
+quant                  12     21        8      0      0                     6
+conv                    3     16        7      0     25                     5
+ple_conv                1      6        6      0      0                     5
+tail                    2      6        6      0      0                     5
+ple_gate                1      3        3      0      0                     3
+embed                   1      1        1      0      0                     1
+merge                   1      2        2      0      0                     1
+ba                      3     19        0      1     41                     0
+combine                 1      1        1      0      0                     0
+ple_key                 1     31        0     34   1087                     0
+ple_value               1     17        0      8    487                     0
+q                       1     13        0      9    670                     0
+qk_norm                 1      2        0      0      0                     0
+shared_down             4     19        0      4    234                     0
+shared_gate_up          8     28        0      9    317                     0
+swiglu                  4      5        0      0      0                     0
+z                       3     17        0     14    806                     0
+output                  1    249      249    417   1675                     1
+
+the card runs nothing for 193 us a pass, ended by:
+   185.9  hc_gated_combine_4
+     6.7  (gaps up to 1 us)

@@ -88,6 +88,8 @@ speed claim adds its row there, in the same pull request as its card.
     crates/device/      device contract: buffers, windows, streams, events, fault word, census (pure)
     crates/metal/       Metal backend (macOS only)
     crates/oxide-ice-unroll/  compiler-bug reproducer excluded from workspace
+    docs/guarantees.md  what is proved, model checked or held by a gate, and how to run it: keep its rows true
+    proof/              the proofs (tools/prove.py) and protocol models (tools/model-check.sh) it names
     tools/verify.py     <0.1 s pure-crate list, host-nightly list, and git-diff crate resolver
     tools/box.sh        rsync + ssh workstation runner
     tools/ref/          reference dump harnesses and lease-guarded timing runners

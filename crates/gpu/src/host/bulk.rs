@@ -51,6 +51,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, DeviceCopy, sys};
+use runtime::loan::{Owed, Unsettled};
 
 use super::nvtier::DirectScratch;
 use super::page_hint::{self, HintCounts, Hinter};
@@ -1448,18 +1449,6 @@ pub struct BulkHost {
     plant: Option<(LoanStep, usize)>,
 }
 
-/// What the lent slots still wait for before they hold their experts again.
-enum Owed {
-    /// Nothing: every slot holds the expert the map names.
-    Nothing,
-    /// The end of the call that borrows them.
-    GiveBack,
-    /// Copies that are queued and that no wait has covered.
-    Copies,
-    /// Experts nothing brings back: the way back stopped before every copy was queued.
-    Lost(String),
-}
-
 /// Where a loan can stop: its span's mapping, and the two walks over its lenders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoanStep {
@@ -1478,7 +1467,7 @@ impl BulkHost {
             lane,
             loan,
             read: ctx.new_event_with_flags(None)?,
-            owed: Owed::Nothing,
+            owed: Owed::default(),
             plant: None,
         })
     }
@@ -1553,7 +1542,7 @@ impl BulkHost {
             lease.rest();
             return Err(e);
         }
-        self.owed = Owed::GiveBack;
+        self.owed.borrowed();
         // SAFETY: as `begin`'s.
         let mut rooms = unsafe { Rooms::over(&span, stream.context()) };
         // Past `bytes` the span is slots this call did not borrow.
@@ -1568,10 +1557,7 @@ impl BulkHost {
     pub fn give_back(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
         let plant = self.planted(LoanStep::GiveBack);
         let queued = self.queue_back(stream, plant);
-        self.owed = match &queued {
-            Ok(()) => Owed::Copies,
-            Err(e) => Owed::Lost(e.to_string()),
-        };
+        self.owed.gave_back(&queued);
         queued
     }
 
@@ -1660,21 +1646,19 @@ impl BulkHost {
     /// [`BulkLane::take_failure`]).
     pub fn settle(&mut self) -> Result<(), GpuError> {
         const WHAT: &str = "BulkHost::settle";
-        match &self.owed {
-            Owed::Nothing => Ok(()),
-            Owed::GiveBack => Err(GpuError::state(
-                WHAT,
-                "the end of the prompt call that borrows the slots",
-            )),
-            Owed::Copies => {
-                self.lane.finish()?;
-                self.owed = Owed::Nothing;
-                if let Some(lease) = &self.loan.lease {
+        match self.owed.settle(|| self.lane.finish()) {
+            Ok(waited) => {
+                if let (true, Some(lease)) = (waited, &self.loan.lease) {
                     lease.rest();
                 }
                 Ok(())
             }
-            Owed::Lost(why) => Err(GpuError::protocol(
+            Err(Unsettled::Open) => Err(GpuError::state(
+                WHAT,
+                "the end of the prompt call that borrows the slots",
+            )),
+            Err(Unsettled::Copies(e)) => Err(e),
+            Err(Unsettled::Lost(why)) => Err(GpuError::protocol(
                 WHAT,
                 format!(
                     "the experts of the slots a prompt call lent: their way back failed ({why}), \

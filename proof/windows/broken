@@ -1,0 +1,9 @@
+# FUNCTION: FROM @@ TO, one place of the code and what comes instead. tools/prove.py --broken expects a refusal.
+wide: geo::STREAMS * self.hidden @@ self.hidden
+w_pitch: self.n_used + 1 @@ self.n_used
+rows: r0 * stride @@ r0
+record_rows: _ => None @@ _ => Some(tok)
+of: res: Span::rows(r0, m, wide) @@ res: Span::rows(0, m, wide)
+of: hsum: Span::rows(r0, m, hidden) @@ hsum: Span::rows(r0, m, wide)
+carry_lens: .div_ceil(2) @@ .div_ceil(4)
+carry_lens: rows * geo::STREAMS @@ rows
