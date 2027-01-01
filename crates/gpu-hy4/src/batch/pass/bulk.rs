@@ -20,7 +20,9 @@
 //!
 //! The copies choose no expert for the card, as the units' pass does while it streams. A call that begins a
 //! sequence therefore has the card's experts chosen behind it, by what its last rows routed to
-//! ([`bloomery_gpu::host::reseat`]).
+//! ([`bloomery_gpu::host::reseat`]). Neither that pick nor the lent slots' way back holds the call's own
+//! token: both are made ahead of the next thing that reads or moves the card's experts
+//! ([`Body::settle_bulk`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -104,7 +106,11 @@ pub(crate) struct BulkPrompt {
     /// Why the last long call was not the widest walks.
     went: Went,
     took: BulkTook,
+    /// The last call began a sequence and came to its end: the card's experts are to be chosen by its rows.
+    picks: bool,
     did: Option<Reseated>,
+    /// The engine stream, which the pick's copies wait on.
+    engine: Arc<CudaStream>,
 }
 
 /// A call's walks: how many, the rows each holds at most, and whether the call begins a sequence.
@@ -413,8 +419,8 @@ impl BulkPrompt {
 }
 
 /// The call of `n` ids from `model`'s position as walks of `rows` rows of whole layers
-/// ([`Body::whole_walk`]), inside the residency pass its caller opened: the token behind the last row, and
-/// behind a call that begins a sequence the card's experts chosen again.
+/// ([`Body::whole_walk`]), inside the residency pass its caller opened: the token behind the last row. A call
+/// that begins a sequence owes the pick of the card's experts ([`Body::settle_bulk`]).
 pub(super) fn whole_call(
     model: &mut GpuModel<Body>,
     (pass, what): (&PassCall<'_>, &'static str),
@@ -430,14 +436,8 @@ pub(super) fn whole_call(
         body.bulk = Some(bulk);
         ran
     })?;
-    if begins {
-        let (gpu, _, body) = model.body_parts(what)?;
-        if let Err(e) = body.reseat_behind(gpu.stream()) {
-            // The caller gets no token for the rows the stores took: the call failed part-way, and a reset
-            // is what follows it.
-            body.held = u32::MAX;
-            return Err(e);
-        }
+    if let Some(bulk) = model.body_parts(what)?.2.bulk.as_deref_mut() {
+        bulk.picks = begins;
     }
     Ok(token)
 }
@@ -538,7 +538,9 @@ impl Body {
             open: None,
             went: Went::default(),
             took: BulkTook::default(),
+            picks: false,
             did: None,
+            engine: gpu.stream_handle(),
         }));
         Ok(Ok(format!(
             "lent_bytes={need} wide_bytes={wide} walk_rows={} least={}",
@@ -563,8 +565,8 @@ impl Body {
         })
     }
 
-    /// What the pick behind the last call that began a sequence did; `None` where none ran since the last
-    /// reading.
+    /// What the pick behind the last call that began a sequence did, once something after the call made it
+    /// ([`Body::settle_bulk`]); `None` where none ran since the last reading.
     pub fn take_bulk_reseat(&mut self) -> Option<Reseated> {
         self.bulk.as_deref_mut()?.did.take()
     }
@@ -604,6 +606,7 @@ impl Body {
     /// A gate's read of the card's experts ([`BulkLayers::card_digests`]). Refused by name: a load with no
     /// long prompt armed.
     pub fn card_digests(&mut self, gpu: &Gpu) -> Result<BTreeMap<(usize, u32), u64>, GpuError> {
+        self.settle_bulk()?;
         let (Some(bulk), Some(placed)) = (self.bulk.as_deref_mut(), self.placed.as_ref()) else {
             return Err(SIDE);
         };
@@ -611,13 +614,18 @@ impl Body {
         bulk.layers.card_digests(machine, gpu.stream())
     }
 
-    /// Wait until the slots the last long prompt lent hold their experts again ([`BulkLayers::settle`]):
-    /// before anything reads or moves the card's experts.
+    /// Wait until the slots the last long prompt lent hold their experts again ([`BulkLayers::settle`]), and
+    /// make the pick it still owes ([`Body::pick_behind`]): before anything reads or moves the card's
+    /// experts.
     pub(crate) fn settle_bulk(&mut self) -> Result<(), GpuError> {
-        match self.bulk.as_deref_mut() {
-            Some(b) => b.layers.settle(),
-            None => Ok(()),
+        let Some(bulk) = self.bulk.as_deref_mut() else {
+            return Ok(());
+        };
+        bulk.layers.settle()?;
+        if std::mem::take(&mut bulk.picks) {
+            self.pick_behind()?;
         }
+        Ok(())
     }
 
     /// The rows of each walk of a call of `n` ids that streams whole layers; `None` where the units run it:
@@ -667,6 +675,7 @@ impl Body {
     /// Begin a call of `n` ids at `start` in walks of `rows`: whether it begins a sequence, which is read
     /// once, before anything of the call runs.
     fn begin_whole(&mut self, start: u32, (n, rows): (usize, usize)) -> Result<bool, GpuError> {
+        self.settle_bulk()?;
         let (Some(bulk), Some(placed)) = (self.bulk.as_deref_mut(), self.placed.as_mut()) else {
             return Err(SIDE);
         };
@@ -686,17 +695,21 @@ impl Body {
         Ok(begins)
     }
 
-    /// The card's experts by the rows the call just routed ([`bloomery_gpu::host::reseat`]): the lent slots
-    /// hold theirs again first, and a move is made that pays back within [`TOKENS`] tokens.
-    fn reseat_behind(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+    /// The pick a call that began a sequence owes: the card's experts by the rows it routed
+    /// ([`bloomery_gpu::host::reseat`]), the lent slots holding theirs again. A move is made that pays back
+    /// within [`TOKENS`] tokens.
+    ///
+    /// # Errors
+    /// The machine's, behind which every layer keeps the set it had: the error is the call's that came for
+    /// the experts, which has launched nothing, and the stores stand where the prompt left them.
+    fn pick_behind(&mut self) -> Result<(), GpuError> {
         let (Some(bulk), Some(placed)) = (self.bulk.as_deref_mut(), self.placed.as_mut()) else {
             return Err(SIDE);
         };
-        bulk.layers.settle()?;
         bulk.tail.close()?;
         let (tail, hosted) = (&bulk.tail, &bulk.hosted);
         bulk.did = placed.shell.hybrid.reseat(
-            stream,
+            &bulk.engine,
             (hosted.iter().copied(), N_EXPERT),
             Policy::Pays { tokens: TOKENS },
             |l, counts| {
