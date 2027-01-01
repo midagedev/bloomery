@@ -651,12 +651,13 @@ mod tests {
         }
     }
 
-    /// A 32-value block's five words cover its file block and its codes, for every block of a row: the words
-    /// [`FileRows::at`] names, against the block cut out of the bytes. Mutants: `at` without the division (Q2_0),
+    /// A 32-value block's five words cover its file block, for every block of a row: the words [`FileRows::at`]
+    /// names, against the block cut out of the bytes. Q2_0's codes too; IQ4_NL looks its codes up by `prmt`, which
+    /// runs on a card alone (`gate_gemm --case down_pairs` holds them). Mutants: `at` without the division (Q2_0),
     /// the half taken from the block's place in its step.
     #[test]
     fn a_blocks_words_are_its_file_blocks() {
-        fn holds<R: FileRows>(own: impl Fn(&[u8], usize) -> Vec<i8>) {
+        fn holds<R: FileRows>(decoded: impl Fn([u32; 5], usize, usize, &[u8])) {
             let blocks = 40usize;
             let bytes: Vec<u8> = (0..blocks / R::HOLDS * R::BYTES)
                 .map(|i| (i * 37 + i / 7) as u8)
@@ -673,29 +674,25 @@ mod tests {
                 let x = R::at(b as u32) as usize;
                 let a = x / 4;
                 let five: [u32; 5] = std::array::from_fn(|i| words[a + i]);
-                let (d, c) = R::decode(five, x, b);
                 let file = &bytes[b / R::HOLDS * R::BYTES..][..R::BYTES];
-                assert_eq!(d, u16::from_le_bytes([file[0], file[1]]), "block {b}");
-                let codes: Vec<i8> = c
-                    .iter()
-                    .flat_map(|w| w.to_le_bytes())
-                    .map(|v| v as i8)
-                    .collect();
-                assert_eq!(codes, own(file, b), "block {b}");
+                let covered: Vec<u8> = five.iter().flat_map(|w| w.to_le_bytes()).collect();
+                assert_eq!(&covered[x % 4..][..R::BYTES], file, "block {b}");
+                decoded(five, x, b, file);
             }
         }
-        holds::<Q2_0Rows>(|file, b| {
-            (32 * (b % 2)..32 * (b % 2) + 32)
+        holds::<Q2_0Rows>(|five, x, b, file| {
+            let (d, c) = Q2_0Rows::decode(five, x, b);
+            assert_eq!(d, u16::from_le_bytes([file[0], file[1]]), "block {b}");
+            let codes: Vec<i8> = c
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .map(|v| v as i8)
+                .collect();
+            let own: Vec<i8> = (32 * (b % 2)..32 * (b % 2) + 32)
                 .map(|j| ((file[2 + j / 4] >> (2 * (j % 4))) & 3) as i8 - 1)
-                .collect()
+                .collect();
+            assert_eq!(codes, own, "block {b}");
         });
-        holds::<Iq4NlRows>(|file, _| {
-            let of = |n: u8| gguf::iq_tables::KVALUES_IQ4NL[usize::from(n)];
-            let (lo, hi) = (
-                file[2..].iter().map(|&v| of(v & 15)),
-                file[2..].iter().map(|&v| of(v >> 4)),
-            );
-            lo.chain(hi).collect()
-        });
+        holds::<Iq4NlRows>(|_, _, _, _| ());
     }
 }
