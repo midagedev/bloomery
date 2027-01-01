@@ -3528,7 +3528,7 @@ impl HcWideKernels {
     /// without room for its form of `mixed` are refused by name before any
     /// launch. Asynchronous, allocation-free.
     pub fn enqueue_mix(&self, stream: &CudaStream, a: WideMixArgs<'_>) -> Result<(), GpuError> {
-        self.enqueue_mix_in(stream, DownTile::Whole, a)
+        self.enqueue_mix_in(stream, DownTile::Fine, a)
     }
 
     /// [`HcWideKernels::enqueue_mix`] whose down, where it is the dense BF16
