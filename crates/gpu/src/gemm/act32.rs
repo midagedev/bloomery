@@ -1249,18 +1249,38 @@ pub(crate) unsafe fn quant32_group(
     let b = 4 * g + (lane >> 3);
     let (word, sum, dv, refused) = quant32_lane(v, lane);
     if b < blocks {
-        // SAFETY: b < blocks <= 2·steps, so word 8b + i < 16·steps and entry
-        // b < 2·steps of column col, inside the planes by this fn's contract;
-        // one lane writes each word, lane 0 of the octet each scale and sum.
-        unsafe {
-            *q.get_unchecked_mut(col * 16 * steps + 8 * b + i) = word;
-            if i == 0 {
-                *d.get_unchecked_mut(col * 2 * steps + b) = dv;
-                *s.get_unchecked_mut(col * 2 * steps + b) = sum;
-            }
-        }
+        // SAFETY: b < blocks <= 2·steps of column col, inside the planes by
+        // this fn's contract; word i of the block is this lane's alone.
+        unsafe { quant32_store((word, sum, dv), (col, b, i), steps, q, d, s) };
     }
     refused && b < blocks
+}
+
+/// Word `i` of block `b` of column `col`, and with word 0 the block's code
+/// sum and scale, from [`quant32_lane`]'s `(word, sum, d)`.
+///
+/// # Safety
+///
+/// `q`, `d`, `s` hold `16 · steps`, `2 · steps`, `2 · steps` entries of
+/// column `col`, `b < 2 · steps`, `i < 8`, and one thread writes the word.
+#[inline(always)]
+pub(super) unsafe fn quant32_store(
+    (word, sum, dv): (u32, i32, f32),
+    (col, b, i): (usize, usize, usize),
+    steps: usize,
+    q: &mut cuda_device::DisjointSlice<u32>,
+    d: &mut cuda_device::DisjointSlice<f32>,
+    s: &mut cuda_device::DisjointSlice<i32>,
+) {
+    // SAFETY: word 8b + i < 16·steps and entry b < 2·steps of column col,
+    // inside the planes by this fn's contract.
+    unsafe {
+        *q.get_unchecked_mut(col * 16 * steps + 8 * b + i) = word;
+        if i == 0 {
+            *d.get_unchecked_mut(col * 2 * steps + b) = dv;
+            *s.get_unchecked_mut(col * 2 * steps + b) = sum;
+        }
+    }
 }
 
 /// Lane ℓ's share of its octet's 32-value block, the four values `v` of

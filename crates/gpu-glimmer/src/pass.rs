@@ -147,6 +147,13 @@ impl PassShape {
             .or((dense == Some(DenseArm::Split)).then_some("pass-mlp-split"))
             .or(held);
         let (weights, why) = PassWeights::settle(weights, held);
+        if matches!(weights, PassWeights::Fp8 | PassWeights::Fp8Shared) {
+            return Err(shape(format!(
+                "BLOOMERY_PASS_WEIGHTS={}: no prompt of this model leaves a low-bit matrix at the file's values for MXFP8 to \
+                 stand in for; fp4 reads them all, file none",
+                weights.as_str()
+            )));
+        }
         if weights == PassWeights::File {
             let shape_of = PassShape::served_on(on.fused, on.integrated, rows, dense);
             return Ok((shape_of, why));

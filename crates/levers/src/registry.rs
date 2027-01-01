@@ -8,7 +8,9 @@
 //! every `BLOOMERY_*` name under `tools/`, in the justfile and in `.cargo/` to
 //! a row.
 
-use crate::{Class, HostLanes, InPlace, Kind, LeverSpec, Phase, Readers, Setter, Site, Unset};
+use crate::{
+    Class, HostLanes, InPlace, Kind, LeverSpec, PassWeights, Phase, Readers, Setter, Site, Unset,
+};
 
 pub const THREADS: &str = "BLOOMERY_THREADS";
 pub const SPIN: &str = "BLOOMERY_SPIN";
@@ -52,6 +54,7 @@ pub const ELASTIC: &str = "BLOOMERY_ELASTIC";
 pub const SPLIT_WALK: &str = "BLOOMERY_SPLIT_WALK";
 pub const BULK_PROMPT: &str = "BLOOMERY_BULK_PROMPT";
 pub const BULK_SHARE: &str = "BLOOMERY_BULK_SHARE";
+pub const BULK_WALK: &str = "BLOOMERY_BULK_WALK";
 pub const BULK_ROUTE: &str = "BLOOMERY_BULK_ROUTE";
 pub const RESEAT: &str = "BLOOMERY_RESEAT";
 pub const ROUTE_TRACE: &str = "BLOOMERY_ROUTE_TRACE";
@@ -162,10 +165,13 @@ pub const PREFILL_BULK_MAX: u64 = 65_536;
 
 /// The largest `BLOOMERY_BULK_SHARE`: the ids of the widest walk.
 pub const BULK_SHARE_MAX: u64 = 16_384;
-/// The smallest and the largest `BLOOMERY_BULK_ROUTE`: a run of a ubatch's card route, and the most whole
-/// ones whose slots, ten a row, one route table takes.
+/// The smallest and the largest `BLOOMERY_BULK_WALK`: the widest ubatch, and the most rows whose slots, ten a
+/// row, one route table takes.
+pub const BULK_WALK_MIN: u64 = 4_096;
+pub const BULK_WALK_MAX: u64 = 40_960;
+/// The smallest `BLOOMERY_BULK_ROUTE`, a run of a ubatch's card route; the largest is the widest walk.
 pub const BULK_ROUTE_MIN: u64 = 2_048;
-pub const BULK_ROUTE_MAX: u64 = 12_288;
+pub const BULK_ROUTE_MAX: u64 = BULK_WALK_MAX;
 /// The largest `BLOOMERY_QWEN35_TILE`: the rows of the widest pass (`gpu::model::MAX_PASS_ROWS`).
 pub const QWEN35_TILE_MAX: u64 = 8;
 /// The largest `BLOOMERY_RESEAT`: past an answer's length a move pays for itself on any difference.
@@ -1920,7 +1926,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               lie in the borrowed room too, and where the card's experts lend room for the layers alone \
               the walks are the pass's rows. Qwen3.8-Flash-Next and Qwen4 (the qwen38 seat, a `qwen4exp` \
               file with experts on the host) run it beside any `BLOOMERY_XSTREAM`, in walks of up to \
-              16,384 rows, on calls of 8,192 ids and more, or more where the host's experts take over \
+              40,960 rows (`BLOOMERY_BULK_WALK`), on calls of 8,192 ids and more, or more where the host's experts take over \
               1.1 s to cross the link (the load line's `least=`), and on shorter ones whose ubatches \
               would read K/V on the host in place: no expert off the card, a second card's experts, a \
               card that shares the host's memory, `BLOOMERY_PREFILL=steps` and too few card experts to \
@@ -1953,6 +1959,32 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         },
     },
     LeverSpec {
+        name: BULK_WALK,
+        class: Class::A,
+        kind: Kind::Count {
+            min: BULK_WALK_MIN,
+            max: BULK_WALK_MAX,
+            trim: false,
+        },
+        default: Unset::Means(
+            "the width each call's price asks; the load line's `walk_rows=` is the widest",
+        ),
+        doc: "The most rows of a walk of whole layers (`BLOOMERY_BULK_PROMPT`) on Qwen3.8-Flash-Next and Qwen4 \
+              (the qwen38 seat). Each walk runs the experts once and leaves every expert's last tile part \
+              empty, 49 ms a walk of Flash-Next on an RTX 5090, and a row of the widest borrows 170 kB of \
+              the card's experts for the call, whose way back is ahead of the second token. Unset a call \
+              takes the width where the two cost the least (`runtime::bulk::walk_widths`), or the next one \
+              down that the card's experts lend room for. A number sets the width of every call, and half \
+              of it where the room is short: `16384` beside `BLOOMERY_BULK_ROUTE=8192` is the same-binary \
+              arm. One under the fewest ids a walk pays from leaves the calls whose K/V is on the card to the \
+              ubatches, and the load line says so (`least=none`). The answer's bits are the same at every \
+              width of a walk.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
         name: BULK_ROUTE,
         class: Class::A,
         kind: Kind::Count {
@@ -1960,11 +1992,11 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             max: BULK_ROUTE_MAX,
             trim: false,
         },
-        default: Unset::Means("`8192`"),
+        default: Unset::Means("a whole walk's"),
         doc: "How many rows of a walk of whole layers (`BLOOMERY_BULK_PROMPT`) go through the experts at once \
               on Qwen3.8-Flash-Next and Qwen4 (the qwen38 seat): the more, the fewer of the products' tiles \
               are part empty, and about 119 kB a row is borrowed of the card's experts for the call beside \
-              the layers, 1.0 GB at the default. `2048`, what a run of a ubatch takes, borrows none and runs \
+              the layers. `2048`, what a run of a ubatch takes, borrows none and runs \
               each ubatch's rows on their own, the same-binary arm, as a call does by itself where the \
               card's experts cannot lend the room; the server says so once. The answer's bits are the same \
               at every number.",
@@ -2527,12 +2559,29 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     LeverSpec {
         name: PASS_WEIGHTS,
         class: Class::A,
-        kind: Kind::Words(&["file", "fp4", "fp4-weights", "fp4-rows"]),
-        default: Unset::Means(
-            "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, else `file`",
-        ),
+        kind: Kind::Words(&[
+            "file",
+            "fp4",
+            "fp8",
+            "fp8-shared",
+            "fp4-weights",
+            "fp4-rows",
+        ]),
+        default: Unset::Means(match PassWeights::UNSET_QWEN38 {
+            PassWeights::Fp8 => {
+                "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, `fp8` where a \
+                 Flash-Next load can run it, else `file`"
+            }
+            PassWeights::Fp8Shared => {
+                "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, `fp8-shared` \
+                 where a Flash-Next load can run it, else `file`"
+            }
+            _ => {
+                "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, else `file`"
+            }
+        }),
         doc: "What the matrix products of a long prompt unit read where a site is a low-bit K- or I-quant or \
-              Q2_0 (the Glimmer seat reads it, and a dense Qwen3.5 to Qwen3.8 load). `file` reads the file's \
+              Q2_0 (the Glimmer seat reads it, a dense Qwen3.5 to Qwen3.8 load and a Flash-Next one). `file` reads the file's \
               values, the exact option. `fp4` rounds each such matrix to NVFP4 on the card once a unit of 128 rows \
               or more, into a scratch the layers take turns in, and reads that with FP4 rows: faster, and an \
               accuracy lever, since a prompt's K/V then comes from rounded weights and rows. Steps, short \
@@ -2543,6 +2592,16 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               1.0097 +- 0.0050 (the worst two, technical documents, 0.0161 and 1.024). Against `file` up to 16,384 ids, its \
               IQ2_S file stands at 0.0097 and 1.0062 +- 0.0029, its Q4_K file at 0.0143 and 1.0037 +- 0.0046 (at 65,536, \
               0.0131 and 1.0042 +- 0.0079). \
+              `fp8` and `fp8-shared` round a matrix to MXFP8 instead, under 8-bit rows: slower than `fp4`'s product, faster \
+              than the file's, and closer to it. A Flash-Next load takes the two and refuses the `fp4` words, which move its \
+              answers too far (a mean KL divergence of 0.052 over the mixers alone). `fp8-shared` reads the shared expert's gate \
+              and up so, `fp8` the mixers' projections too, each in every unit of 128 rows or more at any prompt length; the \
+              other sites read the file. Against `file`, over GSQ-RCO IQ3_XXS: `fp8-shared` 0.0081 nat, `fp8` 0.0169. At units of \
+              4,096 rows the first takes about 14 MB of the card and the second 107 MB, which the plan takes from the card's \
+              experts. Unset, such a load runs `file`; Qwen4-35B-A3B, \
+              which runs the same layers, was not scored under either word. On a dense \
+              Qwen3.5 to Qwen3.8 load `fp8` is `fp4`, and the matrices a prompt past 16,384 ids leaves at the file's values are \
+              read as MXFP8, a form not scored. A Glimmer load leaves none and refuses both words. \
               Unset, a Glimmer load runs `fp4` where it can and `file` elsewhere: a build with no native FP4 \
               product, dense blocks that are NVFP4 as they are or of a type with no twin, a projection or a dense block of a \
               type finer than Q4_K (Q5_K, Q6_K; k and v at Q8_0 aside), an integrated card (GB10), a named \

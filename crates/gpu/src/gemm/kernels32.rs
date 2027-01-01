@@ -21,10 +21,13 @@ use super::gemm32::{
     raster_group, raster32,
 };
 use super::grouped::{GEMM_BM, GEMM_NT, GEMM_THREADS, VOTE_WORDS};
-use super::remap::remap_id;
+use super::remap::{
+    Mapped, block_chunk, block_counts, block_scan, column_starts, column_sum, count_walk,
+    expert_tiles, fill_walk, shared_starts,
+};
 use super::route::{
-    GEMM_MAX_EXPERTS, NO_EXPERT, ROUTE_HIST, ROUTE_THREADS, ROUTE_WARPS, even_tile,
-    one_expert_listed, scan_parts, scan_word, tile_parts, tile_word,
+    GEMM_MAX_EXPERTS, ROUTE_HIST, ROUTE_THREADS, ROUTE_WARPS, even_tile, one_expert_listed,
+    scan_parts, scan_word, tile_parts,
 };
 use super::{GEMM_BN, GEMM_SLOT_CAP};
 use crate::GpuError;
@@ -1822,7 +1825,7 @@ mod gemm32_kernels {
     }
 
     /// `gemm_route`'s table (`kernels.rs`) over ids mapped through `map`
-    /// (`remap.rs`, [`remap_id`]): a slot whose id maps to `HOST` is neither
+    /// (`remap.rs`, `remap_id`): a slot whose id maps to `HOST` is neither
     /// counted, listed nor refused; an id at or past `n_map` or a map value
     /// at or past `n_experts` that is not `HOST` raises
     /// [`FaultSite::ExpertId`] and is listed as refused, at the end of
@@ -1876,6 +1879,13 @@ mod gemm32_kernels {
         let per = s_n.div_ceil(chunks).div_ceil(32) * 32;
         let lo = wid * per;
         let hi = (lo + per).min(s_n);
+        let src = Mapped {
+            ids,
+            map,
+            n_map,
+            n_experts,
+            e_n,
+        };
         // SAFETY: each `static mut` is this block's own shared allocation,
         // reached raw; every index below is inside its array and every
         // cross-thread read follows a block or warp barrier.
@@ -1900,30 +1910,10 @@ mod gemm32_kernels {
         }
         thread::sync_threads();
 
-        // Counts, per chunk in slot order: per pass, the lowest lane of each
-        // group of equal mapped ids adds the group's size to its warp's row,
-        // and the refused slots are counted per chunk.
         if wid < chunks {
-            let mut refused = 0u32;
-            let mut base = lo;
-            while base < hi {
-                // SAFETY: hi <= n_slots <= ids.len(), n_map <= map.len().
-                let (id, bad) =
-                    unsafe { remap_id(ids, map, base + lane, hi, n_map, n_experts, e_n) };
-                if bad {
-                    // Raised here only: the fill walk reads each slot again.
-                    fault.raise(FaultSite::ExpertId);
-                }
-                refused += warp::ballot(bad).count_ones();
-                let peers = warp::match_any_sync(u32::MAX, id);
-                if id != NO_EXPERT && peers.trailing_zeros() as usize == lane {
-                    // SAFETY: id < e_n, inside this warp's row; one lane per
-                    // id, and no other warp touches the row.
-                    unsafe { *row.add(id as usize) += peers.count_ones() };
-                }
-                warp::sync_mask(u32::MAX);
-                base += 32;
-            }
+            // SAFETY: hi <= n_slots <= ids.len(), n_map <= map.len(), and the
+            // row of e_n words is this warp's alone.
+            let refused = unsafe { count_walk(src, (lo, hi), row, Some(fault)) };
             if lane == 0 {
                 // SAFETY: wid < chunks <= ROUTE_WARPS; one lane per chunk.
                 unsafe { *bad_at.add(wid) = refused };
@@ -1943,20 +1933,8 @@ mod gemm32_kernels {
                 total += unsafe { *bad_at.add(w) };
                 w += 1;
             }
-            let mut run = s_n as u32 - total;
-            let mut w = 0usize;
-            while w < chunks {
-                // SAFETY: w < chunks <= ROUTE_WARPS, inside BAD; warp w's lane
-                // 0 wrote the word before the barrier above, and thread 0 alone
-                // reads and rewrites these words until the next barrier.
-                unsafe {
-                    let p = bad_at.add(w);
-                    let n = *p;
-                    *p = run;
-                    run += n;
-                }
-                w += 1;
-            }
+            // SAFETY: as the sum's, until the next barrier.
+            unsafe { shared_starts(bad_at, (chunks, 1), s_n as u32 - total) };
             // SAFETY: n_tiles.len() >= 2; one thread writes it.
             unsafe { *n_tiles.get_unchecked_mut(1) = total };
         }
@@ -1964,20 +1942,9 @@ mod gemm32_kernels {
         // Expert `tid`'s count, and each chunk's count of it replaced by the
         // chunks before it: the chunk's first index within the expert.
         let c = if tid < e_n {
-            let mut run = 0u32;
-            let mut w = 0usize;
-            while w < chunks {
-                // SAFETY: w < chunks and tid < e_n, inside HIST; column tid
-                // is this thread's alone until the barrier below.
-                unsafe {
-                    let p = hist.add(w * e_n + tid);
-                    let n = *p;
-                    *p = run;
-                    run += n;
-                }
-                w += 1;
-            }
-            run
+            // SAFETY: column tid < e_n of HIST's chunks rows is this thread's
+            // alone until the barriers of the scan below.
+            unsafe { shared_starts(hist.add(tid), (chunks, e_n), 0) }
         } else {
             0
         };
@@ -1986,65 +1953,18 @@ mod gemm32_kernels {
         // the count part is the expert's first index into `cols`, the tile part
         // its first tile. No sum of either part reaches the end of its bits
         // (GEMM_SLOT_CAP, and gemm_max_tiles's bound), so no carry crosses.
-        let tc = c.div_ceil(GEMM_BN as u32);
-        let v = scan_word(c, tc);
-        let mut incl = v;
-        let mut o = 1u32;
-        while o < 32 {
-            let up = warp::shuffle_up(incl, o);
-            if lane as u32 >= o {
-                incl += up;
-            }
-            o <<= 1;
-        }
-        if lane == 31 {
-            // SAFETY: wid < 32.
-            unsafe { *wt.add(wid) = incl };
-        }
-        thread::sync_threads();
-        if wid == 0 {
-            // SAFETY: lane < 32.
-            let x = unsafe { *wt.add(lane) };
-            let mut ix = x;
-            let mut o = 1u32;
-            while o < 32 {
-                let up = warp::shuffle_up(ix, o);
-                if lane as u32 >= o {
-                    ix += up;
-                }
-                o <<= 1;
-            }
-            warp::sync_mask(u32::MAX);
-            // SAFETY: lane < 32; every lane read its slot before the sync.
-            unsafe { *wt.add(lane) = ix - x };
-        }
-        thread::sync_threads();
-        // SAFETY: wid < 32, published by the barrier above.
-        let excl = incl - v + unsafe { *wt.add(wid) };
+        let v = scan_word(c, c.div_ceil(GEMM_BN as u32));
+        // SAFETY: every thread of the block is here, and WT is the scan's.
+        let excl = unsafe { block_scan(v, wt) };
         let (off, toff) = scan_parts(excl);
         if tid == ROUTE_THREADS - 1 {
             // SAFETY: n_tiles.len() >= 2; one thread writes it.
             unsafe { *n_tiles.get_unchecked_mut(0) = scan_parts(excl + v).1 };
         }
         if tid < e_n {
-            let mut i = 0u32;
-            while i < tc {
-                let tix = (toff + i) as usize;
-                if tix < max_tiles as usize {
-                    let len = (c - i * GEMM_BN as u32).min(GEMM_BN as u32);
-                    // SAFETY: tix < max_tiles, so both words are inside
-                    // tiles; expert tid owns tiles toff..toff + tc.
-                    unsafe {
-                        *tiles.get_unchecked_mut(2 * tix) = tid as u32;
-                        *tiles.get_unchecked_mut(2 * tix + 1) =
-                            tile_word(off + i * GEMM_BN as u32, len);
-                    }
-                } else {
-                    // Unreachable by gemm_max_tiles's bound; kept loud.
-                    fault.raise(FaultSite::ExpertId);
-                }
-                i += 1;
-            }
+            // SAFETY: tiles.len() >= 2 · max_tiles, and expert tid is this
+            // thread's.
+            unsafe { expert_tiles(tid as u32, (c, off, toff), max_tiles, &mut tiles, fault) };
             // Each chunk's first index into `cols` for expert tid.
             let mut w = 0usize;
             while w < chunks {
@@ -2057,53 +1977,248 @@ mod gemm32_kernels {
         }
         thread::sync_threads();
 
-        // The stable fill: each chunk in slot order, slot s to its mapped
-        // expert's next free index in the warp's row; the lanes of one pass
-        // that share a mapped id take consecutive indices in lane (= slot)
-        // order, and so do the refused ones from the chunk's first refused
-        // index. A host slot is written nowhere.
         if wid < chunks {
             // SAFETY: wid < chunks <= ROUTE_WARPS, published by the barriers
-            // since thread 0 wrote it.
-            let mut next_bad = unsafe { *bad_at.add(wid) };
-            let mut base = lo;
-            while base < hi {
-                let s = base + lane;
-                // SAFETY: hi <= n_slots <= ids.len(), n_map <= map.len().
-                let (id, bad) = unsafe { remap_id(ids, map, s, hi, n_map, n_experts, e_n) };
-                let peers = warp::match_any_sync(u32::MAX, id);
-                let rank = (peers & warp::lanemask_lt()).count_ones();
-                if id != NO_EXPERT {
-                    // SAFETY: id < e_n, inside this warp's row; the index is
-                    // below the expert's first index plus its count, so below
-                    // the listed count <= n_slots <= cols.len(), and each slot
-                    // writes its own index.
-                    unsafe {
-                        let pos = *row.add(id as usize) + rank;
-                        *cols.get_unchecked_mut(pos as usize) = s as u32;
-                    }
-                }
-                let bads = warp::ballot(bad);
-                if bad {
-                    // SAFETY: the chunk's refused slots take the indices from
-                    // its first one on, below the next chunk's and all below
-                    // s_n <= n_slots <= cols.len(); each slot writes its own.
-                    unsafe {
-                        let pos = next_bad + (bads & warp::lanemask_lt()).count_ones();
-                        *cols.get_unchecked_mut(pos as usize) = s as u32;
-                    }
-                }
-                next_bad += bads.count_ones();
-                warp::sync_mask(u32::MAX);
-                if id != NO_EXPERT && peers.trailing_zeros() as usize == lane {
-                    // SAFETY: id < e_n (remap_id gives every other value
-                    // NO_EXPERT), inside this warp's row of HIST; one lane per
-                    // id, after every lane of the pass has read the old index.
-                    unsafe { *row.add(id as usize) += peers.count_ones() };
-                }
-                warp::sync_mask(u32::MAX);
-                base += 32;
-            }
+            // since thread 0 wrote it; the row holds the chunk's first indices,
+            // below n_slots <= cols.len() with their counts.
+            unsafe { fill_walk(src, (lo, hi), row, *bad_at.add(wid), &mut cols) };
+        }
+    }
+
+    /// The counts of a fill over blocks (`remap.rs`): block `b < blocks` takes
+    /// slots `4096 b ..` of `n_slots` and writes row `b` of `counts`, a word an
+    /// expert of the `n_experts` and then its refused slots, as
+    /// [`gemm_route_remap`]'s count walk has them over its chunks. The slots
+    /// refused are raised here.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(1024)]
+    #[launch_contract(
+        domain = 1,
+        block = (1024, 1, 1),
+        requires = (
+            ids.len() >= n_slots,
+            map.len() >= n_map,
+            n_experts >= 1,
+            n_experts <= 1023,
+            4096 * blocks >= n_slots,
+            counts.len() >= blocks * (n_experts + 1)
+        )
+    )]
+    pub fn gemm_route_count(
+        ids: &[u32],
+        map: &[u32],
+        n_slots: u32,
+        n_map: u32,
+        n_experts: u32,
+        blocks: u32,
+        mut counts: DisjointSlice<u32>,
+        fault: FaultSink,
+    ) {
+        static mut HIST: SharedArray<u32, ROUTE_HIST> = SharedArray::UNINIT;
+        static mut BAD: SharedArray<u32, ROUTE_WARPS> = SharedArray::UNINIT;
+
+        let b = thread::blockIdx_x() as usize;
+        if b >= blocks as usize {
+            return; // block-uniform
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let e_n = n_experts as usize;
+        let src = Mapped {
+            ids,
+            map,
+            n_map,
+            n_experts,
+            e_n,
+        };
+        // SAFETY: each `static mut` is this block's own shared allocation,
+        // handed to the walk alone.
+        let (hist, bad_at) = unsafe {
+            (
+                SharedArray::as_raw_mut_ptr(&raw mut HIST),
+                SharedArray::as_raw_mut_ptr(&raw mut BAD),
+            )
+        };
+        // SAFETY: every thread of the block is here, the two arrays are the
+        // walk's, and the launch contract is its contract on ids and map.
+        let chunks = unsafe { block_counts(src, (b, n_slots), (hist, bad_at), Some(fault)) };
+        if tid <= e_n {
+            let (at, pitch) = if tid < e_n {
+                // SAFETY: column tid of HIST's rows of e_n words.
+                (unsafe { hist.add(tid) }, e_n)
+            } else {
+                (bad_at, 1)
+            };
+            // SAFETY: the column's `chunks` words, which no thread writes
+            // after the barrier that ends the walk.
+            let c = unsafe { shared_starts(at, (chunks, pitch), 0) };
+            // SAFETY: b < blocks and tid <= n_experts: inside the blocks ·
+            // (n_experts + 1) words, and the word is this thread's alone.
+            unsafe { *counts.get_unchecked_mut(b * (e_n + 1) + tid) = c };
+        }
+    }
+
+    /// The table of a fill over blocks from its counts ([`gemm_route_count`]),
+    /// in one block: thread `e` sums expert `e`'s column, the scan over experts
+    /// gives its first index and first tile as [`gemm_route_remap`]'s does, and
+    /// the thread writes its tiles and turns its column into each block's first
+    /// index into the slot list. The refused slots' column goes the same way
+    /// from the end of the list, and `n_tiles` takes the two counts.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(1024)]
+    #[launch_contract(
+        domain = 1,
+        block = (1024, 1, 1),
+        requires = (
+            n_experts >= 1,
+            n_experts <= 1023,
+            counts.len() >= blocks * (n_experts + 1),
+            tiles.len() >= 2 * max_tiles,
+            n_tiles.len() >= 2
+        )
+    )]
+    pub fn gemm_route_scan(
+        n_slots: u32,
+        n_experts: u32,
+        blocks: u32,
+        max_tiles: u32,
+        mut counts: DisjointSlice<u32>,
+        mut tiles: DisjointSlice<u32>,
+        mut n_tiles: DisjointSlice<u32>,
+        fault: FaultSink,
+    ) {
+        static mut WT: SharedArray<u32, 32> = SharedArray::UNINIT;
+
+        let tid = thread::threadIdx_x() as usize;
+        let e_n = n_experts as usize;
+        let shape = (blocks as usize, e_n + 1);
+        let counts = counts.as_mut_ptr();
+        let c = if tid <= e_n {
+            // SAFETY: column tid of the blocks · (n_experts + 1) words, which
+            // this thread alone touches.
+            unsafe { column_sum(counts, shape, tid) }
+        } else {
+            0
+        };
+        // The scan's word as in [`gemm_route_remap`]; the refused slots take no
+        // part in it.
+        let v = if tid < e_n {
+            scan_word(c, c.div_ceil(GEMM_BN as u32))
+        } else {
+            0
+        };
+        // SAFETY: every thread of the block is here, and WT is the scan's.
+        let excl = unsafe { block_scan(v, SharedArray::as_raw_mut_ptr(&raw mut WT)) };
+        let (off, toff) = scan_parts(excl);
+        if tid == ROUTE_THREADS - 1 {
+            // SAFETY: n_tiles.len() >= 2; one thread writes it.
+            unsafe { *n_tiles.get_unchecked_mut(0) = scan_parts(excl + v).1 };
+        }
+        if tid < e_n {
+            // SAFETY: tiles.len() >= 2 · max_tiles, and expert tid is this
+            // thread's.
+            unsafe { expert_tiles(tid as u32, (c, off, toff), max_tiles, &mut tiles, fault) };
+        }
+        if tid == e_n {
+            // SAFETY: n_tiles.len() >= 2; one thread writes it.
+            unsafe { *n_tiles.get_unchecked_mut(1) = c };
+        }
+        if tid <= e_n {
+            let first = if tid < e_n { off } else { n_slots - c };
+            // SAFETY: as the sum's.
+            unsafe { column_starts(counts, shape, tid, first) };
+        }
+    }
+
+    /// The slot list of a fill over blocks: block `b` counts its slots again,
+    /// starts each of its chunks at the block's first indices in `counts`
+    /// ([`gemm_route_scan`]) plus the chunks before it, and fills as
+    /// [`gemm_route_remap`] does.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(1024)]
+    #[launch_contract(
+        domain = 1,
+        block = (1024, 1, 1),
+        requires = (
+            ids.len() >= n_slots,
+            map.len() >= n_map,
+            n_experts >= 1,
+            n_experts <= 1023,
+            4096 * blocks >= n_slots,
+            counts.len() >= blocks * (n_experts + 1),
+            cols.len() >= n_slots
+        )
+    )]
+    pub fn gemm_route_fill(
+        ids: &[u32],
+        map: &[u32],
+        n_slots: u32,
+        n_map: u32,
+        n_experts: u32,
+        blocks: u32,
+        counts: &[u32],
+        mut cols: DisjointSlice<u32>,
+    ) {
+        static mut HIST: SharedArray<u32, ROUTE_HIST> = SharedArray::UNINIT;
+        static mut BAD: SharedArray<u32, ROUTE_WARPS> = SharedArray::UNINIT;
+
+        let b = thread::blockIdx_x() as usize;
+        if b >= blocks as usize {
+            return; // block-uniform
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let wid = tid / 32;
+        let e_n = n_experts as usize;
+        let src = Mapped {
+            ids,
+            map,
+            n_map,
+            n_experts,
+            e_n,
+        };
+        // SAFETY: each `static mut` is this block's own shared allocation,
+        // reached raw; every index below is inside its array and every
+        // cross-thread read follows a block or warp barrier.
+        let (hist, bad_at) = unsafe {
+            (
+                SharedArray::as_raw_mut_ptr(&raw mut HIST),
+                SharedArray::as_raw_mut_ptr(&raw mut BAD),
+            )
+        };
+        // SAFETY: as in `gemm_route_count`; the slots refused were raised there.
+        let chunks = unsafe { block_counts(src, (b, n_slots), (hist, bad_at), None) };
+        if tid <= e_n {
+            // SAFETY: b < blocks and tid <= n_experts: inside the blocks ·
+            // (n_experts + 1) words.
+            let first = unsafe { *counts.get_unchecked(b * (e_n + 1) + tid) };
+            let (at, pitch) = if tid < e_n {
+                // SAFETY: column tid of HIST's rows of e_n words.
+                (unsafe { hist.add(tid) }, e_n)
+            } else {
+                (bad_at, 1)
+            };
+            // SAFETY: the column's `chunks` words are this thread's alone
+            // until the barrier below.
+            unsafe { shared_starts(at, (chunks, pitch), first) };
+        }
+        thread::sync_threads();
+        if wid < chunks {
+            let span = block_chunk((b, n_slots), chunks, wid);
+            // SAFETY: wid < chunks, so the row and BAD's word are the warp's,
+            // published by the barrier: the chunk's first indices, below
+            // n_slots <= cols.len() with their counts.
+            unsafe { fill_walk(src, span, hist.add(wid * e_n), *bad_at.add(wid), &mut cols) };
         }
     }
 

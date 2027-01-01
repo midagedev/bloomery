@@ -1,0 +1,26 @@
+# A routed gate and up with their SwiGLU from the file's blocks, over pairs of the route table's tiles in one launch (gemm/pair.rs) beside the two GEMMs over single tiles and the SwiGLU's launch
+#   (gate_gemm --bench-kernels --bench-arm gate_up_pair_<type>_<160|640|walk>, RTX 5090). Both forms leave the same bytes (gate_gemm --case gate_up_pairs), so only the time is asked.
+# The walk arm is a 38,972-id Flash-Next prompt's first walk in one layer's resident pass: 20,480 rows of ten slots over 512 experts, 292 on the card, 640 x 2560 a side, about 400 slots an expert, none to 800.
+# Today [measured, t39 trace of a 38,972-id prompt]: gates and ups 1,121 ms in 61.3 TMAC (54.7 TMAC/s), the SwiGLU's launch 71 to 75. IQ3_S 356.8 ms over 13 layers, 46.5 TMAC/s: one layer-walk 14.4 ms, 57 % of it
+#   on the 292 experts here: 8.2 ms and 0.5 to 0.8 of SwiGLU.
+# Where it goes [derived]: a fit of the 160 and 640 slot benches of fp8moe's file arm puts a tile's fixed work, the decode at the head of every step, at 14.8 n-tiles beside the eight it multiplies. DRAM is 0.3 to 0.45 ms of
+#   a layer-walk's 14.4 at 1.79 TB/s. The tensor cores are idle two thirds of the step.
+# The pair block [derived]: the same products a step as the wide form's, 2.1 MMAC, whose full waves take 2.9 us a step where factors are per 32 values and 3.7 per 16. Twice its decode and half its copies: 3.0 to 3.7 and
+#   3.8 to 4.5 us. Ten slabs of 64 features an expert, 20 steps, pairs of 128 columns whose last is partial: 3.6 to 4.4 ms for the arm.
+# Predicted x_tiles of the other arms [derived], of tiles 820 (IQ3_S), 750 (IQ2_S), 590 (IQ3_XXS) us at 160 slots and about 2,870, 2,650, 2,120 at 640: pairs 376..455 and 1,222..1,494 us with factors per 32 values
+#   (IQ3_S, IQ2_XXS, IQ3_XXS), 466..545 and 1,533..1,804 per 16 (IQ2_S, IQ2_XS).
+# For the prompt [derived]: 1,121 + 73 ms to 627..752 at 38,972 ids, 289 + 18 to 164..196 at 9,500, 3,751 + 244 to 2,098..2,517 at 130,000.
+# The run is about 60 s of card an arm of the walk, 5 s one of 160 slots; gate_up_pair_iq3s_walk and gate_up_pair_iq2s_walk alone settle the two sum forms.
+kind: profile
+question: is a routed gate and up over pairs of tiles, decoded once a pair a step ahead, about twice as fast as the two GEMMs over single tiles and their SwiGLU?
+term: x_tiles of gate_up_pair_iq3s_walk's pairs row (the tiles' mean time over the pairs')
+unit: ratio
+predict: 1.9..2.6
+condition: the timing lease, no other compute process on the card, 7 bursts of 64 after a warm-up burst, tiles and tiles_again within 3 % of each other, no fault raised, gate_gemm --case gate_up_pairs green on the same build
+decide-in: keep RoutedForm::Rule as it is and run the 38,972-id prompt once for the whole of it; the down products over the same pairs of tiles are the next piece
+decide-below: over 1.05, keep the rule and count the step's stalls (ncu, gate_up_iq3s_pair) before the down takes the block; at 1.05 or under, set the rule to the tiles and drop the entries
+decide-above: as in the band, and read the 160-slot arms to lower PAIR_MEAN_COLS, which then stands too high
+# RESULT 2027-01-02 (RTX 5090, tree 9942ff351, lease held, the same bytes by gate_gemm --case gate_up_pairs): x_tiles of the pairs row on the walk, IQ3_S 1.837, IQ2_XXS 1.868,
+#   IQ2_S 1.626, IQ3_XXS 1.607, IQ2_XS 1.588; IQ3_S at 640 slots 1.869, at 160 slots 1.566. The tiles read again within 0.3 %, 1.3 % at 160. Under the band and over 1.05: the rule stays.
+#   Whole prompts of Qwen3.8-Flash-Next, two servers an arm of two binaries, without the pairs and with them, first token in s: 9,535 ids 1.48, 1.49 to 1.40, 1.41; 38,987 ids 5.30, 5.34 to 4.88, 4.92;
+#   129,776 ids 17.68, 17.75 to 16.24, 16.26. The step's stalls were not counted: not run.

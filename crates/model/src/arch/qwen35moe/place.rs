@@ -41,7 +41,7 @@
 //! fits. The draft program's arena holds a store walk of 64 or 512 rows
 //! ([`StoreRows`]), chosen by the plan from its room.
 
-use bloomery_levers::KvHost;
+use bloomery_levers::{KvHost, PassWeights};
 use bloomery_placement::slots::{self, SeqTerms, Stores, kv_host_room};
 use gguf::{GgmlType, Split};
 use models::headpick::{HeadRowsError, HeadSet, vocab_sha256};
@@ -339,6 +339,26 @@ pub enum PlaceError {
         got: Vec<u64>,
         u: u64,
         want: u64,
+    },
+    /// The stage card's reserve for the matrices long prompts read as MXFP8
+    /// ([`prompt_fp8_reserve`]) is not the one a load of ubatches of up to `u`
+    /// positions holds ([`PlanInputs::prompt_fp8_held`]).
+    #[error(
+        "card {card} reserves {got:?} B for the matrices long prompts read as MXFP8; a load of \
+         ubatches of up to {u} positions reads no such row or one of at least {want} B"
+    )]
+    PromptFp8Reserve {
+        card: String,
+        got: Vec<u64>,
+        u: u64,
+        want: u64,
+    },
+    /// A `BLOOMERY_PASS_WEIGHTS` the Qwen3.8 body's prompts cannot run
+    /// ([`PlanInputs::settle_prompt_fp8`]).
+    #[error("{}={}: {why}; file runs here", bloomery_levers::PASS_WEIGHTS, word.as_str())]
+    PromptWeights {
+        word: PassWeights,
+        why: &'static str,
     },
     /// A plan of no resident sequence slot.
     #[error("{slots} resident sequence slots: a plan serves at least one")]
@@ -831,6 +851,226 @@ impl PlanInputs {
             layers: self.spec.layers.len(),
             act_token_bytes,
         }
+    }
+
+    /// The matrices a unit of [`kernels::TWIN_ROWS`] rows or more reads as
+    /// MXFP8 planes made of them on the card under `word`, by the slot they take
+    /// turns in: a slot a role ([`prompt_fp8_roles`]), so that a layer's planes
+    /// stand together and a walk, whose units run a layer one after another,
+    /// writes each once. A matrix of a type with no such planes
+    /// ([`kernels::mxfp8_twin`]) is not listed: the file's values are read. A
+    /// merged `[qkv | z]` matrix is listed as the two the load splits it into.
+    /// Empty for a word that reads none and for a file the Qwen3.8 body does not
+    /// run. The load makes its slots of this list.
+    #[must_use]
+    pub fn prompt_fp8_slots(&self, word: PassWeights) -> Vec<Vec<PromptFp8>> {
+        if program_of(self.spec.arch) != Some(Program::Qwen38Body) {
+            return Vec::new();
+        }
+        let tensors: std::collections::HashMap<&str, &ModelTensor> = (self.model.tensors.iter())
+            .filter(|t| t.dims.len() == 2)
+            .map(|t| (t.name.as_str(), t))
+            .collect();
+        let find = |name: &str| tensors.get(name).map(|t| (t.ty, t.dims[0], t.dims[1]));
+        // The two a merged matrix splits into: the gate's rows are the output projection's width.
+        let merged = |l: usize, name: &str| {
+            let gates = name == names::attn_gate(l);
+            if !gates && name != names::attn_qkv(l) {
+                return None;
+            }
+            let (ty, k, rows) = find(&names::attn_qkv_gate(l))?;
+            let (_, gate, _) = find(&names::ssm_out(l))?;
+            let rows = if gates { gate } else { rows.checked_sub(gate)? };
+            Some((ty, k, rows))
+        };
+        let slots = prompt_fp8_roles(word).iter().map(|role| {
+            let of = (0..self.model.layers).flat_map(|l| role.iter().map(move |name| (l, name(l))));
+            of.filter_map(|(l, name)| {
+                let (ty, k, rows) = find(&name).or_else(|| merged(l, &name))?;
+                kernels::mxfp8_twin(ty).then_some(PromptFp8 { name, rows, k })
+            })
+            .collect::<Vec<_>>()
+        });
+        slots.filter(|slot| !slot.is_empty()).collect()
+    }
+
+    /// The card bytes a load of ubatches of up to `u` positions holds on `card`
+    /// for the matrices its long prompts read as MXFP8 under `word`: the slots of
+    /// [`PlanInputs::prompt_fp8_slots`], each as large as its largest matrix, and
+    /// the MXFP8 form of the rows they multiply, one a row width a position, where
+    /// `card` does not reserve its rows' forms already ([`ACT_FORMS_RESERVE`]). 0
+    /// where no unit is long enough to read one, and for a file with none.
+    #[must_use]
+    pub fn prompt_fp8_bytes(&self, card: &Card, u: u64, word: PassWeights) -> u64 {
+        if u < kernels::TWIN_ROWS {
+            return 0;
+        }
+        let slots = self.prompt_fp8_slots(word);
+        let planes = (slots.iter())
+            .filter_map(|slot| slot.iter().map(|m| m.rows * m.k).max())
+            .map(kernels::mxfp8_slot_bytes)
+            .sum::<u64>();
+        if !reserve_rows(card, ACT_FORMS_RESERVE).is_empty() {
+            return planes;
+        }
+        let mut widths: Vec<u64> = slots.iter().flatten().map(|m| m.k).collect();
+        widths.sort_unstable();
+        widths.dedup();
+        let row: u64 = widths
+            .into_iter()
+            .map(kernels::native_mxfp8_col_bytes)
+            .sum();
+        planes + u * row
+    }
+
+    /// What a load of ubatches of up to `u` positions whose stage card is `card` lacks
+    /// to read `word`'s MXFP8 matrices, one word and in words, `None` where it can: the
+    /// native FP8 product (`native`, of the build), units as long as the planes are made
+    /// for, or a matrix of `word`'s with such planes.
+    fn prompt_fp8_lacks(
+        &self,
+        card: &Card,
+        u: u64,
+        (word, native): (PassWeights, bool),
+    ) -> Option<(&'static str, &'static str)> {
+        if !native {
+            Some(("no-fp8-product", "this build has no native FP8 product"))
+        } else if u < kernels::TWIN_ROWS {
+            Some((
+                "short-units",
+                "its prompt units are shorter than 128 rows, which read the file's values",
+            ))
+        } else if self.prompt_fp8_bytes(card, u, word) == 0 {
+            Some((
+                "no-low-bit",
+                "the file holds no dense matrix it would read as MXFP8",
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Why an unset `BLOOMERY_PASS_WEIGHTS` does not run `word` on such a load, one
+    /// word, `None` where nothing keeps it: what the load lacks
+    /// ([`PlanInputs::prompt_fp8_lacks`]), a card that shares the host's memory
+    /// (`integrated`), and a model whose prompts were not scored over the planes
+    /// ([`PROMPT_FP8_SCORED`]), the last two of which a named word runs on.
+    fn prompt_fp8_off(
+        &self,
+        card: &Card,
+        u: u64,
+        (word, native, integrated): (PassWeights, bool, bool),
+    ) -> Option<&'static str> {
+        let scored = (self.model.layers, hidden(&self.spec)) == PROMPT_FP8_SCORED;
+        (self.prompt_fp8_lacks(card, u, (word, native)).map(|l| l.0))
+            .or(integrated.then_some("integrated-card"))
+            .or((!scored).then_some("unscored-model"))
+    }
+
+    /// `machine` for what the long prompts of a load of ubatches of up to `u`
+    /// positions read of its low-bit dense matrices under `BLOOMERY_PASS_WEIGHTS`
+    /// (`named`, `None` unset), and that word: [`PassWeights::Fp8`] and
+    /// [`PassWeights::Fp8Shared`] set the room of their MXFP8 matrices aside on the
+    /// stage card ([`prompt_fp8_reserve`]), which the planner takes from the card's
+    /// experts and the load reads back ([`PlanInputs::prompt_fp8_held`]);
+    /// [`PassWeights::File`] leaves the machine as it is. Unset is
+    /// [`PassWeights::UNSET_QWEN38`] unless the build, the card or the file keeps the
+    /// load from it or `plan` refuses the machine with the room set aside: no unasked
+    /// word refuses a load the card holds without it. The machine is settled with its
+    /// other reserves in place.
+    ///
+    /// # Errors
+    /// A named word the load cannot run: the NVFP4 ones, whose rounding moves these
+    /// mixers' answers too far, and an MXFP8 one on a build or a load without it.
+    pub fn settle_prompt_fp8(
+        &self,
+        machine: &mut Machine,
+        u: u64,
+        (named, native, integrated): (Option<PassWeights>, bool, bool),
+        plan: impl Fn(&Machine) -> Result<(), PlaceError>,
+    ) -> Result<PassWeights, PlaceError> {
+        let asked = (named, PassWeights::UNSET_QWEN38);
+        self.settle_prompt_word(machine, u, (asked, native, integrated), plan)
+    }
+
+    /// [`PlanInputs::settle_prompt_fp8`] where an unset lever runs `unset`.
+    fn settle_prompt_word(
+        &self,
+        machine: &mut Machine,
+        u: u64,
+        ((named, unset), native, integrated): ((Option<PassWeights>, PassWeights), bool, bool),
+        plan: impl Fn(&Machine) -> Result<(), PlaceError>,
+    ) -> Result<PassWeights, PlaceError> {
+        let word = named.unwrap_or(unset);
+        let Some(stage) = machine
+            .cards
+            .first_mut()
+            .filter(|_| word != PassWeights::File)
+        else {
+            return Ok(PassWeights::File);
+        };
+        let Some(reserve) = prompt_fp8_reserve(word) else {
+            return Err(PlaceError::PromptWeights {
+                word,
+                why: "the prompts of this model read no NVFP4 in place of a low-bit matrix",
+            });
+        };
+        if named.is_none() {
+            let off = self.prompt_fp8_off(stage, u, (word, native, integrated));
+            if off.is_some() {
+                return Ok(PassWeights::File);
+            }
+        } else if let Some((_, why)) = self.prompt_fp8_lacks(stage, u, (word, native)) {
+            return Err(PlaceError::PromptWeights { word, why });
+        }
+        let bytes = self.prompt_fp8_bytes(stage, u, word);
+        stage.reserves.push((reserve.to_string(), bytes));
+        if named.is_none() && plan(machine).is_err() {
+            machine.cards[0].reserves.pop();
+            return Ok(PassWeights::File);
+        }
+        Ok(word)
+    }
+
+    /// What the long prompts of the load planned on `card` read of its low-bit dense
+    /// matrices: the word whose room the card sets aside and that room's bytes, or
+    /// [`PassWeights::File`] and 0 on a card with none, whose load reads the file's
+    /// values at every length. Refused by name: two such rows, and one of fewer bytes
+    /// than a load of ubatches of up to `u` positions holds
+    /// ([`PlanInputs::prompt_fp8_bytes`]).
+    pub fn prompt_fp8_held(&self, card: &Card, u: u64) -> Result<(PassWeights, u64), PlaceError> {
+        let rows: Vec<(PassWeights, u64)> = [PassWeights::Fp8Shared, PassWeights::Fp8]
+            .into_iter()
+            .filter_map(|word| prompt_fp8_reserve(word).map(|name| (word, name)))
+            .flat_map(|(word, name)| reserve_rows(card, name).into_iter().map(move |b| (word, b)))
+            .collect();
+        let want = |word| self.prompt_fp8_bytes(card, u, word);
+        match *rows.as_slice() {
+            [] => Ok((PassWeights::File, 0)),
+            [(word, b)] if b >= want(word) && want(word) > 0 => Ok((word, b)),
+            [(word, _), ..] => Err(PlaceError::PromptFp8Reserve {
+                card: card.name.clone(),
+                got: rows.iter().map(|&(_, b)| b).collect(),
+                u,
+                want: want(word),
+            }),
+        }
+    }
+
+    /// Why an unset `BLOOMERY_PASS_WEIGHTS` is the file's values on the load planned on
+    /// `card`, one word: what [`PlanInputs::settle_prompt_fp8`] read, `no-room` where the
+    /// plan had none for the word. `None` where the file's values are what an unset lever
+    /// runs.
+    #[must_use]
+    pub fn prompt_file_why(
+        &self,
+        card: &Card,
+        u: u64,
+        (native, integrated): (bool, bool),
+    ) -> Option<&'static str> {
+        let word = PassWeights::UNSET_QWEN38;
+        let off = self.prompt_fp8_off(card, u, (word, native, integrated));
+        (word != PassWeights::File).then_some(off.unwrap_or("no-room"))
     }
 
     /// The form a load of the file holds its card route's runs in, on a
@@ -2627,6 +2867,63 @@ const ACT_FORMS_RESERVE: &str = "activations' MMA forms";
 /// and SwiGLU rows, 2,560, 6,144 and 640 values at a byte, a scale byte per
 /// 32 values and a refusal word each, 2,644, 6,340 and 664 B].
 const ACT_FORMS_TOKEN_BYTES: u64 = 5_124 + 2_644 + 6_340 + 664;
+
+/// What a stage card's reserve for the matrices long prompts read as MXFP8
+/// planes under `word`, and for the rows they multiply, is called
+/// ([`PlanInputs::settle_prompt_fp8`]): the load reads the word off the row's name.
+/// `None` for a word that reads none.
+#[must_use]
+pub const fn prompt_fp8_reserve(word: PassWeights) -> Option<&'static str> {
+    match word {
+        PassWeights::Fp8 => Some("long prompts' MXFP8 matrices"),
+        PassWeights::Fp8Shared => Some("long prompts' shared-expert MXFP8 matrices"),
+        PassWeights::File | PassWeights::Fp4 | PassWeights::Fp4Weights | PassWeights::Fp4Rows => {
+            None
+        }
+    }
+}
+
+/// The model whose long prompts were scored over MXFP8 planes, its layers and its rows'
+/// width: Qwen3.8-Flash-Next. An unset `BLOOMERY_PASS_WEIGHTS` leaves another of its
+/// architecture, Qwen4-35B-A3B among them, at the file's values
+/// ([`PlanInputs::settle_prompt_fp8`]).
+const PROMPT_FP8_SCORED: (usize, usize) = (48, 2560);
+
+/// A tensor's name by its layer.
+type NameOf = fn(usize) -> String;
+
+/// The matrices `word` reads as MXFP8 in a long prompt, by role
+/// ([`PlanInputs::prompt_fp8_slots`]): the shared expert's gate and up, and under
+/// [`PassWeights::Fp8`] a delta layer's three projections beside the attention
+/// layer's four, no two of one layer in one role, the larger ones together so that
+/// a slot fits both. The shared expert's down, the delta layer's β and α, the
+/// indexer's two and the PLE pair read the file's values under every word.
+const fn prompt_fp8_roles(word: PassWeights) -> &'static [&'static [NameOf]] {
+    const ROLES: &[&[NameOf]] = &[
+        &[crate::arch::names::ffn_gate_shexp],
+        &[crate::arch::names::ffn_up_shexp],
+        &[names::attn_qkv, names::attn_q],
+        &[names::attn_gate, names::attn_output],
+        &[names::ssm_out, names::attn_k],
+        &[names::attn_v],
+    ];
+    match word {
+        PassWeights::Fp8 => ROLES,
+        PassWeights::Fp8Shared => ROLES.split_at(2).0,
+        PassWeights::File | PassWeights::Fp4 | PassWeights::Fp4Weights | PassWeights::Fp4Rows => {
+            &[]
+        }
+    }
+}
+
+/// A matrix a long prompt reads as MXFP8 ([`PlanInputs::prompt_fp8_slots`]):
+/// `rows` rows of `k` values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptFp8 {
+    pub name: String,
+    pub rows: u64,
+    pub k: u64,
+}
 
 /// The bytes `card`, the stage card of a load's plan, sets aside for the
 /// activations' MMA forms of ubatches of up to `u` positions: its
@@ -7731,6 +8028,260 @@ mod tests {
                         - i128::from(reserve),
                     "{n} slots"
                 );
+            }
+        }
+
+        /// [`inputs`] with the dense matrices of a delta layer (0) and of an attention layer (3)
+        /// at the sizes the file gives them, layer 0's queries and gate merged when `merged`.
+        fn dense(merged: bool) -> PlanInputs {
+            use crate::arch::names as common;
+            use crate::arch::qwen35moe::names;
+            use GgmlType::{BF16, IQ3_S, IQ4_NL, IQ4_XS, Q6_K};
+            let mut inputs = inputs();
+            let mut add = |l: usize, name: String, ty: GgmlType, k: u64, rows: u64| {
+                let role = if name.contains("shexp") {
+                    Role::SharedExpert
+                } else {
+                    Role::Attention
+                };
+                inputs.model.tensors.push(ModelTensor {
+                    name,
+                    shard: 0,
+                    layer: Some(l),
+                    role,
+                    ty,
+                    dims: vec![k, rows],
+                    file_bytes: k * rows,
+                    gathered_rows: None,
+                });
+            };
+            if merged {
+                add(0, names::attn_qkv_gate(0), IQ4_XS, 2560, 10_240 + 6144);
+            } else {
+                add(0, names::attn_qkv(0), IQ4_XS, 2560, 10_240);
+                add(0, names::attn_gate(0), IQ4_XS, 2560, 6144);
+            }
+            add(0, names::ssm_out(0), Q6_K, 6144, 2560);
+            add(3, names::attn_q(3), IQ4_XS, 2560, 12_288);
+            add(3, names::attn_k(3), IQ4_XS, 2560, 512);
+            // A matrix with no planes of its own keeps the file's values.
+            add(3, names::attn_v(3), BF16, 2560, 512);
+            add(3, names::attn_output(3), Q6_K, 6144, 2560);
+            for l in [0, 3] {
+                add(l, common::ffn_gate_shexp(l), IQ3_S, 2560, 640);
+                add(l, common::ffn_up_shexp(l), IQ3_S, 2560, 640);
+                add(l, common::ffn_down_shexp(l), IQ4_NL, 640, 2560);
+            }
+            inputs
+        }
+
+        /// A long prompt's MXFP8 matrices by the word that reads them: the shared expert's gate
+        /// and up, or every projection beside them, a slot a role, no two matrices of one layer in
+        /// one, the merged queries and gate as the two the load makes of them, and no matrix the
+        /// walk reads another way. The stage card's reserve is the largest of each slot at 33 / 32 B
+        /// a value and the MXFP8 form of each row width they read a position, which a card that
+        /// reserves its rows' forms already does not count again; a load whose units are all short
+        /// reserves nothing, and a plan of the reserve gives its bytes up. The load reads the word
+        /// and the row back at that ubatch or a smaller one; a short row, two rows and a row on a
+        /// load that holds none are refused by name.
+        ///
+        /// FAIL-first: `attn_k` in `attn_output`'s role puts two matrices of layer 3 in one slot;
+        /// the merged gate read at the merged matrix's rows makes its slot 16,384 rows; the
+        /// forms counted beside `ACT_FORMS_RESERVE` add 8,984 B a position; `fp8-shared` listing
+        /// every role is `fp8`'s reserve under its name.
+        #[test]
+        fn long_prompts_mxfp8_matrices_are_a_reserve_of_the_stage_card() {
+            use super::super::{ACT_FORMS_RESERVE, PlaceError, prompt_fp8_reserve};
+            use bloomery_levers::PassWeights::{File, Fp4, Fp4Rows, Fp4Weights, Fp8, Fp8Shared};
+            const HIDDEN: u64 = 2560 + 80 + 4;
+            const ATTN: u64 = 6144 + 192 + 4;
+            let shared = [640 * 2560, 640 * 2560];
+            // Beside them: qkv|q, z|out, ssm_out|k.
+            let every = [
+                shared[0],
+                shared[1],
+                12_288 * 2560,
+                6144 * 2560,
+                6144 * 2560,
+            ];
+            let bare = machine().cards[0].clone();
+            assert!(inputs().prompt_fp8_slots(Fp8).is_empty());
+            assert_eq!(inputs().prompt_fp8_bytes(&bare, 4096, Fp8), 0);
+            for word in [File, Fp4, Fp4Weights, Fp4Rows] {
+                assert!(dense(false).prompt_fp8_slots(word).is_empty());
+                assert_eq!(prompt_fp8_reserve(word), None);
+            }
+            let words = [
+                (Fp8Shared, &shared[..], HIDDEN),
+                (Fp8, &every[..], HIDDEN + ATTN),
+            ];
+            for (merged, (word, values, forms)) in [false, true]
+                .into_iter()
+                .flat_map(|m| words.map(|w| (m, w)))
+            {
+                let inputs = dense(merged);
+                let planes: u64 = values.iter().map(|v| v / 32 * 33).sum();
+                let slots = inputs.prompt_fp8_slots(word);
+                let largest: Vec<u64> = (slots.iter())
+                    .map(|s| s.iter().map(|m| m.rows * m.k).max().expect("a matrix"))
+                    .collect();
+                assert_eq!(largest, values, "{word:?}, merged {merged}");
+                for slot in &slots {
+                    let mut layers: Vec<&str> = slot
+                        .iter()
+                        .filter_map(|m| m.name.split('.').nth(1))
+                        .collect();
+                    let listed = layers.len();
+                    layers.dedup();
+                    assert_eq!(layers.len(), listed, "two matrices of a layer: {slot:?}");
+                }
+                for (u, want) in [
+                    (127, 0),
+                    (128, planes + 128 * forms),
+                    (4096, planes + 4096 * forms),
+                ] {
+                    let got = inputs.prompt_fp8_bytes(&bare, u, word);
+                    assert_eq!(got, want, "{word:?}, ubatches of {u}");
+                }
+                let mut unified = bare.clone();
+                (unified.reserves).push((ACT_FORMS_RESERVE.to_string(), 4096 * 14_772));
+                assert_eq!(inputs.prompt_fp8_bytes(&unified, 4096, word), planes);
+
+                let mut wide = machine();
+                let named = (Some(word), true, false);
+                (inputs.settle_prompt_fp8(&mut wide, 4096, named, |_| Ok(())))
+                    .expect("a load that runs it");
+                let want = planes + 4096 * forms;
+                let stage = wide.cards[0].clone();
+                let row = |b| {
+                    let name = prompt_fp8_reserve(word).expect("a word with a reserve");
+                    (name.to_string(), b)
+                };
+                assert_eq!(stage.reserves, [row(want)]);
+                for u in [4096, 512] {
+                    let held = inputs.prompt_fp8_held(&stage, u).expect("the row");
+                    assert_eq!(held, (word, want));
+                }
+                assert_eq!(
+                    inputs.prompt_fp8_held(&bare, 4096).expect("no row"),
+                    (File, 0)
+                );
+                let levers = PlanLevers::default();
+                let plan = |m| {
+                    let plan = inputs.plan_with(m, (CTX, UBATCH_PLANNED), &levers, Experts::Host);
+                    plan.expect("the plan").cards[0].reserve_bytes
+                };
+                assert_eq!(plan(&wide) - plan(&machine()), want);
+
+                let refused = |rows: &[u64], u: u64| {
+                    let mut card = bare.clone();
+                    card.reserves = rows.iter().map(|&b| row(b)).collect();
+                    match inputs.prompt_fp8_held(&card, u) {
+                        Err(PlaceError::PromptFp8Reserve { got, want, .. }) => {
+                            assert_eq!(got, rows);
+                            want
+                        }
+                        other => panic!("{rows:?} at {u}: not refused: {other:?}"),
+                    }
+                };
+                assert_eq!(refused(&[want - 1], 4096), want);
+                assert_eq!(refused(&[want; 2], 4096), want);
+                assert_eq!(refused(&[want], 127), 0);
+            }
+        }
+
+        /// What a load's long prompts read by `BLOOMERY_PASS_WEIGHTS`, whichever word an unset
+        /// lever runs: that word and its reserve where nothing keeps the load from it, and the
+        /// file's values on the machine as it was where something does, a plan with no room for it
+        /// among them, which is asked of an unset word alone. `file` never touches the machine, and
+        /// a word the load cannot run is refused by name. The load line's why is the reason the
+        /// default had.
+        ///
+        /// FAIL-first: the plan asked of a named word too leaves `fp8` on `file` with no room;
+        /// the reserve left behind a refused plan keeps its row; a named word held by what holds
+        /// the default is refused on an integrated card; the scored model left unasked runs the
+        /// default on another.
+        #[test]
+        fn long_prompts_read_mxfp8_where_the_load_can() {
+            use super::super::PlaceError;
+            use bloomery_levers::PassWeights::{
+                self, File, Fp4, Fp4Rows, Fp4Weights, Fp8, Fp8Shared,
+            };
+            type On = (Option<PassWeights>, bool, bool);
+            // The scored model by its layers, the same file with none such, and another model.
+            let [mut low, mut none, other] = [dense(false), inputs(), dense(false)];
+            for inputs in [&mut low, &mut none] {
+                inputs.model.layers = 48;
+            }
+            let settle = |inputs: &PlanInputs, u, (named, native, integrated): On, unset, room| {
+                let (mut machine, asked) = (machine(), std::cell::Cell::new(false));
+                let on = ((named, unset), native, integrated);
+                let word = inputs.settle_prompt_word(&mut machine, u, on, |m| {
+                    asked.set(true);
+                    assert_eq!(m.cards[0].reserves.len(), 1, "the plan's machine");
+                    let short = PlaceError::Slots { slots: 0 };
+                    if room { Ok(()) } else { Err(short) }
+                });
+                let rows = machine.cards[0].reserves.len();
+                (word.map_err(|e| e.to_string()), rows, asked.get())
+            };
+            for unset in [Fp8Shared, Fp8] {
+                for (inputs, u, on, room, want, asks) in [
+                    (&low, 4096, (None, true, false), true, unset, true),
+                    (&low, 4096, (None, true, false), false, File, true),
+                    (&low, 127, (None, true, false), true, File, false),
+                    (&low, 4096, (None, false, false), true, File, false),
+                    (&low, 4096, (None, true, true), true, File, false),
+                    (&none, 4096, (None, true, false), true, File, false),
+                    (&other, 4096, (None, true, false), true, File, false),
+                    (&other, 4096, (Some(Fp8), true, false), true, Fp8, false),
+                    (&low, 4096, (Some(Fp8), true, false), false, Fp8, false),
+                    (
+                        &low,
+                        4096,
+                        (Some(Fp8Shared), true, true),
+                        false,
+                        Fp8Shared,
+                        false,
+                    ),
+                    (&low, 4096, (Some(File), true, false), true, File, false),
+                ] {
+                    assert_eq!(
+                        settle(inputs, u, on, unset, room),
+                        (Ok(want), usize::from(want != File), asks),
+                        "unset {unset:?}: {on:?} at {u}, room {room}"
+                    );
+                }
+            }
+            let unset_file = settle(&low, 4096, (None, true, false), File, true);
+            assert_eq!(unset_file, (Ok(File), 0, false));
+            for (inputs, u, on, said) in [
+                (&low, 127, (Some(Fp8), true, false), "fp8: its prompt units"),
+                (&low, 4096, (Some(Fp8Shared), false, false), "no native FP8"),
+                (&none, 4096, (Some(Fp8), true, false), "no dense matrix"),
+                (&low, 4096, (Some(Fp4), true, false), "fp4: the prompts"),
+                (&low, 4096, (Some(Fp4Rows), true, false), "fp4-rows: "),
+                (&low, 4096, (Some(Fp4Weights), true, false), "fp4-weights: "),
+            ] {
+                let (word, rows, _) = settle(inputs, u, on, Fp8Shared, true);
+                let said_by = word.expect_err("a word the load cannot run");
+                assert!(
+                    said_by.contains(said) && said_by.contains(bloomery_levers::PASS_WEIGHTS),
+                    "{said_by}"
+                );
+                assert_eq!(rows, 0);
+            }
+            let card = machine().cards[0].clone();
+            for (inputs, u, on, why) in [
+                (&low, 4096, (true, false), "no-room"),
+                (&low, 127, (true, false), "short-units"),
+                (&low, 4096, (false, false), "no-fp8-product"),
+                (&low, 4096, (true, true), "integrated-card"),
+                (&none, 4096, (true, false), "no-low-bit"),
+                (&other, 4096, (true, false), "unscored-model"),
+            ] {
+                let want = (PassWeights::UNSET_QWEN38 != File).then_some(why);
+                assert_eq!(inputs.prompt_file_why(&card, u, on), want);
             }
         }
 

@@ -457,6 +457,19 @@ impl BulkLayers {
         self.cfg.segments * (self.segment + SEGMENT_PAD)
     }
 
+    /// The bytes a call could borrow now beside its segments, of those the load counts for it, as the slots
+    /// `machine` holds lend them; `None` where the segments have a room of their own. Maps nothing.
+    #[must_use]
+    pub fn lends_beside(&self, machine: &SwapMachine) -> Option<usize> {
+        match &self.room {
+            Room::Lent(h) => {
+                let lends = h.loan.holds(|l| machine.standing_slots(l));
+                Some(lends.saturating_sub(self.need()))
+            }
+            Room::Own { .. } => None,
+        }
+    }
+
     /// Why no call can borrow the segments now, with nothing lent; `None` where one can, its span mapped
     /// for [`BulkLayers::open`]. A cache that grows takes the slots `machine` holds, and a reset gives them
     /// back; and the card may refuse the mapping.

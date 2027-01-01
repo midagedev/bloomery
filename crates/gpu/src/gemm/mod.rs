@@ -85,7 +85,10 @@ mod twin;
 // After `gemm32`, for the same reason.
 mod kernels32;
 mod mxfp8gemm;
-// After `grouped`: its block takes that module's vote.
+// After `grouped`: their blocks take that module's vote.
+mod pair;
+mod pair_down;
+mod pair_walk;
 mod wide;
 mod wide_rows;
 
@@ -104,8 +107,8 @@ pub(crate) use f32tile::{
     Bf16Cols, Bf16Out, Bf16Rows, Bf16WordCols, F32Cols, F32Rows, F32T_THREADS_U32, HcUpMixArgs,
     MMA_COLS, MMA_ROWS, MMA_THREADS, MMA_WARP_COLS, MMA_WARP_ROWS, MMA_WARP_SCRATCH, MmaCols,
     MmaRows, MmaTile, OutForm, STAGE_FLOATS, STAGES, TileRows, bf16_mma_body, bf16_mma_fine_body,
-    bf16_mma_launch, bf16_mma_tile, f32_tile_body, fine_launch, fine_launch_words, form_col,
-    land_values, mma_tile_origin, store_refused, tile_launch,
+    bf16_mma_launch, bf16_mma_tile, f32_tile_body, fine_grid, fine_launch, form_col, land_values,
+    mma_grid, mma_launch_words, mma_tile_origin, store_refused, tile_launch,
 };
 pub use f32tile::{Mxfp8NormGateArgs, ProductOut};
 pub use gate_up::{GateUpArgs, GateUpKernels};
@@ -113,17 +116,21 @@ pub use gemm32::{GateUp32Args, Gemm32Args, Gemm32Weight, Q8_0pEntry};
 pub use grouped::{GemmArgs, GemmInput, GemmWeight};
 pub use kernels::GemmKernels;
 pub use kernels32::Gemm32Kernels;
-pub use remap::place_map;
+pub use pair::GateUpSwiglu;
+pub use pair_walk::{RoutedForm, pair_mean_cols};
+pub use remap::{RouteForm, place_map};
 pub use route::{BlockOrder, GemmRoute, GemmTile, RouteSet};
 pub(crate) use swiglu::q8_planes;
 pub use swiglu32::SwigluSlots;
 pub(crate) use twin::TwinPlanes;
+pub use twin::arm::{TWIN_SLOTS, TwinArm};
+pub use twin::sites::Fp8Sites;
 pub use twin::{Nvfp4Twin, TWIN_ROWS, finer_than_twin, slot_bytes as twin_slot_bytes};
 pub use wide::DenseForm;
 
-/// Slots one route table and one GEMM take: an 8,192-token unit at sixteen
-/// slots a token.
-pub const GEMM_SLOT_CAP: usize = 131_072;
+/// Slots one route table and one GEMM take: 40,960 rows, a long prompt's
+/// whole walk, at ten slots a row.
+pub const GEMM_SLOT_CAP: usize = 409_600;
 /// Slots of the widest unit a family sizes its scratch by unless it names its
 /// own: a 4096-token ubatch at ten slots a token (ten routed experts, or nine
 /// and the shared one).

@@ -113,7 +113,7 @@ use crate::cols4::COLS;
 use crate::flash_gqa_rows::GROUP_6;
 use crate::folder::{Model, Origin};
 use crate::gemm::{
-    BlockOrder, Gemm32Kernels, Nvfp4Twin, TWIN_ROWS, finer_than_twin, twin_slot_bytes,
+    BlockOrder, Fp8Sites, Gemm32Kernels, Nvfp4Twin, TWIN_ROWS, finer_than_twin, twin_slot_bytes,
 };
 use crate::head::Head;
 use crate::host::prompt_stream::PromptStream;
@@ -191,14 +191,15 @@ pub struct Open35 {
     /// What the products of a prompt unit of [`TWIN_ROWS`] rows or more read of a low-bit matrix:
     /// the file's values, or NVFP4 made of them on the card (`wide.rs`' module doc), refused by
     /// name on a load that cannot ([`twin_why_not`]). Under [`PassWeights::Fp4`] a prompt that ends
-    /// past [`TWIN_ALL_TO`] leaves some at the file's values ([`late_sites`]). Every other walk reads
-    /// the file's values.
+    /// past [`TWIN_ALL_TO`] leaves some at the file's values ([`late_sites`]), which it reads as MXFP8 under
+    /// [`PassWeights::Fp8`]. Every other walk reads the file's values.
     pub weights: PassWeights,
 }
 
 /// The sites a load of `plans` under `weights` reads as NVFP4, each with its values, by the slot of the twin
 /// it takes: every one a unit reads alone, one after another; the FFN's up, which its gate's launch reads
-/// beside the gate; and the FFN's down, alone under [`PassWeights::Fp4`], in a slot of its own on the split
+/// beside the gate; and the FFN's down, alone where the fused launch runs ([`PassWeights::Fp4`],
+/// [`PassWeights::Fp8`]), in a slot of its own on the split
 /// launches of [`PassWeights::Fp4Weights`], which are handed the three together. None under a word that makes
 /// no twin. A delta layer's β and α are not among them: a unit of any length reads the file's few rows, or the
 /// one stack the load makes of them ([`beta_alpha_stack`]).
@@ -239,7 +240,7 @@ pub(super) fn twin_sites<'p>(
         }
         let f = &p.ffn;
         add(&mut alone, f.gate_ty, &f.gate, d.ff * h);
-        let to = if weights == PassWeights::Fp4 {
+        let to = if weights.both_fp4() {
             &mut alone
         } else {
             &mut down
@@ -250,16 +251,32 @@ pub(super) fn twin_sites<'p>(
     [alone, up, down]
 }
 
+/// The sites of [`twin_sites`] a prompt past [`TWIN_ALL_TO`] reads as MXFP8 under [`PassWeights::Fp8`], each with its
+/// values: the late ones ([`late_sites`]). None under another word. They take turns in one slot: a unit runs every layer
+/// before the next unit starts, so no slot fewer than one a site would spare a write.
+fn late_fp8_sites<'p>(
+    weights: PassWeights,
+    plans: &'p [LayerPlan],
+    d: &Dims,
+) -> Vec<(&'p str, usize)> {
+    if weights != PassWeights::Fp8 {
+        return Vec::new();
+    }
+    let late = late_sites(plans);
+    let sites = twin_sites(weights, plans, d).into_iter().flatten();
+    sites.filter(|(name, _)| late.contains(name)).collect()
+}
+
 /// The device bytes of the twin of `plans` under `weights` ([`Nvfp4Twin::bytes`] of the one [`twin_sites`]
-/// lists), 0 with none.
+/// lists, with the MXFP8 slot of [`late_fp8_sites`]), 0 with none.
 pub(super) fn twin_need(weights: PassWeights, plans: &[LayerPlan], d: &Dims) -> usize {
-    twin_sites(weights, plans, d)
-        .iter()
-        .map(|slot| {
-            let most = slot.iter().map(|&(_, values)| values).max();
-            most.map_or(0, twin_slot_bytes) + slot.len() * 2 * size_of::<f32>()
-        })
-        .sum()
+    let late = late_fp8_sites(weights, plans, d);
+    let fp8 = Fp8Sites::bytes_of(&[late.into_iter().map(|(_, values)| values).collect()]);
+    let fp4 = twin_sites(weights, plans, d).into_iter().map(|slot| {
+        let most = slot.iter().map(|&(_, values)| values).max();
+        most.map_or(0, twin_slot_bytes) + slot.len() * 2 * size_of::<f32>()
+    });
+    fp8 + fp4.sum::<usize>()
 }
 
 /// The last position a prompt may end at for its calls to read every site of the twin under [`PassWeights::Fp4`]; a
@@ -419,13 +436,23 @@ fn unset_held(
 
 /// The arena forms of a load of `plans` under `weights`: under [`PassWeights::Fp4`] each unit's rows
 /// also in the native FP4 columns, the fused gate·up's output columns, and the f32 rows of a gated flash whose output is not gated in its
-/// own launch; under [`PassWeights::Fp4Weights`] the 8-bit rows of 32 in place of both FP4 columns.
+/// own launch; under [`PassWeights::Fp8`] those, and the MXFP8 form of the rows a late site reads ([`late_fp8_sites`]);
+/// under [`PassWeights::Fp4Weights`] the 8-bit rows of 32 in place of both FP4 columns.
 pub(super) fn load_forms(weights: PassWeights, plans: &[LayerPlan], d: &Dims) -> Forms {
     let forms = Forms::of(plans, d);
     if !weights.encodes() {
         return forms;
     }
-    let native = weights == PassWeights::Fp4;
+    let native = weights.both_fp4();
+    let late = late_fp8_sites(weights, plans, d);
+    let out = |p: &LayerPlan| match &p.mixer {
+        MixerPlan::Delta(g) => late.iter().any(|&(name, _)| name == g.ssm_out),
+        MixerPlan::Gqa(_) | MixerPlan::ShortConv(_) => false,
+    };
+    let mxfp8 = |mxfp8| site::WideForms {
+        mxfp8,
+        ..site::WideForms::NONE
+    };
     let fp4 = site::WideForms {
         fp4: native,
         ..site::WideActs::wants(SiteTy::Nvfp4)
@@ -435,8 +462,8 @@ pub(super) fn load_forms(weights: PassWeights, plans: &[LayerPlan], d: &Dims) ->
         MixerPlan::Delta(_) | MixerPlan::ShortConv(_) => false,
     };
     Forms {
-        hid: forms.hid.union(fp4),
-        attn: forms.attn.union(fp4),
+        hid: forms.hid.union(fp4).union(mxfp8(!late.is_empty())),
+        attn: forms.attn.union(fp4).union(mxfp8(plans.iter().any(out))),
         h: if native { forms.h } else { forms.h.union(fp4) },
         fused: native,
         out_gate: forms.out_gate || plans.iter().any(apart_gate),
@@ -620,9 +647,14 @@ fn chain_twin(
     let slots = twin_sites(weights, plans, d);
     let slots = slots.map(|s| s.into_iter().map(|(name, _)| name).collect());
     let mut twin = Nvfp4Twin::new(gpu, w, &slots)?;
-    if weights == PassWeights::Fp4 {
+    if weights.both_fp4() {
         let late = late_sites(plans);
         twin.set_late(|name| late.contains(&name));
+    }
+    let late = late_fp8_sites(weights, plans, d);
+    if !late.is_empty() {
+        let slot = late.into_iter().map(|(name, _)| name).collect();
+        twin.late_as_fp8(Fp8Sites::new(gpu, w, &[slot])?)?;
     }
     let need = twin_need(weights, plans, d);
     if twin.bytes() != need {
@@ -1305,6 +1337,10 @@ impl Pre35 {
         let plans = layer_plans(file, WHAT, &pd, &kinds, &spec.layers, &Sites35::CARD, mode)?;
         if weights != PassWeights::File {
             let why = match mode {
+                _ if weights == PassWeights::Fp8Shared => Some((
+                    "shared-expert",
+                    "a dense trunk has no shared expert; fp8 reads the matrices fp4 leaves",
+                )),
                 Read35::Whole => twin_why_not(&plans, &d, ubatch.get()),
                 Read35::Placed => Some((
                     "host-layers",
@@ -2979,6 +3015,14 @@ impl GpuModel<Body35> {
     pub fn twin_reads(&self) -> Result<Option<(usize, usize)>, GpuError> {
         let wide = self.body("qwen35moe::twin_reads")?.u.wide.as_ref();
         Ok(wide.and_then(|w| w.twin.as_ref()).map(Nvfp4Twin::reads))
+    }
+
+    /// The sites the last prompt call read as MXFP8 in its long units ([`PassWeights::Fp8`]): the late ones of a prompt
+    /// past [`TWIN_ALL_TO`], none of a shorter one or on a load that holds no such planes.
+    pub fn fp8_reads(&self) -> Result<usize, GpuError> {
+        let wide = self.body("qwen35moe::fp8_reads")?.u.wide.as_ref();
+        let fp8 = (wide.and_then(|w| w.twin.as_ref())).and_then(Nvfp4Twin::late_fp8);
+        Ok(fp8.map_or(0, |t| t.counts().0))
     }
 
     /// The fewest ids each run of a cut prompt call holds for its rows to keep the uncut call's bits: a wide unit's rows

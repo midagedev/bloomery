@@ -20,6 +20,9 @@
 # not recorded (a card that has clocked down between single prompts would run both arms slower, and their difference with them).
 # At 4,096 columns, the widest walk, the two are level: [derived] 704 fine blocks read 1.38 GB out of L2, 96 whole ones 0.50.
 # `hc_gated_down_mma_4` is the fine tile now; this card's bench arm (`hcdown_`) and the switch between the two did not land.
+# SINCE (2027-01-02): the row is cut in eight parts (hcwide-parts.card) and each part runs in the fine tile or the whole one by its
+# columns (`hc_gated::DownForm::of`). `hc_gated_down_mma_4` is the whole tile again and `hc_gated_down_fine_4` the fine one; the
+# `hcwide_` arms of bench-picks time both and this card's uncut form (hcdown-tile.card).
 kind: profile
 question: is the prompt's down product bound by the three blocks it runs in?
 term: fine_saved_us in `kcal hcdown model=fnext m=41`, RTX 5090 (just bench-picks --arm hcdown_)

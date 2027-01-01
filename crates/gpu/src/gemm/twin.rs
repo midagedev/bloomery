@@ -26,9 +26,15 @@ use crate::{Gpu, GpuError};
 use cuda_core::DeviceBuffer;
 use gguf::GgmlType;
 
+pub mod arm;
+pub(crate) mod fp8;
+pub mod sites;
+pub(crate) mod stack;
+
 /// The fewest rows a unit reads twins at. A layer's re-encoding costs the time of its low-bit GEMMs over
 /// about a hundred rows [derived from an RTX 5090's launches at 512 rows, Glimmer's widths].
 pub const TWIN_ROWS: usize = 128;
+const _: () = assert!(TWIN_ROWS as u64 == model::placement::kernels::TWIN_ROWS);
 
 /// Whether an unset `BLOOMERY_PASS_WEIGHTS` leaves a matrix of type `ty` at the file's values: a type finer than Q4_K, or
 /// one this build cannot size. Q4_K takes as many bits a value as NVFP4 itself and is the finest type a prompt was scored
@@ -82,8 +88,11 @@ pub struct Nvfp4Twin {
     #[cfg(bloomery_nvfp4_mma)]
     kernels: entries::Kernels,
     sites: Vec<Site>,
-    /// Whether the walks read every site, or leave the late ones at the file's values ([`Nvfp4Twin::read_all`]).
+    /// Whether the walks read every site, or leave the late ones ([`Nvfp4Twin::read_all`]).
     all: bool,
+    /// The late sites' MXFP8 planes, which a walk that leaves those reads in place of the file's values
+    /// ([`Nvfp4Twin::late_as_fp8`]).
+    fp8: Option<sites::Fp8Sites>,
     slots: Vec<Slot>,
     /// [`Site::frame`] of each site: the products' tensor scale.
     frames: DeviceBuffer<f32>,
@@ -97,6 +106,17 @@ pub(crate) struct TwinPlanes<'a> {
     pub(crate) qs: TensorWindow<'a, u32>,
     pub(crate) e: TensorWindow<'a, u32>,
     pub(crate) scales: TensorWindow<'a, f32>,
+}
+
+impl TwinPlanes<'_> {
+    /// The planes as the 32-value GEMM's weight.
+    pub(crate) fn weight(&self) -> super::Gemm32Weight<'_> {
+        super::Gemm32Weight::Nvfp4Planes(crate::mxfp4_sel::Nvfp4Stack {
+            qs: &self.qs,
+            e: &self.e,
+            scales: &self.scales,
+        })
+    }
 }
 
 impl Nvfp4Twin {
@@ -196,6 +216,7 @@ impl Nvfp4Twin {
             peaks,
             sites,
             all: true,
+            fp8: None,
             slots,
         })
     }
@@ -208,10 +229,38 @@ impl Nvfp4Twin {
     }
 
     /// The walks from here on read every site, or with `all` false every site but the late ones
-    /// ([`Nvfp4Twin::set_late`]), whose products then read the file's values. No device work: each walk writes what it
-    /// reads.
+    /// ([`Nvfp4Twin::set_late`]), whose products then read their MXFP8 planes where the twin holds some
+    /// ([`Nvfp4Twin::late_as_fp8`]) and the file's values where not. No device work: each walk writes what it reads.
     pub(crate) fn read_all(&mut self, all: bool) {
         self.all = all;
+    }
+
+    /// A walk that leaves the late sites reads `fp8`'s planes of them. Load-time only. Refused by name: a late site `fp8`
+    /// does not hold, which would read the file's values beside the others' planes.
+    pub(crate) fn late_as_fp8(&mut self, fp8: sites::Fp8Sites) -> Result<(), GpuError> {
+        const WHAT: &str = "Nvfp4Twin::late_as_fp8";
+        if let Some(s) = (self.sites.iter()).find(|s| s.late && !fp8.holds(&s.name)) {
+            return Err(GpuError::tensor(WHAT, &s.name, "a slot of MXFP8 planes"));
+        }
+        self.fp8 = Some(fp8);
+        Ok(())
+    }
+
+    /// The MXFP8 planes a walk reads the late sites by now; `None` where it reads every site as NVFP4, or none of them so.
+    #[must_use]
+    pub fn late_fp8(&self) -> Option<&sites::Fp8Sites> {
+        self.fp8.as_ref().filter(|_| !self.all)
+    }
+
+    /// What a walk reads site `name` as now: NVFP4, MXFP8, or `None` for the file's own values.
+    #[must_use]
+    pub fn reads_as(&self, name: &str) -> Option<SiteTy> {
+        if self.holds(name) {
+            return Some(SiteTy::Nvfp4);
+        }
+        (self.late_fp8())
+            .is_some_and(|t| t.holds(name))
+            .then_some(SiteTy::Mxfp8)
     }
 
     /// The sites a walk reads as NVFP4 now, and all of them.
@@ -226,10 +275,11 @@ impl Nvfp4Twin {
         self.all || !s.late
     }
 
-    /// Device bytes of the slots, and of a frame and a peak a site.
+    /// Device bytes of the slots, the late sites' MXFP8 ones among them, and of a frame and a peak a site.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        2 * self.frames.num_bytes()
+        self.fp8.as_ref().map_or(0, sites::Fp8Sites::bytes)
+            + 2 * self.frames.num_bytes()
             + self
                 .slots
                 .iter()
@@ -252,9 +302,15 @@ impl Nvfp4Twin {
     }
 
     /// Write site `name`'s planes into its slot: one launch on the engine stream, no allocation, no wait,
-    /// capturable. The products that read them are enqueued after it, before the slot's next site is written.
+    /// capturable. The products that read them are enqueued after it, before the slot's next site is written. A late site
+    /// a walk reads as MXFP8 takes its planes there ([`sites::Fp8Sites::stand`]).
     pub fn write(&mut self, gpu: &Gpu, w: &Weights, name: &str) -> Result<(), GpuError> {
         const WHAT: &str = "Nvfp4Twin::write";
+        if self.reads_as(name) == Some(SiteTy::Mxfp8)
+            && let Some(fp8) = self.fp8.as_mut()
+        {
+            return fp8.stand(gpu, w, name);
+        }
         let at = self.site(WHAT, name)?;
         let slot = &mut self.slots[self.sites[at].slot];
         slot.held = None;
@@ -267,14 +323,14 @@ impl Nvfp4Twin {
         Ok(())
     }
 
-    /// [`Nvfp4Twin::write`] where the twin holds `name`, else nothing.
+    /// [`Nvfp4Twin::write`] where a walk reads `name` from the twin now, else nothing.
     pub(crate) fn write_held(
         &mut self,
         gpu: &Gpu,
         w: &Weights,
         name: &str,
     ) -> Result<(), GpuError> {
-        if self.holds(name) {
+        if self.reads_as(name).is_some() {
             self.write(gpu, w, name)
         } else {
             Ok(())
@@ -329,6 +385,21 @@ mod encode {
             .then(|| f32::from_bits((field as u32) << 23))
     }
 
+    /// [`frame`] as a card launch computes it: a peak with no frame has a NaN, which every product under it then is.
+    #[inline(always)]
+    pub(super) fn frame_or_nan(peak: f32) -> f32 {
+        let bits = (peak / 6.0).to_bits();
+        let e = ((bits + 0x7_ffff + ((bits >> 20) & 1)) >> 23) as i32;
+        let field = e - (TOP_FIELD - 7);
+        if peak == 0.0 {
+            1.0
+        } else if (bits >> 23) == 0 || (bits >> 23) >= 255 || field < 1 {
+            f32::NAN
+        } else {
+            f32::from_bits((field as u32) << 23)
+        }
+    }
+
     /// The UE4M3 byte nearest `amax / (6 · frame)`, ties to even: `x` at most 240 by [`frame`].
     #[inline(always)]
     pub(super) fn scale_byte(amax: f32, frame: f32) -> u32 {
@@ -354,7 +425,7 @@ mod encode {
 
     /// A word's four int8 values `A` as `s·A + o`.
     #[inline(always)]
-    fn four(w: u32, [s, o]: [f32; 2]) -> [f32; 4] {
+    pub(super) fn four(w: u32, [s, o]: [f32; 2]) -> [f32; 4] {
         let v = |i: u32| f32::from((w >> (8 * i)) as i8).mul_add(s, o);
         [v(0), v(1), v(2), v(3)]
     }
@@ -403,7 +474,8 @@ mod encode {
 mod rows {
     use crate::flash::half_bits_to_f32;
     use crate::gemm::wide_rows::{Min, Sum, WideRow};
-    use crate::iq_sel::{Q2_0_BLOCK_BYTES, q2_0_values};
+    use crate::iq_sel::{IQ4_NL_BLOCK_BYTES, Q2_0_BLOCK_BYTES, q2_0_values};
+    use gguf::iq_tables::KVALUES_IQ4NL;
 
     /// One type's units of sixteen int8 values and what makes them the file's: `s·A + o`. `x` is the byte of
     /// the super-block's first word in the stack, `hh` its half and `u < 8` the unit.
@@ -522,6 +594,92 @@ mod rows {
             [half_bits_to_f32((r[0] >> (8 * (b & 2))) as u16), 0.0]
         }
     }
+
+    /// IQ4_NL (`GgmlType::IQ4_NL`): blocks of 32 values, an f16 scale and 16 code bytes, the low nibbles values
+    /// `0..16` and the high ones `16..32`, a value `d · kvalues[code]`. Eight of them are the super-block of 256.
+    pub(super) struct Iq4Nl;
+
+    /// Bytes of an IQ4_NL block.
+    const IQ4_NL_BB: u32 = IQ4_NL_BLOCK_BYTES as u32;
+
+    /// `KVALUES_IQ4NL` as bytes of two words, codes `0..8` then `8..16`.
+    const IQ4NL_BYTES: [u64; 2] = {
+        let mut t = [0u64; 2];
+        let mut i = 0;
+        while i < 16 {
+            t[i / 8] |= (KVALUES_IQ4NL[i] as u8 as u64) << (8 * (i % 8));
+            i += 1;
+        }
+        t
+    };
+
+    /// The four int8 values of the low nibbles of `v`'s bytes.
+    #[inline(always)]
+    fn iq4_nl_values(v: u32) -> u32 {
+        let one = |i: u32| {
+            let code = (v >> (8 * i)) & 15;
+            let t = if code < 8 {
+                IQ4NL_BYTES[0]
+            } else {
+                IQ4NL_BYTES[1]
+            };
+            (((t >> (8 * (code & 7))) as u32) & 0xff) << (8 * i)
+        };
+        one(0) | one(1) | one(2) | one(3)
+    }
+
+    impl TwinRow for Iq4Nl {
+        const BB: usize = 8 * IQ4_NL_BB as usize;
+        const RUN: bool = true;
+
+        #[inline(always)]
+        fn load(w: &[u32], x: u32, hh: u32, u: u32) -> [u32; 8] {
+            let b = x + IQ4_NL_BB * (4 * hh + (u >> 1));
+            let c = (b + 2) >> 2;
+            // SAFETY: the block's 18 bytes start at an even byte inside the super-block, so its scale is in one
+            // word and the words of its sixteen code bytes, the last of them at byte `b + 17`, are inside `w`, by
+            // the trait's contract.
+            unsafe {
+                [
+                    *w.get_unchecked((b >> 2) as usize),
+                    *w.get_unchecked(c as usize),
+                    *w.get_unchecked((c + 1) as usize),
+                    *w.get_unchecked((c + 2) as usize),
+                    *w.get_unchecked((c + 3) as usize),
+                    *w.get_unchecked(((b + 17) >> 2) as usize),
+                    0,
+                    0,
+                ]
+            }
+        }
+
+        #[inline(always)]
+        fn codes(r: &[u32; 8], x: u32, hh: u32, u: u32) -> [u32; 4] {
+            let b = x + IQ4_NL_BB * (4 * hh + (u >> 1));
+            let sh = 8 * ((b + 2) & 2);
+            let high = 4 * (u & 1);
+            let word = |lo: u32, hi: u32| {
+                iq4_nl_values(crate::kquant::q8_0::q8_0_code(lo, hi, sh) >> high)
+            };
+            [
+                word(r[1], r[2]),
+                word(r[2], r[3]),
+                word(r[3], r[4]),
+                word(r[4], r[5]),
+            ]
+        }
+
+        #[inline(always)]
+        fn at(u: usize, i: usize) -> usize {
+            4 * u + i
+        }
+
+        #[inline(always)]
+        fn affine(r: &[u32; 8], x: u32, hh: u32, u: u32) -> [f32; 2] {
+            let b = x + IQ4_NL_BB * (4 * hh + (u >> 1));
+            [half_bits_to_f32((r[0] >> (8 * (b & 2))) as u16), 0.0]
+        }
+    }
 }
 
 #[cfg(bloomery_nvfp4_mma)]
@@ -544,12 +702,12 @@ mod entries {
     use std::sync::Arc;
 
     /// Threads of a block: 32 halves of a super-block, a thread a unit.
-    const THREADS: usize = 256;
+    pub(super) const THREADS: usize = 256;
     /// Shared words: the block's halves, 32 words of int8 values each.
-    const SHARED: usize = THREADS * 4;
+    pub(super) const SHARED: usize = THREADS * 4;
 
     /// The card's own FP4 conversion.
-    struct CardPack;
+    pub(super) struct CardPack;
 
     impl Pack for CardPack {
         #[inline(always)]
@@ -571,7 +729,7 @@ mod entries {
     /// # Safety
     /// `p` addresses a live u32 of a global allocation that this launch only reduces into.
     #[inline(always)]
-    unsafe fn global_max(p: *mut u32, v: u32) {
+    pub(super) unsafe fn global_max(p: *mut u32, v: u32) {
         // SAFETY: a reduction on the caller's live global word; the generic-to-global conversion is exact.
         unsafe {
             ptx_asm!(
@@ -831,7 +989,7 @@ mod entries {
 #[cfg(test)]
 mod tests {
     use super::encode::{self, Pack};
-    use super::rows::{Q2_0, TwinRow};
+    use super::rows::{Iq4Nl, Q2_0, TwinRow};
     use crate::dspark::w4a16::{e2m1_host, ue4m3_host};
     use crate::gemm::wide_rows::{Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Q2k, Q3k, Q4k, Q5k, Q6k};
     use gguf::quant::{GgmlType, dequant_row};
@@ -853,6 +1011,9 @@ mod tests {
         }
     }
 
+    /// The bytes of a super-block's eight IQ4_NL scales.
+    pub(super) const IQ4_NL_D: [usize; 8] = [0, 18, 36, 54, 72, 90, 108, 126];
+
     /// Random super-blocks of a type as a file's bytes, the halfwords at `d_at` floats of exponent 8..=15.
     fn bytes_of(bb: usize, n: usize, d_at: &[usize]) -> Vec<u8> {
         let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ bb as u64;
@@ -872,15 +1033,15 @@ mod tests {
         bytes
     }
 
-    /// The planes the card's body makes of `n` super-blocks, thread by thread, and the frame.
-    fn planes<R: TwinRow>(w: &[u32], n: usize) -> (Vec<u32>, Vec<u32>, f32) {
+    /// The int8 values and the affine of every sub-block of `n` super-blocks, as the card's threads hold them.
+    pub(super) fn subs<R: TwinRow>(w: &[u32], n: usize) -> Vec<([u32; 4], [f32; 2])> {
         let units = |t: usize| {
             let (x, hh, u) = ((t / 16 * R::BB) as u32, (t / 8 % 2) as u32, (t % 8) as u32);
             let r = R::load(w, x, hh, u);
             let (a, so) = (R::codes(&r, x, hh, u), R::affine(&r, x, hh, u));
             (a, so)
         };
-        let subs: Vec<([u32; 4], [f32; 2])> = (0..16 * n)
+        (0..16 * n)
             .map(|t| {
                 let (mut a, so) = units(t);
                 if !R::RUN {
@@ -895,7 +1056,12 @@ mod tests {
                 }
                 (a, so)
             })
-            .collect();
+            .collect()
+    }
+
+    /// The planes the card's body makes of `n` super-blocks, thread by thread, and the frame.
+    fn planes<R: TwinRow>(w: &[u32], n: usize) -> (Vec<u32>, Vec<u32>, f32) {
+        let subs = subs::<R>(w, n);
         let peak = subs
             .iter()
             .fold(0.0f32, |m, &(a, so)| m.max(encode::peak(a, so)));
@@ -910,7 +1076,7 @@ mod tests {
     }
 
     /// `n` random super-blocks of a type ([`bytes_of`]) as a stack's words, and their values.
-    fn stack(ty: GgmlType, bb: usize, n: usize, d_at: &[usize]) -> (Vec<u32>, Vec<f32>) {
+    pub(super) fn stack(ty: GgmlType, bb: usize, n: usize, d_at: &[usize]) -> (Vec<u32>, Vec<f32>) {
         let mut bytes = bytes_of(bb, n, d_at);
         let mut want = vec![0.0f32; 256 * n];
         dequant_row(ty, &bytes, &mut want).expect("a row of whole super-blocks");
@@ -978,6 +1144,7 @@ mod tests {
         check::<Iq3Xxs>(GgmlType::IQ3_XXS, &[0]);
         check::<Iq3S>(GgmlType::IQ3_S, &[0]);
         check::<Q2_0>(GgmlType::Q2_0, &[0, 18, 36, 54]);
+        check::<Iq4Nl>(GgmlType::IQ4_NL, &IQ4_NL_D);
     }
 
     /// The scale byte is the UE4M3 value nearest a sixth of the magnitude, over the whole range a site's
@@ -1003,9 +1170,121 @@ mod tests {
                 amax *= 0.983;
             }
         }
+        for peak in [
+            0.0f32,
+            1.0,
+            0.031,
+            3.7e-5,
+            5.999,
+            6.0,
+            1e-37,
+            1e38,
+            f32::MAX,
+        ] {
+            let card = encode::frame_or_nan(peak);
+            match encode::frame(peak) {
+                Some(frame) => assert_eq!(card.to_bits(), frame.to_bits(), "peak {peak}"),
+                None => assert!(card.is_nan(), "peak {peak}: {card}"),
+            }
+        }
+        assert!(encode::frame_or_nan(f32::INFINITY).is_nan());
+        assert!(encode::frame_or_nan(f32::NAN).is_nan());
         assert_eq!(encode::frame(0.0), Some(1.0));
         assert_eq!(encode::frame(f32::INFINITY), None);
         assert_eq!(encode::frame(f32::NAN), None);
+    }
+
+    /// A stack's planes on the card are the host's ([`planes`]) expert by expert, bit for bit but for a zero's sign, each
+    /// under the frame of its own largest value, which is its scale: of experts whose values lie eight octaves apart, in
+    /// a stack that ends inside a block of half super-blocks; and a second stack written in the first's place takes
+    /// nothing of it. Mutants: the peaks not zeroed before a write, `expert` taken from the block's first thread, the
+    /// scale stored by thread 0 alone.
+    #[cfg(bloomery_nvfp4_mma)]
+    #[test]
+    #[ignore = "needs a native FP4 card"]
+    fn hw_a_stack_twin_gives_each_expert_its_frame() -> Result<(), crate::GpuError> {
+        use super::stack::StackTwin;
+        type HostPlanes = fn(&[u32], usize) -> (Vec<u32>, Vec<u32>, f32);
+        // Blocks an expert, experts, and the width its rows are read at.
+        const BLOCKS: usize = 4;
+        const EXPERTS: usize = 9;
+        const K: usize = 256;
+        let types: [(GgmlType, usize, &[usize], HostPlanes); 7] = [
+            (GgmlType::IQ2_XXS, 66, &[0], planes::<Iq2Xxs>),
+            (GgmlType::IQ2_XS, 74, &[0], planes::<Iq2Xs>),
+            (GgmlType::IQ2_S, 82, &[0], planes::<Iq2S>),
+            (GgmlType::IQ3_XXS, 98, &[0], planes::<Iq3Xxs>),
+            (GgmlType::IQ3_S, 110, &[0], planes::<Iq3S>),
+            (GgmlType::Q2_0, 72, &[0, 18, 36, 54], planes::<Q2_0>),
+            (GgmlType::IQ4_NL, 144, &IQ4_NL_D, planes::<Iq4Nl>),
+        ];
+        let unsigned = |q: &[u32]| -> Vec<u32> {
+            q.iter()
+                .map(|&q| q & !((!(q | (q >> 1) | (q >> 2)) & 0x1111_1111) << 3))
+                .collect()
+        };
+        let gpu = crate::Gpu::new()?;
+        let stream = gpu.stream();
+        let mut twin = StackTwin::new(&gpu, EXPERTS, 256 * BLOCKS)?;
+        for (ty, bb, d_at, host) in types {
+            assert!(StackTwin::takes(ty), "{ty:?}");
+            // `low` names the experts eight octaves down: the other ones in the second write.
+            for low in [1usize, 0] {
+                let mut bytes = bytes_of(bb, BLOCKS * EXPERTS, d_at);
+                for (i, b) in bytes.chunks_exact_mut(bb).enumerate() {
+                    if i / BLOCKS % 2 == low {
+                        for &at in d_at {
+                            b[at + 1] &= 0x9f;
+                        }
+                    }
+                }
+                let words: Vec<u32> = (bytes.as_chunks::<4>().0.iter())
+                    .map(|&c| u32::from_le_bytes(c))
+                    .collect();
+                assert_eq!(4 * words.len(), bytes.len(), "{ty:?}: whole words");
+                let w = crate::DeviceTensor::upload(stream, &words, 1, words.len())?;
+                twin.write(&gpu, 1, (ty, &w), EXPERTS)?;
+                let p = twin.planes(1, EXPERTS, K)?;
+                let (q, e) = (
+                    p.qs.buf().to_host_vec(stream)?,
+                    p.e.buf().to_host_vec(stream)?,
+                );
+                let scales = twin.scales_host(&gpu, 1)?;
+                let (qn, en) = (32 * BLOCKS, 4 * BLOCKS);
+                for x in 0..EXPERTS {
+                    let own = &words[x * BLOCKS * bb / 4..(x + 1) * BLOCKS * bb / 4];
+                    let (hq, he, frame) = host(own, BLOCKS);
+                    assert_eq!(
+                        frame.to_bits(),
+                        scales[x].to_bits(),
+                        "{ty:?} expert {x}, low {low}: the scale"
+                    );
+                    assert!(
+                        he == e[x * en..(x + 1) * en],
+                        "{ty:?} expert {x}: the scale bytes"
+                    );
+                    assert!(
+                        unsigned(&hq) == unsigned(&q[x * qn..(x + 1) * qn]),
+                        "{ty:?} expert {x}: the codes"
+                    );
+                }
+                assert!(scales[0] != scales[1], "{ty:?}: one frame for both kinds");
+            }
+        }
+        assert!(
+            twin.write(
+                &gpu,
+                0,
+                (
+                    GgmlType::Q4_K,
+                    &crate::DeviceTensor::upload(stream, &[0u32; 36], 1, 36)?
+                ),
+                1
+            )
+            .is_err(),
+            "a stack type with no twin"
+        );
+        Ok(())
     }
 
     /// The card's planes of a matrix of every type a twin takes hold its values ([`holds`]), and are the

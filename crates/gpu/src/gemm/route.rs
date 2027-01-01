@@ -3,8 +3,9 @@
 //! card by `gemm_route` (declared in `kernels.rs`) and read by every GEMM
 //! over the same slots and stack.
 
-use super::{GEMM_BN, GEMM_SLOT_CAP, GemmKernels};
+use super::{GEMM_BN, GEMM_MAX_SLOTS, GEMM_SLOT_CAP, GemmKernels};
 use crate::fault::FaultSink;
+use crate::host::bulk::Cells;
 use crate::{GpuError, launch_u32};
 use cuda_core::{CudaStream, DeviceBuffer, LaunchConfig1D};
 
@@ -37,6 +38,12 @@ pub(super) const ROUTE_WARPS: usize = ROUTE_THREADS / 32;
 pub(super) const ROUTE_HIST: usize = 8192;
 /// A staged id the route refused (past the stack) or a lane past the slots.
 pub(super) const NO_EXPERT: u32 = u32::MAX;
+/// Slots a remapped fill takes in one block (`gemm_route_remap`); a longer one
+/// goes over blocks (`remap.rs`), whose counts only a longer table holds: the
+/// widest unit a family's own plan counts tables for keeps the bytes it counts.
+pub(super) const ROUTE_LONG: usize = GEMM_MAX_SLOTS;
+/// Slots a block of the fill over blocks takes.
+pub(super) const ROUTE_BLOCK_SLOTS: usize = 4096;
 
 const _: () = assert!(ROUTE_THREADS_U32 as usize == ROUTE_THREADS);
 // `gemm_route`'s launch bounds and launch contract spell the block out.
@@ -47,7 +54,7 @@ const _: () = assert!(GEMM_MAX_EXPERTS <= ROUTE_THREADS);
 const _: () = assert!(ROUTE_HIST >= GEMM_MAX_EXPERTS && ROUTE_WARPS * 32 == ROUTE_THREADS);
 /// Bits of the slot count in a word the route scans; its tile count takes the
 /// rest.
-const SCAN_COUNT_BITS: u32 = 18;
+const SCAN_COUNT_BITS: u32 = 19;
 /// Bits of a tile's first index in its word ([`tile_word`]); its length takes the rest.
 const TILE_START_BITS: u32 = 25;
 // Every slot listed is GEMM_SLOT_CAP of them, and the most tiles are
@@ -121,6 +128,50 @@ pub(super) fn even_tile(
     Some((start, (listed - start).min(cols)))
 }
 
+/// An expert's tiles taken two at a time: where tile `tile` of the table's `n` starts a pair, its expert, its first
+/// index and its length, with the next tile's where that is the same expert's. `None` for a tile the one before it
+/// takes, and past the tiles. An expert's pairs cover its slots as its tiles do, each but the last `2 · GEMM_BN` of
+/// them.
+///
+/// # Safety
+///
+/// `tiles` holds the two words of each of the table's `n` tiles, an expert's side by side.
+#[inline(always)]
+pub(super) unsafe fn tile_pair(
+    tiles: &[u32],
+    n: usize,
+    tile: usize,
+) -> Option<(usize, usize, usize)> {
+    if tile >= n {
+        return None;
+    }
+    // SAFETY: each `t` below is at most `tile + 1` and checked below `n` (this fn's contract).
+    let expert = |t: usize| unsafe { *tiles.get_unchecked(2 * t) };
+    let e = expert(tile);
+    // The expert's first tile: steps back that double while they land on the expert, then halve.
+    let (mut first, mut step) = (tile, 1usize);
+    while first >= step && expert(first - step) == e {
+        first -= step;
+        step *= 2;
+    }
+    while step > 0 {
+        if first >= step && expert(first - step) == e {
+            first -= step;
+        }
+        step /= 2;
+    }
+    if (tile - first) % 2 == 1 {
+        return None;
+    }
+    // SAFETY: as `expert`'s.
+    let parts = |t: usize| tile_parts(unsafe { *tiles.get_unchecked(2 * t + 1) });
+    let (start, mut len) = parts(tile);
+    if tile + 1 < n && expert(tile + 1) == e {
+        len += parts(tile + 1).1;
+    }
+    Some((e as usize, start as usize, len as usize))
+}
+
 /// The most tiles `n_slots` slots over `n_experts` experts can make: an
 /// expert with `c > 0` slots makes `ceil(c / GEMM_BN)` tiles, which is at
 /// most `(c - 1) / GEMM_BN` plus one, so the sum is at most
@@ -128,6 +179,21 @@ pub(super) fn even_tile(
 #[must_use]
 pub(super) fn gemm_max_tiles(n_slots: usize, n_experts: usize) -> usize {
     n_slots / GEMM_BN + n_experts.min(n_slots)
+}
+
+/// Words of the counts a table of `max_slots` slots over `n_experts` experts
+/// holds for a fill over blocks: a word an expert and one for the refused
+/// slots, each block. None for a table one block fills: up to [`ROUTE_LONG`]
+/// slots, over one expert (a dense table, whose slots are in order as they
+/// are), and over [`ROUTE_THREADS`] experts, where the scan has no thread left
+/// for the refused slots' column.
+#[must_use]
+pub(super) const fn count_words(max_slots: usize, n_experts: usize) -> usize {
+    if max_slots <= ROUTE_LONG || n_experts < 2 || n_experts >= ROUTE_THREADS {
+        0
+    } else {
+        max_slots.div_ceil(ROUTE_BLOCK_SLOTS) * (n_experts + 1)
+    }
 }
 
 /// Slot `s`'s expert in the route's walks over a chunk that ends at `hi`:
@@ -182,6 +248,9 @@ pub struct GemmRoute {
     pub(super) n_tiles: DeviceBuffer<u32>,
     /// All-zero ids for the dense table (a one-expert route).
     zeros: Option<DeviceBuffer<u32>>,
+    /// The blocks' counts of a fill over blocks ([`count_words`]), written and
+    /// read by that fill alone.
+    pub(super) counts: Option<DeviceBuffer<u32>>,
     pub(super) max_slots: usize,
     pub(super) n_experts: usize,
     /// The slot count of the last enqueued fill.
@@ -207,6 +276,16 @@ impl GemmRoute {
         max_slots: usize,
         n_experts: usize,
     ) -> Result<GemmRoute, GpuError> {
+        GemmRoute::cut(&mut Cells::own(stream), max_slots, n_experts)
+    }
+
+    /// [`GemmRoute::new`] with its buffers from `cells`. Every fill writes what the GEMMs read of them, so a
+    /// room's bytes do as zeroed ones but for a one-expert table's ids: refused by name over a room.
+    pub fn cut(
+        cells: &mut Cells<'_>,
+        max_slots: usize,
+        n_experts: usize,
+    ) -> Result<GemmRoute, GpuError> {
         let what = "GemmRoute::new";
         if !(1..=GEMM_SLOT_CAP).contains(&max_slots) {
             return Err(GpuError::shape(
@@ -220,16 +299,22 @@ impl GemmRoute {
                 format!("1 <= n_experts <= {GEMM_MAX_EXPERTS}, got {n_experts}"),
             ));
         }
-        let zeros = if n_experts == 1 {
-            Some(DeviceBuffer::zeroed(stream, max_slots)?)
-        } else {
-            None
-        };
+        if n_experts == 1 && cells.room().is_some() {
+            return Err(GpuError::shape(
+                what,
+                "a one-expert table over a room, whose bytes are not its zeroed ids",
+            ));
+        }
+        let zeros = (n_experts == 1)
+            .then(|| cells.take(max_slots))
+            .transpose()?;
+        let words = count_words(max_slots, n_experts);
         Ok(GemmRoute {
-            cols: DeviceBuffer::zeroed(stream, max_slots)?,
-            tiles: DeviceBuffer::zeroed(stream, 2 * gemm_max_tiles(max_slots, n_experts))?,
-            n_tiles: DeviceBuffer::zeroed(stream, 2)?,
+            cols: cells.take(max_slots)?,
+            tiles: cells.take(2 * gemm_max_tiles(max_slots, n_experts))?,
+            n_tiles: cells.take(2)?,
             zeros,
+            counts: (words > 0).then(|| cells.take(words)).transpose()?,
             max_slots,
             n_experts,
             filled: None,
@@ -252,7 +337,11 @@ impl GemmRoute {
         n_experts == self.n_experts
             || ((2..=GEMM_MAX_EXPERTS).contains(&n_experts)
                 && self.zeros.is_none()
-                && gemm_max_tiles(self.max_slots, n_experts) <= self.tiles.len() / 2)
+                && gemm_max_tiles(self.max_slots, n_experts) <= self.tiles.len() / 2
+                && self
+                    .counts
+                    .as_ref()
+                    .is_none_or(|c| count_words(self.max_slots, n_experts) <= c.len()))
     }
 
     /// The table routed over a stack of `n_experts` experts from here on, at most as many as its
@@ -300,6 +389,7 @@ impl GemmRoute {
             + self.tiles.num_bytes()
             + self.n_tiles.num_bytes()
             + self.zeros.as_ref().map_or(0, DeviceBuffer::num_bytes)
+            + self.counts.as_ref().map_or(0, DeviceBuffer::num_bytes)
     }
 
     /// The device bytes of a table of `max_slots` slots over `n_experts` experts, as
@@ -309,7 +399,8 @@ impl GemmRoute {
     pub fn bytes_at(max_slots: usize, n_experts: usize) -> usize {
         let word = size_of::<u32>();
         let zeros = if n_experts == 1 { max_slots } else { 0 };
-        word * (max_slots + 2 * gemm_max_tiles(max_slots, n_experts) + 2 + zeros)
+        let counts = count_words(max_slots, n_experts);
+        word * (max_slots + 2 * gemm_max_tiles(max_slots, n_experts) + 2 + zeros + counts)
     }
 
     /// The table as it stands on the card: the slot list and the tiles. A
@@ -392,9 +483,18 @@ impl RouteSet {
         max_slots: usize,
         counts: impl IntoIterator<Item = usize>,
     ) -> Result<RouteSet, GpuError> {
+        RouteSet::cut(&mut Cells::own(stream), max_slots, counts)
+    }
+
+    /// [`RouteSet::new`] with its tables' buffers from `cells` ([`GemmRoute::cut`]).
+    pub fn cut(
+        cells: &mut Cells<'_>,
+        max_slots: usize,
+        counts: impl IntoIterator<Item = usize>,
+    ) -> Result<RouteSet, GpuError> {
         let tables = Self::distinct(counts)
             .into_iter()
-            .map(|n| GemmRoute::new(stream, max_slots, n))
+            .map(|n| GemmRoute::cut(cells, max_slots, n))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(RouteSet { tables })
     }
@@ -583,6 +683,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tile_pairs_cover_each_experts_slots_once_in_order() {
+        // Slots an expert, side by side in the table: none, one, a tile's, one past it, a pair's, odd tile counts
+        // and a run long enough for every step back.
+        let counts = [
+            0usize,
+            1,
+            GEMM_BN,
+            GEMM_BN + 1,
+            2 * GEMM_BN,
+            3 * GEMM_BN,
+            0,
+            7,
+            37 * GEMM_BN + 5,
+            640,
+            160,
+        ];
+        let (mut tiles, mut starts, mut at) = (Vec::new(), Vec::new(), 0usize);
+        for (e, &c) in counts.iter().enumerate() {
+            starts.push(at);
+            for lo in (0..c).step_by(GEMM_BN) {
+                let len = (c - lo).min(GEMM_BN);
+                tiles.extend([e as u32, tile_word((at + lo) as u32, len as u32)]);
+            }
+            at += c;
+        }
+        let n = tiles.len() / 2;
+        // Words past the table, as a shorter fill leaves them: the last expert's again, whose tiles are odd in number.
+        tiles.extend([counts.len() as u32 - 1, tile_word(0, 1)]);
+        let mut covered = vec![0usize; counts.len()];
+        for t in 0..n + 3 {
+            // SAFETY: the table above; an expert's tiles are side by side.
+            let Some((e, start, len)) = (unsafe { tile_pair(&tiles, n, t) }) else {
+                continue;
+            };
+            assert_eq!(
+                start,
+                starts[e] + covered[e],
+                "tile {t}: a gap in expert {e}"
+            );
+            let rest = counts[e] - covered[e];
+            assert_eq!(
+                len,
+                rest.min(2 * GEMM_BN),
+                "tile {t}: a pair is full but for its expert's last"
+            );
+            covered[e] += len;
+        }
+        assert_eq!(covered, counts, "every slot is in one pair");
+    }
+
+    #[test]
     fn even_tiles_cover_the_listed_slots_once() {
         for n_slots in 1..=300usize {
             for max_tiles in n_slots.div_ceil(GEMM_BN)..=n_slots.div_ceil(8) {
@@ -623,6 +774,29 @@ mod tests {
             GemmRoute::bytes_at(slots, 1) + GemmRoute::bytes_at(slots, 67)
         );
         assert_eq!(RouteSet::bytes_at(slots, [0]), 0);
+    }
+
+    /// A table up to the widest unit a family's plan counts for holds the slot list, the tiles and the two
+    /// counts alone, as those plans' own formulas have it (`model`'s `route_bytes`); past it a block of 4,096
+    /// slots a row of the experts and the refused slots, 100 rows of 513 words at the most slots. Mutant:
+    /// `ROUTE_LONG` at half the unit, or `count_words` left out of `bytes_at`.
+    #[test]
+    fn only_a_table_past_the_widest_unit_holds_the_blocks_counts() {
+        let bare = |slots: usize, e: usize| 4 * (slots + 2 * (slots / 64 + e) + 2);
+        for (slots, e) in [(3_072, 67), (40_960, 120), (40_960, 512)] {
+            assert_eq!(count_words(slots, e), 0);
+            assert_eq!(GemmRoute::bytes_at(slots, e), bare(slots, e));
+        }
+        for (slots, e, blocks) in [(40_961, 512, 11), (194_820, 67, 48), (409_600, 512, 100)] {
+            assert_eq!(count_words(slots, e), blocks * (e + 1));
+            assert_eq!(
+                GemmRoute::bytes_at(slots, e),
+                bare(slots, e) + 4 * blocks * (e + 1)
+            );
+        }
+        for e in [1, GEMM_MAX_EXPERTS] {
+            assert_eq!(count_words(GEMM_SLOT_CAP, e), 0, "{e} experts");
+        }
     }
 
     #[test]

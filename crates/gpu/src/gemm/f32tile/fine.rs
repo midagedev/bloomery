@@ -1,6 +1,7 @@
 //! The dense BF16 product in blocks of [`FINE_ROWS`] rows by [`FINE_COLS`] columns, for a weight of few, long rows:
-//! [`bf16_mma_body`]'s values bit for bit. The hyper-connections' wide down runs it (`hc_gated_down_mma_4`), and the gated
-//! router's prompt logits (`qwen35moe_router_logits_bf16_mma`, `qwen35moe_router_logits_512_bf16_mma`).
+//! [`bf16_mma_body`]'s values bit for bit. The hyper-connections' wide down runs it at the widths `hc_gated::DownForm::of`
+//! gives it (`hc_gated_down_fine_4`), and the gated router's prompt logits at every width
+//! (`qwen35moe_router_logits_bf16_mma`, `qwen35moe_router_logits_512_bf16_mma`).
 //!
 //! Why finer. While a launch has fewer blocks than the card has multiprocessors it lasts as long as one block, and a
 //! block lasts as long as its own products: one of [`MMA_ROWS`] by [`MMA_COLS`] gives each tensor core 64 `m16n8k16` for
@@ -9,10 +10,12 @@
 //! 4 us of the card's memory [derived]. Here a tensor core does 16 for every 64 values, an eighth, and 64 columns are 11
 //! blocks. The price is reads: a line of the weight is read once every 64 columns instead of 128, a column once every 32
 //! rows instead of 128, all but the first out of L2. So the whole tile is the better one where its own blocks fill the
-//! card. The down never gets there: at 4,096 columns, the widest walk, its 96 whole blocks and the 704 here take the
-//! same time [measured: prompts of 9.5 to 130 thousand ids on a server]. Nor does the router, whose launches take 2,048
-//! columns at most: 513 rows are 80 whole blocks there, and five for up to 128 columns, a quarter of the down's chain in
-//! each, 87 us [derived from the down's 348]. The 34 here hold an eighth of a tensor core's products each.
+//! card. The down's rows in one product never do: at 4,096 columns, the widest walk, their 96 whole blocks and the 704
+//! here take the same time [measured: prompts of 9.5 to 130 thousand ids on a server]. Cut in eight parts of K they do,
+//! and there the whole tile takes half of it, so the down has both tiles and a rule between them (`hc_gated::DownForm`).
+//! The router never does, whose launches take 2,048 columns at most: 513 rows are 80 whole blocks there, and five for up
+//! to 128 columns, a quarter of the down's chain in each, 87 us [derived from the down's 348]. The 34 here hold an eighth
+//! of a tensor core's products each.
 //!
 //! A cell is one `m16n8k16` chain from zero over K in increasing order, whatever the tile around it, and the cells that go
 //! to the exact owner are those whose row or column holds an operand [`mma_fits`] refuses, a fact of the two lines alone.
@@ -54,12 +57,13 @@ const _: () = assert!(FINE_ROWS == TILE_ROWS && FINE_COLS.is_multiple_of(TILE_CO
 const _: () = assert!(LINE.is_multiple_of(LINE_VALUES));
 
 /// Blocks of a launch over `rows` rows and `n` columns.
-pub(super) fn fine_grid(rows: usize, n: usize) -> usize {
+#[inline(always)]
+pub(crate) fn fine_grid(rows: usize, n: usize) -> usize {
     n.div_ceil(FINE_COLS) * rows.div_ceil(FINE_ROWS)
 }
 
-/// A dense product of a copied BF16 weight and BF16 columns, block `b` rows `32·(b mod B) ..` and columns `64·(b / B) ..`
-/// for the `B` row tiles; writes `y[c · rows + r]`. A cell of a row or a column that holds an operand [`mma_fits`]
+/// A dense product of a copied BF16 weight and BF16 columns, tile `b` ([`MmaRows::tile`]) rows `32·(b mod B) ..` and
+/// columns `64·(b / B) ..` for the `B` row tiles; writes `y[c · rows + r]`. A cell of a row or a column that holds an operand [`mma_fits`]
 /// refuses is the exact owner's, as [`bf16_mma_body`]'s.
 ///
 /// # Safety
@@ -78,10 +82,7 @@ pub(crate) unsafe fn bf16_mma_fine_body<W: MmaRows, X: MmaCols>(
 ) {
     const { assert!(W::COPIED && !W::SCALED && !X::SCALED && W::REPLAY_ROWS == 1) };
     let (rows, k, n) = (rows as usize, k as usize, n as usize);
-    let (b, tid) = (
-        thread::blockIdx_x() as usize,
-        thread::threadIdx_x() as usize,
-    );
+    let (b, tid) = (w.tile(), thread::threadIdx_x() as usize);
     let row_tiles = rows.div_ceil(FINE_ROWS);
     let (row0, col0) = (b % row_tiles * FINE_ROWS, b / row_tiles * FINE_COLS);
     if col0 >= n {
@@ -97,13 +98,16 @@ pub(crate) unsafe fn bf16_mma_fine_body<W: MmaRows, X: MmaCols>(
     // This thread's piece of a stage: of one row line and of two column lines; a line past the last is staged as the last.
     let (line, piece) = (tid / PIECES, tid % PIECES);
     let (chunk, slot) = (piece / MMA_PIECES, piece % MMA_PIECES);
-    let w_src = (row0 + line).min(rows - 1) * k + 8 * piece;
+    let w_src = w.line_at((row0 + line).min(rows - 1), k) + 8 * piece;
     let w_dst = chunk * CHUNK_WORDS + mma_piece_at(line, slot);
     let cols = [
         (col0 + line).min(n - 1),
         (col0 + line + FINE_ROWS).min(n - 1),
     ];
-    let x_src = [cols[0] * k + 8 * piece, cols[1] * k + 8 * piece];
+    let x_src = [
+        x.col_at(cols[0], k) + 8 * piece,
+        x.col_at(cols[1], k) + 8 * piece,
+    ];
     let x_dst = [
         chunk * CHUNK_WORDS + COLS_AT + mma_piece_at(line, slot),
         chunk * CHUNK_WORDS + COLS_AT + mma_piece_at(line + FINE_ROWS, slot),

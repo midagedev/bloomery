@@ -1,0 +1,24 @@
+# A routed down of the file's Q2_0 or IQ4_NL blocks in BF16, over pairs of the route table's tiles (gemm/pair_down.rs) beside its launch over single tiles
+#   (gate_gemm --bench-kernels --bench-arm down_pair_<q2_0|iq4nl>_<160|640|walk>, RTX 5090). Both forms leave the same bytes (gate_gemm --case down_pairs), so only the time is asked.
+# The walk arm is the layer of gate_up_pair_<type>_walk (exptile.card): 204,800 slots over 512 experts, 292 on the card, 2560 x 640 an expert, about 400 slots an expert, none to 800.
+# Today [measured, trace of a 38,972-id prompt]: Q2_0 238.2 ms in 120 launches, IQ4_NL 155.7 in 88. A layer's first walk is two launches, 2,243 + 1,921 us (Q2_0) and 2,486 + 2,025 (IQ4_NL).
+# Where it goes [derived]: nine timings of five shapes fit a tile at 0.42 (Q2_0) and 0.535 us (IQ4_NL) of fixed work over 20 slabs and 0.103 us an n-tile of eight columns, 1.7 % rms. The fixed work is 4.1 and 5.2 n-tiles
+#   beside the eight of a full tile, where the gate's and the up's is 14.8: this tile decodes once for its 64 columns already. Half of it is all that a pair saves there.
+# The rest is the n-tile's own: a step of 64 values has a barrier, two products, eight conversions, sixteen F32 operations and four scale tests a lane. The pair takes 128 values a barrier, tests a scale once in the block and
+#   converts by an addition. DRAM is about 0.5 ms of a resident layer-walk's 4.2 to 4.5 at 1.79 TB/s, and the int8 products a quarter of the tensor cores' bound.
+# Predicted x_tiles [derived], low, middle and high by how much of a tile's issue gaps the 512 threads fill: walk 1.1, 1.6, 2.2; 640 slots 1.15, 1.7, 2.3; 160 slots 1.0, 1.5, 2.1; 32 slots, where the rule starts,
+#   0.8, 1.2, 1.7. The last is why down_pair_q2_0_32 runs beside the three.
+# For the prompt [derived]: 394 ms of downs to 202..315, middle 246.
+# The run is about 4 s of card an arm of the walk [derived: 24 bursts of 64]; the stacks and columns are made on the host before it.
+kind: profile
+question: is a routed down over pairs of tiles, decoded once a pair a step ahead with half the barriers, faster than the same down over single tiles?
+term: x_tiles of down_pair_q2_0_walk's pairs row (the tiles' mean time over the pairs')
+unit: ratio
+predict: 1.25..1.95
+condition: the timing lease, no other compute process on the card, 7 bursts of 64 after a warm-up burst, tiles and tiles_again within 3 % of each other, no fault raised, gate_gemm --case down_pairs green on the same build
+decide-in: keep RoutedForm::Rule for the down and run the 38,972-id prompt once for the whole of it; where down_pair_q2_0_32 is under 1.0, give the down a mean-columns floor of its own first
+decide-below: over 1.05, keep the rule and count the step's stalls (ncu, gemm_q2_0_bf16_pair); at 1.05 or under, let the down keep the tiles under the rule and drop its two entries
+decide-above: as in the band, and take the conversion by an addition and the one test of a scale to the tile launches of the other 32-value types
+# RESULT 2027-01-02 (RTX 5090, tree dc8321711, the same bits by gate_gemm --case down_pairs): x_tiles of the pairs row, Q2_0 / IQ4_NL:
+#   walk 1.183 / 1.209, 640 columns an expert 1.214 / 1.239, 160 1.007 / 1.061, 32 0.738 / 0.834; the tiles read again within 1.6 % on the walk, 640 and 32,
+#   7 % and 6 % on 160. Under the band and over 1.05: the rule stays, and the down takes the pairs from 160 columns an expert (DOWN_PAIR_MEAN_COLS).
