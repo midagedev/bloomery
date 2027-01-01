@@ -14,18 +14,23 @@
 //! traces every load of the compiled entries to its slice: one of a written slice that is `.nc`, or ahead of the wait, is
 //! red. A third says when an edge may be made at all ([`set_up_early`]).
 //!
+//! That a settled slice is one is a fact of the graph, not of the kernel, so each capture reads it off its own launches:
+//! a launch that may still run once an early one is set up, and writes what that one takes for settled, is an error that
+//! names both ([`written_under`]).
+//!
 //! An entry that only waits, before its first load, is not worth the edge: with every entry of the engine so,
 //! Qwen4's drafted round gained a little more and Mistral 5's lost more than that (`docs/perf-tried.md`).
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::ops::Range;
 use std::ptr;
 use std::sync::OnceLock;
 
 use cuda_core::sys;
 
 use crate::GpuError;
-use crate::graph::{cu, node_info};
+use crate::graph::{cu, node_info, slices};
 
 const WHAT: &str = "overlap";
 
@@ -37,6 +42,8 @@ struct Early {
     settled: &'static [usize],
     /// What a launch it waits for may write: handed to `cores::still_written` and read behind the wait.
     written: &'static [usize],
+    /// Of the slices it reads, those it also writes; what it only writes is in no list.
+    updates: &'static [usize],
 }
 
 const fn early(entry: &'static str, settled: &'static [usize], written: &'static [usize]) -> Early {
@@ -44,6 +51,7 @@ const fn early(entry: &'static str, settled: &'static [usize], written: &'static
         entry,
         settled,
         written,
+        updates: &[],
     }
 }
 
@@ -52,7 +60,10 @@ const EARLY: &[Early] = &[
     early("bf16_gemv_mcol_vec", &[0], &[1]),
     early("dense_join_wide_2", &[0, 1], &[2]),
     early("dense_join_wide_4", &[0, 1, 2, 3], &[4]),
-    early("gdn_conv_rows", &[1, 4, 5, 6, 10], &[0, 2, 3]),
+    Early {
+        updates: &[10],
+        ..early("gdn_conv_rows", &[1, 4, 5, 6, 10], &[0, 2, 3])
+    },
     early("hc_narrow_down_4", &[0, 1, 2], &[3, 4]),
     early("hc_narrow_up_mix_4", &[0, 1], &[2, 3, 4]),
     early("iq1_m_cols4", &[0], &[1, 3]),
@@ -136,21 +147,43 @@ const JOINS: &[&str] = &[
     "q2_k_down_join",
 ];
 
-/// The entries that let their dependents start and wait for nothing themselves: they read only what the launch before
-/// them wrote, or that names the weights they ask for, and the early kernel behind each asks for its own while they run.
-#[cfg(test)]
-const LETS: &[&str] = &[
-    "gdn_norm_gate_cols4",
-    "iq1_m_gate_up_q8",
-    "iq1_s_gate_up_q8",
-    "iq2_s_gate_up_q8",
-    "iq2_xs_gate_up_q8",
-    "iq2_xxs_gate_up_q8",
-    "iq3_s_gate_up_q8",
-    "iq3_xxs_gate_up_q8",
-    "iq4_xs_gate_up_q8",
-    "quantize_q8_1_cols4",
+/// The entries that let their dependents start and wait for nothing themselves, with the slices they only read, by their
+/// places among the ones of the signature: they read only what the launch before them wrote, or that names the weights they
+/// ask for, and the early kernel behind each asks for its own while they run.
+const LETS: &[(&str, &[usize])] = &[
+    ("gdn_norm_gate_cols4", &[0, 1, 2]),
+    ("iq1_m_gate_up_q8", &[0, 1, 2, 3, 4]),
+    ("iq1_s_gate_up_q8", &[0, 1, 2, 3, 4]),
+    ("iq2_s_gate_up_q8", &[0, 1, 2, 3, 4]),
+    ("iq2_xs_gate_up_q8", &[0, 1, 2, 3, 4]),
+    ("iq2_xxs_gate_up_q8", &[0, 1, 2, 3, 4]),
+    ("iq3_s_gate_up_q8", &[0, 1, 2, 3, 4]),
+    ("iq3_xxs_gate_up_q8", &[0, 1, 2, 3, 4]),
+    ("iq4_xs_gate_up_q8", &[0, 1, 2, 3, 4]),
+    ("quantize_q8_1_cols4", &[0]),
 ];
+
+/// The entries of the two tables that read a slice of 2-byte elements, its place 1 (a Q8_0 matrix's scales); every other
+/// slice of theirs is of 4-byte ones.
+const SCALES: &[&str] = &["hc_narrow_down_4", "hc_narrow_up_mix_4", "q8_0_w8a16"];
+
+/// The bytes of an element of slice `slice` of `entry`, one of the two tables'.
+fn width(entry: &str, slice: usize) -> u64 {
+    if slice == 1 && SCALES.contains(&entry) {
+        2
+    } else {
+        4
+    }
+}
+
+/// Whether `entry` may write its slice `slice`; `None` for one that lets no dependent start before it has ended.
+fn writes(entry: &str, slice: usize) -> Option<bool> {
+    let early = EARLY.iter().find(|e| e.entry == entry).map(|e| {
+        e.updates.contains(&slice) || ![e.settled, e.written].iter().any(|l| l.contains(&slice))
+    });
+    let lets = |&(name, reads): &(&str, &[usize])| (name == entry).then(|| !reads.contains(&slice));
+    early.or_else(|| LETS.iter().find_map(lets))
+}
 
 /// `BLOOMERY_OVERLAP`, read once a process where the first graph is captured: whether the captured edges become
 /// programmatic. `off` keeps them, over the same module, so the two are arms of one binary.
@@ -262,11 +295,144 @@ fn set_up_early<N: Copy + Eq + Hash>(
     may.iter().copied().filter(settled).collect()
 }
 
+/// A kernel of a captured graph that lets its dependents start while it runs: its entry, one of the two tables', and the
+/// bytes of each of its slices, in the signature's order.
+struct Launch {
+    entry: String,
+    slices: Vec<Range<u64>>,
+}
+
+impl Launch {
+    /// Whether `entry` lets its dependents start before it has ended, so that a launch of it is one of these.
+    fn lets(entry: &str) -> bool {
+        writes(entry, 0).is_some()
+    }
+
+    /// `entry` launched over the slices `taken`, each its address and its elements; `None` for an entry that has ended
+    /// before anything behind it starts.
+    fn of(entry: String, taken: &[(u64, u64)]) -> Option<Launch> {
+        let bytes = |(i, &(at, n)): (usize, &(u64, u64))| at..at + n * width(&entry, i);
+        let slices = taken.iter().enumerate().map(bytes).collect();
+        Launch::lets(&entry).then_some(Launch { entry, slices })
+    }
+}
+
+/// The launches that may still run as the card sets `at` up, one of the nodes `early`, where `into` holds each node's
+/// sources. It sets `at` up once each of them has let its dependents start, and that one may have started the same way, so
+/// they are followed back while `lets`; a source behind an ordinary edge, or one that lets no dependent start, has ended,
+/// and with it all that led to it. `depth` is a node's longest way from a start: nothing under the lowest of the launches
+/// found leads to one.
+fn still_runs<N: Copy + Eq + Hash>(
+    at: N,
+    into: &HashMap<N, Vec<N>>,
+    depth: &HashMap<N, usize>,
+    early: &HashSet<N>,
+    lets: impl Fn(N) -> bool,
+) -> HashSet<N> {
+    let sources = |n: N| into.get(&n).into_iter().flatten().copied();
+    let (mut runs, mut ended, mut open) = (HashSet::new(), Vec::new(), vec![at]);
+    while let Some(n) = open.pop() {
+        for from in sources(n) {
+            if !early.contains(&n) || !lets(from) {
+                ended.push(from);
+            } else if runs.insert(from) {
+                open.push(from);
+            }
+        }
+    }
+    let Some(low) = runs.iter().map(|n| depth[n]).min() else {
+        return runs;
+    };
+    let mut gone = HashSet::new();
+    while let Some(n) = ended.pop() {
+        if depth[&n] >= low && gone.insert(n) {
+            ended.extend(sources(n));
+        }
+    }
+    runs.retain(|n| !gone.contains(n));
+    runs
+}
+
+/// Each node's sources by `edges` (from, to), and the longest way to it from a node with none.
+fn sources_of<N: Copy + Eq + Hash>(
+    edges: impl Iterator<Item = (N, N)>,
+) -> (HashMap<N, Vec<N>>, HashMap<N, usize>) {
+    let mut into: HashMap<N, Vec<N>> = HashMap::new();
+    let mut out: HashMap<N, Vec<N>> = HashMap::new();
+    for (from, to) in edges {
+        into.entry(from).or_default();
+        into.entry(to).or_default().push(from);
+        out.entry(from).or_default().push(to);
+    }
+    let mut left: HashMap<N, usize> = into.iter().map(|(n, from)| (*n, from.len())).collect();
+    let mut depth: HashMap<N, usize> = into.keys().map(|n| (*n, 0)).collect();
+    let mut open: Vec<N> = left.iter().filter(|l| *l.1 == 0).map(|l| *l.0).collect();
+    while let Some(n) = open.pop() {
+        let next = depth[&n] + 1;
+        for to in out.get(&n).into_iter().flatten() {
+            depth.entry(*to).and_modify(|d| *d = next.max(*d));
+            if let Some(l) = left.get_mut(to) {
+                *l -= 1;
+                if *l == 0 {
+                    open.push(*to);
+                }
+            }
+        }
+    }
+    (into, depth)
+}
+
+/// The settled slice of an early launch that one still running as the card sets it up may write, in a graph with `edges`
+/// (from, to) whose nodes `early` are set up early and where `launches` are the kernels that let their dependents start;
+/// `None` where there is none. Such a slice is read ahead of the wait, so the launch would take what is not written yet, in
+/// some replays and not in others.
+fn written_under<N: Copy + Eq + Hash>(
+    edges: impl Iterator<Item = (N, N)>,
+    early: &HashSet<N>,
+    launches: &HashMap<N, Launch>,
+) -> Option<String> {
+    let (into, depth) = sources_of(edges);
+    let lets = |n: N| launches.contains_key(&n);
+    for at in early {
+        let l = &launches[at];
+        let of = |e: &&Early| e.entry == l.entry;
+        let settled = EARLY.iter().find(of).map_or(&[][..], |e| e.settled);
+        if let Some(i) = settled.iter().find(|i| **i >= l.slices.len()) {
+            let n = l.slices.len();
+            return Some(format!(
+                "{} is launched over {n} slices, and reads its slice {i}",
+                l.entry
+            ));
+        }
+        for from in still_runs(*at, &into, &depth, early, lets) {
+            let w = &launches[&from];
+            for (j, to) in w.slices.iter().enumerate() {
+                if writes(&w.entry, j) == Some(false) || to.is_empty() {
+                    continue;
+                }
+                let read = |i: &&usize| {
+                    let r = &l.slices[**i];
+                    !r.is_empty() && r.start < to.end && to.start < r.end
+                };
+                if let Some(i) = settled.iter().find(read) {
+                    return Some(format!(
+                        "{} reads its slice {i} ahead of its wait, and {}, which may still run then, writes there \
+                         (its slice {j})",
+                        l.entry, w.entry
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Make the edge into every [`EARLY`] kernel of the live, not yet instantiated template `graph` programmatic where it is
 /// the kernel's one edge and comes from a kernel, and every edge into one of [`JOINS`] where all of them do and one of
 /// the launches it joins starts behind ordinary edges ([`set_up_early`]). Returns the edges made. Any other kernel that
 /// joins two paths, or one that follows a copy or a stream memory operation, starts after them as captured, and so does
-/// every kernel of a build below sm_90, which has no such wait.
+/// every kernel of a build below sm_90, which has no such wait. A graph where one of them would read ahead of its wait what
+/// a launch before it may still write is refused by name ([`written_under`]), its edges as they were.
 pub(crate) fn overlap(graph: sys::CUgraph) -> Result<usize, GpuError> {
     if !cfg!(bloomery_grid_wait) || !asked()? {
         return Ok(0);
@@ -295,6 +461,17 @@ pub(crate) fn overlap(graph: sys::CUgraph) -> Result<usize, GpuError> {
     if n == 0 {
         return Ok(0);
     }
+    let mut launches = HashMap::new();
+    for (node, entry) in entries {
+        if Launch::lets(&entry) {
+            // SAFETY: a kernel node of the live template: `entry` named what it launches.
+            let taken = unsafe { slices(node)? };
+            launches.extend(Launch::of(entry, &taken).map(|l| (node, l)));
+        }
+    }
+    if let Some(what) = written_under(edges.iter().map(|e| (e.from, e.to)), &early, &launches) {
+        return Err(GpuError::plan(WHAT, what));
+    }
     // SAFETY: plain integers, for which all-zero is the ordinary edge.
     let mut edge: sys::CUgraphEdgeData = unsafe { std::mem::zeroed() };
     edge.from_port = PROGRAMMATIC;
@@ -315,8 +492,10 @@ pub(crate) fn overlap(graph: sys::CUgraph) -> Result<usize, GpuError> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{EARLY, Early, JOINS, LETS, set_up_early, starts_early};
-    use crate::graph::Graph;
+    use super::{
+        EARLY, Early, JOINS, LETS, Launch, set_up_early, starts_early, width, writes, written_under,
+    };
+    use crate::graph::{Graph, slices_in};
     use crate::q8f32::{Bf16GemvMcolArgs, GemvOut};
     use crate::{DeviceBufferRaw, DeviceTensor, Gpu, GpuError};
     use cuda_core::{CudaStream, DeviceBuffer};
@@ -555,6 +734,143 @@ pub(crate) mod tests {
         assert_eq!(set(&["q", GATE_UP, JOIN], &copied), on(&[]));
         assert_eq!(set(&["q", SHARED], &[(9, 1, true)]), on(&[]));
         assert_eq!(set(&["q", SHARED], &[(0, 1, false)]), on(&[]));
+    }
+
+    /// A slice an early launch takes for settled and one that may still run as it is set up writes is found: the launch
+    /// before it, one further back along launches that start early, one that updates a slice it reads. One that has ended
+    /// by then is none: behind a launch that started behind an ordinary edge, or one that lets no dependent start; and so
+    /// is a slice beside the written one, whose length is in its own elements. Mutants: `still_runs` left at the sources
+    /// of `at`; its `gone` left empty; [`Launch::of`] of every entry, and of none; `updates` unread; [`width`] 4 for a
+    /// scale; the overlap asked of the written slice's first byte alone, and of the read one's.
+    #[test]
+    fn a_settled_slice_that_a_running_launch_writes_is_found() {
+        const Q8: &str = "quantize_q8_1_cols4";
+        const SHARED: &str = "q8_0_w8a16";
+        const ROUTER: &str = "qwen35moe_router_pairs";
+        /// A slice as a launch takes it: its address and its elements.
+        type Slice = (u64, u64);
+        // A launch of `entry` over `n` slices far from each other and from every other launch's, but for `own`.
+        let launch = |node: u64, entry: &str, n: u64, own: &[(usize, Slice)]| {
+            let far = |i: u64| (0x10_0000 * (100 * (node + 1) + i + 1), 16);
+            let mut taken: Vec<Slice> = (0..n).map(far).collect();
+            for &(i, slice) in own {
+                taken[i] = slice;
+            }
+            (node, Launch::of(entry.to_owned(), &taken))
+        };
+        let found = |edges: &[(u64, u64)], early: &[u64], launches: Vec<(u64, Option<Launch>)>| {
+            let early = early.iter().copied().collect();
+            let launches = launches.into_iter().filter_map(|(n, l)| Some((n, l?)));
+            written_under(edges.iter().copied(), &early, &launches.collect())
+        };
+        // 64 words, 0x5000 up to 0x5100.
+        let (row, w) = ([(0, 1)], (0x5000, 64));
+        let beside = |written: Slice, codes: Slice| {
+            let a = launch(0, Q8, 4, &[(3, written)]);
+            let b = launch(1, SHARED, 4, &[(0, codes)]);
+            found(&row, &[1], vec![a, b])
+        };
+        let what = beside(w, w).expect("the codes are written");
+        assert!(what.contains("q8_0_w8a16 reads its slice 0"), "{what}");
+        assert!(what.contains("quantize_q8_1_cols4"), "{what}");
+        assert!(beside((0x4f04, 64), w).is_some(), "its first word");
+        assert!(beside((0x50fc, 64), w).is_some(), "its last word");
+        assert_eq!(beside((0x4f00, 64), w), None, "the word before it");
+        assert_eq!(beside((0x5100, 64), w), None, "the word behind it");
+        assert_eq!(beside((0x5010, 0), w), None, "nothing written");
+        assert_eq!(beside(w, (0x5010, 0)), None, "nothing read");
+        // The scales: 64 of 2 bytes, and what the launch before writes begins where they end.
+        let scales = |from: u64| {
+            let b = launch(1, SHARED, 4, &[(1, w)]);
+            let a = launch(0, Q8, 4, &[(1, (from, 64))]);
+            found(&row, &[1], vec![a, b])
+        };
+        assert_eq!((scales(0x5080), scales(0x507e).is_some()), (None, true));
+        // What the launch before only reads, and one that ends before its dependents start.
+        for (entry, slice) in [(Q8, 0), ("rms_norm", 3)] {
+            let a = launch(0, entry, 4, &[(slice, w)]);
+            let b = launch(1, SHARED, 4, &[(0, w)]);
+            assert_eq!(found(&row, &[1], vec![a, b]), None, "{entry}");
+        }
+        // Two back: the router started early lets the product start while the quantizer runs, and no longer where it
+        // started behind it, nor behind an entry that ends first.
+        let chain = |between: &str, early: &[u64]| {
+            let a = launch(0, Q8, 4, &[(1, w)]);
+            let b = launch(1, between, 7, &[]);
+            let c = launch(2, SHARED, 4, &[(0, w)]);
+            found(&[(0, 1), (1, 2)], early, vec![a, b, c])
+        };
+        assert!(chain(ROUTER, &[1, 2]).is_some());
+        assert_eq!(chain(ROUTER, &[2]), None);
+        assert_eq!(chain("rms_norm", &[2]), None);
+        // The router's places, which a join reads ahead of its wait: the gate·up it joins started once the router had
+        // ended, though the shared product beside it started while it ran.
+        let fork = [(0, 1), (0, 2), (1, 3), (2, 3)];
+        let join = |early: &[u64]| {
+            let a = launch(0, ROUTER, 7, &[(4, w)]);
+            let b = launch(1, "iq4_xs_gate_up_q8", 7, &[]);
+            let c = launch(2, SHARED, 4, &[]);
+            let d = launch(3, "iq4_xs_down_join", 7, &[(4, w)]);
+            found(&fork, early, vec![a, b, c, d])
+        };
+        assert_eq!(join(&[2, 3]), None);
+        assert!(join(&[1, 2, 3]).is_some());
+        // The conv's ring, which it reads settled and writes.
+        let conv = |node| launch(node, "gdn_conv_rows", 11, &[(10, w)]);
+        let what = found(&row, &[1], vec![conv(0), conv(1)]).expect("the ring is written");
+        assert!(what.contains("its slice 10)"), "{what}");
+        // A launch without a slice the table names.
+        let short = vec![launch(0, Q8, 4, &[]), launch(1, "gdn_conv_rows", 10, &[])];
+        let what = found(&row, &[1], short).expect("it has no slice 10");
+        assert!(what.contains("over 10 slices"), "{what}");
+    }
+
+    /// A router captured behind a launch that writes its weight is refused by name, and the two apart are captured.
+    /// Mutant: the call of [`written_under`] taken out of `overlap`.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_weight_the_launch_before_writes_is_refused() {
+        use crate::arch::qwen3moe::router::gated::{RouterKernels, RouterOut, RouterWeight};
+        use crate::route_softmax::RouterDims;
+        use model::arch::models::shape::{MoeShape, rules};
+        if !cfg!(bloomery_grid_wait) {
+            eprintln!("skip: no kernel of this build waits");
+            return;
+        }
+        let (rows, k, m) = (257, 2048, 8);
+        let gpu = Gpu::new().expect("card");
+        let stream = gpu.stream();
+        let slow = Slow::new(stream);
+        let kernels = RouterKernels::load(gpu.context()).expect("the routers");
+        let dims = RouterDims::of(MoeShape {
+            rule: rules::SOFTMAX_NORM_GATED,
+            experts: 256,
+            top_k: 8,
+        })
+        .expect("the dims");
+        let mut out = RouterOut::with_tokens(stream, dims, m).expect("out");
+        let x = DeviceBuffer::<f32>::zeroed(stream, k * m).expect("x");
+        let zeros = || DeviceTensor::<f32>::zeroed(stream, rows, k).expect("a weight");
+        let (mut w, mut beside) = (zeros(), zeros());
+        for own in [true, false] {
+            let got = Graph::capture(stream, |s| {
+                let to = if own { &mut w } else { &mut beside };
+                slow.launch(&gpu, s, to.buf_mut())?;
+                let weight = RouterWeight::F32(&w);
+                kernels.enqueue_pairs(s, weight, &x, m, gpu.unlabelled_sink(), &mut out)
+            });
+            match got {
+                Ok(g) => assert!(!own && g.overlapped() == 1, "a written weight is captured"),
+                Err(e) => {
+                    let said = e.to_string();
+                    assert!(own, "{said}");
+                    assert!(
+                        said.contains("qwen35moe_router_pairs reads its slice 0"),
+                        "{said}"
+                    );
+                }
+            }
+        }
     }
 
     /// Every entry of the crate's PTX in the running binary, by its name, to the end of its body: the bundles' own, or in
@@ -817,11 +1133,24 @@ pub(crate) mod tests {
         if cfg!(bloomery_grid_wait) {
             let early: Vec<_> = EARLY.iter().map(|e| e.entry).collect();
             assert_eq!(waiting, early);
-            assert_eq!(letting, LETS);
+            assert_eq!(letting, LETS.iter().map(|l| l.0).collect::<Vec<_>>());
         } else {
             assert!(waiting.is_empty(), "{waiting:?}");
             assert!(letting.is_empty(), "{letting:?}");
         }
+    }
+
+    /// What the tables say an entry writes is what it stores to, and a launch's slices stand where the capture looks for
+    /// them, each of elements as wide as [`width`] says. Mutants: `updates` of the conv taken out; a written slice put in
+    /// a [`LETS`] list; a name out of [`SCALES`](super::SCALES).
+    #[test]
+    fn the_tables_say_what_an_entry_writes() {
+        let wrong: Vec<String> = compiled()
+            .iter()
+            .filter(|(name, _)| cfg!(bloomery_grid_wait) && writes(name, 0).is_some())
+            .flat_map(|(name, body)| misnamed(name, body))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The bit in [`Load::of`] for one of the module's own arrays: a table, or where a refused vector view points.
@@ -844,11 +1173,17 @@ pub(crate) mod tests {
         waits: bool,
     }
 
-    /// The loads of the entry `text`, from its name to the end of its body, in order. An address is followed back over
+    /// The loads of the entry `text` ([`traced`]).
+    fn loads(text: &str) -> Vec<Load> {
+        traced(text).0
+    }
+
+    /// The loads of the entry `text`, from its name to the end of its body, in order, and what the address of each of its
+    /// stores to the card's memory is made of ([`Load::of`]). An address is followed back over
     /// the 64-bit registers to the parameters it comes from: over the last assignment ahead of it in its own block, or
     /// over every one of a register that the block does not assign. (A refused vector view's pointer is copied from one
     /// slice's register into another's before the first is given its own.)
-    fn loads(text: &str) -> Vec<Load> {
+    fn traced(text: &str) -> (Vec<Load>, Vec<u64>) {
         let (signature, body) = text.split_once("\n{").expect("an entry's body");
         let slices: Vec<&str> = signature
             .lines()
@@ -857,7 +1192,7 @@ pub(crate) mod tests {
             .collect();
         assert!(slices.len() < 62, "a bit a slice");
         // Per line: the register it writes with what that is made of, or the address it loads from.
-        let (mut writes, mut reads) = (Vec::new(), Vec::new());
+        let (mut writes, mut reads, mut stores) = (Vec::new(), Vec::new(), Vec::new());
         let mut waited = vec![(true, false); body.lines().count()];
         for (i, waits) in ahead_of_wait(body) {
             waited[i] = (false, waits);
@@ -872,6 +1207,13 @@ pub(crate) mod tests {
             let held = |r: &str| last.get(r).map_or(r, String::as_str).to_owned();
             let kind = |k: &str| op.starts_with(k);
             let is = |k: &str| op.split('.').any(|p| p == k);
+            if ["st.", "atom.", "red."].into_iter().any(kind)
+                && matches!(space(op), None | Some("global"))
+            {
+                let at = args.split_once('[').expect("an address").1;
+                let at = at.split(']').next().expect("its end");
+                stores.push(names(at).map(held).collect::<Vec<_>>());
+            }
             // The registers the line assigns, and what each is made of.
             let (to, from, own) = if kind("ld.") && !kind("ld.param") {
                 let (to, at) = args.split_at(args.find('[').expect("an address"));
@@ -925,7 +1267,7 @@ pub(crate) mod tests {
                 break;
             }
         }
-        reads
+        let loads = reads
             .iter()
             .map(|(regs, nc, volatile, (waited, waits))| Load {
                 of: made(&of, regs),
@@ -934,7 +1276,52 @@ pub(crate) mod tests {
                 waited: *waited,
                 waits: *waits,
             })
-            .collect()
+            .collect();
+        (loads, stores.iter().map(|regs| made(&of, regs)).collect())
+    }
+
+    /// What is wrong with the tables' word on the slices the entry `text` writes, and on where they stand in a launch.
+    fn misnamed(name: &str, text: &str) -> Vec<String> {
+        let (signature, _) = text.split_once("\n{").expect("an entry's body");
+        let (mut params, mut slices) = (Vec::new(), Vec::new());
+        for l in signature.lines().filter(|l| l.contains(".param ")) {
+            let (i, l) = (params.len() as u64, l.trim_end_matches(','));
+            let bytes = match l.rsplit_once('[') {
+                Some((_, n)) => n.trim_end_matches(']').parse().expect("a record's bytes"),
+                None if l.contains(".param .u64 ") => 8,
+                None => 4,
+            };
+            if let Some((_, a)) = l.split_once(" .ptr .align ") {
+                let a: u64 = (a.split(' ').next().expect("an alignment"))
+                    .parse()
+                    .expect("one");
+                slices.push((i, a));
+            }
+            params.push((bytes, vec![i; bytes / 8]));
+        }
+        let mut wrong = Vec::new();
+        let taken: Vec<u64> = slices_in(&params).into_iter().map(|s| s.0).collect();
+        if taken != slices.iter().map(|s| s.0).collect::<Vec<_>>() {
+            wrong.push(format!(
+                "{name}: the slices {taken:?} of a launch, {slices:?} of the signature"
+            ));
+        }
+        // A slice the entry may write has the alignment of a byte there, whatever its elements are.
+        for (i, (_, a)) in slices.iter().enumerate() {
+            if *a > 1 && *a != width(name, i) {
+                wrong.push(format!("{name}: slice {i} is of {a}-byte elements"));
+            }
+        }
+        for of in traced(text).1 {
+            for i in (0..slices.len()).filter(|i| of >> i & 1 == 1) {
+                if writes(name, i) != Some(true) {
+                    wrong.push(format!(
+                        "{name}: a store to slice {i}, which the table says it only reads"
+                    ));
+                }
+            }
+        }
+        wrong
     }
 
     /// The bits of [`Load::of`] of the slices of a list.
