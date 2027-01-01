@@ -2207,10 +2207,10 @@ pub const WALK_ROOM_TOKEN_BYTES: u64 = 156_416;
 
 /// Card bytes of a qwen4exp ubatch walk's room whatever its size [derived, an
 /// upper bound: a delta layer's chunk records past the q·k·v rows of a walk
-/// of up to five positions, at most 133,124 B, and the alignment of a set's
-/// views, at most 255 B each of at most twenty-five; 139,499 B, rounded up to
-/// 144 KiB].
-pub const WALK_ROOM_FIXED_BYTES: u64 = 144 << 10;
+/// of up to five positions, at most 174,084 B, one position's: two chunks'
+/// 215,044 B less its rows' 40,960; and the alignment of a set's views, at
+/// most 255 B each of at most twenty-five; 180,459 B, rounded up to 180 KiB].
+pub const WALK_ROOM_FIXED_BYTES: u64 = 180 << 10;
 
 /// Card bytes a qwen4exp ubatch walk holds a position [derived: the ubatch
 /// arena's, [`UBATCH_ARENA_TOKEN_BYTES`]; the room its sets of intermediates
@@ -2242,7 +2242,7 @@ pub const SELECT_RUN_BYTES: u64 = 22_000_000;
 /// for 2,048 tokens, 8,577,028 B; the eight-column mix scratch, 379,520 B;
 /// the selection's run, at most [`SELECT_RUN_BYTES`] (the least run, eight
 /// rows, holds 16,082,048 B at 2,000,000); the walk's room past its
-/// positions', [`WALK_ROOM_FIXED_BYTES`]; 31,104,004 B, rounded up to 32 MiB]. A load whose ubatch arena passes it refuses the arena by name.
+/// positions', [`WALK_ROOM_FIXED_BYTES`]; 31,140,868 B, rounded up to 32 MiB]. A load whose ubatch arena passes it refuses the arena by name.
 pub const UBATCH_FIXED_BYTES: u64 = 32 << 20;
 
 /// The card bytes a position of a qwen4exp ubatch walk holds in the q8
@@ -9007,7 +9007,7 @@ mod tests {
         /// layer's first one holds the chunk records of a short walk too.
         ///
         /// Mutants: `WALK_ROOM_TOKEN_BYTES` at 133,136, the PLE site's; the fixed bytes at
-        /// 133,124, without the alignment; `walk_room_bytes` without the run.
+        /// 144 KiB, two positions' records, which one position's pass; `walk_room_bytes` without the run.
         #[test]
         fn the_walks_room_holds_every_set_from_its_start() {
             use super::super::{CARD_ROUTE_ROWS, UBATCH_PLANNED, WalkRoute, walk_room_bytes};
@@ -9028,7 +9028,9 @@ mod tests {
                 6_400, 800, 800, 3_200, 400, 40, 25_600, 25_600, 102_400,
             ];
             for u in [1, 2, 5, 6, 8, 64, 511, 512, 2_048, 2_049, UBATCH_PLANNED] {
-                let records = if u <= 5 { 133_124 } else { 0 };
+                // A walk of up to 16 positions behind a carry of 16 spans two chunks of 16 rows,
+                // 107,520 B each, and the lead word.
+                let records = if u <= 5 { 215_044 - u * 40_960 } else { 0 };
                 let front = [
                     taken(u * attn) + taken(u * 40_960 + records) + set(u, &delta),
                     taken(u * attn) + set(u, &selecting),
