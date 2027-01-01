@@ -676,6 +676,9 @@ trait Body3: SlotRows<Seq: 'static> + app::Prompt + app::Keep + Sized + 'static 
     /// the cut makes still holds what the body's prompt schedule treats as
     /// one whole call; empty where the body cuts nowhere.
     fn splits(first: usize, end: usize, marks: &[usize]) -> Vec<usize>;
+    /// The fewest ids a cut at a message start keeps ([`Seat::least_run`]);
+    /// 0 for a body that cuts nowhere.
+    const LEAST_RUN: usize = 0;
     /// One round of several slots' steps as one pass of the busy rows
     /// ([`Q3::step_slots`]'s one-pass arm), each row's answer into `next`
     /// and each lent logits row filled; the passes it ran back. Refused by
@@ -883,6 +886,12 @@ impl Body3 for Body35 {
     const ARCH: &'static str = "qwen35moe";
     const PRINTS_MTP_OFF: bool = true;
     const ONE_PASS: bool = true;
+    /// What one wide walk more costs, in ids of a longer one. On the dense
+    /// 27B, on an RTX 5090 reading the file's own weights, a walk costs about
+    /// 45 ms however few its rows and 0.33 ms an id past them: 45 / 0.33 = 136
+    /// ids [derived], rounded up. A file of routed experts reads ids faster
+    /// and so pays for a cut only past more of them: there this is a floor.
+    const LEAST_RUN: usize = 150;
 
     /// As `load` decided before the open, making no fit call of its own: the
     /// whole model on its card, or the placed plan made at the total, its
@@ -1161,8 +1170,8 @@ impl Body3 for Body35 {
         Ok(was)
     }
 
-    /// The marks inside the call where both runs hold at least
-    /// [`GEMM_FROM`] ids, so each run is the wide walk whose bits are the
+    /// The marks the server asks for ([`Body3::LEAST_RUN`]) inside the call
+    /// where both runs hold at least [`GEMM_FROM`] ids, so each run is the wide walk whose bits are the
     /// uncut call's.
     fn splits(first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
         let mut at = Vec::new();
@@ -1733,6 +1742,10 @@ impl<B: Body3> Seat for Q3<B> {
         B::splits(first, end, marks)
     }
 
+    fn least_run(&self) -> usize {
+        B::LEAST_RUN
+    }
+
     /// Never asked: the seat's prompt cache budget is 0.
     fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
         Err(format!("a snapshot: {NO_CACHE}").into())
@@ -2062,6 +2075,10 @@ impl Seat for Q35Mtp {
 
     fn splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
         <Body35 as Body3>::splits(first, end, marks)
+    }
+
+    fn least_run(&self) -> usize {
+        <Body35 as Body3>::LEAST_RUN
     }
 
     fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {

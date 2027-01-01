@@ -248,6 +248,9 @@ impl Engine for SwapEngine {
     fn prefill_splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
         self.inner.prefill_splits(first, end, marks)
     }
+    fn least_run(&self) -> usize {
+        self.inner.least_run()
+    }
     /// The inner engine's call with its marks, images and all: an engine that takes images takes
     /// them behind its turns, and one that takes none refuses the call by name as it does alone.
     fn prefill_marked(
@@ -613,9 +616,10 @@ mod tests {
 
     /// The inner engine's words about its draft and its cache files reach the server: a draft that
     /// is off for a stated reason (`/slots` and each request's `timings` say it) and the
-    /// byte-checked read of a cache file entry (`POST /cache/load`, a slot restore). An engine that
-    /// takes neither keeps the trait's answers. Mutant: the three left to the defaults, which say
-    /// the draft proposes and read no cache file entry by bytes.
+    /// byte-checked read of a cache file entry (`POST /cache/load`, a slot restore), and the fewest
+    /// ids a cut of its prompt calls keeps. An engine that names none of them keeps the trait's
+    /// answers. Mutant: the four left to the defaults, which say the draft proposes, read no cache
+    /// file entry by bytes and cut at every message start.
     #[test]
     fn a_swap_engine_gives_the_inner_engines_draft_word_and_cache_reads_through() {
         struct Probe(MockEngine);
@@ -648,6 +652,9 @@ mod tests {
             fn reads_saved(&self) -> bool {
                 true
             }
+            fn least_run(&self) -> usize {
+                400
+            }
             fn read_saved(
                 &mut self,
                 _state: Vec<u8>,
@@ -660,6 +667,7 @@ mod tests {
             .expect("one slot inside");
         assert_eq!(e.draft_off(), Some("no-side"));
         assert!(e.reads_saved());
+        assert_eq!(e.least_run(), 400);
         match e.read_saved(vec![1, 2, 3], 3) {
             Err(StateError::Format(why)) => assert_eq!(why, "the probe's own refusal"),
             other => panic!("the inner engine's own read: {:?}", other.map(|_| ())),
@@ -667,6 +675,7 @@ mod tests {
         let plain = SwapEngine::new(Box::new(MockEngine::new(64)), 2, Park::Ids).expect("one");
         assert_eq!(plain.draft_off(), None);
         assert!(!plain.reads_saved());
+        assert_eq!(plain.least_run(), 0);
     }
 
     /// The inner engine knows the reply of the request it runs: the one told on a slot is told again when the

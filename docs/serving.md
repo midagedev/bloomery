@@ -724,7 +724,10 @@ llama-server's `-1` (no limit) is refused: the cache is host memory beside the l
   restores.
 - The qwen3 seat keeps only the longest prefix the live slot holds and runs no saved prompt cache. For Qwen3.5 and
   Qwen3.6, when the vocabulary and chat template both carry `<|im_start|>`, it cuts prompt calls at message starts, so
-  a shared system prompt stays in the live slot for another question.
+  a shared system prompt stays in the live slot for another question. A cut adds a call, so a shorter system prompt is
+  read again with each question instead: one under 150 tokens there, and one under 400 on the Qwen4 and
+  Qwen3.8-Flash-Next seat, which cuts the same way. Questions in a row that share one get the cut once they have read
+  that many of its tokens again.
 - Saving runs off the request path. `timings.cache_ms` and `/metrics`' `prompt_cache_seconds_total` count the cache's
   work.
 - A finished request's state is not saved when the wait the save would cost the next request is worth more than reading

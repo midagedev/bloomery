@@ -870,6 +870,16 @@ pub trait Engine: Send {
         let _ = (first, end, marks);
         Vec::new()
     }
+    /// The fewest ids a cut at a message start keeps for a later request,
+    /// below which [`Engine::prefill_splits`] is not asked for it: a cut runs
+    /// the prompt as one call more, which costs the engine what evaluating
+    /// this many ids in a longer call does. The server asks for a start of
+    /// fewer once the requests that share it have fed this many ids again
+    /// for want of it, and for an image's start and end whatever they keep.
+    /// The default is 0: every start is asked for.
+    fn least_run(&self) -> usize {
+        0
+    }
     /// The call the server runs for every part of a prompt call: `ids` from
     /// the current position, carrying `media` as [`Engine::prefill_media`]'s
     /// feeds, with the prompt call's `marks` that fall in this part (the

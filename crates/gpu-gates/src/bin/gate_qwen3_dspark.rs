@@ -143,11 +143,14 @@ mod gate {
     /// The context the placed refusal's load is planned at.
     const PLACED_CTX: usize = 4096;
 
-    /// The system message both long chats open with: long enough that the user message's mark
-    /// lies past the fewest ids a cut call runs (`app::arch::qwen3moe::GEMM_FROM`), so the
-    /// server cuts the prompt call there.
+    /// What the system message both long chats open with says, [`SYSTEM_TIMES`] over: long enough
+    /// that the cut at the user message keeps the fewest ids the seat asks of one
+    /// (`Body3::LEAST_RUN`), so the server cuts the prompt call there.
     const LONG_SYSTEM: &str = "You read long lists of words. Answer every question about a list \
          with one word from it, and never explain the answer.";
+    /// How often the long chats' system message says [`LONG_SYSTEM`], some 25 ids: about 200, past
+    /// the seat's 150.
+    const SYSTEM_TIMES: usize = 8;
     /// The words the long chats' user messages cycle through: the first in this order, the
     /// second in the reverse, so the two share nothing after the system message.
     const LONG_WORDS: [&str; 16] = [
@@ -165,7 +168,7 @@ mod gate {
         window: usize,
     }
 
-    /// The long chats for a draft of `window` positions: [`LONG_SYSTEM`], then `window` +
+    /// The long chats for a draft of `window` positions: [`LONG_SYSTEM`] repeated, then `window` +
     /// [`LONG_PAST`] words of [`LONG_WORDS`], forwards for the first and backwards for the
     /// second.
     fn long_chats(window: usize) -> Long {
@@ -180,7 +183,7 @@ mod gate {
         };
         let chat = |rev: bool| {
             json!([
-                {"role": "system", "content": LONG_SYSTEM},
+                {"role": "system", "content": LONG_SYSTEM.repeat(SYSTEM_TIMES)},
                 {"role": "user", "content": format!("{} Which word came first?", words(rev))},
             ])
         };
