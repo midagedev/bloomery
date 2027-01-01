@@ -530,6 +530,7 @@ mod tests {
     /// Every accessor the seat calls on `Levers`, with the levers it reads.
     const READS: &[(&str, &[&str])] = &[
         ("autotune", &[bloomery_levers::AUTOTUNE]),
+        ("bulk_prompt", &[bloomery_levers::BULK_PROMPT]),
         ("draft", &[bloomery_levers::DRAFT]),
         ("draft_word", &[bloomery_levers::DRAFT]),
         ("draft_store_cap", &[bloomery_levers::DRAFT_STORE_CAP]),

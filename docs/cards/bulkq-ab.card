@@ -1,0 +1,23 @@
+# bulkq-ab: a long prompt of Qwen3.8-Flash-Next (GSQ-RCO IQ3_XXS) on one RTX 5090 as walks of whole layers against the ubatches that share the experts with the host; one binary, the lever alone.
+# [measured] ubatches, --ctx-size 131072, DFlash 2, BLOOMERY_KV_HOST=off: 9,535 ids 2.34 s, 38,987 ids 9.31 s, 129,736 ids 33.50 s; at the load's default K/V place 3.43, 53.48 and 252 s.
+# [derived] a layer of a 16,384-row walk: the link carries its ~219 host experts of 1.75 MB in 16.1 ms at 27.85 GB/s, the card runs it in 55 to 70 ms, so the card is the wall; 38,987 ids are 3 walks, 6.6 to 8.4 s
+#   with the lent experts' way back (0.10 to 0.15 s). At the default K/V place 6.9 to 8.7 s: the 12 selecting layers read their rows from the card copy the room carries, not over the link a ubatch.
+# The one term the derivation leaves open: the card route's time a row with every expert on the card, 160 to 205 us over 48 layers. 160 is Qwen4's measured
+#   83 to 92 us a row by the two files' kernels at 41 to 184 rows; 205 counts that this load's expert pass takes 2,048 rows, 40 an expert, which half fill a tile of 64.
+#   Today's ubatch bounds it from above: 930 ms less 72 of trips is 209 us a row [measured walls].
+# The seat must arm it first: the load line says `bulk_prompt=on (default) lent_bytes=... least=8192`; without that word the arms are one path.
+#   BLOOMERY_STEP_STATS=1 on both arms: `stat bulk` (ids, experts, bytes, and the host's open, walk and way back) is the record the outcomes below read.
+# Beside it, not judged: 9,535 ids (predicted -22 to -4 %), 129,736 ids, and the decode rate behind each, since the pick behind a walk moves the card's experts to the prompt's.
+kind: ab
+question: how much shorter is a 38,987-id prompt when every host expert is copied to the card a layer ahead of a 16,384-row walk?
+term: first-token seconds @ 38,987 ids, ctx 131072, RTX 5090, BLOOMERY_KV_HOST=off; unset over BLOOMERY_BULK_PROMPT=off
+unit: %
+predict: -30..-10
+rounds: 3
+condition: one lease, the 5090 alone, the file read into memory before the first arm; the arms turn each round; `stat bulk` of the timed request
+  names all 38,987 ids; no major faults in one
+decide-in: the default stands from 8,192 ids where 9,535 ids gain too, else from 12,288; the next round runs the expert pass over whole units of
+  4,096 rows and more in the lent room, which fills its tiles to 0.7 and 0.83 from 0.5
+decide-below: a longer cut than predicted: read the least length again from 4,096 and 6,144 ids, since a walk is cheaper than its 160 us a row
+decide-above: a shorter cut: read `stat bulk`; a lane under 24 GB/s is the fill threads' to fix; a walk over 205 us a row is traced by kernel before
+  anything is built, and the least length moves to where the two arms cross

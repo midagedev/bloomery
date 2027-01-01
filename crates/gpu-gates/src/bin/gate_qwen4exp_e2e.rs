@@ -349,6 +349,13 @@
 //!   copy takes, a tenth of that at most. Slot 0's prompt lies on the host beside slot 1 and on
 //!   the card after slot 1 gave, and its last logits row and id are the same bits. Every question
 //!   leaves the selection and every page where they were.
+//! - (bk) a long prompt that reads whole layers (`Body38::arm_bulk`), fixture tier only: 6,000 ids
+//!   over four layers, as one walk and as two, on a load with half of its experts on the host and on one
+//!   that lends its own experts' slots with every K/V plane on the host. The id, the last logits, every
+//!   store, the stores behind a cut to the checkpoint inside the call and a draft's tapped rows are those
+//!   of the ubatches of a load whose card holds every expert, bit for bit; the lent slots hold their
+//!   experts' bytes again; and a loan, a copy or a card that falls short is told by name
+//!   (`shared/whole_layers38.rs`, where the clause's parts are listed).
 //! - (r) refusals: `Prompt38::parse` takes `step`, `pass`, `gemm` and `auto`
 //!   and refuses any other name by name; the image placeholder
 //!   the header's image placeholder (`ple.image_token_id`) as a step, as a pass and as a ubatch is refused by name
@@ -447,6 +454,10 @@ mod q38_oracle;
 #[cfg(feature = "gpu")]
 #[path = "shared/qwen38_open.rs"]
 mod qwen38_open;
+
+#[cfg(feature = "gpu")]
+#[path = "shared/whole_layers38.rs"]
+mod whole_layers38;
 
 #[cfg(feature = "gpu")]
 mod gate {
@@ -8149,6 +8160,7 @@ mod gate {
         ok &= kv_yield()?;
         tier::sc(KV_IDLE_CLAUSE)?;
         ok &= kv_idle()?;
+        ok &= crate::whole_layers38::clause(&cfg().path, cfg().host)?;
         tier::sc("(z) the PLE table on the NVMe tier = on the host")?;
         ok &= ple_nvme(&toks)?;
         tier::sc("(y) resident slots: the plan's bytes and the harness's contracts")?;

@@ -114,6 +114,10 @@
 //! recurrent stores one call on, so a call at that position is refused by
 //! name until `reset`: a delta layer keeps no earlier state to cut back to.
 
+mod bulk;
+
+use self::bulk::Bulk38;
+pub use self::bulk::BulkArm38;
 use super::card38::{Card38, MapCheck, Walk38};
 use super::image::{
     MediaCarrier, MediaRows, imrope_sections, media_call, section_order, window_spans,
@@ -1080,10 +1084,38 @@ impl PleHost {
         Ok(hist)
     }
 
+    /// [`PleHost::name_spanned`] for a unit whose rows come after those the
+    /// history `after` has passed, where the call's history has not yet: a walk
+    /// of whole layers names each of its units' rows before any launches.
+    /// [`PleHost::land`] takes them before the next are named.
+    fn name_after(
+        &mut self,
+        after: &History,
+        pos: u32,
+        tokens: &[u32],
+    ) -> Result<History, GpuError> {
+        let hist = self.name_rows_from(after.clone(), pos, tokens, &[])?;
+        if let Some(read) = &mut self.src.nvme {
+            read.start(pos, tokens.len(), &self.ids[..self.named])?;
+        }
+        Ok(hist)
+    }
+
     /// The rows of `tokens` at `pos` named into `ids` and the history past
     /// them returned, every refusal made.
     fn name_rows(
         &mut self,
+        pos: u32,
+        tokens: &[u32],
+        spans: &[Range<usize>],
+    ) -> Result<History, GpuError> {
+        self.name_rows_from(self.hist.clone(), pos, tokens, spans)
+    }
+
+    /// [`PleHost::name_rows`] from the history `hist`.
+    fn name_rows_from(
+        &mut self,
+        mut hist: History,
         pos: u32,
         tokens: &[u32],
         spans: &[Range<usize>],
@@ -1094,7 +1126,6 @@ impl PleHost {
             .ids
             .get_mut(..n * per_token)
             .ok_or_else(|| GpuError::shape(WHAT, format!("{n} PLE positions at once")))?;
-        let mut hist = self.hist.clone();
         self.named = 0;
         self.hash
             .ple_rows_media(&mut hist, u64::from(pos), tokens, spans, ids)
@@ -1393,6 +1424,55 @@ struct Staged38 {
     verify: Option<(Vec<u32>, bool)>,
 }
 
+/// A unit of a prompt call's passes or ubatches ([`GpuModel::feed38`]).
+#[derive(Clone, Copy, Debug)]
+struct Unit38 {
+    /// Its first id in the call, and its ids.
+    at: usize,
+    m: usize,
+    /// A checkpoint stands at its end.
+    marked: bool,
+    /// The head runs behind its last row.
+    headed: bool,
+    /// Its last rows something reads once it has walked ([`Body38::walk_gemm`]).
+    read: usize,
+    /// The position before its last id, where a closing call's end mark stands.
+    folded: Option<u32>,
+    /// Its delta layers keep their last chunk out of the state
+    /// ([`Body38::keep_last`]).
+    keep: bool,
+}
+
+/// The rows a ubatch's layers run ([`Body38::walk_parts`]), as [`WideParts`]
+/// names them.
+#[derive(Clone, Copy, Debug)]
+struct WalkRows38 {
+    m: usize,
+    pos0: usize,
+    dense: usize,
+    read: usize,
+    keep: bool,
+    whole: bool,
+}
+
+/// What a ubatch's walk reads of the body beside its [`Gemm38`].
+struct WalkSide38<'a> {
+    hybrid: &'a mut Hybrid<HostRun>,
+    hsum: &'a mut DeviceBuffer<f32>,
+    timing: Option<&'a mut PromptTiming>,
+    ple: &'a mut PleHost,
+    rows: &'a RowKernels,
+    plant: &'a mut Option<Plant>,
+}
+
+/// An open end mark's take, and where its copies run: on the engine stream,
+/// each behind the layer that wrote the store, for a unit of a walk of whole
+/// layers; else on the marker's ([`EndMarker`]).
+struct EndMark {
+    open: checkpoint::Pending,
+    inline: bool,
+}
+
 /// Where a gate plants a call's failure ([`Body38::plant_before_launch`],
 /// [`Body38::plant_after_launch`]): once its plan and copies are made and
 /// before its launch, or once its chain has run and its host legs been
@@ -1533,6 +1613,9 @@ pub struct Body38 {
     /// Production taps for block drafts (e.g. DFlash2), allocated by
     /// `GpuModel::<Body38>::set_draft_taps`.
     draft_taps: Option<DraftTaps>,
+    /// The first position whose tapped rows the prompt call being fed is asked
+    /// for ([`GpuModel::prefill_tapped`]).
+    tap_from: Option<u32>,
     /// Where the taps take a layer's row
     /// (`GpuModel::<Body38>::set_draft_tap_point`).
     tap_point: FeatureTap,
@@ -1660,10 +1743,13 @@ pub struct Body38 {
     /// (`DeltaKernels::enqueue_delta_prompt`'s `keep`): the end mark one row
     /// short of the walk's end is then the lane and the carry less that row.
     keep_last: bool,
+    /// The long prompt's walks of whole layers, once a load armed them
+    /// ([`Body38::arm_bulk`]).
+    bulk: Option<Box<Bulk38>>,
     /// A prompt call's checkpoint at the end of a ubatch, opened before the
     /// ubatch walks ([`Body38::open_end_mark`]) and sealed at the mark
     /// ([`Body38::take_mark`]).
-    end_mark: Option<checkpoint::Pending>,
+    end_mark: Option<EndMark>,
     /// Where an open end mark's copies run, made at its first use.
     marker: Option<EndMarker>,
     /// What a sequence state of this load belongs to.
@@ -2681,6 +2767,8 @@ impl Body38 {
             )?,
             taps: None,
             draft_taps: None,
+            tap_from: None,
+            bulk: None,
             tap_point: FeatureTap::LayerInput,
             verify_rows,
             eps: spec.rms_eps,
@@ -3342,6 +3430,7 @@ impl Body38 {
         if self.stream.streaming() {
             return Err(GpuError::state(WHAT_S, "no prompt call streaming"));
         }
+        self.settle_bulk()?;
         if mode != XMode::Off && self.hybrid.swap().is_none() {
             return Err(GpuError::state(
                 "BLOOMERY_XSTREAM",
@@ -3933,29 +4022,8 @@ impl Body38 {
         if self.pending.is_some() || self.end_mark.is_some() {
             return Ok(());
         }
-        if self.stores.len() != self.plans.len() {
-            return Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "{} stores for {} layers",
-                    self.stores.len(),
-                    self.plans.len()
-                ),
-            ));
-        }
         self.settle(stream)?;
-        let lane = self.lane.lane();
-        let mut c = Copied::of(
-            self.geo,
-            &mut self.stores,
-            &mut self.ple_ring,
-            lane,
-            None,
-            None,
-        )?;
-        let open = self.ckpt.open_take(stream, to, &mut c.list());
-        drop(c);
-        let Some(open) = open? else {
+        let Some(open) = self.open_mark(stream, to)? else {
             return Ok(());
         };
         if self.marker.is_none() {
@@ -3967,8 +4035,52 @@ impl Body38 {
                 }
             }
         }
-        self.end_mark = Some(open);
+        self.end_mark = Some(EndMark {
+            open,
+            inline: false,
+        });
         Ok(())
+    }
+
+    /// The take of a checkpoint at `to`, opened ahead of the walk that leaves
+    /// the stores there ([`Checkpoints::open_take`]), no cut waiting; `None`
+    /// where no copy is due.
+    fn open_mark(
+        &mut self,
+        stream: &CudaStream,
+        to: u32,
+    ) -> Result<Option<checkpoint::Pending>, GpuError> {
+        if self.stores.len() != self.plans.len() {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{} stores for {} layers",
+                    self.stores.len(),
+                    self.plans.len()
+                ),
+            ));
+        }
+        let lane = self.lane.lane();
+        let mut c = Copied::of(
+            self.geo,
+            &mut self.stores,
+            &mut self.ple_ring,
+            lane,
+            None,
+            None,
+        )?;
+        self.ckpt.open_take(stream, to, &mut c.list())
+    }
+
+    /// The layer whose walk writes each store a checkpoint copies
+    /// ([`checkpoint_owners`]).
+    fn mark_owners(&self) -> Result<Vec<usize>, GpuError> {
+        let site = (self.plans.iter().position(|p| p.ple.is_some())).ok_or(GpuError::state(
+            WHAT,
+            "the PLE site the ring's copy waits for",
+        ))?;
+        let delta = (self.stores.iter()).map(|s| matches!(s, Store38::Rec(_)));
+        Ok(checkpoint_owners(delta, site))
     }
 
     /// An open end mark's copies, enqueued once its ubatch's walk is: each
@@ -3978,15 +4090,11 @@ impl Body38 {
     /// selecting layer's key ring behind the layer's. Nothing without an
     /// open mark.
     fn copy_end_mark(&mut self) -> Result<(), GpuError> {
-        let (Some(open), Some(m)) = (self.end_mark.as_mut(), self.marker.as_ref()) else {
+        let owners = self.mark_owners()?;
+        let (Some(EndMark { open, .. }), Some(m)) = (self.end_mark.as_mut(), self.marker.as_ref())
+        else {
             return Ok(());
         };
-        let site = (self.plans.iter().position(|p| p.ple.is_some())).ok_or(GpuError::state(
-            WHAT,
-            "the PLE site the ring's copy waits for",
-        ))?;
-        let delta = (self.stores.iter()).map(|s| matches!(s, Store38::Rec(_)));
-        let owners = checkpoint_owners(delta, site);
         let lane = self.lane.lane();
         let mut c = Copied::of(
             self.geo,
@@ -4020,11 +4128,12 @@ impl Body38 {
         &mut self,
         stream: &CudaStream,
         pos: u32,
-        open: checkpoint::Pending,
+        EndMark { open, inline }: EndMark,
         hist: History,
         edit: impl FnOnce(&mut [&mut [f32]]) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
-        let copy = self.marker.as_ref().map_or(stream, |m| &*m.copy);
+        let marker = self.marker.as_ref().filter(|_| !inline);
+        let copy = marker.map_or(stream, |m| &*m.copy);
         if open.at() != pos {
             let at = open.at();
             self.ckpt.abandon(copy, open)?;
@@ -4077,11 +4186,11 @@ impl Body38 {
     /// An open end mark given back ([`Checkpoints::abandon`]): its ubatch
     /// failed before the mark, or the mark was refused.
     fn drop_end_mark(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
-        let Some(open) = self.end_mark.take() else {
+        let Some(EndMark { open, inline }) = self.end_mark.take() else {
             return Ok(());
         };
-        let copy = self.marker.as_ref().map_or(stream, |m| &*m.copy);
-        self.ckpt.abandon(copy, open)
+        let marker = self.marker.as_ref().filter(|_| !inline);
+        self.ckpt.abandon(marker.map_or(stream, |m| &*m.copy), open)
     }
 
     /// The target's final hidden row at `pos` ([`Hidden::Target`]'s
@@ -5466,10 +5575,61 @@ impl Body38 {
         planted(&mut self.plant, Plant::BeforeLaunch)?;
         self.launch(pos, m, read)?;
         let late = std::mem::take(&mut self.ple_late);
-        let io = Io {
-            lane: Some(self.lane.word()),
-            ..self.wr.io()
+        // Since the last walk a cut may have ended this sequence's rows, a
+        // put-back written them, or another slot's stores come live.
+        if let Some(stage) = self.kv_stage.as_mut() {
+            stage.close();
+        }
+        let walked = WalkRows38 {
+            m,
+            pos0: pos as usize,
+            dense,
+            read,
+            keep: std::mem::take(&mut self.keep_last),
+            whole: false,
         };
+        let (mut prog, side) = self.walk_parts(gpu, w, walked);
+        let WalkSide38 {
+            hybrid,
+            hsum,
+            timing,
+            ple,
+            rows,
+            plant,
+        } = side;
+        let mut rows_in = |arena: &mut Ple38| -> Result<(), GpuError> {
+            ple.land(gpu.stream(), rows, arena, 0, m)
+        };
+        prog.p.ple_rows = late.then_some(&mut rows_in as &mut PleRowsIn<'_>);
+        let cap = prog.p.x.rows;
+        let mut leg = BatchLeg::new(gpu.stream(), hybrid, hsum, cap);
+        leg.set_timer(timing);
+        prog.walk(&mut leg)?;
+        if prog.p.ple_rows.is_some() {
+            return Err(GpuError::state(
+                WHAT,
+                "a ubatch walk past its PLE rows' site with the rows not copied in",
+            ));
+        }
+        planted(plant, Plant::AfterLaunch)?;
+        if read > heads {
+            prog.finals(head.is_some())?;
+        }
+        match head {
+            Some(h) => prog.head(h),
+            None => Ok(()),
+        }
+    }
+
+    /// The batch port's program over the ubatch's arena and the rows `r` of
+    /// its plan, its PLE rows taken by no site, and what the walk reads of the
+    /// body beside it.
+    fn walk_parts<'a>(
+        &'a mut self,
+        gpu: &'a Gpu,
+        w: &'a Weights,
+        r: WalkRows38,
+    ) -> (Gemm38<'a>, WalkSide38<'a>) {
         let Body38 {
             hybrid,
             geo,
@@ -5481,6 +5641,8 @@ impl Body38 {
             rope,
             seq_rope,
             wa,
+            wr,
+            lane,
             wide_hsum,
             wide,
             wide_timing,
@@ -5495,23 +5657,15 @@ impl Body38 {
             plant,
             end_mark,
             marker,
-            keep_last,
             draft_taps,
             ..
         } = self;
-        // Since the last walk a cut may have ended this sequence's rows, a
-        // put-back written them, or another slot's stores come live.
-        if let Some(stage) = kv_stage.as_mut() {
-            stage.close();
-        }
+        let k: &Kernels38 = k;
         let done = marker
             .as_ref()
             .filter(|_| end_mark.is_some())
             .map(|m| m.done.as_slice());
-        let mut rows_in = |arena: &mut Ple38| -> Result<(), GpuError> {
-            ple.land(gpu.stream(), &k.rows, arena, 0, m)
-        };
-        let mut prog = Gemm38 {
+        let prog = Gemm38 {
             p: WideParts {
                 c: Ctx38 {
                     gpu,
@@ -5528,40 +5682,35 @@ impl Body38 {
                 ple_ring,
                 s: wa,
                 x: wide,
-                io: &io,
+                io: Io {
+                    lane: Some(lane.word()),
+                    ..wr.io()
+                },
                 slots,
                 card,
                 tier: tier.as_ref(),
-                m,
-                pos0: pos as usize,
-                dense,
-                read,
+                m: r.m,
+                pos0: r.pos0,
+                dense: r.dense,
+                read: r.read,
                 stream,
                 media: media.as_mut(),
-                ple_rows: late.then_some(&mut rows_in as &mut PleRowsIn<'_>),
+                ple_rows: None,
                 done,
-                keep: std::mem::take(keep_last),
+                keep: r.keep,
+                whole: r.whole,
                 draft_taps: draft_taps.as_mut(),
             },
         };
-        let cap = prog.p.x.rows;
-        let mut leg = BatchLeg::new(gpu.stream(), hybrid, wide_hsum, cap);
-        leg.set_timer(wide_timing.as_mut());
-        prog.walk(&mut leg)?;
-        if prog.p.ple_rows.is_some() {
-            return Err(GpuError::state(
-                WHAT,
-                "a ubatch walk past its PLE rows' site with the rows not copied in",
-            ));
-        }
-        planted(plant, Plant::AfterLaunch)?;
-        if read > heads {
-            prog.finals(head.is_some())?;
-        }
-        match head {
-            Some(h) => prog.head(h),
-            None => Ok(()),
-        }
+        let side = WalkSide38 {
+            hybrid,
+            hsum: wide_hsum,
+            timing: wide_timing.as_mut(),
+            ple,
+            rows: &k.rows,
+            plant,
+        };
+        (prog, side)
     }
 
     /// The path the one call of a whole prompt runs the positions
@@ -5992,13 +6141,16 @@ impl GpuModel<Body38> {
         // returns each layer in the call's last unit on it.
         let start = self.pos();
         let history = self.body_parts(WHAT_P)?.2.hybrid.call_history(start);
-        heat_call(
+        let tapped = sink.is_some();
+        let next = heat_call(
             self,
             history,
-            |m, returns| m.stream_begin(resolved, tokens.len(), returns),
+            |m, returns| m.stream_begin(resolved, tokens.len(), (returns, tapped)),
             |m| m.feed_marked(tokens, resolved, sink, head),
             |m, kept, ok| {
-                let ended = m.stream_end(kept);
+                let (gpu, _, body) = m.body_parts(WHAT_P)?;
+                let back = body.end_whole(gpu);
+                let ended = m.stream_end(kept).and(back);
                 if !ok {
                     // A unit that failed past its launch recorded rows its
                     // walk did not finish: no record from the model's
@@ -6010,7 +6162,10 @@ impl GpuModel<Body38> {
                 }
                 ended
             },
-        )
+        )?;
+        let (gpu, _, body) = self.body_parts(WHAT_P)?;
+        body.reseat_behind(gpu.stream())?;
+        Ok(next)
     }
 
     /// The card bytes the plan's K/V floor still counts for the planned slots but
@@ -6109,7 +6264,8 @@ impl GpuModel<Body38> {
         if start == 0 && body.hosting == 0 {
             body.host_pages_back()?;
         }
-        if path == Prompt38::Gemm {
+        // Walks of whole layers read those rows in room they borrow.
+        if path == Prompt38::Gemm && !body.asks_whole(n) {
             body.open_kv_stage(start, n, others)?;
         }
         self.grow(n)
@@ -6126,14 +6282,30 @@ impl GpuModel<Body38> {
     /// machine refuses a give-back while the call is open, and a slot whose
     /// pages the card does not have is refused before any unit of the call
     /// (`prompt_room`, which opens a ubatch call's K/V stage before them).
-    fn stream_begin(&mut self, path: Prompt38, n: usize, returns: bool) -> Result<(), GpuError> {
+    ///
+    /// A ubatch call that runs as walks of whole layers ([`Body38::begin_whole`])
+    /// opens none either: its walks read every expert, and pick behind the call.
+    /// `tapped` says whether a sink reads the call's units.
+    fn stream_begin(
+        &mut self,
+        path: Prompt38,
+        n: usize,
+        (returns, tapped): (bool, bool),
+    ) -> Result<(), GpuError> {
         const _: () = assert!(PASS_ROWS < STREAM_FLOOR as usize);
         const WHAT_B: &str = "qwen4exp prompt streaming";
-        let end = self.pos() as usize + n;
+        let start = self.pos();
+        let end = start as usize + n;
         self.body_parts(WHAT_B)?.2.prompt_calls += 1;
         self.prompt_room(path, n)?;
+        let others = self.others_floor()?;
         let (gpu, _, body) = self.body_parts(WHAT_B)?;
         body.note_host_rows(end);
+        let units = path == Prompt38::Gemm;
+        let whole = units && body.begin_whole(gpu.stream(), (start, n), (!returns, tapped))?;
+        if units && !whole && body.asks_whole(n) {
+            body.open_kv_stage(start as usize, n, others)?;
+        }
         // The card route's tail past a layer's last copy a card pick: a card
         // column's cost as the stream prices it on this device, none before
         // the stream started (no walk balances then).
@@ -6146,7 +6318,7 @@ impl GpuModel<Body38> {
         body.stream.begin(
             &mut body.hybrid,
             gpu.stream(),
-            path == Prompt38::Gemm,
+            units && !whole,
             n,
             end,
             returns,
@@ -6267,7 +6439,12 @@ impl GpuModel<Body38> {
     /// ([`Body38::keep_last`]), and the end mark opens on it and is sealed a
     /// row before where the walk stands ([`Body38::seal_close_mark`]), the
     /// point's row read with the head's.
-    /// Otherwise the mark cuts the call there as any mark does, and the last
+    ///
+    /// A call that runs as walks of whole layers ([`Body38::walk_whole`]) has
+    /// the same units, marks and sink calls: a walk's first unit brings with it
+    /// every layer but the last of them all, and each unit its own last layer.
+    ///
+    /// Without the fold the mark cuts the call there as any mark does, and the last
     /// id is a ubatch of its own that keeps its last delta chunk out of the
     /// lanes as the fold does: the same bits, each row's a function of its
     /// own inputs whatever ubatch holds it, and the same state after it.
@@ -6323,33 +6500,54 @@ impl GpuModel<Body38> {
         if marks.first() == Some(&pos0) {
             self.mark_here(WHAT_P)?;
         }
-        let (mut next, mut at) = (None, 0);
-        for (i, &(m, marked)) in units.iter().enumerate() {
-            let chunk = &tokens[at..at + m];
-            at += m;
+        let mut at = 0;
+        let units: Vec<Unit38> = (units.iter().enumerate())
+            .map(|(i, &(m, marked))| {
+                let last = i + 1 == units.len();
+                let headed = last && head;
+                let folded = fold.as_ref().filter(|_| last).map(|(e, _)| *e);
+                let read = match tapped {
+                    true => m,
+                    false => {
+                        usize::from(headed || marked && point_row)
+                            + usize::from(folded.is_some() && point_row)
+                    }
+                };
+                at += m;
+                Unit38 {
+                    at: at - m,
+                    m,
+                    marked,
+                    headed,
+                    read,
+                    folded,
+                    keep: folded.is_some() || last && alone,
+                }
+            })
+            .collect();
+        // Whole layers over several units, where the call runs so.
+        let whole = path == Prompt38::Gemm && self.body(WHAT_P)?.runs_whole();
+        let mut next = None;
+        for (i, &u) in units.iter().enumerate() {
+            let Unit38 {
+                m, marked, headed, ..
+            } = u;
             let last = i + 1 == units.len();
             let point = marked && !last;
-            let headed = last && head;
-            let folded = fold.as_ref().filter(|_| last).map(|(e, _)| *e);
-            let read = match tapped {
-                true => m,
-                false => {
-                    usize::from(headed || marked && point_row)
-                        + usize::from(folded.is_some() && point_row)
-                }
-            };
+            let chunk = &tokens[u.at..u.at + m];
             let pos = self.pos();
             {
                 let (gpu, _, body) = self.body_parts(WHAT_P)?;
                 match path {
+                    Prompt38::Gemm if whole => {}
                     Prompt38::Gemm => {
                         body.plan_gemm(gpu.stream(), chunk, pos)?;
-                        body.keep_last = folded.is_some() || last && alone;
+                        body.keep_last = u.keep;
                         if marked {
                             let to = launch_u32(WHAT_P, "positions", pos as usize + m)?;
                             body.open_end_mark(gpu.stream(), pos, to)?;
                         }
-                        if let Some(e) = folded {
+                        if let Some(e) = u.folded {
                             body.open_end_mark(gpu.stream(), pos, e)?;
                         }
                     }
@@ -6359,12 +6557,15 @@ impl GpuModel<Body38> {
             let walked = self.run_rows(m, WHAT_P, |gpu, w, body, head, pos| {
                 let out = headed.then_some(head);
                 match path {
+                    Prompt38::Gemm if whole => {
+                        body.walk_whole((gpu, w), (&units, i), (tokens, pos), out)?;
+                    }
                     Prompt38::Gemm => {
-                        body.walk_gemm(gpu, w, m, pos, out, read)?;
+                        body.walk_gemm(gpu, w, m, pos, out, u.read)?;
                         body.stream.walk_done();
                         body.copy_end_mark()?;
                     }
-                    _ => body.walk_pass(gpu, w, m, pos, out, read > usize::from(headed))?,
+                    _ => body.walk_pass(gpu, w, m, pos, out, u.read > usize::from(headed))?,
                 }
                 if (point || last && !headed)
                     && let Some(f) = gpu.fault()?
@@ -6886,7 +7087,7 @@ impl GpuModel<Body38> {
             let (gpu, _, body) = m.body_parts(WHAT_P)?;
             let taps = (body.draft_taps.as_mut())
                 .ok_or(GpuError::state(WHAT_P, "taps set (set_draft_taps)"))?;
-            sink(first, taps.on_card(gpu.stream(), rows)?.past(skip)?)
+            sink(first, taps.run_on_card(gpu.stream(), skip, rows - skip)?)
         })
     }
 
@@ -6911,7 +7112,10 @@ impl GpuModel<Body38> {
             let from = first.max(held);
             unit(m, from, (from - first) as usize, rows)
         };
-        self.prompt38_with(tokens, path, Some(&mut each))
+        self.body_parts(what)?.2.tap_from = Some(held);
+        let next = self.prompt38_with(tokens, path, Some(&mut each));
+        self.body_parts(what)?.2.tap_from = None;
+        next
     }
 }
 
@@ -7589,6 +7793,7 @@ impl KvRoomBody for Body38 {
     }
 
     fn free_expert_bytes(&mut self, want: u64) -> Result<FreedBytes, GpuError> {
+        self.settle_bulk()?;
         let engine = Arc::clone(&self.engine);
         let Some(ResidencyParts { glue, hybrid, .. }) = self.residency_parts() else {
             return Err(GpuError::state(
@@ -7656,6 +7861,7 @@ impl KvRoomBody for Body38 {
 
 impl ElasticBody for Body38 {
     fn fill_expert_bytes(&mut self, room: u64) -> Result<FilledBytes, GpuError> {
+        self.settle_bulk()?;
         let t = Instant::now();
         let Some(ResidencyParts { glue, hybrid, .. }) = self.residency_parts() else {
             return Err(GpuError::state(
@@ -8045,6 +8251,7 @@ impl ChainBody for Body38 {
         self.giveback.phases = GivePhases::default();
         let stream = gpu.stream();
         let t_settle = Instant::now();
+        self.settle_bulk()?;
         self.hybrid.settle(stream)?;
         self.giveback.phases.settle = t_settle.elapsed();
         crate::host::await_done(WHAT, || stream.query()).map_err(|e| self.hybrid.noted(e))?;
@@ -8562,6 +8769,12 @@ impl Body38 {
 
 impl TierBody for Body38 {
     type Experts = HostRun;
+
+    /// The slots the last long prompt lent hold their experts again
+    /// ([`Body38::settle_bulk`]).
+    fn residency_ready(&mut self) -> Result<(), GpuError> {
+        self.settle_bulk()
+    }
 
     /// An elastic load's live counts follow the map after a boundary, a reset or a reseed (a
     /// promotion into a withdrawn-then-filled slot and a reset both move the count a fill

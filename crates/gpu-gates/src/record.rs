@@ -1995,7 +1995,7 @@ pub static STAT_SUMMARY: Kind = Kind {
 pub static STAT_BULK: Kind = Kind {
     name: "stat_bulk",
     head: "stat bulk",
-    doc: "BLOOMERY_STEP_STATS: a prompt call whose long walks streamed whole layers of experts (BLOOMERY_BULK_PROMPT; the hybrid seat of bloomery-serve on GLM-5.4 and Ling 3.3): the ids those walks took, 0 where every walk was under the least length, the experts and bytes the copy lane moved, its threads' time staging them summed over the threads and how much of it they slept for the file's pages, and the host's walls until the first copy was asked for, over the walks, and until the lent slots' way back was asked for. Of the walks short enough that the host shares each layer (BLOOMERY_BULK_SHARE), all 0 where none was: the layers split, the host experts no row reached, the ones the host summed and their slots, and the calling thread's time waiting for the layers' picks, splitting, and in the host's sums.",
+    doc: "BLOOMERY_STEP_STATS: a prompt call whose long walks streamed whole layers of experts (BLOOMERY_BULK_PROMPT; the hybrid seat of bloomery-serve on GLM-5.4, Ling 3.3 and Hy4-flash, and the qwen38 seat): the ids those walks took, 0 where every walk was under the least length, the experts and bytes the copy lane moved, its threads' time staging them summed over the threads and how much of it they slept for the file's pages, and the host's walls until the first copy was asked for, over the walks, and until the lent slots' way back was asked for. Of the walks short enough that the host shares each layer (BLOOMERY_BULK_SHARE), all 0 where none was: the layers split, the host experts no row reached, the ones the host summed and their slots, and the calling thread's time waiting for the layers' picks, splitting, and in the host's sums.",
     parts: &[
         key("ids", U64, ""),
         key("experts", U64, ""),
@@ -2014,6 +2014,33 @@ pub static STAT_BULK: Kind = Kind {
         key("serve_us", U64, "us"),
     ],
 };
+
+/// The `stat bulk` record of what the walks of whole layers `took`, on a family whose host shares none of
+/// their layers.
+#[cfg(feature = "gpu")]
+pub fn stat_bulk(took: &bloomery_gpu::host::bulk_prompt::BulkTook) -> Record {
+    let us = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    let row = Record::new(&STAT_BULK)
+        .u("ids", took.ids as u64)
+        .u("experts", took.lane.experts)
+        .u("bytes", took.lane.bytes)
+        .u("fill_us", took.lane.fill_us)
+        .u("asleep_us", took.lane.asleep_us)
+        .u("open_us", us(took.open))
+        .u("walk_us", us(took.walk))
+        .u("back_us", us(took.back));
+    [
+        "split_layers",
+        "idle",
+        "hosted",
+        "host_slots",
+        "wait_us",
+        "split_us",
+        "serve_us",
+    ]
+    .into_iter()
+    .fold(row, |row, share| row.u(share, 0))
+}
 
 /// The pick of the card's experts behind a prompt call.
 pub static STAT_RESEAT: Kind = Kind {
@@ -3915,7 +3942,7 @@ pub static BLOOMERY_SERVE_QWEN38: &[&Kind] = kinds![
     &[&DRAFT_YIELD],
     groups::host_tier::ARENA,
     groups::host_tier::CENSUS,
-    &[&KV_ROOM],
+    &[&STAT_BULK, &STAT_RESEAT, &KV_ROOM],
     groups::elastic::GROUP,
     groups::card_bytes::WATCH,
 ];

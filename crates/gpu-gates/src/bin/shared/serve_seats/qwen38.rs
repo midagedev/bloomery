@@ -477,6 +477,14 @@
 //! else. The open resolves it last, after the slots and the drafts, and
 //! prints its `xstream=` line (the word, then why) after the capture lines.
 //!
+//! `BLOOMERY_BULK_PROMPT` says whether a long prompt reads whole layers
+//! (`Body38::arm_bulk`): every expert the card does not hold crosses a layer
+//! ahead of a walk of several ubatches into room the card's own experts lend,
+//! and the host sums none. Unset it is on wherever the load can, for a call of
+//! the ids the `xstream=` line's `bulk_prompt=` words name (`least=`) and
+//! more. Why a long prompt stopped running so is said once (`bulk prompt:`),
+//! and each such call prints its `stat bulk` under `BLOOMERY_STEP_STATS`.
+//!
 //! An engine error ends the process: the request gets a 500, `/health` a 503
 //! for a moment, then the crash block (card, position, error) goes to stderr
 //! and the exit code is 70.
@@ -493,7 +501,8 @@
 //! `BLOOMERY_CARD_BUDGET` bounding its card plan, the host
 //! tier's load settings, `BLOOMERY_PIN_MAIN` with `BLOOMERY_HOST_LANES`,
 //! the draft's levers,
-//! `BLOOMERY_RESIDENCY`, `BLOOMERY_XSTREAM`, `BLOOMERY_PREFILL`,
+//! `BLOOMERY_RESIDENCY`, `BLOOMERY_XSTREAM`, `BLOOMERY_BULK_PROMPT`,
+//! `BLOOMERY_PREFILL`,
 //! `BLOOMERY_ROUTE_TRACE` and `BLOOMERY_STEP_STATS` (the `slots round` record
 //! a round of several slots prints, and the `stat round` record a drafted round
 //! of one slot prints); the ubatch size
@@ -642,6 +651,10 @@ const CTX: usize = 4096;
 const LEAST_RUN: usize = 400;
 // Each run of a cut that pays is a ubatch walk.
 const _: () = assert!(LEAST_RUN >= Prompt38::GEMM_FROM);
+
+/// `BLOOMERY_BULK_PROMPT=on` on a load whose prompts run a step an id.
+const STEPS_NO_BULK: &str = "BLOOMERY_BULK_PROMPT=on: BLOOMERY_PREFILL=steps runs a prompt a step \
+                             an id, which walks no layer whole";
 
 /// Why a cut leaves the MTP draft proposing nothing
 /// ([`SlotDrafts::turn_off`]): the body did not keep its side at the kept
@@ -2886,6 +2899,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         feed: feed.prompt,
         trace,
         xstream: levers.xstream(),
+        bulk: levers.bulk_prompt(),
         stats: levers.step_stats(),
         width,
         cache_ram: cache.ram,
@@ -3228,6 +3242,8 @@ struct SeatArgs {
     /// `BLOOMERY_XSTREAM` as set, or unset for the shared rule
     /// ([`xstream_rule`]).
     xstream: Option<&'static str>,
+    /// `BLOOMERY_BULK_PROMPT` as set (`Body38::arm_bulk`).
+    bulk: Option<bool>,
     /// `BLOOMERY_STEP_STATS`, the round records the seat prints.
     stats: bool,
     /// `BLOOMERY_MTP_WIDTH`: the width a drafted window verifies, the
@@ -3802,9 +3818,16 @@ impl Q38 {
         bloomery_gpu_gates::start::stage("stream");
         // The expert stream last: a started ring takes the card's free bytes
         // past its keep, so every card buffer the open makes comes before it.
-        let (gpu, _, body) = s.model_mut().body_parts(WHAT)?;
+        let (gpu, w, body) = s.model_mut().body_parts(WHAT)?;
         let line = xstream_rule(gpu, body, a.xstream, a.place.stage38(), a.residency)?;
-        eprintln!("{line}");
+        let bulk = match (a.feed, a.bulk) {
+            (Prompt38::Step, Some(true)) => {
+                return Err(STEPS_NO_BULK.into());
+            }
+            (Prompt38::Step, None) => "bulk_prompt=off (a prompt runs a step an id)".to_owned(),
+            (_, set) => body.arm_bulk(gpu, w, set)?,
+        };
+        eprintln!("{line} {bulk}");
         if a.stats {
             gpu.clock_rounds()?;
         }
@@ -4172,7 +4195,9 @@ impl Q38 {
     /// then its end — its `xstream end` record when the expert stream ran it
     /// (the layers and experts it streamed), and the `residency pass` records
     /// of the boundaries since, on stderr, nothing of them without the
-    /// residency.
+    /// residency; last, why a long prompt stopped reading whole layers, said
+    /// once, and under [`Q38::stats`] what the call's walks of them took and
+    /// the pick of the card's experts behind it.
     fn print_passes(&mut self) -> Result<(), GateError> {
         self.print_host_yields()?;
         if self.warming {
@@ -4204,14 +4229,21 @@ impl Q38 {
         if let Some(r) = xend {
             record::xstream_end(&r).eprint();
         }
-        for (kind, r) in self
-            .s
-            .model_mut()
-            .body_parts("bloomery-serve-qwen38")?
-            .2
-            .take_residency_passes()
-        {
+        let body = self.s.model_mut().body_parts("bloomery-serve-qwen38")?.2;
+        for (kind, r) in body.take_residency_passes() {
             record::residency_pass_of(kind, &r).eprint();
+        }
+        if let Some(why) = body.bulk_went() {
+            eprintln!("bloomery-serve-qwen38: bulk prompt: {why}");
+        }
+        let (took, picked) = (body.take_bulk(), body.take_bulk_reseat());
+        if self.stats {
+            if let Some(took) = &took {
+                record::stat_bulk(took).eprint();
+            }
+            if let Some(did) = &picked {
+                record::reseat(did).eprint();
+            }
         }
         Ok(())
     }
@@ -4237,6 +4269,7 @@ impl Q38 {
         drop(body.take_stream_records());
         drop(body.take_xstream_records());
         drop(body.take_residency_passes());
+        let _ = (body.take_bulk(), body.take_bulk_reseat());
         Ok(())
     }
 
@@ -4560,7 +4593,11 @@ impl Seat for Q38 {
     /// checkpoints, and a part that starts or ends on the grid runs as the
     /// ubatch walk whatever its length (`Body38::resolve_call`), as the one
     /// call's units there do; the walk leaves each position's bits a function
-    /// of its own inputs. None with an image encoder ([`Seat::media_model`]):
+    /// of its own inputs. A call long enough to read whole layers
+    /// (`Body38::arm_bulk`) runs them in one go and ubatches in parts, whose
+    /// sums of the host's experts differ from the card's in their last bits:
+    /// such a prompt's bits are its load's with no other slot at work, and
+    /// beside one the parts'. None with an image encoder ([`Seat::media_model`]):
     /// a prompt whose image lies before its last
     /// call would close that call by the fold, where the one call runs its
     /// image and steps its last id (`SeatEngine::prefill_next`).

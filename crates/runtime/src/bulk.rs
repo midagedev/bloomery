@@ -7,6 +7,8 @@
 //! the card's. A pass's rows take card memory (their carry between layers) and a chunk's rows more
 //! of it (the scratch of one layer), so both have a limit.
 
+use std::ops::Range;
+
 /// The limits of a family's bulk passes on one load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BulkLimits {
@@ -81,9 +83,94 @@ pub fn passes(n: usize, l: &BulkLimits) -> Vec<BulkPass> {
     out
 }
 
+/// The walks of a call whose units hold `units` rows each, in order, where a walk takes whole units of at
+/// most `most` rows in all: as few walks as hold them, and of those the cut whose widest walk is the
+/// narrowest, so no walk pays a layer's copies for the few rows the others left. A unit of more rows than
+/// `most` is a walk of its own.
+#[must_use]
+pub fn even_walks(units: &[usize], most: usize) -> Vec<Range<usize>> {
+    let pack = |cap: usize| {
+        let mut walks: Vec<Range<usize>> = Vec::new();
+        let mut held = 0;
+        for (i, &rows) in units.iter().enumerate() {
+            match walks.last_mut() {
+                Some(walk) if held + rows <= cap => {
+                    walk.end = i + 1;
+                    held += rows;
+                }
+                _ => {
+                    walks.push(i..i + 1);
+                    held = rows;
+                }
+            }
+        }
+        walks
+    };
+    let fewest = pack(most).len();
+    // The narrowest cap that still packs them in as few.
+    let (mut under, mut cap) = (0, most);
+    while under + 1 < cap {
+        let mid = under + (cap - under) / 2;
+        if pack(mid).len() == fewest {
+            cap = mid;
+        } else {
+            under = mid;
+        }
+    }
+    pack(cap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WALK: usize = 16_384;
+
+    fn rows(units: &[usize], walks: &[Range<usize>]) -> Vec<usize> {
+        walks
+            .iter()
+            .map(|w| units[w.clone()].iter().sum())
+            .collect()
+    }
+
+    /// 38,987 ids in units of 4,096 are ten units: three walks of 12,288 to 16,384 rows, none of them the
+    /// two units a greedy cut leaves. Mutant: `pack(most)` gives 16,384, 16,384 and 6,219.
+    #[test]
+    fn a_calls_walks_are_as_even_as_its_units_allow() {
+        let units: Vec<usize> = [4_096; 9].into_iter().chain([2_123]).collect();
+        let walks = even_walks(&units, WALK);
+        assert_eq!(walks, [0..3, 3..6, 6..10]);
+        assert_eq!(rows(&units, &walks), [12_288, 12_288, 14_411]);
+    }
+
+    /// Every unit is in one walk, in order, no walk passes the most, and there are as few as a greedy cut
+    /// makes, whatever the units' sizes.
+    #[test]
+    fn walks_cover_the_units_in_as_few_as_hold_them() {
+        for seed in 1..400usize {
+            let units: Vec<usize> = (0..seed % 23 + 1)
+                .map(|i| (seed * 7_919 + i * 104_729) % 4_096 + 1)
+                .collect();
+            let walks = even_walks(&units, WALK);
+            let mut at = 0;
+            for w in &walks {
+                assert_eq!(w.start, at, "{units:?}: {walks:?}");
+                at = w.end;
+            }
+            assert_eq!(at, units.len());
+            assert!(rows(&units, &walks).iter().all(|&r| r <= WALK), "{units:?}");
+            let (mut greedy, mut held) = (1, 0);
+            for &u in &units {
+                if held + u > WALK {
+                    (greedy, held) = (greedy + 1, 0);
+                }
+                held += u;
+            }
+            assert_eq!(walks.len(), greedy, "{units:?}");
+        }
+        assert!(even_walks(&[], WALK).is_empty());
+        assert_eq!(even_walks(&[20_000, 1], WALK), [0..1, 1..2]);
+    }
 
     const L: BulkLimits = BulkLimits {
         chunk_rows: 4096,

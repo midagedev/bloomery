@@ -24,12 +24,14 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bloomery_gpu::hc_ident::HC;
 use bloomery_gpu::head::Head;
-use bloomery_gpu::host::bulk::{BulkCfg, BulkStats, HeldFailure, LoanLayer, LoanStep, Rooms};
+use bloomery_gpu::host::bulk::{BulkCfg, HeldFailure, LoanLayer, LoanStep, Rooms};
 use bloomery_gpu::host::bulk_layers::{BulkCall, BulkLayers, LayersCfg, Seats};
+pub use bloomery_gpu::host::bulk_prompt::BulkTook;
+use bloomery_gpu::host::bulk_prompt::{Went, arm_words};
 use bloomery_gpu::host::reseat::{Reseated, RowTail};
 use bloomery_gpu::media::CallRows;
 use bloomery_gpu::pass_call::{PassCall, Unit};
@@ -87,20 +89,6 @@ impl BulkArm {
     }
 }
 
-/// What the walks of whole layers since the last reading took ([`Body::take_bulk`]).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BulkTook {
-    pub ids: usize,
-    pub walks: usize,
-    /// The host's walls until the first copy was asked for, over the walks, and until the lent slots' way
-    /// back was asked for.
-    pub open: Duration,
-    pub walk: Duration,
-    pub back: Duration,
-    /// What the copy lane did, the way back with it.
-    pub lane: BulkStats,
-}
-
 /// The owner of a load's walks of whole layers. Held for the load's life.
 pub(crate) struct BulkPrompt {
     layers: BulkLayers,
@@ -113,8 +101,8 @@ pub(crate) struct BulkPrompt {
     /// The call that runs, and its loan once its first walk opened it.
     asked: Asked,
     open: Option<Open>,
-    /// Why the last long call was not the widest walks, and whether that was said.
-    went: Option<(String, bool)>,
+    /// Why the last long call was not the widest walks.
+    went: Went,
     took: BulkTook,
     did: Option<Reseated>,
 }
@@ -469,24 +457,7 @@ impl Body {
     ) -> Result<String, GpuError> {
         self.settle_bulk()?;
         self.bulk = None;
-        if set == Some(false) {
-            return Ok("bulk_prompt=off (set)".to_owned());
-        }
-        let made = match self.fit_bulk(gpu, w, BulkArm::lent()) {
-            Err(e) if set.is_none() => Err(e.to_string()),
-            made => made?,
-        };
-        match made {
-            Ok(words) => {
-                let why = if set.is_some() { "set" } else { "default" };
-                Ok(format!("bulk_prompt=on ({why}) {words}"))
-            }
-            Err(why) if set.is_some() => Err(GpuError::shape(
-                PASS,
-                format!("{}=on: {why}", bloomery_levers::BULK_PROMPT),
-            )),
-            Err(why) => Ok(format!("bulk_prompt=off ({why})")),
-        }
+        arm_words(PASS, set, || self.fit_bulk(gpu, w, BulkArm::lent()))
     }
 
     /// [`Body::arm_bulk`]'s `on`, at `arm`: a gate's.
@@ -565,7 +536,7 @@ impl Body {
             hosted,
             asked: Asked::default(),
             open: None,
-            went: None,
+            went: Went::default(),
             took: BulkTook::default(),
             did: None,
         }));
@@ -601,8 +572,7 @@ impl Body {
     /// Why long prompts stopped running as the widest walks of whole layers, and what they run as: read
     /// once.
     pub fn bulk_went(&mut self) -> Option<String> {
-        let (why, said) = self.bulk.as_deref_mut()?.went.as_mut()?;
-        (!std::mem::replace(said, true)).then(|| why.clone())
+        self.bulk.as_deref_mut()?.went.say()
     }
 
     /// A gate's FAIL-first: the loan's next `step` fails at its lender `at` ([`BulkLayers::fail_next`]).
@@ -682,14 +652,14 @@ impl Body {
             };
             let Some(why) = bulk.layers.short_beside(machine, stream, beside)? else {
                 let narrow = |why: String| format!("long prompts walk {cap} rows at a time: {why}");
-                bulk.note(went.map(narrow));
+                bulk.went.note(went.map(narrow));
                 return Ok(Some(rows));
             };
             went = Some(why);
         }
         if let Some(why) = went {
             let units = format!("long prompts share the experts with the host: {why}");
-            bulk.note(Some(units));
+            bulk.went.note(Some(units));
         }
         Ok(None)
     }
@@ -737,17 +707,5 @@ impl Body {
             },
         )?;
         Ok(())
-    }
-}
-
-impl BulkPrompt {
-    /// What the call that comes runs as, where it is not the widest walks: said once until it is again.
-    fn note(&mut self, why: Option<String>) {
-        match why {
-            None => self.went = None,
-            Some(why) => {
-                self.went.get_or_insert((why, false));
-            }
-        }
     }
 }

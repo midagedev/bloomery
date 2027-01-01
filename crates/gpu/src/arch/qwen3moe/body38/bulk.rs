@@ -1,0 +1,858 @@
+//! The long prompt's walks of whole layers (`BLOOMERY_BULK_PROMPT`): every routed expert read on the card,
+//! each layer's off-card ones copied there a layer ahead ([`crate::host::bulk_layers`]).
+//!
+//! The ubatches' walk reads each layer's host experts once a ubatch: the host sums most of them, and the
+//! card's share crosses the link again for every ubatch. A walk here copies every host expert of a layer
+//! once for as many ubatches as it holds ([`BULK_WALK_ROWS`] rows), and the host sums nothing. So a call of
+//! [`bulk_least`] ids a walk or more runs as such walks alone, as few and as even as its units cut
+//! ([`even_walks`]), and any other as ubatches.
+//!
+//! The order is layer by layer, and in a layer unit by unit: the units are the ubatches the call would run
+//! ([`GpuModel::feed38`](crate::model::GpuModel)), each layer of one the ubatch walk's own launches over its
+//! rows ([`Gemm38::whole_layer`]). What a unit's layers leave for the layers after them lies in room lent
+//! beside the segments ([`Carry38`]) and stands in the arena's place while the unit runs. A recurrent store
+//! passes the units in order within its layer, so its state at a unit's end is there only until the next
+//! unit's launch: a checkpoint inside the call copies each store on the engine stream between the two
+//! ([`Body38::copy_layer`]). A walk's first unit brings every unit's layers but the last, and each unit its
+//! own last layer, so that a tap, a checkpoint and the head find the arena as a ubatch leaves it.
+//!
+//! A row's bits are its own inputs' whatever unit holds it, and those of a load that holds every expert on
+//! the card; the ubatches' walk sums the host's experts with the host's kernels, so its rows differ from
+//! these by rounding.
+//!
+//! K/V rows on the host are read from the card copy the ubatches' walks read them from
+//! ([`RoomStage`]), lent here with the rest of the room, and brought there once a layer of a walk, not once a
+//! ubatch.
+//!
+//! The copies choose no expert for the card, as the ubatches' walk does while it streams. A call that
+//! begins a sequence therefore has the card's experts chosen behind it, by what its last rows routed to
+//! ([`crate::host::reseat`]).
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
+
+use cuda_core::{CudaStream, DeviceBuffer};
+use engram::hash::History;
+use model::arch::names::routed_stacks;
+use model::arch::qwen35moe::bulk::{
+    BULK_SEGMENTS, BULK_STAGE_GROUP, BULK_STAGE_GROUPS, BULK_WALK_ROWS, bulk_asks, bulk_least,
+};
+use runtime::bulk::even_walks;
+use runtime::reseat::{Policy, TOKENS};
+
+use super::{
+    Body38, CHECKPOINT_EVERY, EndMark, Plant, TargetRows, Unit38, WHAT, WalkRows38, dense_rows,
+    planted,
+};
+use crate::arch::qwen3moe::card38::Walk38;
+use crate::arch::qwen3moe::scratch38::final_res;
+use crate::arch::qwen3moe::wide38::{Carry38, KeepIds};
+use crate::checkpoint::Pending;
+use crate::head::Head;
+use crate::host::bulk::{BulkCfg, HeldFailure, LoanLayer, LoanStep, Rooms};
+use crate::host::bulk_layers::{BulkCall, BulkLayers, LayersCfg, Seats};
+use crate::host::bulk_prompt::{BulkTook, Went, arm_words};
+use crate::host::reseat::{Reseated, RowTail};
+use crate::host::served::TierBody;
+use crate::host::swap::SwapSource;
+use crate::host::xstream::RingLayer;
+use crate::room::kv_stage::RoomStage;
+use crate::weights::Weights;
+use crate::{Gpu, GpuError, launch_u32};
+
+/// A call of walks on a load that armed none.
+const NONE: GpuError = GpuError::State {
+    what: WHAT,
+    missing: "walks of whole layers armed (Body38::arm_bulk)",
+};
+
+/// Where the copies of whole layers land, in how many segments, from how many ids a walk a call streams them
+/// and how many rows a walk holds at most.
+#[derive(Clone, Copy, Debug)]
+pub struct BulkArm38 {
+    pub seats: Seats,
+    pub segments: usize,
+    /// The ids a walk of a call holds at the least, on the average; `None` for what the bytes the load's
+    /// walks copy ask ([`bulk_least`]).
+    pub least: Option<usize>,
+    pub most: usize,
+    pub lane: BulkCfg,
+}
+
+impl BulkArm38 {
+    /// What a load that serves takes: segments and the walks' rows lent of the card's experts.
+    #[must_use]
+    pub fn lent() -> BulkArm38 {
+        BulkArm38 {
+            seats: Seats::Lent,
+            segments: BULK_SEGMENTS,
+            least: None,
+            most: BULK_WALK_ROWS,
+            lane: BulkCfg {
+                group: BULK_STAGE_GROUP,
+                groups: BULK_STAGE_GROUPS,
+                ..BulkCfg::default()
+            },
+        }
+    }
+}
+
+/// The owner of a load's walks of whole layers. Held for the load's life.
+pub(super) struct Bulk38 {
+    layers: BulkLayers,
+    least: usize,
+    most: usize,
+    /// The picks of a call's last rows, a plane a layer.
+    tail: RowTail,
+    /// The call that runs as such walks, and its loan from its first walk to its last.
+    asked: Option<Asked>,
+    open: Option<Open38>,
+    /// A call that began a sequence ran to its end, and the card's experts are still to be chosen by it.
+    picks: bool,
+    /// Why the last long call was not the widest walks.
+    went: Went,
+    took: BulkTook,
+    did: Option<Reseated>,
+}
+
+/// What a call was found to run as before its first unit.
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    /// The rows a walk holds at most.
+    most: usize,
+    beside: Beside,
+    /// Whether it begins a sequence.
+    begins: bool,
+    /// The first position whose tapped rows are asked for; `None`, those of the last unit.
+    tap_from: Option<u32>,
+}
+
+/// The bytes a call borrows beside its segments.
+#[derive(Clone, Copy, Debug)]
+struct Beside {
+    /// The units' carried buffers ([`Carry38`]).
+    carry: usize,
+    /// The K/V planes' card copy ([`RoomStage::lend`]); 0 where no row lies on the host or the copy has
+    /// pages of its own.
+    stage: usize,
+}
+
+impl Beside {
+    /// The bytes of both, each at the room's alignment.
+    fn bytes(self) -> usize {
+        Rooms::taken::<u32>(self.carry.div_ceil(4)) + Rooms::taken::<u32>(self.stage.div_ceil(4))
+    }
+}
+
+/// The units of `rows` rows of a walk at most: the ubatches they fill, one more a checkpoint cuts, and the
+/// short ones at the call's start, before a closing call's last id and that id.
+const fn most_units(rows: usize, ubatch: usize) -> usize {
+    rows.div_ceil(ubatch) + rows.div_ceil(CHECKPOINT_EVERY as usize) + 3
+}
+
+/// An open call's copies and the room it borrowed.
+struct Open38 {
+    call: BulkCall,
+    /// The call's units a walk.
+    walks: Vec<Range<usize>>,
+    /// The room of the carried buffers, cut again for each walk.
+    carry: DeviceBuffer<u32>,
+    walk: Option<Walk>,
+    /// The PLE history behind the last unit named.
+    named: History,
+}
+
+/// The units of the walk that runs.
+#[derive(Default)]
+struct Walk {
+    carry: Vec<Carry38>,
+    /// Each unit's PLE history behind its rows, once its rows are named.
+    hists: Vec<History>,
+    /// Each unit's checkpoint, opened ahead of the walk.
+    marks: Vec<Option<Pending>>,
+    /// Each unit's first tapped row and where it lies in the taps.
+    taps: Vec<(usize, usize)>,
+    /// The rows the one-expert table is filled for.
+    filled: Option<usize>,
+    /// The last layer's landed segment.
+    last: Option<RingLayer>,
+}
+
+/// A layer of a unit of the walk: the unit `k`-th of it, at position `pos`.
+struct At<'a> {
+    l: usize,
+    k: usize,
+    u: Unit38,
+    ids: &'a [u32],
+    pos: u32,
+}
+
+impl Body38 {
+    /// Whether long prompts stream whole layers of experts, as `set` asks (`BLOOMERY_BULK_PROMPT`): unset,
+    /// wherever the load can. The load line's words. Load-time only, once every other buffer is made.
+    ///
+    /// # Errors
+    /// By name: `on` where the load cannot. Unset there, or where making the buffers fails (the line names
+    /// it), every prompt runs as ubatches.
+    pub fn arm_bulk(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        set: Option<bool>,
+    ) -> Result<String, GpuError> {
+        self.settle_bulk()?;
+        self.bulk = None;
+        arm_words(WHAT, set, || self.fit_bulk(gpu, w, BulkArm38::lent()))
+    }
+
+    /// [`Body38::arm_bulk`]'s `on`, at `arm`: a gate's.
+    ///
+    /// # Errors
+    /// By name, where the load cannot.
+    pub fn arm_bulk_at(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        arm: BulkArm38,
+    ) -> Result<String, GpuError> {
+        self.settle_bulk()?;
+        self.bulk = None;
+        self.fit_bulk(gpu, w, arm)?
+            .map_err(|why| GpuError::shape(WHAT, why))
+    }
+
+    /// The owner made at `arm`: its sizes, or why the load cannot. A failure leaves none armed.
+    fn fit_bulk(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        arm: BulkArm38,
+    ) -> Result<Result<String, String>, GpuError> {
+        let no = |why: &str| Ok(Err(why.to_owned()));
+        let (layers, experts) = (self.plans.len(), self.geo.experts);
+        if self.tier.is_some() {
+            return no("another card holds a part of the experts");
+        }
+        let Some(source) = self.residency_glue.source_shared() else {
+            return no("no residency machine to borrow slots from");
+        };
+        if let Some(l) = (0..layers).find(|&l| !self.card.has(l)) {
+            return Ok(Err(format!("layer {l} holds no expert on the card")));
+        }
+        let off = |l: usize| {
+            let one: usize = source.part_bytes(l).iter().sum();
+            Ok((experts - self.hybrid.slots().on_card(l)?) as u64 * one as u64)
+        };
+        let host_bytes = (0..layers).map(off).sum::<Result<u64, GpuError>>()?;
+        if host_bytes == 0 {
+            return no("every routed expert is on the card");
+        }
+        let least = arm.least.unwrap_or_else(|| bulk_least(host_bytes));
+        let beside = Beside {
+            carry: self.carry_bytes(arm.most),
+            stage: self.kv_stage.as_ref().map_or(0, RoomStage::whole),
+        };
+        let lenders: Vec<LoanLayer> = (0..layers)
+            .map(|layer| LoanLayer {
+                layer,
+                stacks: routed_stacks(layer).to_vec(),
+            })
+            .collect();
+        let cfg = LayersCfg {
+            seats: arm.seats,
+            experts,
+            layers,
+            segments: arm.segments,
+            lane: arm.lane,
+        };
+        let owner = match BulkLayers::with_beside(gpu, w, source, &lenders, (cfg, beside.bytes()))?
+        {
+            Ok(owner) => owner,
+            Err(why) => return Ok(Err(why)),
+        };
+        let Some(route) = self.wide.card.as_mut() else {
+            return no("the ubatches' walk has no card route");
+        };
+        route.arm_whole(gpu.stream())?;
+        let need = owner.need();
+        self.bulk = Some(Box::new(Bulk38 {
+            layers: owner,
+            least,
+            most: arm.most,
+            tail: RowTail::new(gpu, layers, self.geo.n_used)?,
+            asked: None,
+            open: None,
+            picks: false,
+            went: Went::default(),
+            took: BulkTook::default(),
+            did: None,
+        }));
+        Ok(Ok(format!(
+            "lent_bytes={need} wide_bytes={} kv_bytes={} walk_rows={} least={least}",
+            beside.carry, beside.stage, arm.most
+        )))
+    }
+
+    /// The bytes of the carried buffers of a walk of `rows` rows.
+    fn carry_bytes(&self, rows: usize) -> usize {
+        Carry38::bytes(self.geo, rows, most_units(rows, self.wide.rows))
+    }
+
+    /// The fewest ids a walk of a call that streams whole layers; `None` where none is armed.
+    #[must_use]
+    pub fn bulk_least(&self) -> Option<usize> {
+        Some(self.bulk.as_deref()?.least)
+    }
+
+    /// What the walks of whole layers since the last reading took; `None` where none ran.
+    pub fn take_bulk(&mut self) -> Option<BulkTook> {
+        let bulk = self.bulk.as_deref_mut()?;
+        let took = std::mem::take(&mut bulk.took);
+        (took.walks > 0).then(|| BulkTook {
+            lane: bulk.layers.take_stats(),
+            ..took
+        })
+    }
+
+    /// What the pick behind the last call that began a sequence did; `None` where none ran since the last
+    /// reading.
+    pub fn take_bulk_reseat(&mut self) -> Option<Reseated> {
+        self.bulk.as_deref_mut()?.did.take()
+    }
+
+    /// Why long prompts stopped running as the widest walks of whole layers, and what they run as: read
+    /// once.
+    pub fn bulk_went(&mut self) -> Option<String> {
+        self.bulk.as_deref_mut()?.went.say()
+    }
+
+    /// A gate's FAIL-first: the loan's next `step` fails at its lender `at` ([`BulkLayers::fail_next`]).
+    /// Whether the load has a loan.
+    pub fn fail_next_loan(&mut self, step: LoanStep, at: usize) -> bool {
+        let bulk = self.bulk.as_deref_mut();
+        bulk.is_some_and(|b| b.layers.fail_next(step, at))
+    }
+
+    /// A gate's FAIL-first: the next expert a walk copies counts as failed ([`BulkLayers::fail_next_copy`]).
+    /// Whether the load has walks.
+    pub fn fail_next_bulk_copy(&mut self, in_begin: bool) -> bool {
+        let Some(bulk) = self.bulk.as_deref_mut() else {
+            return false;
+        };
+        bulk.layers.fail_next_copy(in_begin);
+        true
+    }
+
+    /// A gate's: every copy of the next walk's last layer fails, once the gate releases them
+    /// ([`BulkLayers::hold_failures`]): behind the walk's last launch, no later copy asks for the failure.
+    /// `None` where the load has no walks.
+    pub fn hold_bulk_failures(&mut self) -> Option<Arc<HeldFailure>> {
+        let last = self.plans.len().checked_sub(1)?;
+        Some(self.bulk.as_deref_mut()?.layers.hold_failures(last))
+    }
+
+    /// A gate's read of the card's experts ([`BulkLayers::card_digests`]). Refused by name: a load with no
+    /// long prompt armed.
+    pub fn card_digests(&mut self, gpu: &Gpu) -> Result<BTreeMap<(usize, u32), u64>, GpuError> {
+        let bulk = self.bulk.as_deref_mut().ok_or(NONE)?;
+        let machine = self.hybrid.swap().ok_or(NONE)?;
+        bulk.layers.card_digests(machine, gpu.stream())
+    }
+
+    /// Wait until the slots the last long prompt lent hold their experts again ([`BulkLayers::settle`]):
+    /// before anything reads or moves the card's experts.
+    pub(super) fn settle_bulk(&mut self) -> Result<(), GpuError> {
+        match self.bulk.as_deref_mut() {
+            Some(b) => b.layers.settle(),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a ubatch call of `n` ids asks for walks of whole layers, before the card's room is read.
+    pub(super) fn asks_whole(&self, n: usize) -> bool {
+        let bulk = self.bulk.as_deref();
+        bulk.is_some_and(|b| bulk_asks(n, b.least, b.most))
+    }
+
+    /// Whether the call being fed runs as walks of whole layers ([`Body38::begin_whole`]).
+    pub(super) fn runs_whole(&self) -> bool {
+        self.bulk.as_deref().is_some_and(|b| b.asked.is_some())
+    }
+
+    /// Whether the ubatch call of `n` ids from `start`, its stores grown, runs as walks of whole layers, which
+    /// its units then find ([`Body38::runs_whole`]): one that asks for them ([`bulk_asks`]), that nothing
+    /// reads by another rule, and whose room the card's experts lend, for the widest walks or for half as
+    /// wide ones. Why one that asks does not is said once ([`Body38::bulk_went`]). `begins`: it begins a
+    /// sequence; `tapped`: a sink reads its units.
+    pub(super) fn begin_whole(
+        &mut self,
+        stream: &CudaStream,
+        (start, n): (u32, usize),
+        (begins, tapped): (bool, bool),
+    ) -> Result<bool, GpuError> {
+        if let Some(b) = self.bulk.as_deref_mut() {
+            (b.asked, b.picks) = (None, false);
+        }
+        if !self.asks_whole(n) {
+            return Ok(false);
+        }
+        let end = start + launch_u32(WHAT, "positions", n)?;
+        let refused = self.no_whole(start..end, tapped);
+        if refused.is_none() {
+            // The pages the call writes are its own before an expert is lent: a fit may ask the machine for
+            // slots.
+            self.fit_stores(start as usize, n)?;
+        }
+        let stage = match &self.kv_stage {
+            Some(stage) if self.on_host && !stage.is_open() => stage.whole(),
+            _ => 0,
+        };
+        let widths = self
+            .bulk
+            .as_deref()
+            .map_or([0; 2], |b| [b.most, b.most / 2]);
+        let besides = widths.map(|most| Beside {
+            carry: self.carry_bytes(n.min(most)),
+            stage,
+        });
+        let tap_from = self.tap_from;
+        let bulk = self.bulk.as_deref_mut().ok_or(NONE)?;
+        let mut went = refused;
+        if went.is_none() {
+            let machine = self.hybrid.swap().ok_or(NONE)?;
+            for (most, beside) in widths.into_iter().zip(besides) {
+                if !bulk_asks(n, bulk.least, most) {
+                    continue;
+                }
+                let short = bulk.layers.short_beside(machine, stream, beside.bytes())?;
+                let Some(why) = short else {
+                    let narrow = |why| format!("long prompts walk {most} rows at a time: {why}");
+                    bulk.went.note(went.map(narrow));
+                    if begins {
+                        bulk.tail.open(start..end)?;
+                    }
+                    bulk.asked = Some(Asked {
+                        most,
+                        beside,
+                        begins,
+                        tap_from,
+                    });
+                    return Ok(true);
+                };
+                went = Some(why);
+            }
+        }
+        let units = |why| format!("long prompts share the experts with the host: {why}");
+        bulk.went.note(went.map(units));
+        Ok(false)
+    }
+
+    /// Why a call over the positions `run` cannot run as walks of whole layers whatever room the card has.
+    fn no_whole(&self, run: Range<u32>, tapped: bool) -> Option<String> {
+        if self.taps.is_some() || self.wide.taps.is_some() || self.wide.force.is_some() {
+            return Some("a gate reads or plants the ubatches' rows".to_owned());
+        }
+        let run = run.start as usize..run.end as usize;
+        let inside = |s: Range<usize>| s.start < run.end && run.start < s.end;
+        let media = self.media.iter().flat_map(super::MediaRows::positions);
+        if media.into_iter().any(inside) {
+            return Some("the call holds an image".to_owned());
+        }
+        let taps = self.draft_taps.as_ref()?;
+        let Some(from) = self.tap_from else {
+            return tapped.then(|| "a tap reads every unit's rows".to_owned());
+        };
+        let asked = run.end.saturating_sub(from as usize);
+        (asked > taps.rows()).then(|| {
+            format!(
+                "the draft reads {asked} rows and its taps hold {}",
+                taps.rows()
+            )
+        })
+    }
+
+    /// The unit `i` of the call's `units`, at position `pos`, of a call that runs as walks of whole layers:
+    /// the launches of its last layer, its final rows and the head, and ahead of them, where a walk starts
+    /// at it, every other layer of all the walk's units. The loan opens before the call's first walk and
+    /// ends behind its last unit.
+    ///
+    /// A failure leaves the loan to [`Body38::end_whole`].
+    pub(super) fn walk_whole(
+        &mut self,
+        (gpu, w): (&Gpu, &Weights),
+        (units, i): (&[Unit38], usize),
+        (tokens, pos): (&[u32], u32),
+        head: Option<&mut Head>,
+    ) -> Result<(), GpuError> {
+        let mut bulk = self.bulk.take().ok_or(NONE)?;
+        let ran = self.walk_unit((gpu, w), &mut bulk, (units, i), (tokens, pos), head);
+        self.bulk = Some(bulk);
+        ran
+    }
+
+    fn walk_unit(
+        &mut self,
+        (gpu, w): (&Gpu, &Weights),
+        bulk: &mut Bulk38,
+        (units, i): (&[Unit38], usize),
+        (tokens, pos): (&[u32], u32),
+        head: Option<&mut Head>,
+    ) -> Result<(), GpuError> {
+        let t0 = Instant::now();
+        if bulk.open.is_none() {
+            bulk.open = Some(self.lend(gpu, bulk, units)?);
+            bulk.took.open += t0.elapsed();
+        }
+        let t1 = Instant::now();
+        let Some(mut open) = bulk.open.take() else {
+            return Err(NONE);
+        };
+        let ran = self.launch_unit((gpu, w), bulk, &mut open, (units, i), (tokens, pos), head);
+        bulk.open = Some(open);
+        bulk.took.walk += t1.elapsed();
+        ran?;
+        bulk.took.ids += units[i].m;
+        if i + 1 == units.len() {
+            bulk.picks = bulk.asked.is_some_and(|a| a.begins);
+            return self.give_back(gpu, bulk, Ok(()));
+        }
+        Ok(())
+    }
+
+    /// The segments of the call's walks borrowed with the room beside them, and the first copies on their
+    /// way.
+    fn lend(&mut self, gpu: &Gpu, bulk: &mut Bulk38, units: &[Unit38]) -> Result<Open38, GpuError> {
+        let Asked { most, beside, .. } = bulk.asked.ok_or(NONE)?;
+        let rows: Vec<usize> = units.iter().map(|u| u.m).collect();
+        let walks = even_walks(&rows, most);
+        let visits: Vec<usize> = (0..walks.len()).flat_map(|_| 0..self.plans.len()).collect();
+        let whole = visits.len();
+        let machine = self.hybrid.swap().ok_or(NONE)?;
+        let (call, mut room) = bulk.layers.open_beside(
+            machine,
+            self.hybrid.slots(),
+            gpu.stream(),
+            (visits, whole),
+            |l| self.card.reach(l),
+            beside.bytes(),
+        )?;
+        let cut = (|| {
+            let carry = room.take::<u32>(beside.carry.div_ceil(4))?;
+            if let (Some(stage), 1..) = (self.kv_stage.as_mut(), beside.stage) {
+                let span = room.take::<u32>(beside.stage.div_ceil(4))?;
+                // SAFETY: the span is the call's until `give_back`, which takes the stage's views before the
+                // loan ends, and the experts come back behind the engine stream's work. Each buffer's bytes
+                // are copied before a launch reads them ([`RoomStage::read`]).
+                unsafe { stage.lend(&span, |planes, to| planes.moved(to)) }?;
+            }
+            Ok(carry)
+        })();
+        match cut {
+            Ok(carry) => Ok(Open38 {
+                call,
+                walks,
+                carry,
+                walk: None,
+                named: self.ple.hist.clone(),
+            }),
+            Err(e) => bulk.layers.close(gpu, call, Err(e)),
+        }
+    }
+
+    fn launch_unit(
+        &mut self,
+        (gpu, w): (&Gpu, &Weights),
+        bulk: &mut Bulk38,
+        open: &mut Open38,
+        (units, i): (&[Unit38], usize),
+        (tokens, pos): (&[u32], u32),
+        head: Option<&mut Head>,
+    ) -> Result<(), GpuError> {
+        let stream = gpu.stream();
+        let at = (open.walks.iter().find(|walk| walk.contains(&i)).cloned())
+            .ok_or_else(|| GpuError::shape(WHAT, format!("unit {i} of no walk")))?;
+        let (k, last) = (i - at.start, self.plans.len() - 1);
+        if k == 0 {
+            self.start_walk(stream, bulk, open, (&units[at.clone()], pos))?;
+            for l in 0..last {
+                let ring = bulk.layers.land(&open.call, stream, l)?;
+                let mut pos = pos;
+                for (k, &u) in units[at.clone()].iter().enumerate() {
+                    let ids = &tokens[u.at..u.at + u.m];
+                    let here = At { l, k, u, ids, pos };
+                    self.whole_layer((gpu, w), bulk, open, &here, &ring, None)?;
+                    pos += launch_u32(WHAT, "positions", u.m)?;
+                }
+                bulk.layers.read(&mut open.call, stream)?;
+            }
+            let ring = bulk.layers.land(&open.call, stream, last)?;
+            open.walk.as_mut().ok_or(NONE)?.last = Some(ring);
+        }
+        let u = units[i];
+        let walk = open.walk.as_mut().ok_or(NONE)?;
+        let hist = (walk.hists.get(k).cloned())
+            .ok_or_else(|| GpuError::shape(WHAT, format!("unit {i} with no PLE row named")))?;
+        let ring = walk.last.take().ok_or(NONE)?;
+        self.last_walk = TargetRows::Ubatch;
+        self.stage(pos, u.m, hist, None)?;
+        planted(&mut self.plant, Plant::BeforeLaunch)?;
+        self.launch(pos, u.m, u.read)?;
+        let ids = &tokens[u.at..u.at + u.m];
+        let here = At {
+            l: last,
+            k,
+            u,
+            ids,
+            pos,
+        };
+        self.whole_layer((gpu, w), bulk, open, &here, &ring, Some(head))?;
+        planted(&mut self.plant, Plant::AfterLaunch)?;
+        let walk = open.walk.as_mut().ok_or(NONE)?;
+        let mark = walk.marks.get_mut(k).and_then(Option::take);
+        self.end_mark = mark.map(|open| EndMark { open, inline: true });
+        if i + 1 < at.end {
+            walk.last = Some(ring);
+            return Ok(());
+        }
+        open.walk = None;
+        bulk.took.walks += 1;
+        bulk.layers.read(&mut open.call, stream)
+    }
+
+    /// The walk of `units` from `pos`, where the stores stand: its refusals and the waiting cut, the units'
+    /// carried buffers cut from the room, their checkpoints opened, and where each one's tapped rows lie.
+    fn start_walk(
+        &mut self,
+        stream: &CudaStream,
+        bulk: &Bulk38,
+        open: &mut Open38,
+        (units, pos): (&[Unit38], u32),
+    ) -> Result<(), GpuError> {
+        self.card_leg.refuse(Walk38::Ubatch)?;
+        self.check_next(pos, units.iter().map(|u| u.m).sum())?;
+        self.settle(stream)?;
+        // Another walk's rows, of a visit to the same layers.
+        if let Some(stage) = self.kv_stage.as_mut() {
+            stage.close();
+        }
+        // SAFETY: the span is the call's, and the walk before's views of it went with the walk, its launches
+        // ahead of this one's on the one stream.
+        let mut room = unsafe { Rooms::over(&open.carry, stream.context()) };
+        let walk = open.walk.insert(Walk::default());
+        let asked = bulk.asked.ok_or(NONE)?;
+        let taken = units.iter().map(|u| u.m).sum::<usize>() - units.last().map_or(0, |u| u.m);
+        // Without a position asked for, a tap reads the last walk's rows: the last unit's.
+        let lone = pos + launch_u32(WHAT, "positions", taken)?;
+        let from = asked.tap_from.unwrap_or(lone);
+        let (mut first, mut laid) = (pos, 0);
+        for u in units {
+            let end = first + launch_u32(WHAT, "positions", u.m)?;
+            walk.carry.push(Carry38::take(&mut room, self.geo, u.m)?);
+            let to = if u.marked { Some(end) } else { u.folded };
+            let mark = match to {
+                Some(to) if self.pending.is_none() => self.open_mark(stream, to)?,
+                _ => None,
+            };
+            walk.marks.push(mark);
+            let skip = (from.max(first) - first).min(end - first) as usize;
+            walk.taps.push((skip, laid));
+            laid += u.m - skip;
+            first = end;
+        }
+        Ok(())
+    }
+
+    /// Layer `at.l` of a unit, its carried buffers in the arena's place meanwhile, and behind it the copies
+    /// its checkpoint takes of the layer's stores. `head` on the unit's last layer alone: its final rows and,
+    /// when given one, the head.
+    fn whole_layer(
+        &mut self,
+        (gpu, w): (&Gpu, &Weights),
+        bulk: &mut Bulk38,
+        open: &mut Open38,
+        at: &At<'_>,
+        ring: &RingLayer,
+        head: Option<Option<&mut Head>>,
+    ) -> Result<(), GpuError> {
+        let stream = gpu.stream();
+        let At { l, k, u, ids, pos } = *at;
+        if l == 0 {
+            self.wr.write(stream, ids, pos)?;
+        }
+        let walk = open.walk.as_mut().ok_or(NONE)?;
+        if self.plans[l].ple.is_some() {
+            open.named = self.ple.name_after(&open.named, pos, ids)?;
+            let arena = &mut self.wa.ple;
+            self.ple.land(stream, &self.k.rows, arena, 0, u.m)?;
+            walk.hists.push(open.named.clone());
+        }
+        if let (Some(d), Some(&(skip, laid))) = (self.draft_taps.as_mut(), walk.taps.get(k)) {
+            d.plan_from(u.m, skip, laid)?;
+        }
+        let rows = WalkRows38 {
+            m: u.m,
+            pos0: pos as usize,
+            dense: dense_rows(pos as usize, u.m, self.ctx)?,
+            read: u.read,
+            keep: u.keep,
+            whole: true,
+        };
+        // The pick behind the call reads no row of the last layer, which runs those something reads alone.
+        let keeps = bulk.asked.is_some_and(|a| a.begins) && l + 1 < self.plans.len();
+        let tail = &mut bulk.tail;
+        let mut keep =
+            |(row, n): (usize, usize), ids: &DeviceBuffer<u32>| -> Result<(), GpuError> {
+                tail.keep(stream, (l, pos + launch_u32(WHAT, "rows", row)?, n), ids)
+            };
+        let carried = 1 - final_res(&self.plans);
+        let carry = (walk.carry.get_mut(k))
+            .ok_or_else(|| GpuError::shape(WHAT, format!("a walk with no unit {k}")))?;
+        carry.swap(&mut self.wa, &mut self.wide, carried);
+        let ran = {
+            let (mut prog, side) = self.walk_parts(gpu, w, rows);
+            let keep = keeps.then_some(&mut keep as &mut KeepIds<'_>);
+            prog.whole_layer(l, side.hsum, (ring, keep), &mut walk.filled)
+                .and_then(|()| {
+                    let Some(head) = head else {
+                        return Ok(());
+                    };
+                    if u.read > usize::from(head.is_some()) {
+                        prog.finals(head.is_some())?;
+                    }
+                    match head {
+                        Some(h) => prog.head(h),
+                        None => Ok(()),
+                    }
+                })
+        };
+        carry.swap(&mut self.wa, &mut self.wide, carried);
+        ran?;
+        if l + 1 == self.plans.len() {
+            // The head's mix fills the one-expert table for its own rows.
+            walk.filled = None;
+        }
+        match walk.marks.get_mut(k) {
+            Some(Some(mark)) => self.copy_layer(stream, mark, l),
+            _ => Ok(()),
+        }
+    }
+
+    /// The copies `mark` takes of the stores layer `l` writes, on `stream` behind the layer's launches of the
+    /// unit the checkpoint ends, and ahead of the next unit's.
+    fn copy_layer(
+        &mut self,
+        stream: &CudaStream,
+        mark: &mut Pending,
+        l: usize,
+    ) -> Result<(), GpuError> {
+        let owners = self.mark_owners()?;
+        let lane = self.lane.lane();
+        let mut c = super::Copied::of(
+            self.geo,
+            &mut self.stores,
+            &mut self.ple_ring,
+            lane,
+            None,
+            None,
+        )?;
+        for (i, store) in c.list().into_iter().enumerate() {
+            if owners.get(i) == Some(&l) {
+                self.ckpt.copy(stream, mark, i, store)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// End the open call that came to `ran`, its launches enqueued: no view of the borrowed room outlives it,
+    /// its open checkpoints are given back, and the lent slots' experts are on their way back whatever it
+    /// came to. One that failed leaves the stores part-way, and the model refuses every call until its reset.
+    fn give_back(
+        &mut self,
+        gpu: &Gpu,
+        bulk: &mut Bulk38,
+        ran: Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        let Some(Open38 {
+            call, carry, walk, ..
+        }) = bulk.open.take()
+        else {
+            return ran;
+        };
+        let t0 = Instant::now();
+        bulk.asked = None;
+        self.wide.forget_units();
+        if let Some(stage) = self.kv_stage.as_mut() {
+            stage.take_back();
+        }
+        let marks = walk.map_or_else(Vec::new, |walk| walk.marks);
+        let mut dropped = Ok(());
+        for mark in marks.into_iter().flatten() {
+            dropped = dropped.and(self.ckpt.abandon(gpu.stream(), mark));
+        }
+        drop(carry);
+        let ran = bulk.layers.close(gpu, call, ran).and(dropped);
+        bulk.took.back += t0.elapsed();
+        if ran.is_err() {
+            bulk.picks = false;
+            self.held = u32::MAX;
+        }
+        ran
+    }
+
+    /// The prompt call's end, whatever it came to: a loan its units left open is one of a call that failed
+    /// ([`Body38::give_back`]). Nothing of it is the next call's.
+    pub(super) fn end_whole(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        let Some(mut bulk) = self.bulk.take() else {
+            return Ok(());
+        };
+        bulk.asked = None;
+        let cut = || GpuError::state(WHAT, "the rest of a long prompt's units");
+        let ended = match bulk.open.is_some() {
+            true => self.give_back(gpu, &mut bulk, Err(cut())),
+            false => Ok(()),
+        };
+        self.bulk = Some(bulk);
+        ended
+    }
+
+    /// Behind a call that began a sequence as walks of whole layers: the card's experts by the rows it just
+    /// routed ([`crate::host::reseat`]). The lent slots hold theirs again first, and a move is made that pays
+    /// back within [`TOKENS`] tokens. The last layer keeps its experts: it ran the rows something read
+    /// alone. Nothing behind any other call.
+    ///
+    /// # Errors
+    /// The model then refuses every call until its reset: the caller gets no token for the rows the stores
+    /// took.
+    pub(super) fn reseat_behind(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        let Some(bulk) = self.bulk.as_deref_mut() else {
+            return Ok(());
+        };
+        if !std::mem::take(&mut bulk.picks) {
+            return Ok(());
+        }
+        let layers = 0..self.plans.len().saturating_sub(1);
+        let picked = (bulk.layers.settle())
+            .and_then(|()| bulk.tail.close())
+            .and_then(|()| {
+                let tail = &bulk.tail;
+                self.hybrid.reseat(
+                    stream,
+                    (layers, self.geo.experts),
+                    Policy::Pays { tokens: TOKENS },
+                    |l, counts| tail.count(&[l], counts),
+                )
+            });
+        match picked {
+            Ok(did) => {
+                bulk.did = did;
+                self.residency_moved()
+            }
+            Err(e) => {
+                self.held = u32::MAX;
+                Err(e)
+            }
+        }
+    }
+}
