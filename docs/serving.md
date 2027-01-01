@@ -1910,16 +1910,18 @@ low-bit matrix on the card and run prompt units of 128 rows or more on it with 8
 the attention layers' four). Decode steps, shorter units, the routed experts and every other matrix read the file's
 values under every word. A prompt's pass writes each copy once, into room the layers take turns in. That room is the
 card's, so the plan puts fewer experts there: about 14 MB for `fp8-shared` and 107 MB for `fp8` at prompt units of 4,096
-rows. Unset, such a load runs `fp8-shared`, and `file` with the reason on the load line on a build without the native
-FP8 product (`no-fp8-product`), with `-ub` under 128 (`short-units`), on a file with no such matrix (`no-low-bit`), on
-an integrated card (`integrated-card`), on another model of its architecture (Qwen4-35B-A3B: `unscored-model`) and where
-the card lacks the room (`no-room`). A cache file belongs to the word whose prompts wrote it: a server on another word
+rows. Unset, such a load runs
+`file`: `fp8` is the faster word and an accuracy choice, so it is asked for by name. A named word stops the start by name
+where the load cannot run it (a build without the native FP8 product, `-ub` under 128, a file with no such matrix). Qwen4-35B-A3B runs the same layers and was not scored under either word. A cache file belongs to the word whose prompts wrote it: a server on another word
 refuses it, and a restart onto another word starts with an empty cache. A file from a release without these words is
-`file`'s. Against `file`, `fp8-shared` stands at KLD <lead fills> and `fp8` at KLD <lead fills>. For the exact values
-set `BLOOMERY_PASS_WEIGHTS=file`.
+`file`'s. On the GSQ-RCO IQ3_XXS file the mean KL divergence
+from `file` is 0.0081 nat for `fp8-shared` and 0.0169 for `fp8`. Against a BF16 reference `file` itself stands at 0.0075,
+`fp8-shared` at 0.0084 and `fp8` at 0.0171, with the same first choice at 97.3 % of the positions for `file` and 95.8 %
+for `fp8`. On an RTX 5090 `fp8` takes the first token of a 38,987-id prompt from 5.8 to 5.0 s and of a 129,776-id prompt
+from 19.3 to 16.6 s; `fp8-shared` moves neither by more than 1 %.
 
 On a dense Qwen3.5 to Qwen3.8 file `fp8` is `fp4`, except that the matrices a prompt past position 16,384 leaves at the
-file's values are read as MXFP8 copies (KLD <lead fills>); no load runs it unset. Glimmer leaves no such matrix and refuses
+file's values are read as MXFP8 copies (not scored); no load runs it unset. Glimmer leaves no such matrix and refuses
 both words.
 
 Two more words measure the two roundings apart and
