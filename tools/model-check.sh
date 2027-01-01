@@ -22,7 +22,7 @@ fi
 
 # MODEL, its constants, and its invariants and temporal properties.
 go_wait='ReadsItsSum HandoffStands InFlight CountersRest|HostEnds CardDrains'
-lent_slots='NoLentRead AllBack FailureIsTold OnlyThen|CallEnds BackOrRefused'
+lent_slots='NoLentRead AllBack FailureIsTold OnlyThen Seated PicksWhole DropWaits|CallEnds BackOrRefused'
 
 # run NAME MODEL PROPERTIES CONSTANT=VALUE...: TLC's output goes to target/tla/NAME.out; its exit code is the function's.
 run() {
@@ -80,9 +80,14 @@ refused go-wait.skips-wait HandoffStands GoWait "$go_wait" Layers=3 Rows=1 'Defe
 refused go-wait.skips-wait InFlight GoWait "$go_wait" Layers=3 Rows=1 'Defect="skips-wait"'
 refused go-wait.counter-left CountersRest GoWait "$go_wait" Layers=3 Rows=1 'Defect="signals-twice"'
 
-holds lent-slots LentSlots "$lent_slots" 'Slots={1,2,3}' Units=2 'Defect="none"'
+holds lent-slots LentSlots "$lent_slots" 'Slots={1,2,3}' Units=2 'Defect="none"' Early=TRUE
+holds lent-slots.as-it-was LentSlots "$lent_slots" 'Slots={1,2}' Units=2 'Defect="none"' Early=FALSE
+# What the early token is for: TLC finds it out with the copies on their way, and never in the order before.
+refused lent-slots.token-leaves TokenWaits LentSlots 'TokenWaits|CallEnds' 'Slots={1,2}' Units=2 'Defect="none"' Early=TRUE
+holds lent-slots.token-waited LentSlots 'TokenWaits|CallEnds' 'Slots={1,2}' Units=2 'Defect="none"' Early=FALSE
 for it in open-settles:AllBack reads-lent:NoLentRead no-settle:NoLentRead drops-record:NoLentRead back-early:AllBack reset-forgives:AllBack \
-  copy-unseen:FailureIsTold cancel-keeps:OnlyThen stop-unseen:BackOrRefused never-lands:CallEnds; do
-  refused "lent-slots.${it%%:*}" "${it#*:}" LentSlots "$lent_slots" 'Slots={1,2}' Units=2 "Defect=\"${it%%:*}\""
+  copy-unseen:FailureIsTold cancel-keeps:OnlyThen stop-unseen:BackOrRefused never-lands:CallEnds \
+  pick-at-once:PicksWhole pick-forgotten:Seated pick-by-its-own:Seated no-settle:PicksWhole drops-early:DropWaits; do
+  refused "lent-slots.${it%%:*}.${it#*:}" "${it#*:}" LentSlots "$lent_slots" 'Slots={1,2}' Units=2 "Defect=\"${it%%:*}\"" Early=TRUE
 done
 exit $failed
