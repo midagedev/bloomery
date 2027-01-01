@@ -726,12 +726,13 @@ llama-server's `-1` (no limit) is refused: the cache is host memory beside the l
   Qwen3.6, when the vocabulary and chat template both carry `<|im_start|>`, it cuts prompt calls at message starts, so
   a shared system prompt stays in the live slot for another question.
 - Saving runs off the request path on the seats with a copy stream of their own (Qwen3.8, GLM-5.3, MiniMax-M3, Muse Spark,
-  Muse Glimmer, Mistral Large 4, Mistral 5): a finished request's state is copied as the server goes on, into host memory
-  the load pins for it, all of `--cache-ram` at once. A request that starts another conversation waits for what is left of that
-  copy. One that goes on with the same conversation on Muse Glimmer and Mistral 5 waits at most for the copy's front, the
-  parts the conversation writes again (Muse Glimmer's window rings, 102 MB, and the rows of the last reply; Mistral 5's
-  convolution rings and recurrent states), and runs beside the rest. On the other seats (V4.1, MiMo, GLM-5.4, Ling-3.3-flash,
-  Hy4), and on Muse Glimmer with `--host-layers`, the request that takes the slot waits for the copy. `timings.cache_ms` and
+  Muse Glimmer, Mistral Large 4, Mistral 5): a finished request's state is copied as the server goes on, into host memory the
+  load pins for it, all of `--cache-ram` at once. A request that starts another conversation waits for what is left of that
+  copy on the card; the state's checkpoints, which are in host memory already, are copied beside it and not waited for. One
+  that goes on with the same conversation on Muse Glimmer and Mistral 5 waits at most for the copy's front, the parts the
+  conversation writes again (Muse Glimmer's window rings, 102 MB, and the rows of the last reply; Mistral 5's convolution
+  rings and recurrent states), and runs beside the rest. On the other seats (V4.1, MiMo, GLM-5.4, Ling-3.3-flash, Hy4), and
+  on Muse Glimmer with `--host-layers`, the request that takes the slot waits for the copy. `timings.cache_ms` and
   `/metrics`' `prompt_cache_seconds_total` count the cache's work on a request's path, waits included.
 - A finished request's state is not saved when the wait the save would cost the next request is worth more than reading
   the state's last rows again. This is a bulk job's shape, one long prefix and many short items, where the cache already

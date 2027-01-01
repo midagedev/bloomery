@@ -298,6 +298,11 @@ impl<'a> Sheet<'a> {
         after: &[&CudaStream],
         keeps: Option<u32>,
     ) -> Result<Result<(Planes, LaneCopy), NoRoom>, GpuError> {
+        if keeps == Some(0) && !self.rest.is_empty() {
+            return Err(shape(
+                "a front for a call that keeps nothing, and rows of the planes read after it",
+            ));
+        }
         let mut staged = match lane.staging().lend(self.extent / size_of::<u16>(), 0)? {
             Ok(staged) => staged,
             Err(short) => return Ok(Err(short)),
@@ -315,6 +320,7 @@ impl<'a> Sheet<'a> {
             |stream| unsafe { enqueue(stream, &self.planes, &self.front, at) },
             // SAFETY: `at`'s reasons, for the plane it points into.
             |stream| unsafe { enqueue(stream, &self.planes, &self.rest, at) },
+            None,
         )?;
         staged.hold(Arc::clone(copy.end()));
         let mem = Arc::new(staged);

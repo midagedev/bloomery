@@ -661,7 +661,9 @@ mod gate {
         let same = bytes_of(&beside)? == bytes_of(&s)?;
         let last_point = s.points().last().copied();
         let again = (pos - front.keeps()) as usize + 1;
-        let written = seq_bytes(hp, again, (s.points().len(), false))?;
+        // The front holds the GDP stores at the position alone: the points are read from host slots,
+        // which a call that writes one waits for by itself.
+        let written = seq_bytes(hp, again, (0, false))?;
         println!(
             "state: on a lane {} bytes in {} calls, {:.3} ms, under {STEPS} steps from {}; the same bytes \
              {same}; the front {} bytes (derived {written})",

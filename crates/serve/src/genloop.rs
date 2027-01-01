@@ -1351,10 +1351,11 @@ pub(crate) struct Slot {
 #[derive(Clone)]
 struct Saving {
     copy: Pending,
-    /// A request has waited for the copy's front ([`Pending::front`]) and goes
-    /// on under the rest of it.
-    front_landed: bool,
-    /// What that request waited, in ms, which the copy's `Landed` note counts.
+    /// The fewest positions a call must keep to run under what is left of the
+    /// copy, once a request has waited for a front of it ([`Pending::front`]).
+    left: Option<usize>,
+    /// What requests waited for its fronts, in ms, which the copy's `Landed`
+    /// note counts.
     waited_ms: f64,
 }
 
@@ -1362,7 +1363,7 @@ impl Saving {
     fn new(copy: Pending) -> Saving {
         Saving {
             copy,
-            front_landed: false,
+            left: None,
             waited_ms: 0.0,
         }
     }
@@ -2409,9 +2410,9 @@ impl Slot {
         let sealed = self.sealed[self.cur].take();
         let told = std::mem::take(&mut self.told[self.cur]);
         // The slot's own state copy lands before its rows are cut, reset or
-        // replaced, or its front does before a sequence that goes on writes
-        // under the rest; the copies of the other slots that have landed
-        // leave the cache free to evict them.
+        // replaced, or as much of it as reads what the request writes; the
+        // copies of the other slots that have landed leave the cache free to
+        // evict them.
         let stays = self.stays(req, want, away.as_ref());
         self.settle_to(self.cur, stays)?;
         self.refresh()?;
@@ -2588,7 +2589,7 @@ impl Slot {
     pub(crate) fn rows_past(&mut self, n: usize) -> Result<&mut dyn Engine, EngineError> {
         if !self.off
             && let Some(s) = &self.saving[self.cur]
-            && !(s.front_landed && s.copy.front(n).is_some())
+            && !s.left.is_some_and(|from| n >= from)
         {
             return Err(SaveInFlight { slot: self.cur }.into());
         }
@@ -2930,7 +2931,7 @@ impl Slot {
         if self.held.is_empty() || self.cache.covers(&self.held) || self.tail_skips_seal(slot)? {
             return Ok(());
         }
-        self.settle(slot)?;
+        self.settle_whole(slot)?;
         if !self.snapshot_fits()? {
             return Ok(());
         }
@@ -3062,23 +3063,35 @@ impl Slot {
         }
     }
 
-    /// `slot`'s state copy landed, waited for if it still runs; what the
-    /// request path waited is in the note. Nothing when none runs.
+    /// Nothing of `slot`'s rows is read by its state copy any more: any call
+    /// may cut, reset or replace them. Nothing when no copy runs.
     fn settle(&mut self, slot: usize) -> Result<(), EngineError> {
         self.settle_to(slot, 0)
     }
 
+    /// `slot`'s state copy landed, all of it, waited for if it still runs: a
+    /// slot has one at a time. What the request path waited is in the note.
+    fn settle_whole(&mut self, slot: usize) -> Result<(), EngineError> {
+        if let Some(copy) = self.saving[slot].as_ref().map(|s| s.copy.clone()) {
+            self.land(&copy)?;
+        }
+        Ok(())
+    }
+
     /// `slot`'s state copy as far as a call that leaves the slot's first `n`
-    /// positions as they are needs it: its front, when the copy has one for
+    /// positions as they are needs it: a front, when the copy has one for
     /// them ([`Pending::front`]), else all of it. A copy whose front landed
     /// stays the slot's until all of it has: a later call that keeps less
-    /// waits for the rest.
+    /// waits for more of it.
     fn settle_to(&mut self, slot: usize, n: usize) -> Result<(), EngineError> {
         let Some(s) = &self.saving[slot] else {
             return Ok(());
         };
+        if s.left.is_some_and(|from| n >= from) {
+            return Ok(());
+        }
         let copy = s.copy.clone();
-        if let Some(front) = copy.front(n) {
+        if let Some((from, front)) = copy.front(n) {
             let t = Instant::now();
             let landed = match self.engine.snapshot_poll(&front) {
                 Ok(None) => self.engine.snapshot_wait(&front).map(Some),
@@ -3086,9 +3099,9 @@ impl Slot {
             };
             match landed {
                 Ok(_) => {
-                    if let Some(s) = self.saving[slot].as_mut().filter(|s| !s.front_landed) {
-                        s.front_landed = true;
-                        s.waited_ms = ms_since(t);
+                    if let Some(s) = self.saving[slot].as_mut() {
+                        s.left = Some(from);
+                        s.waited_ms += ms_since(t);
                     }
                     return Ok(());
                 }
@@ -3141,7 +3154,7 @@ impl Slot {
     }
 
     /// `p` runs no more: the slot it was the copy of has none. Returns the ms
-    /// a request waited for its front.
+    /// requests waited for its fronts.
     fn unsave(&mut self, p: &Pending) -> f64 {
         let mut waited_ms = 0.0;
         for s in &mut self.saving {
@@ -3153,11 +3166,11 @@ impl Slot {
     }
 
     /// `p`'s copy landed with `landed`, the request path having waited
-    /// `waited_ms` for it here, to which what a request waited for its front
+    /// `waited_ms` for it here, to which what requests waited for its fronts
     /// is added: its entry may leave the cache from here on.
     fn landed(&mut self, p: &Pending, landed: Landed, waited_ms: f64) {
         let waited_ms = waited_ms + self.unsave(p);
-        self.rate.landed(p.state().n_bytes(), landed.copy_ms);
+        self.rate.landed(p.state().n_bytes(), landed.slot_ms);
         if self.cache.settle(p) {
             self.engine.note(&CacheNote::Landed {
                 positions: p.state().n_tokens(),
@@ -3166,6 +3179,7 @@ impl Slot {
                 copy_ms: landed.copy_ms,
                 alloc_ms: landed.alloc_ms,
                 waited_ms,
+                slot_ms: landed.slot_ms,
             });
         }
     }
@@ -3909,7 +3923,7 @@ impl Slot {
         if self.off || self.away.is_some() {
             return Err(SaveRefused::Parked(slot));
         }
-        self.settle(self.cur).map_err(SaveRefused::Fatal)?;
+        self.settle_whole(self.cur).map_err(SaveRefused::Fatal)?;
         if self.held.is_empty() {
             return Err(SaveRefused::Empty(slot));
         }
@@ -7363,6 +7377,22 @@ mod cache_tests {
         (Slot::with_slots(Box::new(engine), 1), stats, notes)
     }
 
+    /// [`fronted_slot`] whose copies have read the slot whole after `rows`.
+    fn staged_slot(
+        [copy, rows, front]: [Duration; 3],
+        tail: usize,
+    ) -> (Slot, Arc<SaveStats>, Arc<Mutex<Vec<CacheNote>>>) {
+        let (mock, stats) = MockEngine::new(4096)
+            .with_cache_ram(1 << 20)
+            .with_async_snapshots(copy);
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let engine = Noted {
+            inner: mock.with_front(front, tail).with_rows_first(rows),
+            notes: Arc::clone(&notes),
+        };
+        (Slot::with_slots(Box::new(engine), 1), stats, notes)
+    }
+
     /// The next turn of the conversation `turn` that `reply` answered.
     fn next_turn(turn: &[u32], reply: &[u32], more: &str) -> Vec<u32> {
         let mut ids = turn.to_vec();
@@ -7430,7 +7460,7 @@ mod cache_tests {
         assert!(whole(&t), "cache_ms {} of a deep cut", t.cache_ms);
         assert_eq!(stats.hazards.load(SeqCst), 0, "a cut under a copy");
         // On under the rest first, then another conversation before it landed.
-        let (mut slot, stats, _) = fronted_slot(copy, front, 64);
+        let (mut slot, stats, _) = fronted_slot(copy, front, 2);
         let first = enc(shares);
         let a = served(&mut slot, 0, &first);
         slot.select(0).expect("a select");
@@ -7439,6 +7469,110 @@ mod cache_tests {
         let t = outcome(&mut slot, &enc("xyz uvw xyz ")).timings;
         assert!(whole(&t), "cache_ms {} of a new conversation", t.cache_ms);
         assert_eq!(stats.hazards.load(SeqCst), 0, "a reset under a copy");
+    }
+
+    /// Another conversation on a slot whose state is still being copied waits
+    /// until the copy has read the slot, not for what the copy reads of the
+    /// host after it; one that goes on waits for the front, and another one
+    /// after that for what is left of the slot. The next copy of the slot
+    /// begins once this one has landed, and its note has every wait for it.
+    #[test]
+    fn another_conversation_waits_until_the_copy_has_read_the_slot() {
+        let ms = Duration::from_millis;
+        let times = [ms(400), ms(40), ms(5)];
+        let first = enc("<｜User｜>the cat sat on the mat and the ");
+        let other = enc("xyz uvw xyz ");
+        let landed = |notes: &Mutex<Vec<CacheNote>>| -> Vec<f64> {
+            let notes = notes.lock().expect("notes");
+            let waits = notes.iter().filter_map(|n| match n {
+                CacheNote::Landed { waited_ms, .. } => Some(*waited_ms),
+                _ => None,
+            });
+            waits.collect()
+        };
+        // Another conversation at once.
+        let (mut slot, stats, notes) = staged_slot(times, 2);
+        served(&mut slot, 0, &first);
+        slot.select(0).expect("a select");
+        let new = outcome(&mut slot, &other).timings;
+        assert_eq!(new.cache_n, 0, "another conversation");
+        assert!(
+            new.cache_ms >= 40.0 && new.cache_ms < 200.0,
+            "cache_ms {}: the slot is read in 40 ms, the whole copy takes 400 ms",
+            new.cache_ms
+        );
+        assert_eq!(stats.hazards.load(SeqCst), 0, "a reset under a copy");
+        assert_eq!(stats.sync_snapshots.load(SeqCst), 0);
+        assert!(landed(&notes).is_empty(), "the whole copy still runs");
+        slot.seal(0).expect("a seal");
+        let waits = landed(&notes);
+        assert!(
+            matches!(waits[..], [w] if w >= 440.0),
+            "the next copy waits for this one, whose note has both waits: {waits:?}"
+        );
+        // What a request waits for prices the next save, not the whole copy.
+        let of_copy = |n: &CacheNote| match n {
+            CacheNote::Landed { bytes, .. } => Some(*bytes),
+            _ => None,
+        };
+        let bytes = notes.lock().expect("notes").iter().find_map(of_copy);
+        let priced = slot.rate.estimate_ms(bytes.expect("a landed note"));
+        let priced = priced.expect("a rate");
+        assert!((priced - 40.0).abs() < 1e-6, "{priced} ms a state as large");
+        assert_eq!(stats.begun.load(SeqCst), 2);
+        // One that goes on, then another before the slot is read.
+        let (mut slot, stats, notes) = staged_slot(times, 2);
+        let a = served(&mut slot, 0, &first);
+        slot.select(0).expect("a select");
+        let on = outcome(&mut slot, &next_turn(&first, &a.tokens, "<｜User｜>then ")).timings;
+        assert_eq!(slot.rows().err().expect("refused").0, IN_FLIGHT.to_string());
+        let t = std::time::Instant::now();
+        slot.settle(0).expect("the slot is read");
+        let read_ms = super::ms_since(t);
+        slot.rows().expect("the slot is free");
+        assert!(
+            on.cache_ms >= 5.0 && on.cache_ms < 40.0,
+            "cache_ms {} of the turn that goes on",
+            on.cache_ms
+        );
+        assert!(
+            (40.0..200.0).contains(&read_ms),
+            "{read_ms} ms until any call may take the slot"
+        );
+        assert_eq!(stats.hazards.load(SeqCst), 0, "a write under a copy");
+        assert!(landed(&notes).is_empty(), "the whole copy still runs");
+    }
+
+    /// A request that shares only the start of the conversation whose copy
+    /// runs cuts the slot once the copy has read it; one that takes the copied
+    /// state back waits for all of the copy, which is what it reads.
+    #[test]
+    fn a_cut_waits_for_the_slot_to_be_read_and_a_return_for_the_whole_copy() {
+        let ms = Duration::from_millis;
+        let shares = "<｜User｜>the cat sat on the mat and the ";
+        let (mut slot, stats, notes) = staged_slot([ms(400), ms(40), ms(5)], 2);
+        served(&mut slot, 0, &enc(shares));
+        slot.select(0).expect("a select");
+        let cut = outcome(&mut slot, &enc("<｜User｜>the cat so a ")).timings;
+        assert!(cut.cache_n > 0, "a cut, not a reset");
+        assert!(
+            (40.0..200.0).contains(&cut.cache_ms),
+            "cache_ms {} of a cut: the slot is read in 40 ms",
+            cut.cache_ms
+        );
+        assert_eq!(stats.hazards.load(SeqCst), 0, "a cut under a copy");
+        let back = outcome(&mut slot, &enc(&format!("{shares}dog "))).timings;
+        assert!(back.cache_n > cut.cache_n, "the state is taken back");
+        let of_load = |n: &CacheNote| match n {
+            CacheNote::Load { waited_ms, .. } => Some(*waited_ms),
+            _ => None,
+        };
+        let waited = notes.lock().expect("notes").iter().find_map(of_load);
+        assert!(
+            waited.is_some_and(|ms| ms >= 400.0),
+            "{waited:?} ms waited for the state, which is whole in 400 ms"
+        );
+        assert_eq!(stats.hazards.load(SeqCst), 0, "a state read under its copy");
     }
 
     const IN_FLIGHT: SaveInFlight = SaveInFlight { slot: 0 };

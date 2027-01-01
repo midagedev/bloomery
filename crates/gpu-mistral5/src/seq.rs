@@ -17,9 +17,11 @@
 //!   acceptance, never an id.
 //!
 //! A save off the request path ([`seq_save_async`]) reads first what the sequence writes again as it
-//! goes on: the recurrent stores, the points' host slots, and the rows from one position below the last
-//! point on, the draft's row there being the one that waits for its token. A call that keeps the
-//! sequence to the last point, where a chat's next prompt goes back to, waits for that part alone.
+//! goes on: the recurrent stores, and the rows from one position below the last point on, the draft's
+//! row there being the one that waits for its token. A call that keeps the sequence to the last point,
+//! where a chat's next prompt goes back to, waits for that part alone, and any other for what the copy
+//! reads of the card: the points' host slots are read beside it, and a checkpoint taken into one of
+//! them waits for that.
 //!
 //! What a state does not carry: the wide residual's three streams (a step's input, written by
 //! the step), the GDP blocks' lane word (always 0, one lane), the row states of the last verify
@@ -315,7 +317,7 @@ pub type SavedAsync = Result<(Seq5, Pending<()>), NoRoom>;
 /// [`seq_save`] whose copy runs on `lane`'s stream into its pinned staging and whose call returns
 /// once it is enqueued ([`SeqState::save_async`]): the state and its copy in flight, whose front
 /// (the module doc) a call that keeps the sequence to its last point waits for, and any other for
-/// all of it; or [`NoRoom`], nothing begun, when the staging holds no free extent for it. Refused
+/// what it reads of the card; or [`NoRoom`], nothing begun, when the staging holds no free extent for it. Refused
 /// by name as [`seq_save`] refuses.
 pub fn seq_save_async(m: &mut GpuModel<Body>, lane: &SaveLane) -> Result<SavedAsync, GpuError> {
     healthy(m)?;

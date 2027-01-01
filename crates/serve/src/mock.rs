@@ -178,6 +178,9 @@ struct AsyncSaves {
     /// The copies' front ([`MockEngine::with_front`]): what a wait for it
     /// takes, and how many of a state's last positions it holds.
     front: Option<(Duration, usize)>,
+    /// What a wait for the last of a copy that reads the slot takes
+    /// ([`MockEngine::with_rows_first`]).
+    rows: Option<Duration>,
     stats: Arc<SaveStats>,
     /// Each slot's latest copy, begun through `&self`.
     flights: Mutex<Vec<Option<MockCopy>>>,
@@ -190,8 +193,8 @@ struct AsyncSaves {
 #[derive(Clone)]
 struct MockCopy {
     whole: Arc<MockFlight>,
-    /// The first position the front holds, and the front.
-    front: Option<(usize, Arc<MockFlight>)>,
+    /// Each front: the first position it holds, and its copy.
+    fronts: Vec<(usize, Arc<MockFlight>)>,
 }
 
 impl MockCopy {
@@ -199,8 +202,7 @@ impl MockCopy {
     /// slot's first `n` positions as they are.
     fn reads_under(&self, n: usize) -> bool {
         let landed = |f: &MockFlight| f.done.load(Ordering::SeqCst);
-        !landed(&self.whole)
-            && !(self.front.as_ref()).is_some_and(|(from, f)| n >= *from && landed(f))
+        !landed(&self.whole) && !(self.fronts.iter()).any(|(from, f)| n >= *from && landed(f))
     }
 }
 
@@ -254,6 +256,9 @@ impl Drop for Extent {
 /// and the extent of the pool it holds when its copy ran in one.
 struct MockSaved {
     ctx: Vec<u32>,
+    /// Its copy, for one taken on the copy stream: a resume of it before that
+    /// has landed is a hazard.
+    copy: Option<Arc<MockFlight>>,
     _extent: Option<Extent>,
     /// The gate's view of the cache file calls ([`MockEngine::with_file_hooks`]).
     hooks: Option<Arc<FileHooks>>,
@@ -443,12 +448,15 @@ impl SaveStats {
 struct MockFlight {
     done: AtomicBool,
     copy: Duration,
+    /// Of `copy`, how long it reads the slot.
+    slot: Duration,
 }
 
 impl MockFlight {
     fn landed(&self) -> Landed {
         Landed {
             copy_ms: self.copy.as_secs_f64() * 1e3,
+            slot_ms: self.slot.as_secs_f64() * 1e3,
             calls: 1,
             alloc_ms: 0.0,
         }
@@ -665,6 +673,7 @@ impl MockEngine {
             saves: Some(AsyncSaves {
                 copy,
                 front: None,
+                rows: None,
                 stats: Arc::clone(&stats),
                 flights,
                 pool: None,
@@ -703,6 +712,20 @@ impl MockEngine {
             .as_mut()
             .expect("a copy's front needs with_async_snapshots first");
         saves.front = Some((front, tail));
+        self
+    }
+
+    /// The same mock whose copies have read the slot whole after `rows`, what
+    /// is left of them being the host's: a wait for that part, for a call that
+    /// keeps nothing, takes `rows`. Only after
+    /// [`MockEngine::with_async_snapshots`].
+    #[must_use]
+    pub fn with_rows_first(mut self, rows: Duration) -> Self {
+        let saves = self
+            .saves
+            .as_mut()
+            .expect("a copy's rows need with_async_snapshots first");
+        saves.rows = Some(rows);
         self
     }
 
@@ -1370,6 +1393,7 @@ impl Engine for MockEngine {
         if self.saves.is_some() || self.hooks.is_some() {
             Ok(Arc::new(MockSaved {
                 ctx,
+                copy: None,
                 _extent: None,
                 hooks: self.hooks.clone(),
             }))
@@ -1390,6 +1414,7 @@ impl Engine for MockEngine {
             if self.hooks.is_some() {
                 return Ok(Arc::new(MockSaved {
                     ctx: self.ctx.clone(),
+                    copy: None,
                     _extent: None,
                     hooks: self.hooks.clone(),
                 }));
@@ -1401,6 +1426,7 @@ impl Engine for MockEngine {
         std::thread::sleep(saves.copy);
         Ok(Arc::new(MockSaved {
             ctx: self.ctx.clone(),
+            copy: None,
             _extent: None,
             hooks: self.hooks.clone(),
         }))
@@ -1433,32 +1459,37 @@ impl Engine for MockEngine {
             Arc::new(MockFlight {
                 done: AtomicBool::new(copy.is_zero()),
                 copy,
+                slot: saves.rows.map_or(copy, |rows| rows.min(copy)),
             })
         };
         let flight = running(saves.copy);
-        let front = saves
-            .front
-            .map(|(took, tail)| (self.ctx.len().saturating_sub(tail), running(took)));
+        let front = (saves.front).map(|(took, tail)| (self.ctx.len().saturating_sub(tail), took));
+        let rows = saves.rows.map(|took| (0, took));
+        let fronts: Vec<(usize, Arc<MockFlight>)> = [front, rows]
+            .into_iter()
+            .flatten()
+            .map(|(from, took)| (from, running(took)))
+            .collect();
         saves.flights.lock().expect("the mock's flights")[self.cur] = Some(MockCopy {
             whole: Arc::clone(&flight),
-            front: front.clone(),
+            fronts: fronts.clone(),
         });
         let mut begun = saves.stats.running.lock().expect("the mock's copies");
         begun.push(Arc::clone(&flight));
-        begun.extend(front.iter().map(|(_, f)| Arc::clone(f)));
+        begun.extend(fronts.iter().map(|(_, f)| Arc::clone(f)));
         drop(begun);
         // Counted last: a test that has seen the count lands this copy too.
         saves.stats.begun.fetch_add(1, Ordering::SeqCst);
         let state: Arc<dyn Saved> = Arc::new(MockSaved {
             ctx: self.ctx.clone(),
+            copy: Some(Arc::clone(&flight)),
             _extent: extent,
             hooks: self.hooks.clone(),
         });
         let pending = Pending::new(state, flight);
-        Ok(match front {
-            Some((from, front)) => pending.with_front(from, front),
-            None => pending,
-        })
+        Ok(fronts
+            .into_iter()
+            .fold(pending, |p, (from, front)| p.with_front(from, front)))
     }
 
     fn resume(&mut self, state: &Arc<dyn Saved>) -> Result<(), StateError> {
@@ -1492,6 +1523,12 @@ impl Engine for MockEngine {
             ));
         };
         self.rewrites(0);
+        let running = |f: &Arc<MockFlight>| !f.done.load(Ordering::SeqCst);
+        if saved.copy.as_ref().is_some_and(running)
+            && let Some(saves) = &self.saves
+        {
+            saves.stats.hazards.fetch_add(1, Ordering::SeqCst);
+        }
         self.open[self.cur] = None;
         let kept = n.min(saved.ctx.len());
         self.ctx.clear();

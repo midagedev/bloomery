@@ -441,16 +441,22 @@ struct Carry<'c, T> {
 /// in. One per model: made at load, beside the engine stream.
 pub struct SaveLane {
     stream: Arc<CudaStream>,
+    /// The stream of a save's host-to-host copy, beside the card's copies.
+    host: Arc<CudaStream>,
     staging: Staging,
 }
 
+/// What a save copies from host memory to host memory ([`SaveLane::run`]).
+type HostCopy<'a> = Box<dyn FnOnce(&CudaStream) -> Result<(), GpuError> + 'a>;
+
 impl SaveLane {
     /// A lane on `ctx`'s device with `limit` pinned bytes of states, all
-    /// pinned now ([`Staging::pinned`]). Load-time only: it pins, and makes a
-    /// stream, where `ctx` already has its first.
+    /// pinned now ([`Staging::pinned`]). Load-time only: it pins, and makes
+    /// streams, where `ctx` already has its first.
     pub fn new(ctx: &Arc<CudaContext>, limit: u64) -> Result<SaveLane, GpuError> {
         Ok(SaveLane {
             stream: ctx.new_stream()?,
+            host: ctx.new_stream()?,
             staging: Staging::pinned(ctx, limit)?,
         })
     }
@@ -460,8 +466,11 @@ impl SaveLane {
     /// of what they fill waits on; each returns the calls it made, of `bytes` in
     /// all. With `part`, the positions a call keeps to wait for the front alone
     /// and the bytes the front reads, the front is a part to wait for of its own
-    /// ([`LaneCopy::front`]). A failed enqueue waits for the lane's stream, so
-    /// that nothing writes what the copies were given once it is returned.
+    /// ([`LaneCopy::front`]). `host` is the part that reads no card memory, the
+    /// bytes it copies and what enqueues it: it runs beside the card's copies,
+    /// which are then a part to wait for of their own ([`LaneCopy::rows`]). A
+    /// failed enqueue waits for both streams, so that nothing writes what the
+    /// copies were given once it is returned.
     pub(crate) fn run(
         &self,
         after: &[&CudaStream],
@@ -469,10 +478,15 @@ impl SaveLane {
         bytes: u64,
         front: impl FnOnce(&CudaStream) -> Result<u64, GpuError>,
         rest: impl FnOnce(&CudaStream) -> Result<u64, GpuError>,
+        host: Option<(u64, HostCopy<'_>)>,
     ) -> Result<LaneCopy, GpuError> {
         let stream = &*self.stream;
         for s in after {
-            stream.wait(&s.record_event(None)?)?;
+            let so_far = s.record_event(None)?;
+            stream.wait(&so_far)?;
+            if host.is_some() {
+                self.host.wait(&so_far)?;
+            }
         }
         let ctx = stream.context();
         let timed = Some(sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
@@ -485,27 +499,49 @@ impl SaveLane {
             }),
             None => None,
         };
+        let beside = match &host {
+            Some((copied, _)) => {
+                let rows = FrontEnd {
+                    keeps: 0,
+                    bytes: bytes - copied,
+                    end: Arc::new(ctx.new_event_with_flags(timed)?),
+                };
+                Some((rows, ctx.new_event_with_flags(None)?))
+            }
+            None => None,
+        };
         let end = ctx.new_event_with_flags(timed)?;
         start.record(stream)?;
         let sent = (|| {
+            if let (Some((_, copy)), Some((_, read))) = (host, &beside) {
+                copy(&self.host)?;
+                read.record(&self.host)?;
+            }
             let mut calls = front(stream)?;
             if let Some(part) = &part {
                 part.end.record(stream)?;
             }
             calls += rest(stream)?;
+            if let Some((rows, read)) = &beside {
+                rows.end.record(stream)?;
+                stream.wait(read)?;
+            }
             end.record(stream)?;
             Ok(calls)
         })();
         let calls = match sent {
             Ok(calls) => calls,
             Err(e) => {
-                stream.synchronize()?;
+                let card = stream.synchronize();
+                self.host.synchronize()?;
+                card?;
                 return Err(e);
             }
         };
         Ok(LaneCopy {
             start,
             front: part,
+            rows: beside.map(|(rows, _)| rows),
             end: Arc::new(end),
             cost: SaveCost {
                 calls,
@@ -536,8 +572,9 @@ pub struct Streams<'a> {
 }
 
 /// What a save's copy reads first ([`Streams::front`]): everything a sequence
-/// that keeps its first `keeps` positions writes as it goes on, which is the
-/// recurrent stores, the points' slots and the positional rows from `rows` on.
+/// that keeps its first `keeps` positions writes on the card as it goes on,
+/// which is the recurrent stores and the positional rows from `rows` on. The
+/// points' slots are the checkpoints' to keep ([`Checkpoints::enqueue_point`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Front {
     /// The positions a call keeps to run under the rest of the copy.
@@ -547,7 +584,8 @@ pub struct Front {
     pub rows: u32,
 }
 
-/// The front of a copy on a lane ([`Front`]), to wait for on its own.
+/// A part of a copy on a lane to wait for on its own: its front ([`Front`]),
+/// or all it reads of the card ([`LaneCopy::rows`]).
 #[derive(Clone)]
 pub struct FrontEnd {
     keeps: u32,
@@ -556,29 +594,30 @@ pub struct FrontEnd {
 }
 
 impl FrontEnd {
-    /// The positions a call keeps to run once the front has landed.
+    /// The positions a call keeps to run once the part has landed: 0 when any
+    /// call may, one that resets or replaces the sequence too.
     #[must_use]
     pub fn keeps(&self) -> u32 {
         self.keeps
     }
 
-    /// The host bytes the front fills: what such a call can wait for.
+    /// The host bytes the part fills: what such a call can wait for.
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
 
-    /// Whether the front has landed; never waits.
+    /// Whether the part has landed; never waits.
     pub fn ready(&self) -> Result<bool, GpuError> {
         Ok(self.end.query()?)
     }
 
-    /// Waits for the front to land.
+    /// Waits for the part to land.
     pub fn wait(&self) -> Result<(), GpuError> {
         Ok(self.end.synchronize()?)
     }
 
-    /// Holds what `stream` is given from here on back until the front has
+    /// Holds what `stream` is given from here on back until the part has
     /// landed; the call itself waits for nothing.
     pub fn hold_back(&self, stream: &CudaStream) -> Result<(), GpuError> {
         Ok(stream.wait(&self.end)?)
@@ -590,6 +629,7 @@ impl FrontEnd {
 pub struct LaneCopy {
     start: CudaEvent,
     front: Option<FrontEnd>,
+    rows: Option<FrontEnd>,
     end: Arc<CudaEvent>,
     /// What the copy costs but for its time, which is known once it landed.
     cost: SaveCost,
@@ -609,8 +649,10 @@ impl LaneCopy {
             return Ok(cost);
         }
         self.end.synchronize()?;
+        let read = self.rows.as_ref().map_or(&self.end, |rows| &rows.end);
         let cost = SaveCost {
             copy_ms: f64::from(self.start.elapsed_ms(&self.end)?),
+            slot_ms: f64::from(self.start.elapsed_ms(read)?),
             ..self.cost
         };
         Ok(*self.landed.get_or_init(|| cost))
@@ -628,6 +670,18 @@ impl LaneCopy {
         self.front.as_ref()
     }
 
+    /// All the copy reads of the card, where it reads host memory too: once
+    /// that has landed, any call may write the sequence's rows and stores.
+    #[must_use]
+    pub fn rows(&self) -> Option<&FrontEnd> {
+        self.rows.as_ref()
+    }
+
+    /// The parts of the copy a call waits for alone.
+    pub fn parts(&self) -> impl Iterator<Item = &FrontEnd> {
+        self.front.iter().chain(&self.rows)
+    }
+
     /// The event the copy ends with.
     #[must_use]
     pub fn end(&self) -> &Arc<CudaEvent> {
@@ -638,9 +692,12 @@ impl LaneCopy {
 /// What a save's copy cost ([`Pending::land`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SaveCost {
-    /// The copy's time on the copy stream, from its first byte to its last:
-    /// the device copies and the points' host copy after them.
+    /// The copy's time, from its first byte to its last: the device copies and
+    /// the points' host copy beside them.
     pub copy_ms: f64,
+    /// Of that, from its first byte to the last it reads of the card
+    /// ([`LaneCopy::rows`]): `copy_ms` where it reads nothing else.
+    pub slot_ms: f64,
     /// The copy calls it took: one a positional store, one a recurrent store.
     pub calls: u64,
     /// The ms the staging pool spent pinning memory during the save: 0, the
@@ -701,6 +758,11 @@ impl<T> Pending<T> {
     #[must_use]
     pub fn front(&self) -> Option<&FrontEnd> {
         self.copy.front()
+    }
+
+    /// [`LaneCopy::parts`].
+    pub fn parts(&self) -> impl Iterator<Item = &FrontEnd> {
+        self.copy.parts()
     }
 
     /// The state, whose copy may still run: a holder of it waits for the
@@ -1058,13 +1120,14 @@ impl<T> SeqState<T> {
     /// [`SeqState::save`] whose copies run on `lane`'s stream into pinned
     /// staging, after everything `engine` ran so far, and whose call returns
     /// once they are enqueued: the state is a [`Pending`]. What the call
-    /// itself does is one copy call a store and one host copy for the points
-    /// (`ckpt`'s slots into the staging, queued on the lane's stream after the
-    /// device copies: [`Checkpoints::enqueue_points`]), nothing waited for.
-    /// The rows it reads are not cut, reset or replaced until
-    /// [`Pending::land`], and `ckpt` refuses a take, an open take or an adopt
-    /// until then; with a [`Streams::front`], both hold for a call that keeps
-    /// the front's positions only until the front has landed.
+    /// itself does is one copy call a store and one host copy a point (`ckpt`'s
+    /// slots into the staging, run beside the device copies:
+    /// [`Checkpoints::enqueue_point`]), nothing waited for. The rows it reads
+    /// are not cut, reset or replaced until the device copies have landed
+    /// ([`LaneCopy::rows`], the whole copy where it carries no point), nor
+    /// written by a call that keeps the positions of a [`Streams::front`]
+    /// until that has. A take, an open take or an adopt of `ckpt` that writes a
+    /// slot the copy reads waits for that point's copy.
     /// [`NoRoom`], nothing enqueued, when the staging holds no free extent
     /// for the state ([`Staging::lend`]): the caller makes room or saves with
     /// [`SeqState::save`].
@@ -1130,42 +1193,42 @@ impl<T> SeqState<T> {
         let rec_at = staged.recurrent_ptr();
         let bytes = (staged.rows_bytes() + staged.recurrent_bytes()) as u64;
         let first_rows: usize = first.iter().map(Strip::values).sum();
-        let first_bytes = (first_rows * size_of::<u16>() + staged.recurrent_bytes()) as u64;
-        // SAFETY (both copies): the extent is the staging's, lent to this state
-        // alone; it is neither read nor returned before the copy lands — the end
-        // event is held with it below, and a failure in `run` waits for the
-        // lane's stream first.
+        let first_bytes = (first_rows * size_of::<u16>() + one * size_of::<f32>()) as u64;
+        // What every copy below writes is the staging's extent, lent to this
+        // state alone; it is neither read nor returned before the copy lands —
+        // the end event is held with it below, and a failure in `run` waits for
+        // the lane's streams first.
+        let ats: Vec<u32> = points.iter().map(|&(at, _)| at).collect();
+        let carried = ckpt.filter(|_| !ats.is_empty());
+        let host = carried.map(|ckpt| {
+            let copied = (one * ats.len() * size_of::<f32>()) as u64;
+            // The last point first: its slot is the first the checkpoints give
+            // away once the sequence is cleared.
+            let copy: HostCopy<'_> = Box::new(|stream| {
+                for (i, &at) in ats.iter().enumerate().rev() {
+                    // SAFETY: the extent's reasons above; a point's region is
+                    // its own, past the stores' and the other points'.
+                    unsafe {
+                        let to = rec_at.add(one * (1 + i) * 4).cast::<f32>();
+                        ckpt.enqueue_point(stream, at, to, one)
+                    }?;
+                }
+                Ok(())
+            });
+            (copied, copy)
+        });
         let mut copy = lane.run(
             &[engine],
             front.map(|f| (f.keeps, first_bytes)),
             bytes,
-            |stream| {
-                // SAFETY: above.
-                let calls = unsafe { read_into(stream, lent, &first, rows_at, (rec_at, one * 4)) }?;
-                if let Some(ckpt) = ckpt.filter(|_| !points.is_empty()) {
-                    let ats: Vec<u32> = points.iter().map(|&(at, _)| at).collect();
-                    // SAFETY: above; the points' region is past the stores'.
-                    unsafe {
-                        ckpt.enqueue_points(
-                            stream,
-                            &ats,
-                            rec_at.add(one * 4).cast::<f32>(),
-                            one * points.len(),
-                        )
-                    }?;
-                }
-                Ok(calls)
-            },
-            // SAFETY: above.
+            // SAFETY: the extent's reasons above.
+            |stream| unsafe { read_into(stream, lent, &first, rows_at, (rec_at, one * 4)) },
+            // SAFETY: the extent's reasons above.
             |stream| unsafe { read_strips(stream, lent, &rest, rows_at) },
+            host,
         )?;
         copy.cost.alloc_ms = alloc_ms;
         staged.hold(Arc::clone(copy.end()));
-        if let Some(ckpt) = ckpt {
-            // The slots are read by the front, where there is one.
-            let read = copy.front().map_or(copy.end(), |f| &f.end);
-            ckpt.guard_points(Arc::clone(read));
-        }
         Ok(Ok(Pending {
             state: Arc::new(SeqState {
                 who,
@@ -2214,7 +2277,7 @@ mod tests {
                         queued_tx.send(()).expect("the copy is queued");
                         Err(shape(failure.to_owned()))
                     };
-                    let result = lane.run(&[], None, 2048, send, |_| Ok(0));
+                    let result = lane.run(&[], None, 2048, send, |_| Ok(0), None);
                     drop(staged);
                     done_tx.send(result.is_err()).expect("the error returned");
                 },
@@ -2899,6 +2962,162 @@ mod tests {
         assert_eq!(cost.calls, 3, "the rows in two calls, the store in one");
     }
 
+    /// The positions [`held_save`] saves, and the u16s of a row.
+    const HELD: (usize, usize) = (1000, 8);
+
+    /// Checkpoints whose points stand at 8 (3.0) and 10 (5.0) in slots 0 and
+    /// 1, and a save of [`HELD`] positions of ones that carries them, its
+    /// host-to-host copies held shut until the hold opens.
+    fn held_save(
+        (ctx, stream): (&Arc<CudaContext>, &CudaStream),
+        lane: &SaveLane,
+        (pos, rec): (&mut DeviceBuffer<u16>, &mut DeviceBuffer<f32>),
+    ) -> (Checkpoints, hold::Hold, Pending<char>) {
+        let (at, row) = HELD;
+        let mut ckpt = Checkpoints::new(ctx, vec![4], 1 << 20, 512).expect("checkpoints");
+        ckpt.adopt(8, &[3.0; 4]).expect("a point");
+        ckpt.adopt(10, &[5.0; 4]).expect("a point");
+        let hold = hold::Hold::on(&lane.host).expect("a hold");
+        let mut spans = [Spans::by_position(pos, 1, 0, at, row).expect("spans")];
+        let lent = Lent {
+            positional: &mut spans,
+            recurrent: &mut [rec],
+        };
+        let streams = Streams {
+            lane,
+            engine: stream,
+            front: None,
+        };
+        let points = vec![(8, 'p'), (10, 'q')];
+        let pending = SeqState::save_async(streams, who(), at as u32, &lent, 'c', points, &ckpt)
+            .expect("a save off the path")
+            .expect("staging room");
+        (ckpt, hold, pending)
+    }
+
+    /// The state [`held_save`] began on, whole.
+    fn as_it_was(state: &SeqState<char>) {
+        assert!(state.host.rows().iter().all(|&v| v == 1), "a row again");
+        assert_eq!(
+            state.host.recurrent(),
+            [[1.0f32; 4], [3.0; 4], [5.0; 4]].concat(),
+            "a store or a point again"
+        );
+    }
+
+    /// What a save reads of the card lands without its points: with the lane's
+    /// host-to-host stream held shut, the rows' part of the copy lands, any
+    /// call may write every row and store from then on, a point adopted into a
+    /// slot the copy does not read waits for nothing, and a take into the ones
+    /// it reads returns at once, its own copy held back on the card. The
+    /// landed state is the one the save began on.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_the_rows_of_a_copy_land_without_its_points() {
+        let (at, row) = HELD;
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let lane = SaveLane::new(&ctx, 8 << 20).expect("a lane");
+        let mut pos = DeviceBuffer::from_host(&stream, &vec![1u16; at * row]).expect("a store");
+        let mut rec = DeviceBuffer::from_host(&stream, &[1.0f32; 4]).expect("a store");
+        let again = vec![2u16; at * row];
+        let (mut ckpt, hold, pending) = held_save((&ctx, &stream), &lane, (&mut pos, &mut rec));
+        let parts: Vec<FrontEnd> = pending.parts().cloned().collect();
+        let landed = parts.first().map(FrontEnd::wait);
+        let running = !pending.ready().expect("a query");
+        let written = pos.copy_from_host(&stream, &again);
+        let stored = rec.copy_from_host(&stream, &[2.0; 4]);
+        let adopted = ckpt.adopt(12, &[2.0; 4]);
+        // Another conversation: its takes are given the three slots in use.
+        ckpt.clear();
+        let taken: Vec<_> = [16, 20, 24]
+            .map(|at| ckpt.take(&stream, at, &mut [&mut rec]))
+            .into();
+        hold.open();
+        let [rows] = &parts[..] else {
+            panic!("{} parts of a copy with a point and no front", parts.len());
+        };
+        landed.expect("a part").expect("the rows landed");
+        assert_eq!(
+            (rows.keeps(), rows.bytes()),
+            (0, (at * row * 2 + 4 * 4) as u64),
+            "any call may go on; the rows and the store at the position"
+        );
+        assert!(running, "the points were read under a held stream");
+        written.expect("the rows again");
+        stored.expect("the store again");
+        adopted.expect("a point beside the copy");
+        for take in taken {
+            take.expect("a take while the copy reads its slot");
+        }
+        assert_eq!(
+            ckpt.points,
+            [(16, 2), (20, 1), (24, 0)],
+            "the slots the copy reads, the last point's first"
+        );
+        let (state, cost) = pending.into_state().expect("a landed copy");
+        as_it_was(&state);
+        assert_eq!(cost.calls, 2, "the rows in one call, the store in one");
+        assert!(
+            cost.slot_ms < cost.copy_ms,
+            "{cost:?}: the card was read before the points were"
+        );
+        let mut point = [0.0; 4];
+        ckpt.stores_at(24, &mut point).expect("the taken point");
+        assert_eq!(point, [2.0; 4], "the take's own bytes");
+    }
+
+    /// A request that shares only the start of the saved conversation cuts to
+    /// a point the save's copy still reads: the cut reads the slot beside the
+    /// copy and waits for nothing, and the take after it, given the slot of
+    /// the point the cut dropped, leaves the copy that point's bytes. A cut
+    /// that waited would never end under the hold, so it runs on a thread of
+    /// its own with a bound.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_cut_to_a_point_its_copy_still_reads_waits_for_nothing() {
+        use std::time::{Duration, Instant};
+        let (at, row) = HELD;
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let lane = SaveLane::new(&ctx, 8 << 20).expect("a lane");
+        let mut pos = DeviceBuffer::from_host(&stream, &vec![1u16; at * row]).expect("a store");
+        let mut rec = DeviceBuffer::from_host(&stream, &[1.0f32; 4]).expect("a store");
+        let (mut ckpt, hold, pending) = held_save((&ctx, &stream), &lane, (&mut pos, &mut rec));
+        let rows = pending.parts().next().map(FrontEnd::wait);
+        let planned = ckpt.cut(8, at as u32);
+        let (beside, back) = std::thread::scope(|s| {
+            let cut = s.spawn(|| -> Result<Vec<f32>, GpuError> {
+                ckpt.apply(&stream, &mut [&mut rec])?;
+                Ok(rec.to_host_vec(&stream)?)
+            });
+            let from = Instant::now();
+            while !cut.is_finished() && from.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let beside = cut.is_finished();
+            if !beside {
+                hold.open();
+            }
+            (beside, cut.join().expect("the cutting thread"))
+        });
+        let running = !pending.ready().expect("a query");
+        let stored = rec.copy_from_host(&stream, &[2.0; 4]);
+        let taken = ckpt.take(&stream, 12, &mut [&mut rec]);
+        hold.open();
+        rows.expect("a part").expect("the rows landed");
+        planned.expect("a cut to a point");
+        assert!(beside, "the cut waited for the copy of the point it reads");
+        assert_eq!(back.expect("the cut"), [3.0; 4], "the point's stores");
+        assert!(running, "the points were read under a held stream");
+        stored.expect("the store of the next prompt");
+        taken.expect("a take after the cut");
+        assert_eq!(ckpt.points, [(8, 0), (12, 1)], "the dropped point's slot");
+        let (state, _) = pending.into_state().expect("a landed copy");
+        as_it_was(&state);
+        let mut point = [0.0; 4];
+        ckpt.stores_at(12, &mut point).expect("the taken point");
+        assert_eq!(point, [2.0; 4], "the take's own bytes");
+    }
+
     /// A writer that keeps what it is given and the longest write it took.
     #[derive(Default)]
     struct Counting {
@@ -3436,11 +3655,12 @@ mod tests {
     /// the engine stream held shut, the call returns while the point's bytes
     /// are not yet in the extent (a copy on the calling thread has written
     /// them by then), and within a bound derived from its enqueues: the one
-    /// strip, the one recurrent store, the host function, three events and a
-    /// stream wait are eight driver calls of tens of microseconds at most, so
-    /// the bound is a few ms, under what a core takes to copy 180 MiB even at
-    /// its fastest. Until the save lands the checkpoints refuse a write to the
-    /// slot by name; after, the bytes are whole and the slot is free.
+    /// strip, the one recurrent store, the host function, six events made and
+    /// recorded and three stream waits are eighteen driver calls of tens of
+    /// microseconds at most, so the bound is a few ms, under what a core takes
+    /// to copy 180 MiB even at its fastest. Until the copy has read the slot a
+    /// point of another conversation adopted into it waits; the state then
+    /// holds the bytes the save began on, whole.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_held_a_points_host_copy_runs_on_the_lane_and_its_slot_waits_for_it() {
@@ -3486,22 +3706,27 @@ mod tests {
         };
         let point_still_zero = staged.recurrent()[ONE..].iter().all(|&v| v == 0.0);
         let ready = pending.ready();
-        let refused = ckpt.adopt(12, &vec![2.0f32; ONE]);
         // A holder of the shared state is refused by name until the copy lands.
         let shared = pending.shared();
         let early = shared.load(&stream, &who(), &mut nothing, &mut empty);
-        hold.open();
+        // Another conversation: the one slot in use is the first it is given.
+        ckpt.clear();
+        let other = vec![2.0f32; ONE];
+        let (waited, adopted) = std::thread::scope(|s| {
+            let adopt = s.spawn(|| ckpt.adopt(12, &other));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let waited = !adopt.is_finished();
+            hold.open();
+            (waited, adopt.join().expect("the adopting thread"))
+        });
+        assert!(waited, "a slot was written under the point copy");
+        adopted.expect("the slot is free once the copy has read it");
         assert!(begin_ms < 4.0, "the call took {begin_ms:.3} ms");
         assert!(
             point_still_zero,
             "the point's bytes were in the extent when the call returned ({begin_ms:.3} ms)"
         );
         assert!(!ready.expect("a query"), "the copy had landed");
-        assert!(
-            matches!(&refused, Err(GpuError::Shape { detail, .. }) if detail.contains("save in flight")),
-            "a slot written under the point copy: {:?}",
-            refused.err().map(|e| e.to_string())
-        );
         assert!(
             matches!(&early, Err(GpuError::Shape { detail, .. }) if detail.contains("still running")),
             "a state resumed while its copy ran: {:?}",
@@ -3517,8 +3742,6 @@ mod tests {
             state.host.recurrent()[ONE..].iter().all(|&v| v == 1.0),
             "the point's bytes did not arrive whole"
         );
-        ckpt.adopt(12, &vec![2.0f32; ONE])
-            .expect("the slot is free once the save landed");
         eprintln!(
             "point save: begin {begin_ms:.3} ms, copy {:.2} ms",
             cost.copy_ms

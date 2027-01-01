@@ -87,7 +87,9 @@
 //! reaches the same rows is [`SaveInFlight`], never an overwrite. A copy that
 //! reads first what the slot's own sequence rewrites as it goes on names that
 //! part ([`Pending::with_front`]): a request that keeps the sequence that far
-//! waits for it alone, and runs under the rest of the copy.
+//! waits for it alone, and runs under the rest of the copy. A copy that reads
+//! host memory beside the slot names what it reads of the slot too, which is
+//! all a request waits for that keeps nothing.
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -1217,6 +1219,10 @@ pub struct Landed {
     /// The copy's own time, from its first byte's start to its last byte's
     /// landing, as the copy stream timed it.
     pub copy_ms: f64,
+    /// Of that, until it had read the slot, which is what a call that keeps
+    /// nothing waits for ([`Pending::with_front`]): `copy_ms` for a copy that
+    /// reads nothing else.
+    pub slot_ms: f64,
     /// The copy calls the state took.
     pub calls: u64,
     /// The pinned staging this save allocated for itself, in ms: 0 when the
@@ -1266,10 +1272,10 @@ pub struct SharedPrefix {
 pub struct Pending {
     state: Arc<dyn Saved>,
     flight: Arc<dyn Flight>,
-    front: Option<Front>,
+    fronts: Vec<Front>,
 }
 
-/// The part of a snapshot's copy that runs first ([`Pending::with_front`]).
+/// A part of a snapshot's copy some calls wait for alone ([`Pending::with_front`]).
 #[derive(Clone)]
 struct Front {
     from: usize,
@@ -1283,21 +1289,21 @@ impl Pending {
         Pending {
             state,
             flight,
-            front: None,
+            fronts: Vec::new(),
         }
     }
 
-    /// The same copy, of which `flight` runs the front: once that has landed,
+    /// The same copy, of which `flight` runs a front: once that has landed,
     /// the rest of the copy reads only rows of the positions below `from`
     /// that no call writes while the slot keeps its first `from` positions. A
-    /// request that keeps them waits for the front alone; every other cut, a
-    /// reset and a resume wait for the whole copy.
+    /// request that keeps them waits for the front alone. From 0, the rest
+    /// reads no row of the slot, and any call may cut, reset or replace them. A
+    /// copy may have several, each a part of the one that keeps less; a call
+    /// that no front leaves its rows to waits for the whole copy.
     #[must_use]
-    pub fn with_front(self, from: usize, flight: Arc<dyn Flight>) -> Pending {
-        Pending {
-            front: Some(Front { from, flight }),
-            ..self
-        }
+    pub fn with_front(mut self, from: usize, flight: Arc<dyn Flight>) -> Pending {
+        self.fronts.push(Front { from, flight });
+        self
     }
 
     /// `state` with nothing in flight: a snapshot taken on the request path.
@@ -1318,13 +1324,16 @@ impl Pending {
         &self.flight
     }
 
-    /// The front of the copy, as a copy to poll and to wait for of its own,
-    /// for a call that keeps the slot's first `n` positions; `None` where
-    /// such a call waits for the whole copy.
+    /// The least of the copy a call waits for that keeps the slot's first `n`
+    /// positions, as a copy to poll and to wait for of its own, and the fewest
+    /// positions a call must keep to run once it has landed; `None` where such
+    /// a call waits for the whole copy.
     #[must_use]
-    pub fn front(&self, n: usize) -> Option<Pending> {
-        let f = self.front.as_ref().filter(|f| n > 0 && n >= f.from)?;
-        Some(Pending::new(Arc::clone(&self.state), Arc::clone(&f.flight)))
+    pub fn front(&self, n: usize) -> Option<(usize, Pending)> {
+        let leaves = self.fronts.iter().filter(|f| n >= f.from);
+        let f = leaves.max_by_key(|f| f.from)?;
+        let part = Pending::new(Arc::clone(&self.state), Arc::clone(&f.flight));
+        Some((f.from, part))
     }
 
     /// Whether `other` is this very snapshot.
@@ -1529,7 +1538,7 @@ pub enum CacheNote {
     /// calls it took, its time on the copy stream, the pinned staging it
     /// allocated (0 when the pool lent it), and `waited_ms`, how long the
     /// request path waited for it (0 when it had landed before a request
-    /// needed it).
+    /// needed it); `slot_ms`, how much of its time it read the slot.
     Landed {
         positions: usize,
         bytes: u64,
@@ -1537,6 +1546,7 @@ pub enum CacheNote {
         copy_ms: f64,
         alloc_ms: f64,
         waited_ms: f64,
+        slot_ms: f64,
     },
     /// A cached state of `positions` sharing `common` ids with the request
     /// replaced the slot's, which kept `slot_kept` of them; the engine then
@@ -1683,10 +1693,12 @@ impl std::fmt::Display for CacheNote {
                 copy_ms,
                 alloc_ms,
                 waited_ms,
+                slot_ms,
             } => write!(
                 f,
                 "cache landed positions={positions} bytes={bytes} calls={calls} \
-                 copy_ms={copy_ms:.3} alloc_ms={alloc_ms:.3} waited_ms={waited_ms:.3}"
+                 copy_ms={copy_ms:.3} alloc_ms={alloc_ms:.3} waited_ms={waited_ms:.3} \
+                 slot_ms={slot_ms:.3}"
             ),
             CacheNote::Load {
                 positions,

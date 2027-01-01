@@ -23,7 +23,8 @@
 //!                                (`Slot::save_held`): the request is here and
 //!                                waits for all of it
 //! copy_est = bytes ÷ rate        the bytes the snapshot would hold, at the rate
-//!                                of the last copy that landed or was taken
+//!                                of the last copy that landed (over the time it
+//!                                read the slot) or was taken
 //! reread   = rows × per_row      `rows` the cache cannot restore of the state;
 //!                                `per_row` the slot's own prompt rate, ms a row
 //!                                over its last prompts
@@ -189,11 +190,11 @@ pub(crate) struct Rate {
 }
 
 impl Rate {
-    /// A copy of `bytes` took `copy_ms`. A copy the engine did not time (0 ms)
-    /// says nothing.
-    pub(crate) fn landed(&mut self, bytes: u64, copy_ms: f64) {
-        if copy_ms > 0.0 && bytes > 0 {
-            self.bytes_per_ms = Some(bytes as f64 / copy_ms);
+    /// A copy of `bytes` kept its slot for `slot_ms`, which is what a request
+    /// waits for. A copy the engine did not time (0 ms) says nothing.
+    pub(crate) fn landed(&mut self, bytes: u64, slot_ms: f64) {
+        if slot_ms > 0.0 && bytes > 0 {
+            self.bytes_per_ms = Some(bytes as f64 / slot_ms);
             self.skips = 0;
         }
     }

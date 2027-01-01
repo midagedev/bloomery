@@ -4114,10 +4114,10 @@ pub trait Landing: Send + Sync {
     /// Waits for the copy to land and returns what it cost; the same answer
     /// on every call.
     fn land(&self) -> Result<Landed, GpuError>;
-    /// The part of the copy its sequence waits for alone as it goes on, where
-    /// the copy has one ([`Pending::with_front`]).
-    fn front(&self) -> Option<FrontEnd> {
-        None
+    /// The parts of the copy a call waits for alone, where it has any
+    /// ([`Pending::with_front`]).
+    fn parts(&self) -> Vec<FrontEnd> {
+        Vec::new()
     }
 }
 
@@ -4125,6 +4125,7 @@ pub trait Landing: Send + Sync {
 fn landed_of(c: SaveCost) -> Landed {
     Landed {
         copy_ms: c.copy_ms,
+        slot_ms: c.slot_ms,
         calls: c.calls,
         alloc_ms: c.alloc_ms,
     }
@@ -4139,8 +4140,8 @@ impl<T: Send + Sync> Landing for Saving<T> {
         Saving::land(self).map(landed_of)
     }
 
-    fn front(&self) -> Option<FrontEnd> {
-        Saving::front(self).cloned()
+    fn parts(&self) -> Vec<FrontEnd> {
+        Saving::parts(self).cloned().collect()
     }
 }
 
@@ -4153,8 +4154,8 @@ impl Landing for LaneCopy {
         LaneCopy::land(self).map(landed_of)
     }
 
-    fn front(&self) -> Option<FrontEnd> {
-        LaneCopy::front(self).cloned()
+    fn parts(&self) -> Vec<FrontEnd> {
+        LaneCopy::parts(self).cloned().collect()
     }
 }
 
@@ -4182,7 +4183,7 @@ impl Flight for Flying {
     }
 }
 
-/// The front of a [`Flying`] copy, whose cost is the whole copy's.
+/// A part of a [`Flying`] copy, whose cost is the whole copy's.
 struct FlyingFront(FrontEnd);
 
 impl Flight for FlyingFront {
@@ -4313,9 +4314,9 @@ impl<S: SeqView, D: Send + Sync + 'static> Saved for Cached<S, D> {
 /// body's async save answered, its state and the copy's [`Landing`] or the
 /// pool's [`NoRoom`], which goes up as the seat's error for the server to
 /// read ([`seat_failure`]: evict, retry, then the request path); `side` is
-/// the seat's part of the state, taken once the copy is begun. A copy with a
-/// front ([`Landing::front`]) lets a request that keeps its positions go on
-/// once that has landed.
+/// the seat's part of the state, taken once the copy is begun. A request goes
+/// on once the parts of the copy that read what it writes have landed
+/// ([`Landing::parts`]).
 pub fn begin<S: SeqView, D: Send + Sync + 'static>(
     copy: Result<(S, Arc<dyn Landing>), NoRoom>,
     side: impl FnOnce() -> Result<D, GateError>,
@@ -4336,12 +4337,11 @@ pub fn begin_with<S: SeqView, D: Send + Sync + 'static>(
         landing: Some(Arc::clone(&landing)),
         put,
     };
-    let front = landing.front();
+    let parts = landing.parts();
     let pending = Pending::new(Arc::new(cached), Arc::new(Flying(landing)));
-    Ok(match front {
-        Some(front) => pending.with_front(front.keeps() as usize, Arc::new(FlyingFront(front))),
-        None => pending,
-    })
+    Ok(parts.into_iter().fold(pending, |p, part| {
+        p.with_front(part.keeps() as usize, Arc::new(FlyingFront(part)))
+    }))
 }
 
 /// What a seat gives [`put_back`]: the body's state and the seat's side of
@@ -7848,6 +7848,7 @@ mod tests {
         /// What a landed copy cost.
         const COST: Landed = Landed {
             copy_ms: 1.5,
+            slot_ms: 1.5,
             calls: 6,
             alloc_ms: 0.0,
         };
