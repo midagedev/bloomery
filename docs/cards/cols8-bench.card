@@ -6,13 +6,12 @@
 # of 17.5 us, 0.42 to 0.53. Past 128 registers an SM holds 8 warps for the 12 it is given: about 0.65.
 kind: profile
 question: does a second bank of four rows cost a dense launch about 1.5 us, as the saving of an eight-row verify assumes?
-term: one_m8 / after_m8 mean us a launch, beside_q5k_2048x4096, RTX 5090 (just bench-picks --arm beside_)
+term: side_m8 / after_m8 mean us a launch, beside_q5k_2048x4096, RTX 5090 (just bench-picks --arm beside_)
 unit: ratio
 predict: 0.40..0.60
 condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and every
   candidate's bits equal the one-column launches' (a mismatch ends the run)
-decide-in: the entries stand; the group's two_m8 against one_m8 at 4,096 and 8,192 rows says from which row count two rows a
-  warp is the faster, and `pairs` in crates/gpu/src/cols4.rs follows it if it is not at 2 x 16 warps an SM
+decide-in: the entries stand, a warp walking one matrix row or two by `pairs` in crates/gpu/src/cols4.rs
 decide-below: the second bank is cheaper than one trip: the saving of a pass is priced again and the head's list, which reads
   its rows one after another, takes the same form next
 decide-above: read the entry's registers in the ptx-spill table: past 128, the two banks' dots go one after the other so that

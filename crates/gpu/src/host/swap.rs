@@ -384,7 +384,8 @@ fn eager(delay: u64) -> SwapParams {
 
 /// The bytes a plan's flips may copy where they land at the next boundary: 7 ms of a PCIe 5.0 link
 /// at the 28 GB/s one expert's copy reads there, inside a pass of the families whose experts are that
-/// large (V4.1 9 to 14 ms).
+/// large (V4.1 9 to 14 ms). The count is the same on a slower link, where the copies take longer (14 ms
+/// at half the rate [derived]) and the engine stream waits at the landing for what is left of them.
 const LANDING_BYTES: usize = 200_000_000;
 
 /// The flips of a plan that lands at the next boundary: `cap`, or as many experts of `expert` bytes

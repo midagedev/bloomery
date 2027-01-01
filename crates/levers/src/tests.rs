@@ -3524,23 +3524,24 @@ fn products_run_behind_only_when_told() {
     assert!(read(&env(&[(BEHIND, "on")]), NO_LEVER).is_ok());
 }
 
-/// The reading of the side-by-side lever ([`Scope::Cols8`]): unset is on, each of its five words is its own
-/// reading, anything else is refused by name, and every binary's `main` takes it. Mutant: the row's default `off`.
+/// The reading of the side-by-side lever ([`Scope::Cols8`]): unset is on, each of its three words is its own
+/// reading, anything else is refused by name, and every binary's `main` takes it. Mutants: the row's default `off`;
+/// `one` among the row's words.
 #[test]
 fn rows_past_four_stand_side_by_side_unless_asked_not_to() {
     let of = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Cols8).map(|l| cols8_of(&l));
     assert_eq!(of(&[]).unwrap(), Cols8::Ruled);
     for (word, want) in [
         ("on", Cols8::Ruled),
-        ("one", Cols8::OneRow),
-        ("two", Cols8::TwoRows),
         ("off", Cols8::Off),
         ("none", Cols8::Never),
     ] {
         assert_eq!(of(&[(COLS8, word)]).unwrap(), want, "{word}");
     }
-    let e = of(&[(COLS8, "4")]).expect_err("a word the row does not take");
-    assert!(e.to_string().contains(COLS8), "{e}");
+    for word in ["4", "one", "two"] {
+        let e = of(&[(COLS8, word)]).expect_err("a word the row does not take");
+        assert!(e.to_string().contains(COLS8), "{e}");
+    }
     assert!(read(&env(&[(COLS8, "off")]), NO_LEVER).is_ok());
 }
 

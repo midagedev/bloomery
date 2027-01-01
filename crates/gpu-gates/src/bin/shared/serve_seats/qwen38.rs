@@ -428,12 +428,14 @@
 //! thing. Unset, the Qwen3.8 rule picks the word as in `generate_qwen3moe`
 //! (`bloomery_levers::residency38_unset`, `residency38_at_plan`) and a
 //! `residency unset` record after the `plan` line prints it with why: under
-//! `--place a` or `bp` `mid-p<P>-s1`, P half the fewest card experts a layer of the
-//! plan the load runs (the plain or the MTP plan, at `--ctx-size`); `off`
+//! `--place a` or `bp` `eager-p<P>-s1`, or `mid-p<P>-s1` where the plan reads
+//! experts from the drive (`residency38_set`), P 0 or the first P whose churn
+//! pool the host of the plan the load runs takes (the plain or the MTP plan,
+//! at `--ctx-size`); `off`
 //! under `--place gate`, when the plan holds no card expert or its fewest
 //! leave no room, and when the churn pool does not fit the plan's host
 //! headroom or what the host's room leaves past the plan's host need — never
-//! a refusal. Running `mid-p<P>-s<S>` (plain or drafted, either `--place`),
+//! a refusal. Running a word other than `off` (plain or drafted, either `--place`),
 //! the load runs the common residency machine over the card's routed stacks
 //! (`Body38::open_placed_residency`, `open_placed_mtp_residency`): a
 //! `residency host` record follows the `plan` line, and each call (a prompt,

@@ -44,7 +44,6 @@ use crate::kquant::walk::{Q4k, store_token_major};
 use crate::quant_sel::{ROWS_PER_BLOCK, THREADS};
 use crate::tensor::check_alignment;
 use crate::{DeviceTensor, Gpu, GpuError, Q8Act, launch_u32};
-use bloomery_levers::Cols8;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D, sys};
 use cuda_device::vector::{F32x4, U32x4};
 use cuda_device::{
@@ -243,15 +242,6 @@ const HELD_WARPS: usize = 2 * ROWS_PER_BLOCK;
 /// weights in flight and halves the reads of the columns.
 const fn pairs(rows: usize, units: usize) -> bool {
     rows >= 2 * HELD_WARPS * units
-}
-
-/// Whether a warp of a launch over `m` columns walks two of a matrix's `rows`: [`pairs`], unless the
-/// columns are past one bank and `asked` names the form.
-const fn walks_two((rows, m): (usize, usize), units: usize, asked: Option<bool>) -> bool {
-    match asked {
-        Some(two) if m > COLS => two,
-        _ => pairs(rows, units),
-    }
 }
 
 /// A stride's activation for one lane: its 32-value sub-block's eight words, sum and scale, each of
@@ -984,12 +974,11 @@ macro_rules! cols4_module {
                 (w, act): (&DeviceTensor<u32>, &Q8Cols),
                 y: &mut DeviceBuffer<f32>,
             ) -> Result<(), GpuError> {
-                let two = walks_two((w.rows(), act.m), self.units, self.asked);
-                self.enqueue_rows(stream, ty, (w, act), two, y)
+                self.enqueue_rows(stream, ty, (w, act), pairs(w.rows(), self.units), y)
             }
 
             /// [`Cols4Kernels::enqueue`] at two rows a warp when `two`, else one: the same bits.
-            pub fn enqueue_rows(
+            fn enqueue_rows(
                 &self,
                 stream: &CudaStream,
                 ty: GgmlType,
@@ -1141,8 +1130,6 @@ pub struct Cols4Kernels {
     module: cols4::LoadedModule,
     /// Multiprocessors of the context's device ([`pairs`]).
     units: usize,
-    /// Whether a warp walks two rows past one bank of columns, where `BLOOMERY_COLS8` names the form.
-    asked: Option<bool>,
 }
 
 impl Cols4Kernels {
@@ -1159,18 +1146,7 @@ impl Cols4Kernels {
         let units = usize::try_from(units).map_err(|_| {
             GpuError::shape("Cols4Kernels::load", format!("{units} multiprocessors"))
         })?;
-        let cols8 =
-            bloomery_levers::cols8().map_err(|e| GpuError::plan("Cols4Kernels::load", e))?;
-        let asked = match cols8 {
-            Cols8::OneRow => Some(false),
-            Cols8::TwoRows => Some(true),
-            Cols8::Ruled | Cols8::Off | Cols8::Never => None,
-        };
-        Ok(Cols4Kernels {
-            module,
-            units,
-            asked,
-        })
+        Ok(Cols4Kernels { module, units })
     }
 
     /// `act` = the first `m` (1..= its [`Q8Cols::room`]) columns of the f32 rows `x`, a block with a
@@ -1311,7 +1287,7 @@ cols4_module! {
 mod tests {
     use super::{
         COLS, Cols4Kernels, HELD_WARPS, MOST_COLS, Q8Cols, TYPES, lens, lens_in_place_of, pairs,
-        seat, walks_two,
+        seat,
     };
     use crate::fault::FaultSink;
     use crate::graph::Graph;
@@ -1357,22 +1333,6 @@ mod tests {
             (4096, 82, true),
         ] {
             assert_eq!(pairs(rows, units), want, "{rows} rows on {units}");
-        }
-    }
-
-    /// A form asked for by name is every matrix's past four columns, and no launch's up to them. Mutant:
-    /// `walks_two` without `m > COLS` (2,048 rows at four columns walk two).
-    #[test]
-    fn a_named_form_is_the_wide_launches_alone() {
-        for rows in [2048, 4096, 8192] {
-            for m in 1..=MOST_COLS {
-                let ruled = pairs(rows, 170);
-                assert_eq!(walks_two((rows, m), 170, None), ruled, "{rows} x {m}");
-                for two in [false, true] {
-                    let want = if m > 4 { two } else { ruled };
-                    assert_eq!(walks_two((rows, m), 170, Some(two)), want, "{rows} x {m}");
-                }
-            }
         }
     }
 

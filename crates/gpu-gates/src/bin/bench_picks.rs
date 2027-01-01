@@ -26,8 +26,9 @@
 //!   them (`once_m<m>`). The `kcal dense` row is `kcal few`'s.
 //! - `beside_<type>_<rows>x<k>`: a dense Q5_K, IQ4_XS, Q4_K or Q6_K matrix of a delta or attention layer against eight rows,
 //!   which stand one after another in the launch a site made of them before `bloomery_gpu::cols4` (`after_m8`, without the
-//!   copy a row-major type makes behind it) and side by side, one matrix row a warp (`one_m8`) or two (`two_m8`); and
-//!   against four, by the rule (`four_m4`): what the second four columns cost. Its rows are `kcal dense`.
+//!   copy a row-major type makes behind it) and side by side (`side_m8`), and against four side by side (`four_m4`): what
+//!   the second four columns cost. A warp walks one matrix row or two as the engine's launch picks. Its rows are
+//!   `kcal dense`.
 //! - `ffncols_<type>_<rows>x<k>`: the gate or up (17,408 rows of 5,120 values) and the down (5,120 of 17,408) of a 27B's
 //!   dense feed-forward block in IQ3_XXS and IQ2_XS, against one row (`one_m1`, a step's launch) and against two and four:
 //!   the columns one after another (`after_m<m>`), side by side (`side_m<m>`, `bloomery_gpu::cols4`) and on the BF16 tile
@@ -1822,8 +1823,7 @@ mod picks {
         w
     }
 
-    /// A dense matrix against eight rows one after another and side by side, at one and two matrix rows a warp, and
-    /// against four side by side (module doc).
+    /// A dense matrix against eight rows one after another and side by side, and against four side by side (module doc).
     fn beside(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
         let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
         let kq = QuantSelKernels::load(gpu.context(), gpu.fault_word())?;
@@ -1881,11 +1881,6 @@ mod picks {
                     GgmlType::Q4_K | GgmlType::Q6_K => Layout::Chunked,
                     _ => Layout::Col,
                 };
-                let rows_a_warp = |two: bool| -> Enq<'_> {
-                    Box::new(move |s, n, y| {
-                        sides.enqueue_rows(s, ty, (&ws[n % ws.len()], eight), two, y)
-                    })
-                };
                 let mut few = Cand::new(
                     "four_m4",
                     Layout::Col,
@@ -1898,8 +1893,13 @@ mod picks {
                         after_layout,
                         Box::new(move |s, n, y| launch(s, n, after, y)),
                     ),
-                    Cand::new("one_m8", Layout::Col, rows_a_warp(false)),
-                    Cand::new("two_m8", Layout::Col, rows_a_warp(true)),
+                    Cand::new(
+                        "side_m8",
+                        Layout::Col,
+                        Box::new(move |s, n, y| {
+                            sides.enqueue(s, ty, (&ws[n % ws.len()], eight), y)
+                        }),
+                    ),
                     few,
                 ];
                 let oracle = few_oracle(rows, move |s, c, y| launch(s, 0, &by_col[c], y));

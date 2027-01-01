@@ -189,15 +189,17 @@ pub trait Convert: Send + Sync {
 }
 
 /// Passes from the boundary that makes a flip to the one it lands at, for a
-/// model whose card holds the file's bytes ([`PlanStacks`]). The victims are
+/// model whose card holds the file's bytes ([`PlanStacks`]), under the rule's
+/// `mid` and `quick` sets; `eager`'s flips land at the next boundary whatever
+/// this says ([`super::swap::Residency::params`]). The victims are
 /// host-resident (the churn pool), so a flip waits on no NVMe read, only on
 /// its staging and its copy: a planning pass makes at most the rule's `cap`
 /// flips ([`runtime::swaprule::SwapParams::mid`]), each one expert's memcpy
 /// into the pinned ring on a lane thread and one H2D copy over the card's
 /// link, an expert's copy running under the next one's memcpy (the ring holds
 /// [`super::lane::RING_SLOTS`] experts). The lane stages on up to
-/// [`super::lane::LANE_THREADS`] threads, and a flip the window opened on
-/// one at a time. A whole pass's staging and copies —
+/// [`super::lane::LANE_THREADS`] threads, the flips the window opens while a
+/// pass runs one at a time. A whole pass's staging and copies —
 /// its experts' bytes over the ring's rate beside the host leg — stay far
 /// inside two passes' wall of decode steps at the model's width [derived],
 /// so two passes hold it. The staging runs in the host leg's wait window, a
@@ -213,9 +215,10 @@ pub const LIVE_DELAY: u64 = 2;
 /// last kernels and its head. So the engine stream need not be empty, but
 /// nothing on it waits on this thread: every host word its waits read was
 /// written by a service that has returned. The one host wait a boundary
-/// makes is for a landing flip's staging. The flip's job `n` was issued
-/// `LIVE_DELAY` = 2 boundaries back (a live delay of 1 or more, which the
-/// machine holds), and its staging waits only for its ring slot's previous
+/// makes is for a landing flip's staging. The flip's job `n` was issued at an
+/// earlier boundary, the last one under `eager` and the one [`LIVE_DELAY`]
+/// back under the other sets (the machine refuses a delay of 0), and its
+/// staging waits only for its ring slot's previous
 /// copy, an earlier job issued at or before that boundary. That copy
 /// waits on the copy stream for its own staging (an earlier, due job: the
 /// same argument) and for the boundary event recorded when it was issued,
@@ -224,10 +227,11 @@ pub const LIVE_DELAY: u64 = 2;
 /// are copies whose staging the host already waited for at their own
 /// landing, and the host words of passes already served. No wait can
 /// close a cycle through the engine stream, and a wait is for the staging
-/// thread and the copy stream alone: at most a planning pass's `cap`
-/// experts ([`runtime::swaprule::SwapParams::mid`]), far inside this bound.
-/// A late copy landing at a boundary made ahead delays the step's readback,
-/// which the engine stream orders after that boundary's wait.
+/// thread and the copy stream alone: at most the `cap` experts
+/// ([`runtime::swaprule::SwapParams`]) of each plan not yet landed, far
+/// inside this bound. A late copy landing at a boundary made ahead delays
+/// the step's readback, which the engine stream orders after that
+/// boundary's wait.
 pub const DEADLINE: Duration = Duration::from_secs(30);
 
 /// The family's contract on one complete layer's stack types

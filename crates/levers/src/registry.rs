@@ -870,17 +870,16 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     LeverSpec {
         name: COLS8,
         class: Class::A,
-        kind: Kind::Words(&["on", "one", "two", "off", "none"]),
+        kind: Kind::Words(&["on", "off", "none"]),
         default: Unset::Is("on"),
         doc: "Whether a dense product of Q4_K, Q5_K, Q6_K, Q2_K, Q2_0 or a raw i-quant over 5 to 8 rows, a site's own or a \
               one-expert head's, reads the rows side by side, as it does at 2 to 4 (`crates/gpu/src/cols4.rs`): `on` is \
               the entries over two banks of four rows, a warp walking one matrix row or two by the matrix's rows and the \
-              card's multiprocessors; `one` and `two` are the same entries at that many matrix rows a warp for every \
-              matrix, the arms that time the two forms; `off` the entries that read a row after another, the same-binary \
-              arm. All write the same bits. `none` reads a row after another at 2 to 4 rows too, the same bits, but for a \
+              card's multiprocessors; `off` the entries that read a row after another, the same-binary arm. Both write \
+              the same bits. `none` reads a row after another at 2 to 4 rows too, the same bits, but for a \
               whole-card Qwen3.5-family load's dense blocks, whose rows then go to the BF16 tile from the count \
               `BLOOMERY_QWEN35_TILE` says and not from 5: the same-binary arm of that choice. An integrated device runs \
-              as under `none` either way. Read where a card's context is opened and where the entries are loaded.",
+              as under `none` either way. Read where a card's context is opened.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -1398,7 +1397,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              leaves fits; `off` under `gate`, beside \
              `BLOOMERY_CHECK_FINITE=1`, `BLOOMERY_ROUTE_TRACE` or `BLOOMERY_PREFILL=steps`; \
              `generate_qwen3moe` on a qwen4exp file follows its plan: \
-             `mid-p<P>-s1` under `--place a`, P 0 where the plan's host takes the churn pool \
+             `eager-p<P>-s1` under `--place a`, or `mid-p<P>-s1` where the plan reads experts \
+             from the drive, P 0 where the plan's host takes the churn pool \
              and the first P whose pool fits where it does not, `off` under `--place gate`, \
              beside `BLOOMERY_ROUTE_TRACE`, `--prefill step` or `--dump-taps`, on a qwen3moe or \
              qwen35moe file, and on plan (a) when the plan \
@@ -1440,10 +1440,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               follows a text's experts sooner and copies two to three times as many; Mistral 5 \
               Nano serves by `quick-p0-s2` unset. `eager-p<P>-s<S>` is the third set: a plan at \
               every pass whose experts are on the card at the next one (two passes later under the \
-              other sets), up to 48 a plan in place of 24, every row a pass ran counted, the \
+              other sets), up to 48 a plan in place of 24 and at most 200 MB of them (11 a plan at \
+              V4.1's 16.85 MB an expert [derived]), every row a pass ran counted, the \
               drafted rows the verify turned down too, and the counts kept when a new request \
-              begins; Qwen3.8-Flash-Next serves by `eager-p0-s1` unset. A family whose 48 experts \
-              do not cross the card's link within a pass waits for them at each boundary under it. \
+              begins; a qwen4exp file with experts on the host and none on the drive serves by \
+              `eager-p0-s1` unset. 200 MB are 7 ms of a PCIe 5.0 link; on a slower one they take \
+              longer, and the card waits for the copies a pass did not leave time for. \
               `mid`'s cap \
               is a churn guard, not link-sized: the copies one planning pass issues are a few \
               percent of what the card's link and the host's staging land inside the live \
@@ -1501,7 +1503,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               prompt (`--prefill step`, at the prompt), on a qwen3moe or qwen35moe file and under \
               `--dump-taps`. `bloomery-serve-qwen38` takes it as `generate_qwen3moe` does, \
               from the same rule and records (its prompt path is never a step feed, and it takes \
-              no route trace): unset `mid-p<P>-s1` under `--place a` from the plan it loads, \
+              no route trace): unset `eager-p<P>-s1`, or `mid-p<P>-s1` where experts are read from the \
+              drive, under `--place a` from the plan it loads, \
               `off` under `--place gate`; running `mid-…` each call prints its `residency pass` \
               records; a request's reset keeps the residency, and only `POST /residency/reset` \
               moves it back to the seed, with a `residency reset` record. `generate_glm5next`: \

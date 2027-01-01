@@ -430,8 +430,8 @@ mod tests {
     /// kind of device: the site whole (one launch past one row where the type is walked), and joined
     /// with one of another type.
     ///
-    /// Mutant: [`Forms::joined`] by the weights' own gemvs alone, the rule before 2026-12-31: a site of
-    /// IQ1_S at 2 rows has no `Columns(2)`.
+    /// Mutant: [`Forms::joined`] by the weights' own gemvs alone: a site of IQ1_S at 2 rows has no
+    /// `Columns(2)`.
     #[test]
     fn a_load_of_one_type_holds_what_its_launches_read() {
         for beside in BESIDE {

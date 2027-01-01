@@ -621,11 +621,17 @@ between steps. A prompt call streams its hottest host experts onto the card, so 
 with `--place` unset, `a` or `bp`. On Qwen3.8 a call that arrives once decode has routed experts of its own puts the
 pool back where it found it at its end, so a long prompt does not reset the placement its reply decodes from.
 
-Qwen3.8-Flash-Next moves its experts by a faster rule than the other families (`eager-p0-s1`, unset): it plans after
-every pass, its experts are on the card one pass later, and it remembers what earlier requests used. Replayed over the
-model's own routes at 12,665 card experts, the card holds 93 to 94 % of what a pass reads, against 87 to 88 % under
-`BLOOMERY_RESIDENCY=mid-p0-s1`, the rule of the other families, which brings the earlier one back [derived]. A plan that
-reads experts from the drive keeps `mid-p0-s1`.
+A Qwen3.8 or Qwen4 file (architecture word `qwen4exp`) with experts in host memory moves them by a faster rule than the
+other families (`eager-p0-s1`, unset): Qwen3.8-Flash-Next, and Qwen4 on a card too small for all of its experts. The rule
+plans after every pass, at most 48 experts and 200 MB of them, its experts are on the card one pass later, and it
+remembers what earlier requests used. Replayed over Flash-Next's own routes at 12,665 card experts, the card holds 93 to
+94 % of what a pass reads, against 87 to 88 % under `BLOOMERY_RESIDENCY=mid-p0-s1`, the rule of most other families, which
+brings the earlier one back [derived]. A plan that reads experts from the drive keeps `mid-p0-s1`.
+
+The same files leave more of the card to experts in three ways. Their dense weights share one allocation, where a small one
+would take a 2 MiB page of its own. A layer's parts use one scratch room in turn. And the token embedding stays in host
+memory where that seats more experts on the card (a file that uses the embedding as its head keeps it on the card). Of
+these files, only Qwen3.8-Flash-Next was measured with the rule and the three changes.
 
 Residency makes tokens depend on history: section 12 says how, and `BLOOMERY_RESIDENCY=off` gives repeatable tokens at
 its cost in speed. `POST /residency/reset` returns to the load's placement.

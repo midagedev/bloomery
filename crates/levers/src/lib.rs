@@ -490,13 +490,15 @@ pub enum ResidencyWord {
 /// machine's crate holds their values (`gpu::host::swap::Residency::params`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleSet {
-    /// `mid`: every family's serving word.
+    /// `mid`: the serving word of the families the other two do not name.
     Mid,
     /// `quick`: plans at every kept row, admits on a lower count and margin,
-    /// moves more a pass.
+    /// moves more a pass. Mistral 5 Nano's serving word.
     Quick,
     /// `eager`: plans at every pass and lands a pass later, counts every row a
-    /// pass ran, and keeps its counts from one sequence to the next.
+    /// pass ran, and keeps its counts from one sequence to the next. The serving
+    /// word of a qwen4exp plan that reads no expert from the drive
+    /// ([`residency38_set`]).
     Eager,
 }
 
@@ -5104,8 +5106,6 @@ pub fn cols8() -> Result<Cols8, LeverError> {
 fn cols8_of(levers: &Levers) -> Cols8 {
     match levers.word(COLS8) {
         None | Some("on") => Cols8::Ruled,
-        Some("one") => Cols8::OneRow,
-        Some("two") => Cols8::TwoRows,
         Some("off") => Cols8::Off,
         Some("none") => Cols8::Never,
         Some(other) => panic!("{COLS8} holds {other:?}, a word its row does not take"),
@@ -5113,15 +5113,11 @@ fn cols8_of(levers: &Levers) -> Cols8 {
 }
 
 /// How a dense product over two to eight rows reads them ([`COLS8`]): side by side at two to four but
-/// for [`Cols8::Never`], and at five to eight as each says.
+/// for [`Cols8::Never`], and at five to eight under [`Cols8::Ruled`] alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cols8 {
     /// Side by side, the matrix rows a warp walks by the launch's own rule.
     Ruled,
-    /// Side by side, one matrix row a warp.
-    OneRow,
-    /// Side by side, two matrix rows a warp.
-    TwoRows,
     /// One after another.
     Off,
     /// One after another, and at two to four rows too.
