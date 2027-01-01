@@ -538,14 +538,63 @@ impl TargetHead {
     /// As [`InPlace::new`], for every buffer of the matrix.
     pub unsafe fn in_place(
         w: &Weights,
-        (name, k): (&str, usize),
+        matrix: (&str, usize),
         ctx: &Arc<CudaContext>,
     ) -> Result<TargetHead, GpuError> {
+        // SAFETY: the caller's contract is this one's.
+        unsafe { TargetHead::in_place_over(w, matrix, None, ctx) }
+    }
+
+    /// [`TargetHead::in_place`] over the matrix's first `ids` rows: a matrix padded past the ids a
+    /// head scores. More rows than it holds are refused by name.
+    ///
+    /// # Safety
+    ///
+    /// As [`InPlace::new`], for every buffer of the matrix.
+    pub unsafe fn in_place_rows(
+        w: &Weights,
+        matrix: (&str, usize),
+        ids: usize,
+        ctx: &Arc<CudaContext>,
+    ) -> Result<TargetHead, GpuError> {
+        // SAFETY: the caller's contract is this one's.
+        unsafe { TargetHead::in_place_over(w, matrix, Some(ids), ctx) }
+    }
+
+    /// Both above: every row, or the first `ids`.
+    ///
+    /// # Safety
+    ///
+    /// As [`InPlace::new`], for every buffer of the matrix.
+    unsafe fn in_place_over(
+        w: &Weights,
+        (name, k): (&str, usize),
+        ids: Option<usize>,
+        ctx: &Arc<CudaContext>,
+    ) -> Result<TargetHead, GpuError> {
+        /// The window on `t`'s first `ids` rows, or on all of it.
+        ///
+        /// # Safety
+        ///
+        /// As [`InPlace::new`].
+        unsafe fn over<T: DeviceCopy>(
+            t: &DeviceTensor<T>,
+            ids: Option<usize>,
+            ctx: &Arc<CudaContext>,
+        ) -> Result<InPlace<T>, GpuError> {
+            // SAFETY: the caller's contract is this one's.
+            unsafe {
+                match ids {
+                    Some(n) => InPlace::rows(t, n, ctx),
+                    None => Ok(InPlace::new(t, ctx)),
+                }
+            }
+        }
         let held = w
             .get(name)
             .ok_or_else(|| GpuError::tensor(WHAT, name, "resident on the target's card"))?;
         // SAFETY: the caller holds the matrix's buffers allocated and in place on `ctx`'s card.
-        let words = |t: &DeviceTensor<u32>| unsafe { InPlace::new(t, ctx) };
+        let words = |t: &DeviceTensor<u32>| unsafe { over(t, ids, ctx) };
         let refused = || {
             GpuError::shape(
                 WHAT,
@@ -558,13 +607,13 @@ impl TargetHead {
         };
         match held {
             DevWeight::KQuant { ty, w, k: n } if *n == k => match head_matrix(*ty) {
-                Some(HeadMatrix::Q6K) => Ok(TargetHead::Q6KInPlace(words(w))),
-                Some(HeadMatrix::Q5K) => Ok(TargetHead::Q5KInPlace(words(w))),
-                Some(HeadMatrix::Q4K) => Ok(TargetHead::Q4KInPlace(words(w))),
+                Some(HeadMatrix::Q6K) => Ok(TargetHead::Q6KInPlace(words(w)?)),
+                Some(HeadMatrix::Q5K) => Ok(TargetHead::Q5KInPlace(words(w)?)),
+                Some(HeadMatrix::Q4K) => Ok(TargetHead::Q4KInPlace(words(w)?)),
                 Some(HeadMatrix::LowBit) if TargetHead::reads_low_bit(*ty, k) => {
                     Ok(TargetHead::LowBitInPlace {
                         ty: *ty,
-                        w: words(w),
+                        w: words(w)?,
                     })
                 }
                 _ => Err(refused()),
@@ -572,16 +621,16 @@ impl TargetHead {
             DevWeight::Nvfp4 {
                 qs, e, k: n, scale, ..
             } if *n == k => Ok(TargetHead::Nvfp4InPlace {
-                qs: words(qs),
-                e: words(e),
+                qs: words(qs)?,
+                e: words(e)?,
                 scale: *scale,
             }),
             DevWeight::Q8_0 { qs, d, k: n } if *n == k => Ok(TargetHead::Q8_0InPlace {
-                qs: words(qs),
+                qs: words(qs)?,
                 // SAFETY: as `words`.
-                d: unsafe { InPlace::new(d, ctx) },
+                d: unsafe { over(d, ids, ctx) }?,
             }),
-            DevWeight::Bf16 { w, k: n } if *n == k => Ok(TargetHead::Bf16InPlace(words(w))),
+            DevWeight::Bf16 { w, k: n } if *n == k => Ok(TargetHead::Bf16InPlace(words(w)?)),
             DevWeight::Mxfp8 { k: n, .. }
             | DevWeight::Mxfp6 { k: n, .. }
             | DevWeight::Fp8B128 { k: n, .. }
@@ -589,8 +638,8 @@ impl TargetHead {
             {
                 let e4m3 = w.e4m3(WHAT, name)?;
                 Ok(TargetHead::E4m3InPlace {
-                    qs: words(e4m3.qs),
-                    e: words(e4m3.e),
+                    qs: words(e4m3.qs)?,
+                    e: words(e4m3.e)?,
                     scales: e4m3.scales,
                 })
             }
