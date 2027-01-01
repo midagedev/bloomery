@@ -111,6 +111,7 @@ fn node_nvme_host_run(
             experts: EXPERTS as u64,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         // Leave expert 0 off the tier so its places are not global ids.
         let assigned: Vec<Row> = model

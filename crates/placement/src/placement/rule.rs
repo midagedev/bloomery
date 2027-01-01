@@ -8,6 +8,7 @@ use super::machine::{
     Card, Device, ExpertList, Format, Heap, Machine, ModelTensor, ModelTensors, allocator_bytes,
 };
 use super::refusal::{PlacementError, Violation};
+use super::slab::{DenseSlab, SlabRule};
 use super::table::{Row, Segment};
 use super::{CardFormat, Role};
 use crate::kernels;
@@ -206,11 +207,12 @@ fn refused(t: &ModelTensor, format: CardFormat, k: u64, rows: u64) -> PlacementE
 }
 
 /// Each card's allocator after its segments' uploads, fed in the loader's
-/// order — the rows' order, which is the model's tensor order and the order
+/// order — the slab of its packed dense tensors ([`DenseSlab`]), then the
+/// rest in the rows' order, which is the model's tensor order and the order
 /// `Weights::load_placed` walks — and each card segment whose buffers cannot
 /// be derived or do not sum to its resident bytes. Such a segment still
-/// counts, as one allocation of its resident bytes, so a heap never holds
-/// less than its card's resident bytes.
+/// counts, as one allocation of its resident bytes, and its card packs
+/// nothing, so a heap never holds less than its card's resident bytes.
 pub(super) fn card_heaps(
     model: &ModelTensors,
     machine: &Machine,
@@ -220,6 +222,14 @@ pub(super) fn card_heaps(
         .all_cards()
         .map(|c| Heap::new(c.granule_bytes))
         .collect();
+    let slabs: Vec<Option<DenseSlab>> = (0..heaps.len())
+        .map(|c| DenseSlab::of_card(model, rows, c).ok().flatten())
+        .collect();
+    for (heap, slab) in heaps.iter_mut().zip(&slabs) {
+        if let Some(slab) = slab {
+            heap.alloc(slab.bytes());
+        }
+    }
     let mut bad = Vec::new();
     for r in rows {
         let Some(t) = model.tensors.get(r.tensor) else {
@@ -251,7 +261,10 @@ pub(super) fn card_heaps(
                 }
                 Err(e) => (vec![s.resident_bytes], Some(e.to_string())),
             };
-            if let Some(heap) = heaps.get_mut(c) {
+            let packed = matches!(slabs.get(c), Some(Some(s)) if s.place(&t.name).is_some());
+            if let Some(heap) = heaps.get_mut(c)
+                && !packed
+            {
                 for b in bufs {
                     heap.alloc(b);
                 }
@@ -931,8 +944,9 @@ pub(super) fn card_uploads<'m>(
     Ok(out)
 }
 
-/// The bytes of the granules a card's uploads take with `n_l` experts on each layer: every
-/// upload's buffers, in order, through the card's allocator ([`Heap`]). The expert rule asks it
+/// The bytes of the granules a card's uploads take with `n_l` experts on each layer: the slab of
+/// its packed dense tensors ([`DenseSlab`]), then every other upload's buffers, in order, through
+/// the card's allocator ([`Heap`]). The expert rule asks it
 /// once an expert ([`spread`]), and each ask changes one layer's count, so each step of the
 /// uploads keeps what it worked out last: its buffers at its last rows, and what its small
 /// buffers did to the shared granules from the granules it found. A buffer of a granule or more
@@ -996,12 +1010,27 @@ impl Last {
 impl<'m> Footprint<'m> {
     pub(super) fn new(
         granule: NonZeroU64,
+        slab: Option<SlabRule>,
         uploads: &[(&'m ModelTensor, CardFormat, Held)],
     ) -> Footprint<'m> {
+        let dense = uploads.iter().filter_map(|&(t, format, held)| match held {
+            Held::Rows(rows) if rows > 0 => Some((t, format, card_buffers(t, format, rows).ok()?)),
+            Held::Rows(_) | Held::Experts { .. } => None,
+        });
+        let slab = DenseSlab::of(slab, dense);
         let mut steps: Vec<Step<'m>> = Vec::new();
+        if let Some(slab) = &slab {
+            steps.push(Step {
+                what: What::Fixed,
+                last: RefCell::new(Last::of(granule, 0, vec![slab.bytes()])),
+            });
+        }
         for &(t, format, held) in uploads {
             let fixed = match held {
                 Held::Rows(0) => continue,
+                Held::Rows(_) if slab.as_ref().is_some_and(|s| s.place(&t.name).is_some()) => {
+                    continue;
+                }
                 Held::Rows(rows) => card_buffers(t, format, rows).ok(),
                 Held::Experts { .. } => None,
             };

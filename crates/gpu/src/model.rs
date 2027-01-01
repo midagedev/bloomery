@@ -4717,6 +4717,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let held = plan_holding(
             3,

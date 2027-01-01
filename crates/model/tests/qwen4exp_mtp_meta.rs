@@ -213,7 +213,10 @@ const LIST_ROWS: u32 = 40_960;
 // the card's own sum and holds the boundary with it to the planner on both sides, and the room
 // without it to this pin [derived: the box's landing batch read 1,370,448 and 444,448
 // from the room before the term, as the pin's last line did].
-const CARD_MAX_CTX_MTP: [(&str, u64); 2] = [("A6000", 1_370_447), ("3090", 444_447)];
+// PIN(2027-01-01): the target's dense part is one allocation (qwen4exp_meta's CARD_ROUNDING),
+// 398,458,880 B less, 14,411.8 positions at 27,648 B: the room before the passes' heads holds
+// 1,384,860 and 458,860; the pin is one fewer.
+const CARD_MAX_CTX_MTP: [(&str, u64); 2] = [("A6000", 1_384_859), ("3090", 458_859)];
 
 /// The plan with the shared draft (`place::PlanInputs::plan_mtp`): on each
 /// card at 4,096 and 32,768 positions the target's plan is `plan`'s field
@@ -604,8 +607,12 @@ fn hw_qwen4exp_mtp_plan() {
 // 6,438,912 B of rounding: 12,582,912 B, six granules, the term's five and the slack of its last
 // expert's granules) [derived: the planner on this tree printed this row, as the box's log
 // did].
+// PIN(2027-01-01): the A6000 249 on the first 44 layers and 248 on the rest (was 246 on the first
+// 31), both cards 400 on the first 30 and 399 on the rest (was 397 on the first 17). The stage's
+// dense part is one allocation (qwen4exp_meta's CARD_ROUNDING), 398,458,880 B less of its budget;
+// the tier keeps its 7,234 experts, its bytes and rounding, on other layers [derived: as BP_PLAIN].
 const BP_DRAFTED: (u64, usize, u64, u64, usize, u64, u64, u64) =
-    (246, 31, 245, 397, 17, 7_234, 22_670_745_600, 139_976_704);
+    (249, 44, 248, 400, 30, 7_234, 22_670_745_600, 139_976_704);
 
 /// Plan (b′) of the Qwen3.8 file with the shared draft (`place::machine_bp`
 /// with `MtpInputs::card_bytes` as the A6000's reserve, `plan_mtp_with`

@@ -206,6 +206,7 @@ mod tests {
             experts: 0,
             experts_used: 0,
             bf16_words,
+            dense_slab: None,
         };
         let format = |name: &str, role: Role| {
             model.card_format(&ModelTensor {

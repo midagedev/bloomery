@@ -2121,6 +2121,7 @@ mod tests {
             experts: 4,
             experts_used: 1,
             bf16_words: |_| false,
+            dense_slab: None,
         }
     }
 

@@ -336,6 +336,7 @@ fn classify_scaled(
         experts: counts.experts,
         experts_used: counts.experts_used,
         bf16_words: |_| false,
+        dense_slab: None,
     })
 }
 

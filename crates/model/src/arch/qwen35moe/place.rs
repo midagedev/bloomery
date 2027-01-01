@@ -4080,6 +4080,9 @@ impl MtpInputs {
                 } else {
                     |t| t.role != Role::Router && !t.name.ends_with(".ffn_gate_inp_shexp.weight")
                 },
+                // The draft's load files tensors it decodes itself beside the ones it uploads, so
+                // its plan's rows are not what a slab would hold.
+                dense_slab: None,
             },
             machine: draft_machine(),
             kv,
@@ -6011,6 +6014,7 @@ mod tests {
                 experts: EXPERTS,
                 experts_used: 10,
                 bf16_words: |_| false,
+                dense_slab: None,
             }
         }
 
@@ -7031,6 +7035,7 @@ mod tests {
                     experts: 512,
                     experts_used: 10,
                     bf16_words: |_| false,
+                    dense_slab: None,
                 },
                 spec,
                 kv,

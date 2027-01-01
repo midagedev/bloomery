@@ -1259,6 +1259,7 @@ mod tests {
             experts: EXPERTS as u64,
             experts_used: USED as u64,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let RoutedRule::Leg { gate_up, down, .. } = accepts::routed_rule(FAMILY.program) else {
             panic!("the fixture family must select a card leg");

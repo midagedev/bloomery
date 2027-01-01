@@ -798,7 +798,7 @@ fn resolve_shares(
         };
         let own = eligible(layers, stacks, model, routed, tier)?;
         let uploads = card_uploads(model, c, rows, &own, routed)?;
-        let dense = Footprint::new(card.granule_bytes, &uploads).at(&zeros)?;
+        let dense = Footprint::new(card.granule_bytes, model.dense_slab, &uploads).at(&zeros)?;
         let kv = kv_card.saturating_add(stage_rows);
         let reserves = card.selected_reserve_bytes(model, &zeros)?;
         let floor = plan_floor(card, dense, kv, reserve, reserves);
@@ -838,7 +838,7 @@ fn resolve_shares(
     let routable = eligible(0..model.layers, stacks, model, routed, false)?;
     let caps: Vec<u64> = (0..model.layers).map(|l| model.layer_experts(l)).collect();
     let experts = card_uploads(model, cards.len(), rows, &routable, routed)?;
-    let total = Footprint::new(cards[0].granule_bytes, &experts).at(&caps)?;
+    let total = Footprint::new(cards[0].granule_bytes, model.dense_slab, &experts).at(&caps)?;
     let per = named
         .iter()
         .zip(card_budget::split(&parts, total))
@@ -1061,7 +1061,7 @@ impl Fill<'_, '_> {
             .and_then(|fixed| fixed.checked_sub(bound))
             .and_then(|fixed| fixed.checked_add(selected))
             .ok_or_else(|| card.bytes_past_u64())?;
-        let footprint = Footprint::new(card.granule_bytes, &uploads);
+        let footprint = Footprint::new(card.granule_bytes, self.model.dense_slab, &uploads);
         let budget = i128::from(capped(card, self.card_budget))
             - i128::from(self.kv)
             - i128::from(

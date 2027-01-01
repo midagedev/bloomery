@@ -1201,6 +1201,7 @@ mod gate {
                     experts: 1,
                     experts_used: 1,
                     bf16_words: |_| true,
+                    dense_slab: None,
                 })
             };
             let (bf16, q8) = (GgmlType::BF16, GgmlType::Q8_0);

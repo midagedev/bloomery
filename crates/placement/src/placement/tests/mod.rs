@@ -19,6 +19,7 @@ mod kv_floor;
 mod kv_rooms;
 mod legs;
 mod rank;
+mod slab;
 mod split_at;
 mod twin;
 
@@ -131,6 +132,7 @@ fn layered(layers: usize) -> ModelTensors {
         experts: 8,
         experts_used: 2,
         bf16_words: |_| false,
+        dense_slab: None,
     }
 }
 const HEAD: u64 = 4_352;

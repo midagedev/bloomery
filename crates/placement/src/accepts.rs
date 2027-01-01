@@ -1114,6 +1114,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         (model, layers)
     }
@@ -1332,6 +1333,7 @@ mod tests {
             experts: 128,
             experts_used: 8,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let held = routed_rule(Program::Mimo2Body)
             .host_only(&model)
@@ -2079,6 +2081,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let programs = [
             Program::Glm5nextBody,

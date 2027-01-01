@@ -1008,6 +1008,7 @@ mod tests {
                 experts: 0,
                 experts_used: 0,
                 bf16_words: |_| false,
+                dense_slab: None,
             },
             room: (u64::MAX, HostRead::Given),
             row_source: RowTableSource::Split,

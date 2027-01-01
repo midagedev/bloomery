@@ -18,13 +18,14 @@ use crate::planes::Format as PlaneFormat;
 use crate::q5::{pack_q5_0, pack_q5_1};
 use crate::q8f32::{E4m3Scales, E4m3Weight};
 use crate::room::StackRoom;
-use crate::tensor::{DeviceTensor, window};
+use crate::tensor::{DeviceTensor, borrowed, window};
 use crate::upload::{Stage, UploadRing, bytes_of};
 use ::model::placement::elastic;
 use ::model::placement::host_lock::PageDrop;
 use ::model::placement::read_ahead::{self, Ranges};
 use ::model::placement::{
-    CardFormat, Device, Format, ModelTensor, ModelTensors, Plan, Role, Row, Segment, Span, tp,
+    CardFormat, DenseSlab, Device, Format, ModelTensor, ModelTensors, Plan, Role, Row, Segment,
+    Span, tp,
 };
 use cuda_core::{CudaStream, DeviceBuffer, DeviceCopy, sys};
 use gguf::quant::{GgmlType, dequant_row};
@@ -214,6 +215,24 @@ impl DevWeight {
             | DevWeight::Mxfp8 { k, .. }
             | DevWeight::Mxfp6 { k, .. }
             | DevWeight::Fp8B128 { k, .. } => *k,
+        }
+    }
+
+    /// Where its first buffer starts on the card.
+    fn at(&self) -> sys::CUdeviceptr {
+        match self {
+            DevWeight::KQuant { w, .. }
+            | DevWeight::Q5_0 { w, .. }
+            | DevWeight::Q5_1 { w, .. }
+            | DevWeight::Bf16 { w, .. } => w.buf().cu_deviceptr(),
+            DevWeight::F32 { w, .. } => w.buf().cu_deviceptr(),
+            DevWeight::Q8_0 { qs, .. }
+            | DevWeight::Q8_0Derived { qs, .. }
+            | DevWeight::Nvfp4 { qs, .. }
+            | DevWeight::Nvfp4Stack { qs, .. }
+            | DevWeight::Mxfp8 { qs, .. }
+            | DevWeight::Mxfp6 { qs, .. }
+            | DevWeight::Fp8B128 { qs, .. } => qs.buf().cu_deviceptr(),
         }
     }
 
@@ -432,6 +451,180 @@ pub struct Weights {
     /// a fused stack such a load splits ([`Weights::split_fused_w13`]) holds its halves as
     /// rooms on it too. `None` for a load of plain buffers.
     room_stream: Option<Arc<CudaStream>>,
+    /// The one allocation of a placed load's dense tensors ([`Slab`]), for a program that packs
+    /// them: the weights it holds are views of it. Declared last, so it drops after them.
+    slab: Option<Slab>,
+}
+
+/// A card's dense tensors in one allocation ([`DenseSlab`], which the plan counts): each weight it
+/// holds is a view of its place here, which a drop frees nothing of. It is zeroed whole at the
+/// load, so a layout's zero tail needs no fill of its own.
+///
+/// The set that holds it is the only owner of those views: [`Weights::take`] gives none out, and
+/// what would free one alone is refused by name ([`Weights::refuse_packed`]).
+pub(crate) struct Slab {
+    plan: DenseSlab,
+    words: DeviceBuffer<u32>,
+}
+
+impl Slab {
+    /// The slab card `card` of `rows` loads `model`'s dense tensors into, zeroed on `stream`;
+    /// `None` where the plan has none ([`DenseSlab::of_card`]). `stream`'s context must be
+    /// current.
+    pub(crate) fn of_card(
+        stream: &CudaStream,
+        model: &ModelTensors,
+        rows: &[Row],
+        card: usize,
+    ) -> Result<Option<Slab>, GpuError> {
+        let Some(plan) =
+            DenseSlab::of_card(model, rows, card).map_err(|e| GpuError::plan(PLACED, e))?
+        else {
+            return Ok(None);
+        };
+        let bytes = usize::try_from(plan.bytes())
+            .ok()
+            .filter(|b| b.is_multiple_of(size_of::<u32>()))
+            .ok_or_else(|| GpuError::shape(PLACED, format!("a slab of {} bytes", plan.bytes())))?;
+        let words = DeviceBuffer::zeroed(stream, bytes / size_of::<u32>())?;
+        Ok(Some(Slab { plan, words }))
+    }
+
+    /// The `rows` x `cols` elements of `T` from byte `at`, as a tensor that owns nothing. Refused
+    /// by name when they leave the slab or start off `T`'s alignment.
+    ///
+    /// # Safety
+    ///
+    /// The tensor must be dropped before the slab is, and nothing else may write its bytes while
+    /// it is read.
+    unsafe fn view<T: DeviceCopy>(
+        &self,
+        name: &str,
+        at: u64,
+        rows: usize,
+        cols: usize,
+    ) -> Result<DeviceTensor<T>, GpuError> {
+        let inside = rows
+            .checked_mul(cols)
+            .and_then(|n| n.checked_mul(size_of::<T>()))
+            .and_then(|b| at.checked_add(b as u64))
+            .is_some_and(|end| end <= self.words.num_bytes() as u64);
+        let ptr = self.words.cu_deviceptr() + at;
+        if !inside || !ptr.is_multiple_of(align_of::<T>() as u64) {
+            return Err(GpuError::shape(
+                PLACED,
+                format!(
+                    "tensor {name}: {rows} rows of {cols} {}-byte elements from byte {at} of a \
+                     slab of {} bytes",
+                    size_of::<T>(),
+                    self.words.num_bytes()
+                ),
+            ));
+        }
+        // SAFETY: the span lies inside the slab's allocation, checked above, and the caller drops
+        // the tensor before the slab.
+        let buf = unsafe { borrowed::<T>(ptr, rows * cols, self.words.context()) };
+        DeviceTensor::from_buf(buf, rows, cols)
+    }
+
+    /// Whether `w` is a view of this slab.
+    fn holds(&self, w: &DevWeight) -> bool {
+        let base = self.words.cu_deviceptr();
+        (base..base + self.words.num_bytes() as u64).contains(&w.at())
+    }
+}
+
+/// Where one tensor's upload gets its device buffers, one after another in upload order: its
+/// place in the card's slab, or an allocation a buffer.
+struct Buffers<'s> {
+    name: &'s str,
+    slab: Option<(&'s Slab, std::slice::Iter<'s, Range<u64>>)>,
+}
+
+impl<'s> Buffers<'s> {
+    /// Those of tensor `name` in `slab`; allocations of their own where there is none or it does
+    /// not hold the tensor.
+    fn of(name: &'s str, slab: Option<&'s Slab>) -> Buffers<'s> {
+        let slab = slab.and_then(|s| Some((s, s.plan.place(name)?.iter())));
+        Buffers { name, slab }
+    }
+
+    /// The next buffer, its bytes unwritten: refused by name where the slab's plan has another
+    /// size for it, since what the plan counted is then not what the upload needs.
+    ///
+    /// # Safety
+    ///
+    /// [`DeviceTensor::unfilled`]'s contract, and the tensor must be dropped before the slab is.
+    unsafe fn unfilled<T: DeviceCopy>(
+        &mut self,
+        stream: &CudaStream,
+        rows: usize,
+        cols: usize,
+    ) -> Result<DeviceTensor<T>, GpuError> {
+        let Some((slab, places)) = &mut self.slab else {
+            // SAFETY: the caller's contract.
+            return unsafe { DeviceTensor::unfilled(stream, rows, cols) };
+        };
+        let bytes = rows
+            .checked_mul(cols)
+            .and_then(|n| n.checked_mul(size_of::<T>()));
+        match places.next() {
+            Some(p) if bytes.is_some_and(|b| b as u64 == p.end - p.start) => {
+                // SAFETY: the caller's contract; the plan gives each place to one buffer.
+                unsafe { slab.view(self.name, p.start, rows, cols) }
+            }
+            place => Err(GpuError::shape(
+                PLACED,
+                format!(
+                    "tensor {}: a buffer of {rows} rows of {cols} {}-byte elements, the plan's \
+                     slab has {place:?} for it",
+                    self.name,
+                    size_of::<T>()
+                ),
+            )),
+        }
+    }
+
+    /// The next buffer, zeroed on `stream`.
+    ///
+    /// # Safety
+    ///
+    /// The tensor must be dropped before the slab is.
+    unsafe fn zeroed<T: DeviceCopy>(
+        &mut self,
+        stream: &CudaStream,
+        rows: usize,
+        cols: usize,
+    ) -> Result<DeviceTensor<T>, GpuError> {
+        if self.slab.is_none() {
+            return DeviceTensor::zeroed(stream, rows, cols);
+        }
+        // SAFETY: the slab was zeroed whole on the load's stream and no other buffer has this
+        // place, so every byte is written; the caller drops the tensor before the slab.
+        unsafe { self.unfilled(stream, rows, cols) }
+    }
+
+    /// Refused by name unless the upload took every buffer the slab's plan has for it.
+    fn end(mut self) -> Result<(), GpuError> {
+        match self.slab.as_mut().and_then(|(_, places)| places.next()) {
+            None => Ok(()),
+            Some(place) => Err(GpuError::shape(
+                PLACED,
+                format!(
+                    "tensor {}: the plan's slab has {place:?} for a buffer the upload does not make",
+                    self.name
+                ),
+            )),
+        }
+    }
+}
+
+/// What an upload's buffers are cut from where they are not allocations of their own: the rooms
+/// of the stacks a load holds as rooms, the slab of its dense tensors.
+#[derive(Clone, Copy, Default)]
+struct Homes<'r> {
+    rooms: Option<&'r StackRooms>,
+    slab: Option<&'r Slab>,
 }
 
 #[cfg(test)]
@@ -444,6 +637,7 @@ impl Weights {
             tied: false,
             rooms: BTreeMap::new(),
             room_stream: None,
+            slab: None,
         }
     }
 }
@@ -710,6 +904,8 @@ impl Weights {
         stream: &CudaStream,
         parts: &[TensorPart<'_>],
     ) -> Result<(), GpuError> {
+        let names: Vec<&str> = parts.iter().map(|p| p.info.name.as_str()).collect();
+        self.refuse_packed(PARTS, &names)?;
         let mut old = BTreeMap::new();
         for p in parts {
             let name = &p.info.name;
@@ -732,10 +928,11 @@ impl Weights {
     }
 
     /// No tensor yet, for a load that files its parts one by one ([`Weights::stage_part`]) and
-    /// holds the stacks `rooms` names as rooms.
-    pub(crate) fn staging(rooms: Option<&StackRooms>) -> Weights {
+    /// holds the stacks `rooms` names as rooms and the dense tensors of `slab` in it.
+    pub(crate) fn staging(rooms: Option<&StackRooms>, slab: Option<Slab>) -> Weights {
         let mut w = Weights::default();
         w.room_stream = rooms.map(|r| Arc::clone(&r.stream));
+        w.slab = slab;
         w
     }
 
@@ -754,10 +951,14 @@ impl Weights {
         let (formats, _) = part_formats(std::slice::from_ref(part), held, &card)?;
         let t = &part.info;
         for format in formats {
+            let homes = Homes {
+                rooms,
+                slab: self.slab.as_ref(),
+            };
             let (dw, room, _) = upload_rows_in(
                 stream,
                 ring,
-                (PARTS, format, rooms),
+                (PARTS, format, homes),
                 t,
                 tensor_rows(t),
                 &part.spans,
@@ -792,6 +993,7 @@ impl Weights {
         rows_half: usize,
     ) -> Result<(String, String), GpuError> {
         self.refuse_roomed(crate::w13_split::WHAT, &[name])?;
+        self.refuse_packed(crate::w13_split::WHAT, &[name])?;
         let (gate, up) = (
             crate::w13_split::gate_of(name),
             crate::w13_split::up_of(name),
@@ -868,6 +1070,7 @@ impl Weights {
             tied,
             rooms: BTreeMap::new(),
             room_stream: None,
+            slab: None,
         })
     }
 
@@ -921,6 +1124,9 @@ impl Weights {
         const WHAT: &str = "Weights::join_rows";
         derived_slot_free(&self.by_name, &joint)?;
         self.refuse_roomed(WHAT, parts)?;
+        if parts.iter().any(|p| self.packed(p)) {
+            return self.join_in_place(parts, joint);
+        }
         match parts.first().and_then(|&n| self.by_name.get(n)) {
             Some(DevWeight::F32 { .. }) => {
                 return self.join_plane_rows(
@@ -1012,6 +1218,68 @@ impl Weights {
             self.by_name.remove(*name);
         }
         self.by_name.insert(joint, DevWeight::KQuant { ty, w, k });
+        Ok(())
+    }
+
+    /// [`Weights::join_rows`] of parts that lie end to end in the load's slab, as its plan puts
+    /// the parts of a joint ([`::model::placement::SlabPlace::Part`]): the joint is a view of
+    /// their bytes, in the same order, and nothing is copied or freed. Refused by name unless
+    /// every part is a plane of f32 or bf16 rows of the first part's format and width that
+    /// starts where the one before it ends.
+    fn join_in_place(&mut self, parts: &[&str], joint: String) -> Result<(), GpuError> {
+        const WHAT: &str = "Weights::join_rows";
+        let Some(slab) = &self.slab else {
+            return Err(GpuError::state(WHAT, "a slab that holds the parts"));
+        };
+        // The joint so far: where it starts and ends, its rows, its width and its element.
+        let mut held: Option<(u64, u64, usize, (usize, bool))> = None;
+        for &name in parts {
+            let plane = match self.by_name.get(name) {
+                Some(DevWeight::F32 { w, k }) => Some((w.buf().num_bytes(), w.rows(), (*k, false))),
+                Some(DevWeight::Bf16 { w, k }) => Some((w.buf().num_bytes(), w.rows(), (*k, true))),
+                _ => None,
+            };
+            let at = self.by_name.get(name).map(DevWeight::at);
+            let (Some((bytes, rows, shape)), Some(at)) = (plane, at) else {
+                return Err(GpuError::tensor(
+                    WHAT,
+                    name,
+                    "f32 or bf16 rows in the load's slab",
+                ));
+            };
+            let (start, end, above, of) = held.unwrap_or((at, at, 0, shape));
+            if at != end || of != shape {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "{name} at {at:#x} (K={}, bf16 {}) does not follow the parts before it, \
+                         which end at {end:#x} (K={}, bf16 {})",
+                        shape.0, shape.1, of.0, of.1
+                    ),
+                ));
+            }
+            held = Some((start, end + bytes as u64, above + rows, of));
+        }
+        let Some((start, _, rows, (k, words))) = held else {
+            return Err(GpuError::shape(WHAT, "no parts to join"));
+        };
+        let at = start
+            .checked_sub(slab.words.cu_deviceptr())
+            .ok_or_else(|| GpuError::shape(WHAT, format!("{joint} starts before the slab")))?;
+        let w = if words {
+            // SAFETY: the parts' own bytes, which lie in the slab (checked by `view`); the parts
+            // leave the map below and this set drops its weights before the slab.
+            let w = unsafe { slab.view(&joint, at, rows, k / 2)? };
+            DevWeight::Bf16 { w, k }
+        } else {
+            // SAFETY: as above.
+            let w = unsafe { slab.view(&joint, at, rows, k)? };
+            DevWeight::F32 { w, k }
+        };
+        for name in parts {
+            self.by_name.remove(*name);
+        }
+        self.by_name.insert(joint, w);
         Ok(())
     }
 
@@ -1349,6 +1617,7 @@ impl Weights {
     ) -> Result<(), GpuError> {
         const WHAT: &str = "Weights::split_rows";
         self.refuse_roomed(WHAT, &[src])?;
+        self.refuse_packed(WHAT, &[src])?;
         if dst_a == dst_b {
             return Err(GpuError::shape(
                 WHAT,
@@ -1529,6 +1798,7 @@ impl Weights {
     ) -> Result<(), GpuError> {
         const WHAT: &str = "Weights::split_rows_f32_tail";
         self.refuse_roomed(WHAT, &[src])?;
+        self.refuse_packed(WHAT, &[src])?;
         if dst_a == dst_b {
             return Err(GpuError::shape(
                 WHAT,
@@ -1664,11 +1934,16 @@ impl Weights {
     ///
     /// # Panics
     /// On a stack held as a room ([`Weights::stack_room`]): its tensor is a
-    /// view the weights' drop takes apart, never one a caller frees.
+    /// view the weights' drop takes apart, never one a caller frees. On a
+    /// tensor of the load's slab ([`Slab`]): a view the slab must outlive.
     pub fn take(&mut self, name: &str) -> Option<DevWeight> {
         assert!(
             !self.rooms.contains_key(name),
             "Weights::take: {name} is a stack held as a room, which stays resident"
+        );
+        assert!(
+            !self.packed(name),
+            "Weights::take: {name} lies in the load's slab, which stays resident"
         );
         self.by_name.remove(name)
     }
@@ -1710,6 +1985,26 @@ impl Weights {
         }
     }
 
+    /// Whether the weight `name` is a view of the load's slab.
+    fn packed(&self, name: &str) -> bool {
+        matches!((&self.slab, self.by_name.get(name)), (Some(s), Some(w)) if s.holds(w))
+    }
+
+    /// Refused by name when one of `names` lies in the load's slab: the callers free what they
+    /// move out of the map, and a slab frees no part of itself. The program's rule names such a
+    /// tensor ([`::model::placement::SlabPlace::Freed`]).
+    fn refuse_packed(&self, what: &'static str, names: &[&str]) -> Result<(), GpuError> {
+        match names.iter().find(|n| self.packed(n)) {
+            Some(name) => Err(GpuError::tensor(
+                what,
+                *name,
+                "a buffer of its own: it lies in the load's slab, and its program's slab rule does \
+                 not say that it is freed",
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Re-upload the resident file tensor `name` of `split` in `format`, a
     /// layout its type has ([`CardFormat::holds`]): for a body loaded by
     /// [`Weights::load`] whose routed card entry reads a stack in another
@@ -1737,6 +2032,7 @@ impl Weights {
             .ok_or_else(|| GpuError::tensor(WHAT, name, "a shard the split holds"))?;
         let src = gguf.data(t)?;
         self.refuse_roomed(WHAT, &[name])?;
+        self.refuse_packed(WHAT, &[name])?;
         if self.by_name.remove(name).is_none() {
             return Err(GpuError::tensor(WHAT, name, "a resident weight"));
         }
@@ -1994,6 +2290,11 @@ fn load_segments(
     stream.context().bind_to_thread()?;
     let mut weights = Weights::default();
     weights.room_stream = rooms.map(|r| Arc::clone(&r.stream));
+    weights.slab = Slab::of_card(stream, model, rows, card)?;
+    let homes = Homes {
+        rooms,
+        slab: weights.slab.as_ref(),
+    };
     // The ring is made after `weights` and drops before it: its drop drains
     // the copies, so no buffer of a refused load is freed while a copy still
     // writes it.
@@ -2033,7 +2334,7 @@ fn load_segments(
             for (i, &(t, seg)) in steps.iter().enumerate() {
                 ahead.begin(i).map_err(|e| GpuError::plan(PLACED, e))?;
                 let mut upload =
-                    || upload_segment(&mut ring, stream, split, model.experts, t, seg, rooms);
+                    || upload_segment(&mut ring, stream, split, model.experts, t, seg, homes);
                 let (dw, room, release_ranges) = match beside {
                     None => upload()?,
                     Some(read) => {
@@ -2261,11 +2562,12 @@ impl SegmentLoad {
             .map(|seg| seg.resident_bytes)
             .sum::<u64>();
         let budget = usize::try_from(budget).unwrap_or(usize::MAX);
+        let slab = Slab::of_card(stream, model, rows, card)?;
         let mut ring = UploadRing::new(stream, budget)?;
         ring.report_load(budget);
         Ok(SegmentLoad {
             ring,
-            weights: Weights::default(),
+            weights: Weights::staging(None, slab),
             split,
             experts: model.experts,
         })
@@ -2320,10 +2622,14 @@ impl SegmentLoad {
         let held: u64 = spans.iter().map(|s| s.rows.end - s.rows.start).sum();
         let rows = usize::try_from(held)
             .map_err(|_| placed_refusal(t, format!("{held} rows pass usize")))?;
+        let homes = Homes {
+            rooms: None,
+            slab: self.weights.slab.as_ref(),
+        };
         let (dw, room, backed) = upload_rows_in(
             stream,
             &mut self.ring,
-            (PLACED, format, None),
+            (PLACED, format, homes),
             info,
             rows,
             &src,
@@ -2367,7 +2673,8 @@ impl SegmentLoad {
 /// bytes the caller may release now that they are staged — empty for a
 /// tensor a step reads from the file. A stack `rooms` names is uploaded into
 /// a room, which comes back beside its weight: the weight's tensor is a view
-/// over the room, so the caller files the room before the weight can drop.
+/// over the room, so the caller files the room before the weight can drop. A
+/// tensor of the load's slab is uploaded into its place there.
 fn upload_segment(
     ring: &mut UploadRing,
     stream: &CudaStream,
@@ -2375,7 +2682,7 @@ fn upload_segment(
     experts: u64,
     t: &ModelTensor,
     seg: &Segment,
-    rooms: Option<&StackRooms>,
+    homes: Homes<'_>,
 ) -> Result<(DevWeight, Option<StackRoom>, PendingRelease), GpuError> {
     let Format::Card(format) = seg.format else {
         return Err(placed_refusal(t, format!("is on a card as {}", seg.format)));
@@ -2393,7 +2700,7 @@ fn upload_segment(
     let (dw, room, backed) = upload_rows_in(
         stream,
         ring,
-        (PLACED, format, rooms),
+        (PLACED, format, homes),
         info,
         rows,
         &src,
@@ -2564,15 +2871,23 @@ fn upload_budget(t: &TensorInfo) -> usize {
 fn upload_rows_in(
     stream: &CudaStream,
     ring: &mut UploadRing,
-    at: (&'static str, CardFormat, Option<&StackRooms>),
+    at: (&'static str, CardFormat, Homes<'_>),
     t: &TensorInfo,
     rows: usize,
     src: &[&[u8]],
     scale: Option<Vec<f32>>,
 ) -> Result<(DevWeight, Option<StackRoom>, u64), GpuError> {
-    let (what, format, rooms) = at;
+    let (what, format, Homes { rooms, slab }) = at;
     let mut made = None;
     let name = t.name.as_str();
+    let mut bufs = Buffers::of(name, slab);
+    let roomed = rooms.filter(|r| r.names.contains(name));
+    if roomed.is_some() && bufs.slab.is_some() {
+        return Err(GpuError::shape(
+            what,
+            format!("tensor {name}: held both as a room and in the load's slab"),
+        ));
+    }
     if scale.is_some() && t.ty.folds_scale() && format != CardFormat::KQuant {
         return Err(GpuError::shape(
             what,
@@ -2615,10 +2930,7 @@ fn upload_rows_in(
     }
     // A capacity counts expert slots, an upload counts rows: a slot is the stack's `dims[1]`
     // rows. A stack no capacity names is reserved for its uploaded rows alone.
-    let capacity = match rooms
-        .filter(|r| r.names.contains(name))
-        .and_then(|r| r.capacity_of(name))
-    {
+    let capacity = match roomed.and_then(|r| r.capacity_of(name)) {
         Some(slots) => {
             let per = usize::try_from(t.dims.get(1).copied().unwrap_or(1))
                 .map_err(|_| GpuError::shape(what, format!("tensor {name}: rows pass usize")))?;
@@ -2652,7 +2964,7 @@ fn upload_rows_in(
                     GpuError::shape(what, format!("tensor {name}: its word stream passes usize"))
                 })?;
             let cols = words / rows;
-            let (w, room) = match rooms.filter(|r| r.names.contains(name)) {
+            let (w, room) = match roomed {
                 Some(r) => {
                     let (w, room) = StackRoom::tensor_backed(
                         Arc::clone(&r.stream),
@@ -2663,7 +2975,8 @@ fn upload_rows_in(
                     )?;
                     (w, Some(room))
                 }
-                None => (DeviceTensor::<u32>::zeroed(stream, rows, cols)?, None),
+                // SAFETY: the weight is filed in the set that holds the slab, or dropped here.
+                None => (unsafe { bufs.zeroed::<u32>(stream, rows, cols)? }, None),
             };
             let stage = Stage {
                 what,
@@ -2699,14 +3012,14 @@ fn upload_rows_in(
         // The file's f32 bytes are the device's f32 bytes on this host; a run
         // that is not the rows' whole values is refused ([`upload_whole`]).
         CardFormat::F32 => DevWeight::F32 {
-            w: upload_whole(stream, ring, (what, name), (src, take), rows, k)?,
+            w: upload_whole(stream, ring, (what, &mut bufs), (src, take), rows, k)?,
             k,
         },
         CardFormat::Q5_0 => {
             let packed = pack_q5_0(&flat_of(src, take)?, k, rows)?;
             let cols = packed.len() / rows;
             DevWeight::Q5_0 {
-                w: upload_packed(stream, ring, what, name, &packed, rows, cols)?,
+                w: upload_packed(stream, ring, what, &mut bufs, &packed, rows, cols)?,
                 k,
             }
         }
@@ -2714,7 +3027,7 @@ fn upload_rows_in(
             let packed = pack_q5_1(&flat_of(src, take)?, k, rows)?;
             let cols = packed.len() / rows;
             DevWeight::Q5_1 {
-                w: upload_packed(stream, ring, what, name, &packed, rows, cols)?,
+                w: upload_packed(stream, ring, what, &mut bufs, &packed, rows, cols)?,
                 k,
             }
         }
@@ -2732,7 +3045,7 @@ fn upload_rows_in(
             let (qs, d) = upload_split(
                 stream,
                 ring,
-                (what, name),
+                (what, &mut bufs),
                 (PlaneFormat::Q8_0, k / 32),
                 (&spans[..], q8.bytes.len()),
                 (rows, k / 4, k / 32),
@@ -2743,7 +3056,7 @@ fn upload_rows_in(
             let (qs, d) = upload_split(
                 stream,
                 ring,
-                (what, name),
+                (what, &mut bufs),
                 (PlaneFormat::Q8_0, k / 32),
                 (src, take),
                 (rows, k / 4, k / 32),
@@ -2774,12 +3087,12 @@ fn upload_rows_in(
             let (qs, e) = upload_split(
                 stream,
                 ring,
-                (what, name),
+                (what, &mut bufs),
                 (PlaneFormat::Nvfp4, k / 64),
                 (src, take),
                 (rows, k / 8, k / 64),
             )?;
-            let scales = upload_packed(stream, ring, what, name, &scale, scale.len(), 1)?;
+            let scales = upload_packed(stream, ring, what, &mut bufs, &scale, scale.len(), 1)?;
             if stack {
                 DevWeight::Nvfp4Stack { qs, e, scales, k }
             } else {
@@ -2803,14 +3116,14 @@ fn upload_rows_in(
                 let (qs, e) = crate::q8f32::bf16_mxfp8_planes(&flat_of(src, take)?, rows, k)
                     .map_err(|err| GpuError::shape(what, format!("tensor {name}: {err}")))?;
                 (
-                    upload_packed(stream, ring, what, name, &qs, rows, k / 4)?,
-                    upload_packed(stream, ring, what, name, &e, rows, e_cols)?,
+                    upload_packed(stream, ring, what, &mut bufs, &qs, rows, k / 4)?,
+                    upload_packed(stream, ring, what, &mut bufs, &e, rows, e_cols)?,
                 )
             } else {
                 upload_split(
                     stream,
                     ring,
-                    (what, name),
+                    (what, &mut bufs),
                     (scales.planes(), k / scales.block()),
                     (src, take),
                     (rows, scales.code_cols(k), e_cols),
@@ -2845,7 +3158,7 @@ fn upload_rows_in(
                 ));
             }
             DevWeight::Bf16 {
-                w: upload_whole(stream, ring, (what, name), (src, take), rows, k / 2)?,
+                w: upload_whole(stream, ring, (what, &mut bufs), (src, take), rows, k / 2)?,
                 k,
             }
         }
@@ -2854,11 +3167,12 @@ fn upload_rows_in(
             dequant_row(t.ty, &flat_of(src, take)?, &mut vals)
                 .map_err(::model::ModelError::from)?;
             DevWeight::F32 {
-                w: upload_packed(stream, ring, what, name, &vals, rows, k)?,
+                w: upload_packed(stream, ring, what, &mut bufs, &vals, rows, k)?,
                 k,
             }
         }
     };
+    bufs.end()?;
     // An nvfp4 tensor's scales sit beside its planes, one f32 an expert (a
     // dense tensor's one): the planner's third buffer of it. A stack held as a room
     // reserves its capacity rows ([`CardFormat::stack_bytes`]): the buffer's length is the
@@ -2914,7 +3228,8 @@ fn upload_rows(
     src: &[&[u8]],
     scale: Option<Vec<f32>>,
 ) -> Result<DevWeight, GpuError> {
-    let (dw, _, _) = upload_rows_in(stream, ring, (what, format, None), t, rows, src, scale)?;
+    let at = (what, format, Homes::default());
+    let (dw, _, _) = upload_rows_in(stream, ring, at, t, rows, src, scale)?;
     Ok(dw)
 }
 
@@ -2944,7 +3259,7 @@ fn upload_packed<T: DeviceCopy>(
     stream: &CudaStream,
     ring: &mut UploadRing,
     what: &'static str,
-    name: &str,
+    bufs: &mut Buffers<'_>,
     data: &[T],
     rows: usize,
     cols: usize,
@@ -2953,7 +3268,7 @@ fn upload_packed<T: DeviceCopy>(
     upload_whole(
         stream,
         ring,
-        (what, name),
+        (what, bufs),
         (&[bytes], bytes.len()),
         rows,
         cols,
@@ -2968,11 +3283,12 @@ fn upload_packed<T: DeviceCopy>(
 fn upload_whole<T: DeviceCopy>(
     stream: &CudaStream,
     ring: &mut UploadRing,
-    (what, name): (&'static str, &str),
+    (what, bufs): (&'static str, &mut Buffers<'_>),
     (src, take): (&[&[u8]], usize),
     rows: usize,
     cols: usize,
 ) -> Result<DeviceTensor<T>, GpuError> {
+    let name = bufs.name;
     let whole = rows
         .checked_mul(cols)
         .and_then(|n| n.checked_mul(size_of::<T>()));
@@ -2984,8 +3300,9 @@ fn upload_whole<T: DeviceCopy>(
         return Err(GpuError::shape(what, detail));
     }
     // SAFETY: the copy below writes all `take` bytes, the tensor's whole
-    // buffer, on `stream`; when it fails the tensor is dropped here unread.
-    let t = unsafe { DeviceTensor::<T>::unfilled(stream, rows, cols)? };
+    // buffer, on `stream`; when it fails the tensor is dropped here unread. A
+    // tensor of the slab is filed in the set that holds it.
+    let t = unsafe { bufs.unfilled::<T>(stream, rows, cols)? };
     let stage = Stage {
         what,
         name,
@@ -3007,17 +3324,19 @@ fn upload_whole<T: DeviceCopy>(
 fn upload_split<C: DeviceCopy, H: DeviceCopy>(
     stream: &CudaStream,
     ring: &mut UploadRing,
-    (what, name): (&'static str, &str),
+    (what, bufs): (&'static str, &mut Buffers<'_>),
     (format, row_recs): (PlaneFormat, usize),
     (src, take): (&[&[u8]], usize),
     (rows, code_cols, head_cols): (usize, usize, usize),
 ) -> Result<(DeviceTensor<C>, DeviceTensor<H>), GpuError> {
+    let name = bufs.name;
     // SAFETY: `copy_split` writes every code byte on `stream` or fails,
-    // dropping the codes here unread.
-    let codes = unsafe { DeviceTensor::<C>::unfilled(stream, rows, code_cols)? };
+    // dropping the codes here unread; a tensor of the slab is filed in the
+    // set that holds it.
+    let codes = unsafe { bufs.unfilled::<C>(stream, rows, code_cols)? };
     // SAFETY: `copy_split` writes every scale byte on `stream` or fails,
-    // dropping the scales here unread.
-    let heads = unsafe { DeviceTensor::<H>::unfilled(stream, rows, head_cols)? };
+    // dropping the scales here unread; the slab as above.
+    let heads = unsafe { bufs.unfilled::<H>(stream, rows, head_cols)? };
     let stage = |dst: sys::CUdeviceptr, dst_bytes: usize| Stage {
         what,
         name,
@@ -3068,9 +3387,9 @@ pub fn q8_0_planes(blocks: &[Q8Block]) -> (Vec<u32>, Vec<u16>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DevWeight, HEAD_TENSOR, PlaneFormat, Q8Block, TensorPart, UploadRing, derived_slot_free,
-        file_slot, head_tensor, part_format, part_formats, q8_0_planes, upload_budget, upload_rows,
-        upload_split, upload_whole,
+        Buffers, DevWeight, HEAD_TENSOR, PlaneFormat, Q8Block, TensorPart, UploadRing,
+        derived_slot_free, file_slot, head_tensor, part_format, part_formats, q8_0_planes,
+        upload_budget, upload_rows, upload_split, upload_whole,
     };
     use cuda_core::DeviceBuffer;
     use gguf::Split;
@@ -3163,7 +3482,7 @@ mod tests {
             upload_whole::<f32>(
                 &stream,
                 ring,
-                ("test", "f"),
+                ("test", &mut Buffers::of("f", None)),
                 (&[&file[..]], take),
                 1,
                 file.len() / 4,
@@ -3173,7 +3492,7 @@ mod tests {
             upload_split::<u32, u16>(
                 &stream,
                 ring,
-                ("test", "q"),
+                ("test", &mut Buffers::of("q", None)),
                 (PlaneFormat::Q8_0, recs),
                 (&[&file[..]], take),
                 (rows, recs * 8, recs),
@@ -3218,6 +3537,146 @@ mod tests {
             err.to_string().contains("tensor f") && err.to_string().contains("are not 1 rows"),
             "{err}"
         );
+    }
+
+    /// What a packed load allocates is what its plan counts: every dense weight lies in one
+    /// allocation of the slab's bytes, the freed tensor in one of its own, and the driver's ranges
+    /// for them take the granules [`::model::placement::allocator_bytes`] counts over the same
+    /// buffers. Each weight reads back as the file's bytes, the joint of two parts is those bytes
+    /// where they lie, and a move that would free a part of the slab is refused by name.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_packed_load_allocates_what_its_plan_counts() {
+        use super::{Weights, sys};
+        use crate::graph::cu;
+        use ::model::placement::{
+            DenseSlab, ModelTensor, ModelTensors, Role, SlabPlace, allocator_bytes, whole_on_card,
+        };
+        use std::collections::BTreeSet;
+        use std::num::NonZeroU64;
+
+        fn rule(t: &ModelTensor) -> SlabPlace {
+            match t.name.as_str() {
+                "blk.0.router" => SlabPlace::Part { joint: 0, at: 0 },
+                "blk.0.router_tail" => SlabPlace::Part { joint: 0, at: 1 },
+                "blk.0.merged" => SlabPlace::Freed,
+                _ => SlabPlace::Resident,
+            }
+        }
+        // The large matrix passes a 2 MiB granule by half; the tail comes before the rows it
+        // follows in the joint.
+        let shapes: [(&str, [u64; 2]); 5] = [
+            ("blk.0.router_tail", [64, 1]),
+            ("blk.0.large", [1024, 768]),
+            ("blk.0.norm", [300, 1]),
+            ("blk.0.router", [64, 33]),
+            ("blk.0.merged", [64, 7]),
+        ];
+        let values = |n: usize, dims: [u64; 2]| -> Vec<f32> {
+            (0..dims[0] * dims[1])
+                .map(|i| (i * 31 + n as u64) as f32)
+                .collect()
+        };
+        let path = std::env::temp_dir().join(format!("bloomery-slab-{}.gguf", std::process::id()));
+        let decls = shapes
+            .iter()
+            .map(|&(name, dims)| TensorDecl {
+                name: name.to_string(),
+                dims: dims.to_vec(),
+                type_id: 0,
+                nbytes: dims[0] * dims[1] * 4,
+            })
+            .collect();
+        let layout = Layout::new(&[], decls).expect("the layout");
+        let file = std::io::BufWriter::new(std::fs::File::create(&path).expect("the file"));
+        let mut out = Writer::new(file, layout).expect("the writer");
+        for (n, &(name, dims)) in shapes.iter().enumerate() {
+            let bytes: Vec<u8> = values(n, dims)
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            out.tensor(name, &bytes).expect("a tensor");
+        }
+        out.finish().expect("the file's end");
+        let split = Split::open(&path).expect("the file opens");
+        std::fs::remove_file(&path).expect("the file is unlinked");
+
+        let model = ModelTensors {
+            tensors: shapes
+                .iter()
+                .map(|&(name, dims)| ModelTensor {
+                    name: name.to_string(),
+                    shard: 0,
+                    layer: Some(0),
+                    role: Role::Attention,
+                    ty: GgmlType::F32,
+                    dims: dims.to_vec(),
+                    file_bytes: dims[0] * dims[1] * 4,
+                    gathered_rows: None,
+                })
+                .collect(),
+            layers: 1,
+            experts: 1,
+            experts_used: 1,
+            bf16_words: |_| false,
+            dense_slab: Some(rule),
+        };
+        let rows: Vec<_> = model
+            .tensors
+            .iter()
+            .enumerate()
+            .map(|(i, t)| whole_on_card(i, t, 0, &model).expect("a row"))
+            .collect();
+        let planned = DenseSlab::of_card(&model, &rows, 0)
+            .expect("the slab's plan")
+            .expect("a packed program")
+            .bytes();
+
+        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let mut w = Weights::load_rows(&stream, &split, &model, &rows, 0).expect("the load");
+        let at = |w: &Weights, name: &str| w.get(name).expect("a resident weight").at();
+        let range = |w: &Weights, name: &str| {
+            let (mut base, mut bytes) = (0, 0usize);
+            // SAFETY: both locals are what the call writes; the address is a live allocation's.
+            let rc = unsafe { sys::cuMemGetAddressRange_v2(&mut base, &mut bytes, at(w, name)) };
+            cu(rc, "cuMemGetAddressRange_v2").expect("the allocation's range");
+            (base, bytes as u64)
+        };
+        let slab = range(&w, "blk.0.large");
+        assert_eq!(slab.1, planned, "the slab is the plan's bytes");
+        let merged = 64 * 7 * 4;
+        for &(name, _) in &shapes {
+            let want = name != "blk.0.merged";
+            assert_eq!(range(&w, name) == slab, want, "{name} in the slab");
+        }
+        assert_eq!(range(&w, "blk.0.merged").1, merged);
+        let granule = NonZeroU64::new(2 << 20).expect("nonzero");
+        let allocated: BTreeSet<_> = shapes.iter().map(|&(name, _)| range(&w, name)).collect();
+        assert_eq!(
+            allocator_bytes(granule, allocated.iter().map(|&(_, bytes)| bytes)),
+            allocator_bytes(granule, [planned, merged]),
+        );
+        let read = |w: &Weights, name: &str| match w.get(name) {
+            Some(DevWeight::F32 { w, .. }) => w.buf().to_host_vec(&stream).expect("the read"),
+            _ => panic!("{name}: resident f32 rows"),
+        };
+        for (n, &(name, dims)) in shapes.iter().enumerate() {
+            assert_eq!(read(&w, name), values(n, dims), "{name}");
+        }
+
+        let err = w
+            .relayout(&stream, &split, "blk.0.large", CardFormat::F32)
+            .expect_err("a part of the slab is not freed");
+        assert!(err.to_string().contains("slab"), "{err}");
+        let first = at(&w, "blk.0.router");
+        let parts = ["blk.0.router", "blk.0.router_tail"];
+        w.join_rows(&stream, &parts, "joint".to_string())
+            .expect("the joint");
+        assert_eq!(at(&w, "joint"), first, "no copy");
+        let mut want = values(3, [64, 33]);
+        want.extend(values(0, [64, 1]));
+        assert_eq!(read(&w, "joint"), want);
+        assert!(w.get("blk.0.router").is_none(), "the parts are the joint's");
     }
 
     /// A q6_K hyper-connection matrix in the card format its role gives it

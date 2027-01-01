@@ -2286,6 +2286,7 @@ mod tests {
             experts: 3,
             experts_used: 1,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = workstation::plan_on(workstation::A6000, 1);
         let plan = plan_host_routed(&model, &machine, 4096, &NoKv, &PlanLevers::default())
@@ -2647,6 +2648,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = workstation::plan_on(workstation::A6000, 1);
         let plan = plan_host_routed(&model, &machine, 4096, &NoKv, &PlanLevers::default())
@@ -2984,6 +2986,7 @@ mod tests {
             experts: 8,
             experts_used: 8,
             bf16_words: |_| false,
+            dense_slab: None,
         }
     }
 

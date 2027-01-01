@@ -681,6 +681,7 @@ fn hybrid_tensors(file: &Split, layers: &Range<usize>) -> Result<ModelTensors, G
         experts,
         experts_used,
         bf16_words: |_| false,
+        dense_slab: None,
     })
 }
 

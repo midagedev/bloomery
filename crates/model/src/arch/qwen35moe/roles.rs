@@ -15,7 +15,7 @@ use gguf::Split;
 
 use super::hparams::{Hparams, Variant};
 use crate::arch::classify::{Counts, block_role_with_nextn, block_stem, classify_with};
-use crate::placement::{ModelTensors, PlacementError, Role};
+use crate::placement::{ModelTensor, ModelTensors, PlacementError, Role, SlabPlace};
 
 /// The role of a stem qwen35moe and qwen35 share: the GDN layers' mixer, the
 /// GQA layers' mixer, the post-attention (pre-FFN) norm.
@@ -184,6 +184,22 @@ fn role(name: &str, hp: &Hparams) -> Option<(Role, Option<usize>)> {
     )
 }
 
+/// What the qwen4exp body makes of each dense tensor after a placed load (`Body38`'s derived
+/// weights): a layer's router rows and its shared expert's gate row become one stack, its β and
+/// α one stack, and a merged tensor is split in two and freed. Every other one stays as loaded.
+fn exp_dense(t: &ModelTensor) -> SlabPlace {
+    match block_stem(&t.name, usize::MAX).map(|(_, stem)| stem) {
+        Some("ffn_gate_inp.weight") => SlabPlace::Part { joint: 0, at: 0 },
+        Some("ffn_gate_inp_shexp.weight") => SlabPlace::Part { joint: 0, at: 1 },
+        Some("ssm_beta.weight") => SlabPlace::Part { joint: 1, at: 0 },
+        Some("ssm_alpha.weight") => SlabPlace::Part { joint: 1, at: 1 },
+        Some(
+            "attn_qkv_gate.weight" | "hc_attn_down_inject.weight" | "hc_ffn_down_inject.weight",
+        ) => SlabPlace::Freed,
+        _ => SlabPlace::Resident,
+    }
+}
+
 /// Every tensor of `split` with its role and header facts.
 pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementError> {
     // The per-layer embedding table reads a row per PLE head, a count only
@@ -212,7 +228,7 @@ pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementEr
     // read as f32 values;
     // Qwen3.5's body reads its embedding (a checkpoint folder's table as stored) and a delta layer's
     // beta and alpha, two sites of its own, in their words.
-    const WORDS: fn(&crate::placement::ModelTensor) -> bool = |t| {
+    const WORDS: fn(&ModelTensor) -> bool = |t| {
         let stem = block_stem(&t.name, usize::MAX).map_or(t.name.as_str(), |(_, stem)| stem);
         matches!(
             stem,
@@ -268,5 +284,6 @@ pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementEr
                 || t.name.ends_with(".ssm_alpha.weight")
         },
     };
+    model.dense_slab = (hp.variant == Variant::Qwen4Exp).then_some(exp_dense);
     Ok(model)
 }

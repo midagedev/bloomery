@@ -769,6 +769,7 @@ mod gate {
                 experts: EXPERTS as u64,
                 experts_used: 2,
                 bf16_words: |_| false,
+                dense_slab: None,
             };
             let list = |ids: &[u32]| ExpertList::new(ids.to_vec(), EXPERTS as u64);
             let rows = model

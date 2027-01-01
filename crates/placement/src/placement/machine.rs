@@ -8,6 +8,7 @@ use runtime::stores::PosLayout;
 use super::devices;
 use super::refusal::PlacementError;
 use super::rule::ExpertPart;
+use super::slab::SlabRule;
 use super::workstation;
 use super::{CardFormat, Role, Unimplemented};
 
@@ -76,6 +77,11 @@ pub struct ModelTensors {
     /// stack) is not one. `|_| false` loads every bf16 tensor as f32
     /// values ([`CardFormat::Bf16AsF32`]).
     pub bf16_words: fn(&ModelTensor) -> bool,
+    /// What becomes of each dense tensor once a card holds it, for a program whose placed load
+    /// puts a card's dense tensors in one allocation ([`super::DenseSlab`]); `None` gives every buffer
+    /// an allocation of its own. Only a program that never frees, replaces or moves a dense
+    /// tensor but as its rule says may have one: the loader refuses the rest by name.
+    pub dense_slab: Option<SlabRule>,
 }
 
 /// The experts of routed stack `t` of a model of `experts`: its last dim
@@ -753,7 +759,7 @@ pub fn card_format_of_role(ty: GgmlType, role: Role) -> Option<CardFormat> {
 
 /// Where a shared granule's next allocation may start: a multiple of this
 /// [assumed — gate ② checks only the totals it implies].
-const SMALL_ALIGN: u64 = 512;
+pub(super) const SMALL_ALIGN: u64 = 512;
 
 /// A card's device allocator as the plan counts it: an allocation of a
 /// granule or more takes whole granules of its own; a smaller one takes its

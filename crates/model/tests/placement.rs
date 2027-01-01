@@ -1186,6 +1186,7 @@ fn synthetic_model(mut layer: Vec<ModelTensor>) -> ModelTensors {
         experts: 8,
         experts_used: 2,
         bf16_words: |_| false,
+        dense_slab: None,
     }
 }
 
@@ -1374,6 +1375,7 @@ fn layered_model(layers: usize) -> ModelTensors {
         experts: 8,
         experts_used: 2,
         bf16_words: |_| false,
+        dense_slab: None,
     }
 }
 

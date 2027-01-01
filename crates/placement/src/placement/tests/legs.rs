@@ -1036,6 +1036,7 @@ fn the_row_room_counts_the_hosts_base_page() {
         experts: 0,
         experts_used: 0,
         bf16_words: |_| false,
+        dense_slab: None,
     };
     for source in [RowTableSource::Split, RowTableSource::Parts] {
         let room = |page| row_room(&model, 4096, page, source).expect("the row room");

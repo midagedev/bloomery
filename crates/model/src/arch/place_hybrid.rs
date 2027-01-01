@@ -3971,6 +3971,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let planned = |types: &[(usize, GgmlType, GgmlType)]| {
             ring_forms_planned(&model(types), crate::arch::names::routed_stacks)

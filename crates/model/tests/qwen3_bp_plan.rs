@@ -253,6 +253,7 @@ fn qwen3_inputs() -> Plan3 {
             experts: Q3_EXPERTS,
             experts_used: 8,
             bf16_words: |_| false,
+            dense_slab: None,
         },
         kv,
     }
@@ -496,6 +497,7 @@ fn qwen36_inputs() -> q35::PlanInputs {
         experts: Q36_EXPERTS,
         experts_used: 8,
         bf16_words: |_| false,
+        dense_slab: None,
     };
     // The description the plan reads, made from the header facts above as a file's open makes it.
     let spec = model::arch::qwen35moe::spec::spec_of(

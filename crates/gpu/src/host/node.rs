@@ -2951,6 +2951,7 @@ pub(super) mod tests {
                     experts: 2,
                     experts_used: 1,
                     bf16_words: |_| false,
+                    dense_slab: None,
                 })
             },
             experts: |_, file, _, w, _| {
@@ -3019,6 +3020,7 @@ pub(super) mod tests {
             experts: 2,
             experts_used: 1,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let segment = Segment {
             device: Device::Card(1),
@@ -3111,6 +3113,7 @@ pub(super) mod tests {
                     experts: 2,
                     experts_used: 1,
                     bf16_words: |_| false,
+                    dense_slab: None,
                 })
             },
             experts: |_, _, _, _, _| panic!("metadata must be checked before loading experts"),
@@ -3516,6 +3519,7 @@ pub(super) mod tests {
                     experts: 2,
                     experts_used: 1,
                     bf16_words: |_| false,
+                    dense_slab: None,
                 })
             },
             experts: |_, _, _, _, _| {
@@ -4280,6 +4284,7 @@ pub(super) mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         assert!(open.rows_on(&model(r.dims.clone())).is_ok());
         let mut absent = open.clone();

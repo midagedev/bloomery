@@ -5565,6 +5565,7 @@ mod tests {
                 experts: 8,
                 experts_used: 2,
                 bf16_words: |_| false,
+                dense_slab: None,
             },
             room: (u64::MAX, HostRead::Given),
             row_source: RowTableSource::Parts,
@@ -6213,6 +6214,7 @@ mod tests {
             experts,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = workstation::plan_on(workstation::A6000, 1);
         let mut plan =

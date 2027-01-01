@@ -503,6 +503,7 @@ mod tests {
             experts,
             experts_used: 10,
             bf16_words: |_| false,
+            dense_slab: None,
         }
     }
 

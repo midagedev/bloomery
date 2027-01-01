@@ -5200,6 +5200,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         (model, workstation::plan_on(workstation::A6000, 1))
     }

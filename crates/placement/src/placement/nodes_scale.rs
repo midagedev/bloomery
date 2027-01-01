@@ -187,6 +187,7 @@ impl Shape {
             experts: self.experts,
             experts_used: self.used,
             bf16_words: |_| false,
+            dense_slab: None,
         }
     }
 }
@@ -449,6 +450,7 @@ fn tiny(experts: u64, used: u64, bytes: u64) -> ModelTensors {
         experts,
         experts_used: used,
         bf16_words: |_| false,
+        dense_slab: None,
     }
 }
 

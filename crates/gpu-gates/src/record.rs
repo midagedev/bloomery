@@ -5613,6 +5613,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         // PIN(2026-10-22): the Q8_0 down and the Q6_K gate and up the layers named
         // here once were refused by the qwen35moe card leg; the common leg runs the
@@ -6968,6 +6969,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let base = || {
             Record::new(&PLAN38)
@@ -7056,6 +7058,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = workstation::plan_on(workstation::A6000, 1);
         let kv = NoKv;
@@ -7380,6 +7383,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let pool = model::placement::churn::ChurnPool {
             pinned: 0,

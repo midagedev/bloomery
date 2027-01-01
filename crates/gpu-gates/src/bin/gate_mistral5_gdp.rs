@@ -760,6 +760,7 @@ mod gate {
             experts: 0,
             experts_used: 0,
             bf16_words: |_| true,
+            dense_slab: None,
         };
         let rows = model
             .tensors

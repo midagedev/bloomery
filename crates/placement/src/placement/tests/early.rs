@@ -135,6 +135,7 @@ fn a_unified_pool_lowers_the_card_budget_to_the_tiers_floor() {
         experts: 1,
         experts_used: 1,
         bf16_words: |_| false,
+        dense_slab: None,
     };
     let pool = |unified: bool| {
         let mut c = card("GB10", 0..1, true, true);
@@ -360,6 +361,7 @@ fn a_bf16_head_in_mxfp8_planes_is_named_as_requantized() {
         experts: 8,
         experts_used: 2,
         bf16_words: |_| false,
+        dense_slab: None,
     };
     let embed = tensor(
         "token_embd.weight",
@@ -468,7 +470,7 @@ fn a_footprint_is_the_replay_of_every_buffer_at_any_counts() {
         });
         allocator_bytes(granule, buffers)
     };
-    let footprint = Footprint::new(granule, &uploads);
+    let footprint = Footprint::new(granule, None, &uploads);
     let mut n_l = vec![0u64; layers];
     let mut seed = 7u64;
     for ask in 0..400 {

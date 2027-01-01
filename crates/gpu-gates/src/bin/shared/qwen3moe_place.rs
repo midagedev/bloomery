@@ -2376,6 +2376,7 @@ pub(super) mod tests {
             experts: 0,
             experts_used: 0,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let cost = MtpCost {
             fixed: 300 * MIB,
@@ -2454,6 +2455,7 @@ pub(super) mod tests {
             experts: 0,
             experts_used: 0,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let cost = MtpCost {
             fixed: 400 * MIB,
@@ -2582,6 +2584,7 @@ pub(super) mod tests {
             experts: 0,
             experts_used: 0,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = workstation::placed_with_arena(workstation::A6000, 1, 0);
         let mut card = machine.whole_card().expect("one card");
@@ -2647,6 +2650,7 @@ pub(super) mod tests {
             experts: 0,
             experts_used: 0,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = workstation::placed_with_arena(workstation::A6000, 1, 0);
         let mut card = machine.whole_card().expect("one card");

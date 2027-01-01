@@ -3742,6 +3742,7 @@ mod tests {
             experts: 288,
             experts_used: 8,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         super::check(&spec, &model)
             .into_iter()
@@ -4094,6 +4095,7 @@ mod tests {
                 experts: 0,
                 experts_used: 0,
                 bf16_words: |_| false,
+                dense_slab: None,
             };
             super::check(&spec, &model)
                 .into_iter()
@@ -4185,6 +4187,7 @@ mod tests {
                 experts: 0,
                 experts_used: 0,
                 bf16_words: |_| false,
+                dense_slab: None,
             };
             super::check(&spec, &model)
                 .into_iter()
@@ -5100,6 +5103,7 @@ mod tests {
             experts: 256,
             experts_used: 8,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let chat = models::ChatSpec {
             pre: "qwen2".to_string(),

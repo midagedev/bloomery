@@ -575,6 +575,7 @@ mod tests {
             experts: hp.n_expert as u64,
             experts_used: hp.n_used as u64,
             bf16_words: |_| false,
+            dense_slab: None,
         }
     }
 

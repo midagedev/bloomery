@@ -22,8 +22,8 @@ use super::workstation::{
 };
 use super::{
     ARENA_ALIGN, ARENA_LANE_SLOTS, ArenaDial, ArenaFloor, Card, Device, KvBytes, Machine,
-    ModelTensor, ModelTensors, Node, PlacementError, Plan, PlanLevers, Role, UnifiedPool,
-    arena_part_bytes, arena_window_bytes, nvme_arena_of, plan_routed_reserving,
+    ModelTensor, ModelTensors, Node, PlacementError, Plan, PlanLevers, Role, SlabPlace,
+    UnifiedPool, arena_part_bytes, arena_window_bytes, nvme_arena_of, plan_routed_reserving,
 };
 use crate::accepts::{Program, routed_rule};
 use crate::slots::{SeqTerms, Stores};
@@ -193,6 +193,28 @@ pub(super) fn model(q3: bool) -> ModelTensors {
         experts: EXPERTS,
         experts_used: 10,
         bf16_words: indexer_projection,
+        dense_slab: Some(packed),
+    }
+}
+
+/// What the body makes of each dense tensor (`qwen35moe::roles`'s `exp_dense`): the router rows
+/// and the shared gate's row one stack, β and α one stack, a merged tensor freed.
+fn packed(t: &ModelTensor) -> SlabPlace {
+    let part = |joint, at| SlabPlace::Part { joint, at };
+    match t
+        .name
+        .split_once('.')
+        .and_then(|(_, n)| n.split_once('.'))
+        .map_or("", |(_, stem)| stem)
+    {
+        "ffn_gate_inp.weight" => part(0, 0),
+        "ffn_gate_inp_shexp.weight" => part(0, 1),
+        "ssm_beta.weight" => part(1, 0),
+        "ssm_alpha.weight" => part(1, 1),
+        "attn_qkv_gate.weight" | "hc_attn_down_inject.weight" | "hc_ffn_down_inject.weight" => {
+            SlabPlace::Freed
+        }
+        _ => SlabPlace::Resident,
     }
 }
 
@@ -567,8 +589,13 @@ fn q4_on_one_96gb_card_holds_every_routed_expert() {
     // (`Kv38`, 4,388,500 B, was 13,530,784 B of four lanes), and the stage's scratch is the box
     // gate's CARD_ROUTE_SCRATCH row (`stage`), 407,110,064 B more room in all, which the spread
     // fills with experts and their granules [derived: this plan].
+    // PIN(2027-01-01): 269 on the first 40 layers and 268 on the rest, 40,438,886,400 B and
+    // 188,678,656 B of rounding, the box gate's CARD_PLANS row; was 267 on the first 28,
+    // 40,100,659,200 B and 524,808,704 B. The dense tensors lie in one allocation (`packed`), 190
+    // granules (398,458,880 B) fewer, which the spread fills with experts and their granules
+    // [derived: this plan].
     let want: Vec<u64> = (0..LAYERS)
-        .map(|l| if l < 28 { 267 } else { 266 })
+        .map(|l| if l < 40 { 269 } else { 268 })
         .collect();
     assert_eq!(
         (
@@ -576,7 +603,7 @@ fn q4_on_one_96gb_card_holds_every_routed_expert() {
             a6000.cards[0].expert_bytes,
             a6000.cards[0].rounding_bytes
         ),
-        (&want, 40_100_659_200, 524_808_704)
+        (&want, 40_438_886_400, 188_678_656)
     );
 
     let one = picked("a", &census_96(1))[0];
@@ -731,9 +758,13 @@ fn q3_routes_onto_cards_like_the_q4_file() {
     // verify record (`Kv38`) and the box gate's stage scratch (`stage`) leave 407,110,064 B of the
     // card at 8,192, which the spread fills with experts and their granules [derived: the same
     // spread].
+    // PIN(2027-01-01): 425,241,600 B more experts on the card, off the host and both needs; was
+    // 41,283,404,800, 70,083,543,040 and 41,820,275,712 B. The dense tensors lie in one allocation
+    // (`packed`), 190 granules (398,458,880 B) fewer, which the spread fills with experts and their
+    // granules [derived: the same spread].
     assert_eq!(
         (host.host.expert_bytes, host_need, nvme_need),
-        (41_283_404_800, 70_083_543_040, 41_820_275_712)
+        (40_858_163_200, 69_658_301_440, 41_395_034_112)
     );
     assert_eq!(nvme_need + PLE_TABLE, host_need + ROW_ROOM);
     assert!(nvme_need <= SCOPE_61G && SCOPE_61G < host_need);
@@ -830,11 +861,11 @@ fn two_slots_at_4096_hold_every_routed_expert() {
     assert_eq!((bytes, n_l, host), (Q4_ROUTED, vec![EXPERTS; LAYERS], 0));
 }
 
-/// 300,032 positions a slot on one such card, two sequences and no draft,
+/// 307,968 positions a slot on one such card, two sequences and no draft,
 /// is the last step of 256 whose plan holds at most the plan's margin fewer
 /// card expert bytes than the plan at 4,096
 /// ([`two_slots_at_4096_hold_every_routed_expert`]: every routed byte); the
-/// next step passes it. There 505 experts a layer stay on the card and 336
+/// next step passes it. There 504 or 505 experts a layer stay on the card and 338
 /// go to the host.
 // PIN(2026-10-21): 252,928 positions (was 252,416), 505 or 506 experts a layer with one at 506 and
 // 335 on the host (was 504 or 505 with 47 at 505 and 337). The card keeps the 24 indexer
@@ -873,11 +904,15 @@ fn two_slots_at_4096_hold_every_routed_expert() {
 // CARD_ROUTE_SCRATCH row (`stage`, 77,987,840 B less): 736,232,288 B of room, 14,451 positions of
 // 50,944 B, and the boundary moved 56 steps of 256 [derived: the plan's own boundary, 300,032 −
 // 285,696 = 14,336].
+// PIN(2027-01-01): 307,968 positions (was 300,032), 504 or 505 experts a layer with 46 at 505 and
+// 338 on the host (was 505 on every layer and 336). The dense tensors lie in one allocation
+// (`packed`), 398,458,880 B of room, 7,821 positions of 50,944 B, and the boundary moved 31 steps of
+// 256 within the granules [derived: the plan's own boundary, 307,968 − 300,032 = 7,936].
 #[test]
-fn two_slots_at_300032_stay_within_the_margin() {
-    let (at, n_l, host) = two_slots(300_032);
+fn two_slots_at_307968_stay_within_the_margin() {
+    let (at, n_l, host) = two_slots(307_968);
     assert!(Q4_ROUTED - at <= MARGIN);
-    let (next, _, _) = two_slots(300_032 + 256);
+    let (next, _, _) = two_slots(307_968 + 256);
     assert!(Q4_ROUTED - next > MARGIN);
     let (lo, hi) = (
         *n_l.iter().min().expect("layers"),
@@ -885,7 +920,7 @@ fn two_slots_at_300032_stay_within_the_margin() {
     );
     assert_eq!(
         (lo, hi, n_l.iter().filter(|&&n| n == hi).count(), host),
-        (505, 505, 48, 336)
+        (504, 505, 46, 338)
     );
 }
 
@@ -1438,11 +1473,13 @@ fn a_paged_stack_adds_nothing_to_the_churn_pool() {
             // this plan].
             // PIN(2026-10-30): 95 (was 93): the delta layers' one state lane and verify record
             // (`Kv38`) and the box gate's stage scratch (`stage`) [derived: this plan].
+            // PIN(2027-01-01): 98 (was 95): the dense tensors lie in one allocation (`packed`), 190
+            // granules fewer [derived: this plan, the box gate's CARD_PLANS row of the 3090].
             assert_eq!(
                 pick,
                 Residency38Pick {
                     pinned: Some(0),
-                    why: Residency38Why::PlanA { fewest: 95 },
+                    why: Residency38Why::PlanA { fewest: 98 },
                 },
                 "room {room}: the unset rule on the plan that pages through an arena"
             );
