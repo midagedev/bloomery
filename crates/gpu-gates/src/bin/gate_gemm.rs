@@ -335,7 +335,8 @@
 //!   and every card slot's rows the contract's bits; `gemm_q4k` over the same
 //!   table leaves the host slots untouched and gives every card slot the bits
 //!   it gives over `gemm_route`'s table of the mapped ids; an identity map
-//!   gives `gemm_route`'s table, and the host's grouping at `GEMM_SLOT_CAP` slots; an id past the map and a map value past the stack
+//!   gives `gemm_route`'s table; tables past the slots one block fills, up to `GEMM_SLOT_CAP`, are the host's grouping
+//!   in one block and over blocks (`long_table` rows); an id past the map and a map value past the stack
 //!   each raise `ExpertId`, their slots refused and NaN, the rest the clean
 //!   run's bits.
 //! - `g32_f32tile`: `enqueue_f32_tile` bit for bit `enqueue_f32_gemv` over
@@ -5352,8 +5353,9 @@ mod gate {
             synthetic, wanted,
         };
         use bloomery_gpu::gemm::{
-            GEMM_BN, GEMM_SLOT_CAP, GateUp32Args, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct,
-            GemmAct32, GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmWeight, SwigluSlots,
+            GEMM_BN, GEMM_MAX_SLOTS, GEMM_SLOT_CAP, GateUp32Args, Gemm32Args, Gemm32Kernels,
+            Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels, GemmRoute,
+            GemmWeight, RouteForm, SwigluSlots,
         };
         use bloomery_gpu::hybrid::HOST;
         use bloomery_gpu::kquant::{Act, act::silu_ik};
@@ -9132,6 +9134,99 @@ mod gate {
             Ok(ok)
         }
 
+        /// The table alone past the slots one block fills (`remap.rs`), in both forms: the fill over blocks is the
+        /// engine's, one block the form of a shorter table. Each is the host's grouping of the mapped ids, its slot
+        /// list whole: the listed slots, the gap the host slots leave as it was, then the refused ones in slot order,
+        /// raised where there are any. The shapes: the most slots a table takes, every one the card's, whose count
+        /// fills the word the route scans; one slot past a whole block; a last block part full; the most experts the
+        /// blocks take and the fewest. A table that holds no counts refuses the blocks by name.
+        /// Mutants: `gemm_route_fill`'s first index read from row 0 of the counts in place of row `b`, red in every
+        /// shape's `table_eq_host` over blocks; `gemm_route_scan`'s refused column started at 0, red in
+        /// `refused_eq_host` over blocks where slots are refused; `gemm_route_remap`'s `s_n` held at 131,072, red in
+        /// one block at the two longest; a count of 18 bits in the scan's word, red in both forms at the longest.
+        fn long_tables(dev: &Dev<'_>) -> Result<bool, GateError> {
+            let (gpu, stream) = (dev.gpu, dev.gpu.stream());
+            let sink = gpu.unlabelled_sink();
+            let mut ok = true;
+            // Experts, picks a row, rows, and whether the host holds some experts and some ids are refused.
+            for (n_exp, top_k, rows, mixed) in [
+                (512usize, 10usize, GEMM_SLOT_CAP / 10, false),
+                (512, 10, 19_482, true),
+                (67, 1, 40_961, true),
+                (1023, 9, 9_001, true),
+                (2, 1, 53_250, true),
+            ] {
+                let mut ids = route_ids(Routing::Uniform, rows, top_k, n_exp, 0x8800 ^ rows as u64);
+                let mut map: Vec<u32> = (0..n_exp as u32).rev().collect();
+                if mixed {
+                    for e in (1..n_exp).step_by(3) {
+                        map[e] = HOST;
+                    }
+                    // Ids past the map: the first and the last slot, and one in every 4,099.
+                    for s in (0..ids.len()).step_by(4_099).chain([ids.len() - 1]) {
+                        ids[s] = n_exp as u32 + (s % 7) as u32;
+                    }
+                }
+                let n_slots = ids.len();
+                let mapped: Vec<u32> = (ids.iter())
+                    .map(|&e| map.get(e as usize).copied().unwrap_or(HOST))
+                    .collect();
+                let refused: Vec<u32> = (0..n_slots as u32)
+                    .filter(|&s| ids[s as usize] as usize >= n_exp)
+                    .collect();
+                let (mut want_cols, want_tiles) = route_ref(&mapped, n_exp);
+                let listed = want_cols.len();
+                want_cols.resize(n_slots - refused.len(), 0);
+                want_cols.extend(&refused);
+                let want_fault =
+                    (!refused.is_empty()).then(|| Fault::at(LAYER_NONE, FaultSite::ExpertId));
+                let ids_d = DeviceBuffer::from_host(stream, &ids)?;
+                let map_d = DeviceBuffer::from_host(stream, &map)?;
+                for form in [RouteForm::Blocks, RouteForm::OneBlock] {
+                    // A new table is zeroed, so the gap's words are the host's zeros.
+                    let mut route = GemmRoute::new(stream, n_slots, n_exp)?;
+                    let rule = RouteForm::of(&route, n_slots) == RouteForm::Blocks;
+                    dev.g32.enqueue_route_remap_by(
+                        form, stream, &ids_d, &map_d, n_slots, &mut route, sink,
+                    )?;
+                    let (cols, tiles) = route.read_back(stream)?;
+                    let same = cols == want_cols && tiles == want_tiles;
+                    let back = route.refused_back(stream)? == refused;
+                    let fault = gpu.take_fault()?;
+                    let pass = rule && same && back && fault == want_fault;
+                    println!(
+                        "gemm32 case=g32_remap long_table form={form:?} slots={n_slots} experts={n_exp} \
+                         listed={listed} refused={} rule_is_blocks={rule} table_eq_host={same} \
+                         refused_eq_host={back} fault={fault:?} {}",
+                        refused.len(),
+                        verdict(pass)
+                    );
+                    ok &= pass;
+                }
+            }
+            // A table one block fills holds no counts.
+            let mut short = GemmRoute::new(stream, GEMM_MAX_SLOTS, 512)?;
+            let ids_d = DeviceBuffer::from_host(stream, &[0u32; 64])?;
+            let map_d = DeviceBuffer::from_host(stream, &[0u32; 512])?;
+            let r = dev.g32.enqueue_route_remap_by(
+                RouteForm::Blocks,
+                stream,
+                &ids_d,
+                &map_d,
+                64,
+                &mut short,
+                sink,
+            );
+            let rule = RouteForm::of(&short, GEMM_MAX_SLOTS) == RouteForm::OneBlock;
+            let pass = rule
+                && matches!(&r, Err(GpuError::Shape { detail, .. }) if detail.contains("holds 0 counts"));
+            println!(
+                "gemm32 case=g32_remap long_table refusal=no_counts rule_is_one_block={rule} {r:?} {}",
+                verdict(pass)
+            );
+            Ok(ok & pass)
+        }
+
         /// The remapped route: a map of 48 experts, every third on the card
         /// (slot `15 − e/3`, so the map reverses them) and the rest [`HOST`],
         /// under a Q5_1 stack of the 16 card experts. Per token count: the
@@ -9240,35 +9335,7 @@ mod gate {
                 ok &= pass;
                 last = Some((ids, got));
             }
-            // The table alone at the most slots one takes, every one of them the card's: their count and the
-            // tiles' fill the word the route scans. Mutants: `gemm_route_remap`'s `s_n` held at 131,072, and
-            // a count of 18 bits in that word, each give another table.
-            {
-                let (n_exp, top_k) = (512usize, 10usize);
-                let ids = route_ids(
-                    Routing::Uniform,
-                    GEMM_SLOT_CAP / top_k,
-                    top_k,
-                    n_exp,
-                    0x8800,
-                );
-                let map: Vec<u32> = (0..n_exp as u32).collect();
-                let mut full = GemmRoute::new(stream, GEMM_SLOT_CAP, n_exp)?;
-                let (ids_f, map_f) = (
-                    DeviceBuffer::from_host(stream, &ids)?,
-                    DeviceBuffer::from_host(stream, &map)?,
-                );
-                dev.g32
-                    .enqueue_route_remap(stream, &ids_f, &map_f, ids.len(), &mut full, sink)?;
-                let same = full.read_back(stream)? == route_ref(&ids, n_exp);
-                let pass = same && gpu.take_fault()?.is_none();
-                println!(
-                    "gemm32 case=g32_remap full_table slots={} experts={n_exp} table_eq_host={same} {}",
-                    ids.len(),
-                    verdict(pass)
-                );
-                ok &= pass;
-            }
+            ok &= long_tables(dev)?;
             let (ids, clean) = last.ok_or("no remap run")?;
 
             // The K-quant family over the same remapped table: a Q4_K stack of

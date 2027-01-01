@@ -1283,8 +1283,8 @@ fn prompt_ids() -> Result<Vec<u32>, GateError> {
 /// [`FAR`] ids on loads of the file at `path`: one walk, its experts routed in one run, leaves what five walks
 /// and the ubatches of a card that holds every expert leave, bit for bit.
 ///
-/// Mutant: the remapped route's count of slots held at 131,072 (`gemm_route_remap`'s `s_n`) lists none of the
-/// last rows' and the one walk's logits and last stores part from both.
+/// Mutant: the slots a block of the route's fill walks ended at 131,072 (`gemm/remap.rs`, `block_chunk`'s `end`) list
+/// none of the last rows' and the one walk's logits and last stores part from both.
 fn far(path: &Path, host: HostCfg) -> Result<bool, GateError> {
     let prose = prose_ids("qwen4exp", PROSE)?;
     let ids: Vec<u32> = (0..FAR).map(|i| prose[i % PROSE]).collect();
