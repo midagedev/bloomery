@@ -2251,7 +2251,7 @@ mod gate {
                 // Slot 1's rows are over and the card has room for its pages.
                 let hosted = match arm.word() {
                     KvHost::All => run.planes[1].1,
-                    KvHost::Off | KvHost::Spill => 0,
+                    KvHost::Off | KvHost::Spill | KvHost::Experts => 0,
                 };
                 let whole = run.stage[1].map_or(0, |s| s.whole);
                 // Two ids read their rows twice, so the copy pays where the host holds over twice

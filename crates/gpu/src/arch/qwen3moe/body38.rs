@@ -196,9 +196,10 @@ use crate::tensor::{WindowMut, to_host};
 use crate::weights::{Weights, tensor_scales};
 use crate::{Branch, DeviceTensor, Gpu, GpuError, SharedPages, StagedRows, launch_u32, ple, qsa};
 use crate::{
-    CARD_ROOM_ASK, CardKeep, Elastic, ElasticBody, ElasticStats, FillHeld, FilledBytes, FreedBytes,
+    CARD_ROOM_ASK, CardKeep, Elastic, ElasticBody, ElasticStats, FilledBytes, FitYield, FreedBytes,
     GiveBackState, GivePhases, HostGrowBook, HostGrowStats, HostYieldMove, HostYielder, KvGiveback,
-    KvRoomBody, fit_rooms, free_for_card, give_back_at_reset, take_fill_first,
+    KvRoomBody, LENT_SITE, LentRoom, fit_rooms, free_for_card, give_back, give_back_at_reset,
+    take_yield_first,
 };
 use bloomery_levers::{BonusPick, ChurnHosting, HostCfg, KvHost};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, sys};
@@ -209,6 +210,7 @@ use model::arch::Arch;
 use model::arch::dflash2::FeatureTap;
 use model::arch::qwen35moe::place::WalkRoute;
 use model::part::StoredRows;
+use model::placement::elastic::GiveBackRule;
 use model::placement::{Device, Plan};
 use runtime::hostread::{CardCopy, PromptRead};
 use runtime::mtp::Backed;
@@ -1686,7 +1688,7 @@ pub struct Body38 {
     /// The prompt calls begun since the load ([`KvStage38::calls`]).
     prompt_calls: u64,
     /// The stage card's allocation granule (`Card::granule_bytes`): the page a K/V fit's
-    /// fill-first take-back adds past its shortfall ([`KvRoomBody::fill_held`]).
+    /// ask of the experts adds past its shortfall ([`KvRoomBody::fit_yield`]).
     card_page: u64,
     /// A pass of several slots' input records, on a load planned for more
     /// than one sequence.
@@ -1725,6 +1727,10 @@ pub struct Body38 {
     /// had a record to print, until [`ElasticBody::take_moves`]; `None` on a
     /// load that is not elastic (nothing would empty it).
     elastic_moves: Option<Vec<Elastic>>,
+    /// The card room the experts lent the planes, and whether the reset under way gives it back
+    /// ([`Body38::reset_within`], [`Body38::lent_back`]).
+    lent: LentRoom,
+    lent_ends: bool,
     /// The K/V floor the plan spread experts at (`Plan::kv_floor`), in positions.
     kv_floor: Option<usize>,
     /// The reset K/V give-back's mode, moves ring, seeded count, and phase wall timings.
@@ -1801,6 +1807,23 @@ impl KvStage38 {
 /// `unmade`.
 fn floors_to_come(lacks: impl Iterator<Item = u64>, unmade: u64, floor: u64) -> u64 {
     lacks.fold(unmade.saturating_mul(floor), u64::saturating_add)
+}
+
+/// Refuse `BLOOMERY_KV_HOST=experts` by name on a load whose card experts cannot make room for the
+/// planes, and `why` says so: it would run as `spill` and say `experts`. Nothing for an empty `why`.
+fn experts_make_room(why: &str) -> Result<(), GpuError> {
+    if why.is_empty() {
+        return Ok(());
+    }
+    Err(GpuError::shape(
+        WHAT,
+        format!(
+            "{}={}: no card expert can make room for the K/V planes here ({why}); set spill, which \
+             keeps them on the card while it has room and on the host past that",
+            bloomery_levers::KV_HOST,
+            KvHost::Experts.name()
+        ),
+    ))
 }
 
 /// The last of the positions `from..to` that `holds` is true of, by bisection: it is true of `from`, and
@@ -2257,6 +2280,18 @@ impl Body38 {
                  them back",
             ));
         }
+        if plan.kv_host == KvHost::Experts {
+            let why = if residency == Residency::Off {
+                "the load runs no residency machine"
+            } else if !plan.host.grow.yields.is_empty() {
+                "the host K/V takes host experts' room as it grows, and has none for the card's"
+            } else if plan.machine.unified().is_some() {
+                "the card shares the host's memory"
+            } else {
+                ""
+            };
+            experts_make_room(why)?;
+        }
         let stacks = Arc::new(if elastic {
             swap38::elastic_stacks(&inputs.model, plan, card)?
         } else {
@@ -2461,6 +2496,9 @@ impl Body38 {
             .collect::<Result<Vec<_>, _>>()?;
         let staged =
             plan.kv_host != KvHost::Off && !crate::device_integrated(gpu.context().ordinal())?;
+        if plan.kv_host == KvHost::Experts && !staged {
+            experts_make_room("the card shares the host's memory")?;
+        }
         let kv_stage = staged
             .then(|| {
                 let planes = (geo::N_KV, ctx, geo::HEAD);
@@ -2811,6 +2849,8 @@ impl Body38 {
             nvme_tier,
             elastic: ElasticStats::default(),
             elastic_moves: None,
+            lent: LentRoom::default(),
+            lent_ends: false,
             kv_floor: plan.kv_floor.and_then(|f| usize::try_from(f).ok()),
             giveback: GiveBackState::default(),
             ckpt,
@@ -4777,10 +4817,10 @@ impl Body38 {
         }
         let lane = self.lane.lane();
         // The reset preceding a put-back gave shared pages back; fit backs
-        // the prefix on memory no other sequence maps, the fill giving way first
-        // as it does for a call's rows.
+        // the prefix on memory no other sequence maps, the experts giving way
+        // first as they do for a call's rows.
         let kept = s.keep_point(ask) as usize;
-        take_fill_first(self, kept)?;
+        take_yield_first(self, kept)?;
         self.fit_state(kept)?;
         if let Some(d) = self.mtp.as_mut() {
             d.fit_store(kept)?;
@@ -4994,15 +5034,16 @@ impl Body38 {
     /// it writes from `pos` on this sequence's alone ([`Store38::fit`],
     /// [`Store38::own_from`]), through the common loop ([`fit_rooms`]).
     ///
-    /// The order is the rule. On an elastic load, a fit whose new pages
-    /// would leave the stage card under its margin (its free bytes under
-    /// the card budget) first takes back what the fill holds above the plan:
-    /// the shortfall plus a page, at most the fill (`fill_first`), the give-
-    /// back recorded at site `fit` and stamping the fill's hold. Then the
-    /// planes back on the card while it keeps its margin and, under
-    /// `BLOOMERY_KV_HOST=spill`, spill to the host past it; a planned expert
-    /// is never demoted for them, the order every family keeps by default
-    /// (host past the margin). A card that still runs out of its own bytes
+    /// The order is the rule. A fit whose new pages would leave the stage
+    /// card under its margin (its free bytes under the card budget) first
+    /// takes the shortfall plus a page off the experts there (`yield_first`),
+    /// recorded at site `fit` and stamping the fill's hold: at most what an
+    /// elastic load's fill holds above the plan, and under
+    /// `BLOOMERY_KV_HOST=experts` at most what the machine gives up for the
+    /// planes ([`Body38::planes_yield`]), since a decode reads a page of them
+    /// on the host every row and an expert there only where a row routes to
+    /// it. Then the planes back on the card while it keeps its margin and,
+    /// under either word, go to the host past it. A card that still runs out of its own bytes
     /// (a card room's, under `off`, and the pooled keys, on the card in
     /// every setting) is given expert bytes once: the residency machine
     /// releases the same top slots of every layer's stacks, enough to cover
@@ -5076,8 +5117,9 @@ impl Body38 {
     /// of `rows` rows from `start`, where rows of the planes lie on the host or
     /// that fit leaves some there, and a ubatch of the call moves fewer bytes over
     /// the link through a copy than it reads in place ([`pays_moving`]); a
-    /// sequence the card holds never opens it. The fill gives way first, as for
-    /// the fit ([`take_fill_first`]).
+    /// sequence the card holds never opens it. The experts give way first, as for
+    /// the fit ([`take_yield_first`]), so a call whose planes they make room for
+    /// opens none.
     ///
     /// The stage's bytes are the planes' own: a fit that spills takes the card to
     /// its margin with the stage or without it, so as many bytes of the planes
@@ -5089,12 +5131,12 @@ impl Body38 {
     /// the pages the plan's floor still lacks, the live sequence's and `others`
     /// ([`GpuModel::others_floor`]), so that the host never takes a page of the
     /// floor for it, and the pooled keys' (with every plane on the host, the
-    /// draft's store's too). No expert of the plan is asked for. Without that room
-    /// the planes are read in place, which the stage counts
+    /// draft's store's too). No expert is asked for the copy itself. Without that
+    /// room the planes are read in place, which the stage counts
     /// ([`KvStage38::in_place`]). Never inside a capture.
     fn open_kv_stage(&mut self, start: usize, rows: usize, others: u64) -> Result<(), GpuError> {
         let through = start + rows;
-        take_fill_first(self, through)?;
+        take_yield_first(self, through)?;
         let Some(stage) = self.kv_stage.as_ref().filter(|s| !s.is_open()) else {
             return Ok(());
         };
@@ -5113,7 +5155,7 @@ impl Body38 {
                 let draft = self.mtp.as_ref().map_or(0, |d| d.store_asks(through));
                 (hosted.saturating_add(planes), draft as u64)
             }
-            KvHost::Spill => {
+            KvHost::Spill | KvHost::Experts => {
                 let spills = match planes {
                     0 => 0,
                     _ => stage.lacks(keep, planes.saturating_add(keys))?.min(planes),
@@ -5139,6 +5181,14 @@ impl Body38 {
         Ok(())
     }
 
+    /// The K/V stage of a load whose planes go to the host past the card's room
+    /// ([`KvHost::spills`]).
+    fn spill_stage(&self) -> Option<&RoomStage<KvPlanes>> {
+        self.kv_stage
+            .as_ref()
+            .filter(|_| self.kv_levers.word.spills())
+    }
+
     /// The card bytes of the live sequence's planes past the first `at`
     /// positions, but for the pages another slot maps too.
     fn planes_past(&self, at: usize) -> u64 {
@@ -5154,7 +5204,8 @@ impl Body38 {
     /// and its K/V stage as [`GpuModel::prompt_room`] makes them, on a card that
     /// had the pages of the parked sequences `idle` back first, each reset after
     /// a [`ChainBody::yield_room`]. `others` as [`Body38::open_kv_stage`] takes
-    /// it. Nothing is moved. 0, and nothing asked of the driver, where every page
+    /// it, and the experts' bytes of the fit ([`KvRoomBody::fit_yield`]) count as
+    /// free. Nothing is moved. 0, and nothing asked of the driver, where every page
     /// the call's rows lie on is on the card, and on a load with no K/V stage or
     /// whose word is not to spill, where an idle sequence's pages change nothing.
     fn prompt_reads(
@@ -5164,7 +5215,7 @@ impl Body38 {
         others: u64,
         idle: &[&Slot38],
     ) -> Result<u64, GpuError> {
-        let (Some(stage), KvHost::Spill) = (&self.kv_stage, self.kv_levers.word) else {
+        let Some(stage) = self.spill_stage() else {
             return Ok(0);
         };
         let (mut hosted, mut planes) = (self.host_rows(through), self.host_asks(through));
@@ -5215,7 +5266,7 @@ impl Body38 {
                 None => self.planes_past(floor),
             },
         });
-        let filled = self.fill_held().map_or(0, |f| f.held);
+        let yielded = self.fit_yield()?.map_or(0, |y| y.gives);
         let closed = if closes { stage.mapped() as u64 } else { 0 };
         let (row, pages) = self.plane_bytes(through);
         let read = PromptRead {
@@ -5228,7 +5279,7 @@ impl Body38 {
             hosted,
             planes,
             page: card.page,
-            free: card.free + given.bytes() + filled + closed,
+            free: card.free + given.bytes() + yielded + closed,
             kept: card.kept.saturating_add(keys),
             copy,
         };
@@ -5266,7 +5317,7 @@ impl Body38 {
     /// `BLOOMERY_KV_HOST=all`, which keeps every plane on the host, and on a load
     /// with no K/V stage, whose pages went there for want of that room.
     fn host_pages_back(&mut self) -> Result<(), GpuError> {
-        let (Some(stage), KvHost::Spill) = (&self.kv_stage, self.kv_levers.word) else {
+        let Some(stage) = self.spill_stage() else {
             return Ok(());
         };
         let host = self.host_rows(self.ctx);
@@ -6313,7 +6364,7 @@ impl GpuModel<Body38> {
     /// the map's layers. A pass runs at most [`PASS_ROWS`] rows, under
     /// the floor, so no pass-fed call opens one. The stores are backed
     /// through the call's end first ([`GpuModel::grow`], whose fit runs
-    /// host-yield, elastic fill-first, and planned-expert demotion): the
+    /// host-yield, the experts' bytes first, and planned-expert demotion): the
     /// machine refuses a give-back while the call is open, and a slot whose
     /// pages the card does not have is refused before any unit of the call
     /// (`prompt_room`, which opens a ubatch call's K/V stage before them).
@@ -7399,7 +7450,7 @@ impl GpuModel<Body38> {
         const WHAT_R: &str = "qwen4exp restore";
         let n = head.positions() as usize;
         let (gpu, _, body) = self.body_parts(WHAT_R).map_err(Fail::card)?;
-        take_fill_first(body, n).map_err(Fail::card)?;
+        take_yield_first(body, n).map_err(Fail::card)?;
         body.fit_state(n).map_err(Fail::card)?;
         if let Some(d) = body.mtp.as_mut() {
             d.fit_store(n).map_err(Fail::card)?;
@@ -7846,51 +7897,46 @@ impl KvRoomBody for Body38 {
     }
 
     /// A K/V fit's give-back is counted on the tenant's clock like a settle's,
-    /// and kept for the seat's record when the load is elastic or has reset give-back on.
+    /// and kept for the seat's record ([`Body38::note_fit`]).
     fn gave_back(&mut self, asked: u64, freed: &FreedBytes) {
         self.elastic.gave_back(freed.bytes);
-        if let Some(moves) = self.elastic_moves.as_mut() {
-            moves.push(Elastic::GiveBack {
-                site: "fit",
-                asked,
-                freed: *freed,
-            });
+        if self.kv_levers.word == KvHost::Experts {
+            self.lent.took(freed.bytes);
         }
-        if self.giveback.mode() == KvGiveback::Reset {
-            self.giveback.push(Elastic::GiveBack {
-                site: "fit",
-                asked,
-                freed: *freed,
-            });
-        }
+        self.note_fit(Elastic::GiveBack {
+            site: "fit",
+            asked,
+            freed: *freed,
+        });
     }
 
-    /// On an elastic load, the bytes its fills backed past what every give-back returned: what
-    /// the fill holds above the plan, the stage card's keep and its granule.
-    fn fill_held(&self) -> Option<FillHeld> {
-        self.elastic_moves.as_ref()?;
-        Some(FillHeld {
-            held: self
-                .elastic
-                .fill_bytes
-                .saturating_sub(self.elastic.give_back_bytes),
+    /// The more of two: on an elastic load the bytes its fills backed past what every give-back
+    /// returned, what the fill holds above the plan; and what the machine gives up for planes that
+    /// would lie on the host ([`Body38::planes_yield`]), the fill's slots among them. Under the
+    /// stage card's keep and by its granule; `None` where neither is anything.
+    fn fit_yield(&self) -> Result<Option<FitYield>, GpuError> {
+        let filled = match self.elastic_moves {
+            Some(_) => (self.elastic.fill_bytes).saturating_sub(self.elastic.give_back_bytes),
+            None => 0,
+        };
+        let gives = filled.max(self.planes_yield()?);
+        Ok((gives > 0).then_some(FitYield {
+            gives,
             keep: self.kv_levers.keep,
             page: self.card_page,
-        })
+        }))
     }
 
     fn card_free(&self, keep: CardKeep) -> Result<u64, GpuError> {
         keep.free(self.engine.context())
     }
 
-    /// A refused fill-first take-back is kept for the seat's record as a hold at site `fit`.
-    fn fill_refused(&mut self, asked: u64, why: &GpuError) {
-        if let Some(moves) = self.elastic_moves.as_mut() {
-            moves.push(Elastic::Held {
-                site: "fit",
-                why: format!("the fill's take-back of {asked} B was refused: {why}"),
-            });
-        }
+    /// A refused ask of the experts is kept for the seat's record as a hold at site `fit`.
+    fn yield_refused(&mut self, asked: u64, why: &GpuError) {
+        self.note_fit(Elastic::Held {
+            site: "fit",
+            why: format!("the fit's ask of {asked} B off the experts was refused: {why}"),
+        });
     }
 }
 
@@ -7905,6 +7951,8 @@ impl ElasticBody for Body38 {
             ));
         };
         let filled = glue.fill_bytes(hybrid, room)?;
+        // Whatever asked for them, slots that are back are lent no more.
+        self.lent.back(filled.bytes);
         self.giveback.phases.fill = t.elapsed();
         if let Some(m) = self.hybrid.swap() {
             self.giveback.phases.fill_phases = m.last_fill_phases();
@@ -7917,10 +7965,20 @@ impl ElasticBody for Body38 {
         })
     }
 
+    /// A reset's give-back ([`KvGiveback::Reset`]) puts the whole card set back to the seed; a lent
+    /// room's fills the slots that came back and moves no expert on the card.
     fn seed_filled(&mut self) -> Result<(), GpuError> {
         let stream = Arc::clone(&self.engine);
         let t = Instant::now();
-        let report = HostServed::residency_reset(self, &stream)?;
+        let report = match self.giveback.mode() {
+            KvGiveback::Reset => HostServed::residency_reset(self, &stream)?,
+            KvGiveback::Off => {
+                self.residency_ready()?;
+                let filled = self.hybrid.swap_refill(&stream);
+                self.residency_moved()?;
+                Some(filled?)
+            }
+        };
         self.giveback.phases.seed = t.elapsed();
         if let Some(m) = self.hybrid.swap() {
             self.giveback.phases.seed_phases = m.last_reset_phases();
@@ -7970,6 +8028,104 @@ impl ElasticBody for Body38 {
 }
 
 impl Body38 {
+    /// The stage card's bytes the residency machine gives up for planes that would lie on the host
+    /// otherwise ([`crate::host::swap::SwapMachine::planes_bytes`]): under
+    /// `BLOOMERY_KV_HOST=experts`, which a load that cannot is refused at its open
+    /// ([`experts_make_room`]); 0 under any other word. An expert that makes way takes on the host
+    /// the room the plan counted there for the pages it makes way for.
+    ///
+    /// # Errors
+    ///
+    /// The machine's refusal to count what it holds.
+    pub fn planes_yield(&self) -> Result<u64, GpuError> {
+        match self.hybrid.swap() {
+            Some(m) if self.kv_levers.word == KvHost::Experts => m.planes_bytes(),
+            _ => Ok(0),
+        }
+    }
+
+    /// The room the experts lent the planes and have not back.
+    #[must_use]
+    pub fn kv_lent(&self) -> LentRoom {
+        self.lent
+    }
+
+    /// The positions whose pages the reset of the live sequence, its rows still counted, keeps
+    /// backed: what the give-back's mode says ([`KvGiveback::keeps`]), less where the experts lent
+    /// the planes room. That goes back at this reset once the load has run long enough without it
+    /// ([`LentRoom::ended`]), and then the sequences since keep what they used. A load of several slots
+    /// keeps the plan's floor alone while the room is out: the pages of a slot that waits are seen
+    /// by no other slot's reset, and free they can go back at any.
+    ///
+    /// # Errors
+    ///
+    /// The card's free bytes unreadable.
+    fn reset_within(&mut self) -> Result<usize, GpuError> {
+        self.lent_ends = false;
+        let mode = self.giveback.mode();
+        let within = mode.keeps(self.kv_floor, self.ran_short);
+        if self.lent.bytes() == 0 || mode == KvGiveback::Reset {
+            return Ok(within);
+        }
+        let floor = self.kv_floor.unwrap_or(0).min(self.ctx);
+        let reach = floor.max(self.held as usize);
+        let past = self.planes_past(reach);
+        let free = self.card_free(self.kv_levers.keep)?;
+        let spare = past + free.saturating_sub(self.kv_levers.keep.margin);
+        // A sequence that ran short needs more than the card had.
+        let spare = if self.ran_short { 0 } else { spare };
+        let ends = self.lent.ended(reach as u64, spare);
+        self.lent_ends = ends.is_some();
+        let keeps = match ends {
+            _ if self.slots_planned > 1 => floor,
+            Some(used) => usize::try_from(used).unwrap_or(usize::MAX),
+            None => usize::MAX,
+        };
+        Ok(within.min(keeps))
+    }
+
+    /// The room the experts lent, back where this reset said so ([`Body38::reset_within`]): the
+    /// slots they gave up backed again from what the card has past its margin and the pages the
+    /// floors of the slots still ask, `parked_keep` the other ones', and the warmest experts off
+    /// the card copied in ([`ElasticBody::seed_filled`]). What finds no room stays lent and waits
+    /// its time again.
+    ///
+    /// # Errors
+    ///
+    /// The card's free bytes unreadable, and a copy's failure after the slots are backed.
+    fn lent_back(&mut self, parked_keep: u64) -> Result<(), GpuError> {
+        if !std::mem::take(&mut self.lent_ends) {
+            return Ok(());
+        }
+        let t = Instant::now();
+        let floor = self.kv_floor.unwrap_or(0).min(self.ctx);
+        let live_keep: u64 = self.stores.iter().map(|s| s.unbacked_within(floor)).sum();
+        let keep = (self.kv_levers.keep.margin)
+            .saturating_add(live_keep)
+            .saturating_add(parked_keep);
+        let free = self.card_free(self.kv_levers.keep)?;
+        let rule = GiveBackRule::lent(self.lent.bytes());
+        let mut moves = Vec::new();
+        let done = give_back(self, LENT_SITE, (free, keep), rule, |e| moves.push(e));
+        self.lent.back(0);
+        self.giveback.extend(moves);
+        self.giveback.phases.body += t.elapsed();
+        done
+    }
+
+    /// A K/V fit's move or refusal kept for the seat's record: an elastic load's with its settles',
+    /// and with the resets' ([`Body38::take_giveback_moves`]) under `--kv-giveback reset` and, on a
+    /// load that is not elastic, under the word whose experts lend the planes room.
+    fn note_fit(&mut self, e: Elastic) {
+        let lends = self.elastic_moves.is_none() && self.kv_levers.word == KvHost::Experts;
+        if lends || self.giveback.mode() == KvGiveback::Reset {
+            self.giveback.push(e.clone());
+        }
+        if let Some(moves) = self.elastic_moves.as_mut() {
+            moves.push(e);
+        }
+    }
+
     /// Whether a reset restores what the sequence it ends demoted ([`KvGiveback`]); the setting
     /// a load starts with is [`KvGiveback::Off`].
     #[must_use]
@@ -8021,7 +8177,8 @@ impl Body38 {
         self.giveback.seeded()
     }
 
-    /// The moves recorded for `--kv-giveback reset`, oldest first, emptied by the call.
+    /// The moves of the K/V fits and of the resets' give-backs ([`Body38::note_fit`]), oldest
+    /// first, emptied by the call.
     pub fn take_giveback_moves(&mut self) -> Vec<Elastic> {
         self.giveback.take_moves()
     }
@@ -8071,6 +8228,7 @@ impl ChainBody for Body38 {
 
     /// The stores' pages through the common loop ([`Body38::fit_stores`]).
     fn grow(&mut self, pos: usize, rows: usize) -> Result<(), GpuError> {
+        self.lent.ran();
         self.fit_stores(pos, rows)
     }
 
@@ -8273,10 +8431,10 @@ impl ChainBody for Body38 {
     /// step first; the pages of the planes and the pooled keys past the rows
     /// the ended sequence reached give their memory back, as do the draft
     /// store's ([`Store38::settle`]), every page past the plan's floor of a
-    /// sequence whose growth was refused ([`KvGiveback::keeps`]) and, once no
-    /// parked slot has rows on the host, every page of the K/V stage and the host
-    /// pages of this slot's planes the card then has room for
-    /// ([`Body38::host_pages_back`]).
+    /// sequence whose growth was refused and those of a room the experts have
+    /// back ([`Body38::reset_within`]) and, once no parked slot has rows on the
+    /// host, every page of the K/V stage and the host pages of this slot's planes
+    /// the card then has room for ([`Body38::host_pages_back`]).
     /// Synchronizes: the engine stream waited for within
     /// [`crate::host::ENGINE_BOUND`] before zeroing the stores and at
     /// the end ([`crate::host::await_done`]).
@@ -8290,7 +8448,7 @@ impl ChainBody for Body38 {
         self.hybrid.settle(stream)?;
         self.giveback.phases.settle = t_settle.elapsed();
         crate::host::await_done(WHAT, || stream.query()).map_err(|e| self.hybrid.noted(e))?;
-        let within = (self.giveback.mode()).keeps(self.kv_floor, self.ran_short);
+        let within = self.reset_within()?;
         let t_clear = Instant::now();
         for s in &mut self.stores {
             if let Store38::Rec(rec) = s {
@@ -8354,7 +8512,7 @@ impl ChainBody for Body38 {
 
     fn reset_tail(&mut self, gpu: &Gpu, parked_keep: u64) -> Result<(), GpuError> {
         if self.giveback.mode() != KvGiveback::Reset {
-            return Ok(());
+            return self.lent_back(parked_keep);
         }
         let Some(floor) = self.kv_floor else {
             return Ok(());

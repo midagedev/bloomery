@@ -2064,7 +2064,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     LeverSpec {
         name: KV_HOST,
         class: Class::A,
-        kind: Kind::Words(&["off", "spill", "all"]),
+        kind: Kind::Words(&["off", "spill", "experts", "all"]),
         default: Unset::Means(
             "the load's own default: the Qwen3.8 server spill, `generate_qwen3moe` and GLM-5.4's tools \
              off, the card's own memory; a family whose stores are not rooms reads it unset, and the \
@@ -2079,9 +2079,14 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               what the pooled keys may still back \
               — the plan is `off`'s, growth past the floor is host pages once that is \
               reached, and a fit that runs out of host bytes names them \
-              (`GpuError::NoRoom`); a host page is cheaper than the residency machine freeing \
-              expert stacks for it, so under `spill` the machine's demote-for-bytes never \
-              runs for the planes. Unset, the Qwen3.8 server takes `spill` and \
+              (`GpuError::NoRoom`); under `spill` the residency machine's demote-for-bytes never \
+              runs for the planes. `experts` is opt-in: it is `spill`, its plan too, but the \
+              machine gives up card experts for a page before the page goes to the host, all but \
+              one in eight of a layer's; once the K/V has run some 1,024 steps without the room \
+              they gave, the next reset gives it back to them. It is refused by name on a load \
+              whose experts cannot make that room (another family, `BLOOMERY_RESIDENCY=off`, a card \
+              that shares the host's memory, a host K/V that takes host experts' room). Unset, the \
+              Qwen3.8 server takes `spill` and \
               `generate_qwen3moe` takes `off`. `all` is opt-in: it holds every plane page on \
               the host: the plan counts the planes at no card position, so the expert spread \
               gets their bytes as `BLOOMERY_KV_FLOOR`'s floor does (the pooled keys and the \
@@ -2093,7 +2098,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               (the indexer scans the pooled keys every step). Set with a numeric \
               `BLOOMERY_KV_FLOOR`, `all` is refused by name (it already plans at a zero floor; \
               two levers saying where the spread runs is ambiguous), and every load that \
-              declares no rooms refuses a set `spill` or `all` \
+              declares no rooms refuses a set `spill`, `experts` or `all` \
               by name (`KvUnroomed`) where it refuses `BLOOMERY_KV_FLOOR`; unset and `off` pass. The `plan` line prints `kv_host=` beside `kv_floor=`, and \
               the seat's `kv room` line names the host bytes the planes hold \
               (`kv_host_bytes`).",

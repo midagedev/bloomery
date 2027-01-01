@@ -186,6 +186,20 @@
 //!   bit; a prompt call over those rows then reads them in place, no card
 //!   copy of them and no slot withdrawn for one. Mutant: the store ignoring the lever, which makes the machine
 //!   withdraw for the pages instead.
+//! - `kvexperts` (`BLOOMERY_KV_HOST=experts`, a load of its own after the
+//!   kvspill clause's, its plan that one's; real tier only like the gate):
+//!   with the card squeezed until it refuses a page, a prompt call's planes
+//!   lie on the card in the room the machine's experts make for them, the
+//!   same top slots off every layer, and no byte of them on the host, where
+//!   the kvspill clause's load puts them. The squeeze let go, a clear leaves
+//!   that room the planes', and so do [`LENT_STEPS`] steps of a sequence
+//!   that does without it, none of which moves an expert; the clear after
+//!   them gives it back: no slot withdrawn, as many experts on the card in
+//!   every layer as the load put there, and a prompt call runs on them.
+//!   Mutants: `Body38::planes_yield` of 0, whose prompt call leaves the
+//!   planes on the host; `LentRoom::ended` answering at every clear, which
+//!   gives the room back at the first; `SwapMachine::refill` copying nothing,
+//!   which leaves the slots that came back empty.
 //! - `slots_drafted`: a drafted pass of two slots' verify rows folds each
 //!   slot's accepted rows — slot 0 keeping one of its three rows, slot 1
 //!   two of theirs — so the boundary that ends it reports 3 kept rows as
@@ -241,6 +255,7 @@ mod gate {
     use model::placement::Machine;
     use model::placement::PlanLevers;
     use model::placement::churn::ChurnPool;
+    use model::placement::elastic::LENT_STEPS;
     use model::placement::workstation::{CardSpec, HostRead, PLAN_ROOM};
     use runtime::swaprule::SwapRule;
     use runtime::{Out, Target, Verify, Want};
@@ -1723,8 +1738,8 @@ mod gate {
     }
 
     /// The sequence cleared and every withdrawn slot of every layer
-    /// restored, so the next run starts from the machine's full capacity: no
-    /// engine path restores a withdrawn tail (a reset leaves it withdrawn).
+    /// restored, so the next run starts from the machine's full capacity: a
+    /// reset of the load this clears leaves a withdrawn tail withdrawn.
     fn restore_all(s: &mut Session<Body38>) -> Result<(), GateError> {
         s.clear()?;
         take_passes(s)?;
@@ -1916,6 +1931,136 @@ mod gate {
         Ok(freed_ok && ids_ok && restored_ok && same_ok)
     }
 
+    /// The Qwen3.8 load of the `kvspill` and `kvexperts` clauses (`what` names
+    /// it): planned under `BLOOMERY_KV_HOST=word` at [`SPILL_CTX`] with no
+    /// floor, a residency machine over its card experts.
+    fn spill_load(
+        path: &Path,
+        inputs: &mut PlanInputs,
+        host: bloomery_levers::HostCfg,
+        (what, word): (&str, bloomery_levers::KvHost),
+    ) -> Result<Session<Body38>, GateError> {
+        let levers = PlanLevers {
+            kv_host: word,
+            ..PlanLevers::default()
+        };
+        // The page a host-capable room takes, which the plan's store
+        // rounding under the lever and the clause's spilled rooms read.
+        let spec = tier::real_card(Place::A.on(&bloomery_gpu::census()?)?.card_specs()?[0]);
+        inputs.kv_host_page = Some(bloomery_gpu_gates::generate::stage_host_page(spec)?);
+        let ub = ubatch_for(SPILL_CTX)?;
+        let machine = residency_machine_under(inputs, ub, &levers)?;
+        let residency = {
+            let plan = plan_under_at(inputs, &machine, &levers, SPILL_CTX)?;
+            residency_of(&plan).ok_or(
+                "the spill plan's card experts leave no layer the machine's pinned, spare and one \
+                 that moves",
+            )?
+        };
+        let t0 = Instant::now();
+        let mut s = Session::from_model(
+            open_under_at(
+                path,
+                inputs,
+                machine,
+                (residency, &levers),
+                host,
+                SPILL_CTX,
+                ub,
+            )?,
+            SPILL_CTX as u32,
+        );
+        let b = s.model_mut().body_parts(NAME)?.2;
+        b.log_residency(0);
+        b.set_split_walk(SplitWalk::Off)?;
+        take_passes(&mut s)?;
+        println!(
+            "{what}: {} at a context of {SPILL_CTX} under {}, load in {:.1} s",
+            word_of(&residency),
+            word.name(),
+            t0.elapsed().as_secs_f64()
+        );
+        Ok(s)
+    }
+
+    /// The experts each layer with a slot map holds on the stage card.
+    fn on_card(s: &Session<Body38>) -> Result<Vec<usize>, GateError> {
+        let map = s.model().body(NAME)?.hybrid().slots();
+        (map.layers())
+            .map(|l| Ok(map.on_card(l)?))
+            .collect::<Result<_, GateError>>()
+    }
+
+    /// `kvexperts` (module doc): the experts lend the planes card room before
+    /// the host takes a page of them, and have it back at the first clear
+    /// after the load has run [`LENT_STEPS`] steps without it.
+    fn kvexperts_clause(
+        path: &Path,
+        inputs: &mut PlanInputs,
+        host: bloomery_levers::HostCfg,
+    ) -> Result<bool, GateError> {
+        if Place::A.on(&bloomery_gpu::census()?)?.card_specs()?[0].integrated {
+            println!("kvexperts: the card shares the host's memory, where the word is refused");
+            return Ok(true);
+        }
+        let word = ("kvexperts", bloomery_levers::KvHost::Experts);
+        let mut s = spill_load(path, inputs, host, word)?;
+        let ids = prose_ids("qwen4exp", FLOOR_PROMPT)?;
+        // What the driver takes at a load's first launches is taken before the squeeze, and the
+        // second clear of two gives the prompt's pages back.
+        s.prompt(&ids, Want::Argmax)?;
+        s.clear()?;
+        s.clear()?;
+        let loaded = on_card(&s)?;
+        let gives = s.model().body(NAME)?.planes_yield()?;
+        let held = squeeze(s.model().gpu())?;
+        s.prompt(&ids, Want::Argmax)?;
+        let taken = withdrawn_slots(&s)?;
+        let k = taken.first().map_or(0, |&(_, k)| k);
+        let body = s.model().body(NAME)?;
+        let ((card, hosted), lent) = (body.kv_planes_room(), body.kv_lent().bytes());
+        let took = k > 0 && taken.iter().all(|&(_, w)| w == k) && (1..=gives).contains(&lent);
+        let take_ok = took && card > 0 && hosted == 0;
+        println!(
+            "kvexperts: {} ids with no page left: {k} slots a layer over {} layers lent the planes \
+             {lent} B of the {gives} B they give {took}; the planes hold {card} B on the card and \
+             {hosted} B on the host (want 0): {}",
+            ids.len(),
+            taken.len(),
+            verdict(take_ok)
+        );
+        drop(held);
+
+        s.clear()?;
+        let kept = withdrawn_slots(&s)? == taken;
+        let mut next = s.prompt(&ids, Want::Argmax)?.argmax();
+        for _ in 0..LENT_STEPS {
+            next = s.step(next, Want::Argmax)?.argmax();
+        }
+        let still = withdrawn_slots(&s)? == taken;
+        s.clear()?;
+        let b = s.model_mut().body_parts(NAME)?.2;
+        let (out, phases) = (b.kv_lent().bytes(), b.kv_giveback_phases());
+        for e in &b.take_giveback_moves() {
+            println!("kvexperts: {e:?}");
+        }
+        let back = withdrawn_slots(&s)?.iter().all(|&(_, w)| w == 0);
+        let now = on_card(&s)?;
+        let filled = now == loaded;
+        let back_ok = kept && still && back && filled && out == 0;
+        println!(
+            "kvexperts: the first clear left the room the planes' {kept}, and so did {LENT_STEPS} \
+             steps without it {still}; the clear after them: {out} B still lent (want 0), no slot \
+             withdrawn {back}, {} experts on the card of the load's {} {filled}: {}",
+            now.iter().sum::<usize>(),
+            loaded.iter().sum::<usize>(),
+            verdict(back_ok)
+        );
+        println!("kvexperts: that clear {}", phases.words());
+        s.prompt(&ids, Want::Argmax)?;
+        Ok(take_ok && back_ok)
+    }
+
     /// The `kvspill` clause's store context: at it a selecting store's plane
     /// buffers hold whole pages past the reach of its first run — every
     /// head's rows through a [`FLOOR_PROMPT`]-id prompt and [`STREAM_STEPS`]
@@ -1954,45 +2099,9 @@ mod gate {
         inputs: &mut PlanInputs,
         host: bloomery_levers::HostCfg,
     ) -> Result<bool, GateError> {
-        let levers = PlanLevers {
-            kv_host: bloomery_levers::KvHost::Spill,
-            ..PlanLevers::default()
-        };
-        // The page a host-capable room takes, which the plan's store
-        // rounding under the lever and the clause's spilled rooms read.
-        let spec = tier::real_card(Place::A.on(&bloomery_gpu::census()?)?.card_specs()?[0]);
-        inputs.kv_host_page = Some(bloomery_gpu_gates::generate::stage_host_page(spec)?);
-        let ub = ubatch_for(SPILL_CTX)?;
-        let machine = residency_machine_under(inputs, ub, &levers)?;
-        let residency = {
-            let plan = plan_under_at(inputs, &machine, &levers, SPILL_CTX)?;
-            residency_of(&plan).ok_or(
-                "the spill plan's card experts leave no layer the machine's pinned, spare and one \
-                 that moves",
-            )?
-        };
-        let t0 = Instant::now();
-        let mut s = Session::from_model(
-            open_under_at(
-                path,
-                inputs,
-                machine,
-                (residency, &levers),
-                host,
-                SPILL_CTX,
-                ub,
-            )?,
-            SPILL_CTX as u32,
-        );
-        let b = s.model_mut().body_parts(NAME)?.2;
-        b.log_residency(0);
-        b.set_split_walk(SplitWalk::Off)?;
-        take_passes(&mut s)?;
-        println!(
-            "kvspill: {} at a context of {SPILL_CTX} under spill, load in {:.1} s",
-            word_of(&residency),
-            t0.elapsed().as_secs_f64()
-        );
+        let integrated = Place::A.on(&bloomery_gpu::census()?)?.card_specs()?[0].integrated;
+        let word = ("kvspill", bloomery_levers::KvHost::Spill);
+        let mut s = spill_load(path, inputs, host, word)?;
         let ids = prose_ids("qwen4exp", FLOOR_PROMPT)?;
         let run = |s: &mut Session<Body38>, steps: usize| -> Result<Vec<u32>, GateError> {
             let mut next = s.prompt(&ids, Want::Argmax)?.argmax();
@@ -2036,7 +2145,7 @@ mod gate {
         // An integrated card reads its planes in place and holds no copy.
         let in_place = match (stage, read) {
             (Some(st), Some(read)) => st.mapped == 0 && read == "no-room",
-            _ => spec.integrated,
+            _ => integrated,
         };
         let stage_ok = in_place && withdrawn.iter().all(|&(_, w)| w == 0);
         println!(
@@ -2367,10 +2476,11 @@ mod gate {
         pass &= slots_drafted_clause(&mut s, &ids)?;
         pass &= commit_counts_clause(&mut s, &ids)?;
         // The card holds one load: the floored plan's own comes after the
-        // slots clauses', and the spilled one's after it.
+        // slots clauses', and the two spilled ones' after it.
         drop(s);
         pass &= kvfloor_clause(path, &inputs, host, ub)?;
         pass &= kvspill_clause(path, &mut inputs, host)?;
+        pass &= kvexperts_clause(path, &mut inputs, host)?;
 
         if pass {
             println!("{NAME}: every clause passed");

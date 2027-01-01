@@ -523,7 +523,7 @@ pub struct PlanInputs<H> {
     /// The engine the refusals that name one name.
     engine: &'static str,
     /// The page a host-capable room takes on the stage card (`gpu`'s `host_page`): what a plan
-    /// under `BLOOMERY_KV_HOST` `spill` or `all` counts the host-able rooms' pages at
+    /// under any `BLOOMERY_KV_HOST` but `off` counts the host-able rooms' pages at
     /// ([`kv_host_room`]) and rounds them at ([`room_padding`]); a plan under either with none
     /// is refused by name. `None` unset and under `off`: a binary that plans under the lever
     /// reads it once and sets it, as a gate sets [`PlanInputs::room`].

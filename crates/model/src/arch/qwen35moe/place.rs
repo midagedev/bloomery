@@ -482,7 +482,7 @@ impl PlanInputs {
         }
         let host_page = match kv {
             KvHost::Off => None,
-            KvHost::Spill | KvHost::All => Some(self.kv_host_page_of()?),
+            KvHost::Spill | KvHost::Experts | KvHost::All => Some(self.kv_host_page_of()?),
         };
         let rooms = self.rooms_declared()?;
         let past = || PlacementError::CardBytesPastU64 {
@@ -563,7 +563,7 @@ impl PlanInputs {
                 };
                 Ok(Some((bytes, at_floor)))
             }
-            KvHost::Spill => {
+            KvHost::Spill | KvHost::Experts => {
                 let Some(rooms) = self.kv.rooms() else {
                     return Ok(None);
                 };
@@ -599,7 +599,7 @@ impl PlanInputs {
         };
         if !plan.machine.tiers.is_empty()
             || plan.machine.unified().is_some()
-            || plan.kv_host != KvHost::Spill
+            || !plan.kv_host.spills()
             || plan.kv_floor.is_none()
         {
             return Ok(None);
@@ -3453,6 +3453,12 @@ impl KvBytes for KvLayout {
     fn host_yields(&self) -> bool {
         self.rooms.as_ref().is_some_and(PosLayout::host_capable)
     }
+
+    /// The same planes' room is made by the card experts of the body's residency machine
+    /// (`Body38`'s `KvRoomBody::fit_yield`).
+    fn experts_give(&self) -> bool {
+        self.rooms.as_ref().is_some_and(PosLayout::host_capable)
+    }
 }
 
 // ------------------------------------------------------------- the MTP draft
@@ -5449,6 +5455,18 @@ mod tests {
             (4_096, 0, past_floor)
         );
         assert!(grow.yields.is_empty(), "the room pages no expert");
+        // The card's experts making room for the pages is the load's: it plans as `spill`, the host
+        // room for the pages past the floor what an expert that made way for one takes there.
+        let experts = plan(
+            &inputs,
+            &machine,
+            &levers(KvHost::Experts, Some(4_096)),
+            card,
+        );
+        assert_eq!(
+            (experts.host.kv_host_bytes, &experts.n_l),
+            (past_floor, &spill.n_l)
+        );
         for (host, floor, why) in [
             (KvHost::Off, Some(4_096), "no host backing"),
             (KvHost::Spill, None, "no floor in force"),

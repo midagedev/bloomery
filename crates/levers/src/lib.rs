@@ -4463,21 +4463,45 @@ pub enum KvHost {
     /// free bytes would fall below the plan's margin (or the driver cannot
     /// make the card's for lack of free bytes). The plan is [`KvHost::Off`]'s.
     Spill,
+    /// [`KvHost::Spill`], the plan too, but for a card the margin would be passed on: the residency
+    /// machine's card experts make room for the page first, and it is backed on the host past what
+    /// they give.
+    Experts,
     /// Every plane page on the host: the plan counts the planes at no card
     /// position and against its host room instead.
     All,
 }
 
 impl KvHost {
-    /// The word the lever takes ([`KV_HOST`]'s three spellings), or `None` on
+    /// The word the lever takes ([`KV_HOST`]'s four spellings), or `None` on
     /// any other — the kind refuses it by name before this runs.
     #[must_use]
     pub fn parse(word: &str) -> Option<KvHost> {
         match word {
             "off" => Some(KvHost::Off),
             "spill" => Some(KvHost::Spill),
+            "experts" => Some(KvHost::Experts),
             "all" => Some(KvHost::All),
             _ => None,
+        }
+    }
+
+    /// Whether the planes' pages go to the card while it has room and to the host past that
+    /// ([`KvHost::Spill`], [`KvHost::Experts`]): the two differ in who makes the room.
+    #[must_use]
+    pub const fn spills(self) -> bool {
+        matches!(self, KvHost::Spill | KvHost::Experts)
+    }
+
+    /// The backing of a load whose word is `self`, `set` by the user or the load's own default, where
+    /// the card's experts `can` make room for a page or not: a default [`KvHost::Experts`] is
+    /// [`KvHost::Spill`] where they cannot. A set one stays, for the load to refuse by name, and no
+    /// other word moves.
+    #[must_use]
+    pub const fn on(self, set: bool, can: bool) -> KvHost {
+        match self {
+            KvHost::Experts if !set && !can => KvHost::Spill,
+            word => word,
         }
     }
 
@@ -4487,6 +4511,7 @@ impl KvHost {
         match self {
             KvHost::Off => "off",
             KvHost::Spill => "spill",
+            KvHost::Experts => "experts",
             KvHost::All => "all",
         }
     }

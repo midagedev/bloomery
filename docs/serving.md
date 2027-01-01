@@ -178,9 +178,21 @@ set is never cut: one that does not fit is refused by name, with the largest one
 levers unset it spreads its routed experts at a floor of 8,192 positions (`BLOOMERY_KV_FLOOR`; a context of 8,192 or fewer
 has none) and backs a K/V page on the host once the card's free bytes would fall below the plan's margin
 (`BLOOMERY_KV_HOST=spill`). The rest of the card holds experts, and a sequence that grows past the floor pays host
-pages instead of an expert's room. `BLOOMERY_KV_FLOOR=off` and `BLOOMERY_KV_HOST=off` give the plan of the whole
-context on the card's own memory; `BLOOMERY_KV_HOST=all` (every plane page on the host) is opt-in. The `plan` line
-prints `kv_floor=` and `kv_host=`. Where the backing is `spill`, you set no cache format and the f16 cache would not stay
+pages instead of an expert's room. `BLOOMERY_KV_HOST=experts` (opt-in) is `spill` with one step before the host: the
+residency machine gives up card experts for the page, down to one in eight of a layer's, and only past that does a page
+go to the host. The `elastic give-back site=fit` lines name what they gave. The experts have that room back at a reset
+(a new conversation's, a `POST /cache/clear`'s) once the server has run 1,024 steps without needing it, which an
+`elastic fill site=lent` line and a `kv_giveback reset` line with the phases of its wall say. None of it goes back
+earlier, or while a request runs: the experts of a 2 MiB page gain a step some 0.24 us and bringing them back takes
+0.26 ms [derived], so a return at every reset would cost more than it gains. A load whose experts
+cannot make the room (another family, `BLOOMERY_RESIDENCY=off`, a card that shares the host's memory) refuses the word
+by name. Measured with every prompt run as ubatches, as under `BLOOMERY_BULK_PROMPT=off`, on an RTX 5090
+(Qwen3.8-Flash-Next at the GSQ-RCO IQ3_XXS file, `--ctx-size 131072`, two runs each), 38,987 ids read at 4,015-4,050
+tok/s under `experts` and 730 under `spill`, 129,736 ids at 3,690-3,740 and 514, and the 384 tokens after them ran at
+238-256 and 213 tok/s against 179-186 and 150. A prompt that reads whole layers (section 5) has the K/V that lies on the
+host copied into room the card's experts lend for the call, under either word; the decode after it reads the host.
+`BLOOMERY_KV_FLOOR=off` and `BLOOMERY_KV_HOST=off` give the plan of the whole context on the card's own memory;
+`BLOOMERY_KV_HOST=all` (every plane page on the host) is opt-in. The `plan` line prints `kv_floor=` and `kv_host=`. Where the backing is `spill`, you set no cache format and the f16 cache would not stay
 on the card for a whole slot, one `kv spill` line at the load says from about which position of a slot K/V pages go
 to the host (`on_card_positions=`; past it a prompt long enough to pay for it reads them through a card copy,
 `kv stage`, and the decode and shorter prompts read them on the host), the host bytes at the slot's context with that
@@ -1554,9 +1566,10 @@ the sequence before its prompt, and when that request leaves before it runs, the
 serving defaults), and a sequence that grows past it takes card room from experts: the residency machine demotes card
 experts to the host for its K/V pages (on `qwen38` and `ds41`, where selected K/V planes default to
 `BLOOMERY_KV_HOST=spill`, K/V planes spill to host RAM past the card margin without demoting experts unless
-`BLOOMERY_KV_HOST=off` keeps them on the card or card-only rooms exhaust VRAM; `inkling2`, `hy4`,
+`BLOOMERY_KV_HOST=off` or, on `qwen38`, `experts` keeps them on the card or card-only rooms exhaust VRAM; `inkling2`, `hy4`,
 `kimik3`, `glmloop` and `ling33` back their K/V rooms on the card). With `off`, a reset leaves the pool as the sequence left it, so the next, shorter request
-runs with fewer experts on the card until the server stops. With `reset`, the reset that ends a sequence (including
+runs with fewer experts on the card until the server stops, or under `BLOOMERY_KV_HOST=experts` until the room has gone
+unused long enough (section 3). With `reset`, the reset that ends a sequence (including
 `POST /cache/release` on an idle slot) gives the K/V pages past the floor back, backs the demoted experts' slots again
 and copies their experts in from the host, so the next sequence starts with the plan's pool (`POST /cache/release`
 reports the restored bytes in `"gave_back"`). Seats without a K/V floor refuse `reset` by name in the support table's

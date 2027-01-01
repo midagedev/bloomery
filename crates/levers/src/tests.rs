@@ -1524,7 +1524,21 @@ fn draft_store_cap_takes_positions_and_a_binary_that_leaves_it_out_refuses_it() 
     assert!(e.to_string().contains(DRAFT_STORE_CAP), "{e}");
 }
 
-/// `BLOOMERY_KV_HOST` takes one of `off`, `spill` and `all`, unset is `off`
+/// An `experts` nobody set gives way to `spill` where no expert can make room; a set one stands, for
+/// the load to refuse by name, and no other word moves.
+///
+/// FAIL-first: a rule that reads `can` alone answers `spill` for the set word.
+#[test]
+fn a_default_of_experts_is_spill_where_no_expert_can_make_room() {
+    assert_eq!(KvHost::Experts.on(false, false), KvHost::Spill);
+    assert_eq!(KvHost::Experts.on(true, false), KvHost::Experts);
+    assert_eq!(KvHost::Experts.on(false, true), KvHost::Experts);
+    for word in [KvHost::Off, KvHost::Spill, KvHost::All] {
+        assert_eq!(word.on(false, false), word, "{word:?}");
+    }
+}
+
+/// `BLOOMERY_KV_HOST` takes one of `off`, `spill`, `experts` and `all`, unset is `off`
 /// for a load that takes no default of its own ([`Levers::kv_host`]), a value the kind does
 /// not take names the lever, and a binary that leaves the lever out refuses
 /// it set — the refusal every family whose stores are not rooms gives it.
@@ -1547,10 +1561,16 @@ fn kv_host_takes_a_backing_word_and_a_binary_that_leaves_it_out_refuses_it() {
     for (word, kv) in [
         ("off", KvHost::Off),
         ("spill", KvHost::Spill),
+        ("experts", KvHost::Experts),
         ("all", KvHost::All),
     ] {
         assert_eq!(host(&[(KV_HOST, word)]).unwrap(), kv, "{word}");
         assert_eq!(kv.name(), word, "{word}");
+        assert_eq!(
+            kv.spills(),
+            matches!(word, "spill" | "experts"),
+            "{word}: both put a page on the card first and on the host past its room"
+        );
     }
     for bad in ["host", "card", "ALL", "0", ""] {
         let Err(e) = host(&[(KV_HOST, bad)]) else {
@@ -1558,7 +1578,7 @@ fn kv_host_takes_a_backing_word_and_a_binary_that_leaves_it_out_refuses_it() {
         };
         let text = e.to_string();
         assert!(
-            text.contains(KV_HOST) && text.contains("off, spill, all"),
+            text.contains(KV_HOST) && text.contains("off, spill, experts, all"),
             "{bad}: {text}"
         );
     }

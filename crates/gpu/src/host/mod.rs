@@ -2149,6 +2149,32 @@ impl<H: HostExperts> HostTier<H> {
         m.fill_bytes(bytes)
     }
 
+    /// Experts copied into the empty slots a fill backed, on `stream` once its work has drained
+    /// ([`swap::SwapMachine::refill`]): the card set and the rule's counts stay, and so does the
+    /// open call's tally. Refused by name on a load that runs no machine.
+    pub fn swap_refill(&mut self, stream: &CudaStream) -> Result<swap::ResetReport, GpuError> {
+        const WHAT: &str = "HostTier::swap_refill";
+        let Some(m) = self.swap.as_mut() else {
+            return Err(GpuError::state(
+                WHAT,
+                "a residency machine: the load runs none, so no slot is empty",
+            ));
+        };
+        let deadline = m.deadline();
+        drain_within(
+            stream,
+            deadline,
+            "HostTier::swap_refill: the engine stream before the copies",
+        )?;
+        let r = m.refill(stream, &mut self.slots)?;
+        drain_within(
+            stream,
+            deadline,
+            "HostTier::swap_refill: the engine stream after the copies",
+        )?;
+        Ok(r)
+    }
+
     pub fn swap_restore_tail(&mut self, layer: usize, k: usize) -> Result<(), GpuError> {
         let Some(m) = self.swap.as_mut() else {
             return Err(GpuError::state(
