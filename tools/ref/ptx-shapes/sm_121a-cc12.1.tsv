@@ -1219,3 +1219,15 @@ generate_ds41 kda_delta_records 0 0
 generate_ds41 kda_delta_settle 0 0
 generate_ds41 sigmoid_grouped_128_4_router 0 0
 generate_ds41 sigmoid_grouped_128_4_router_pick 0 0
+# PIN(2027-01-01): the mixes whose weights are on their way before they wait (crates/gpu/src/hc_gated/ahead.rs hc_ahead_{norm_4,down_bf16_4,up_mix_bf16_4}; crates/gpu/src/hc_narrow.rs hc_narrow_{norm,up_mix}_ahead_4): unmeasured on this arch/capability; strict 0/0 pins until a scan reads them, not a measured no-spill claim.
+generate_ds41 hc_ahead_down_bf16_4 0 0
+generate_ds41 hc_ahead_norm_4 0 0
+generate_ds41 hc_ahead_up_mix_bf16_4 0 0
+generate_ds41 hc_narrow_norm_ahead_4 0 0
+generate_ds41 hc_narrow_up_mix_ahead_4 0 0
+# PIN(2027-01-01): l2_ask (crates/gpu/src/l2_ask.rs), prefetch hints over a front's lines: unmeasured on this arch/capability; strict 0/0 pins until a scan reads it, not a measured no-spill claim.
+generate_ds41 l2_ask 0 0
+# PIN(2027-01-01): the narrow hyper-connection mix (crates/gpu/src/hc_narrow.rs): unmeasured on this arch/capability; strict 0/0 pins until a scan reads them.
+generate_ds41 hc_narrow_down_4 0 0
+generate_ds41 hc_narrow_norm_4 0 0
+generate_ds41 hc_narrow_up_mix_4 0 0
