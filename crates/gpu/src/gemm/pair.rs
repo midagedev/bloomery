@@ -521,6 +521,11 @@ macro_rules! pair_entries {
     ($($entry:ident, $prepare:ident: $R:ident, $bb:literal, $ty:ident;)*) => {
         $( const _: () = assert!(<$R as WideRow>::BB == $bb); )*
 
+        /// The types with an entry here, which are those [`pair_mean_cols`] gives a number of columns.
+        #[cfg(test)]
+        const ENTRY_TYPES: &[GemmWeight] = &[$(GemmWeight::$ty),*];
+        $( const _: () = assert!(pair_mean_cols(GemmWeight::$ty).is_some()); )*
+
         #[allow(
             dead_code,
             reason = "#[cuda_module] derives an `_unchecked` launcher per entry that no caller uses"
@@ -926,8 +931,24 @@ mod tests {
             no_pairs([a, a], [1, most + 1], false, false),
             no_pairs([a, a], [1, 1], true, false),
             no_pairs([a, a], [1, 1], false, true),
+            no_pairs([GemmWeight::Q4K; 2], [1, 1], false, false),
+            no_pairs([GemmWeight::Q5K; 2], [1, 1], false, false),
         ] {
             assert!(none.is_some());
         }
+    }
+
+    /// The rule asks for no type's pairs that the entries below do not have, and every entry is asked for.
+    #[test]
+    fn the_rules_types_are_the_entries() {
+        use GemmWeight::*;
+        let all = [
+            Q2K, Q3K, Q4K, Q5K, Q6K, Iq2Xxs, Iq2Xs, Iq2S, Iq1S, Iq1M, Q1_0, Iq3Xxs, Iq3S, Iq4Xs,
+        ];
+        for ty in all {
+            let (rule, entry) = (pair_mean_cols(ty).is_some(), ENTRY_TYPES.contains(&ty));
+            assert_eq!(rule, entry, "{ty:?}");
+        }
+        assert!(ENTRY_TYPES.iter().all(|ty| all.contains(ty)));
     }
 }

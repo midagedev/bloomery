@@ -36,7 +36,8 @@ const _: () = assert!(PAIR_THREADS == 512 && GEMM_NT == 8);
 /// The mean columns an expert of the layer from which [`RoutedForm::Rule`] takes the pairs for a gate and up of
 /// `ty`, `None` for a type that has no such entry: the fewest at which they took at most 0.94 of the tiles' time on
 /// an RTX 5090, of 32 (half a tile), 160 and 640 (`gate_gemm --bench-arm gate_up_pair_<type>_<columns>`). At
-/// every one of them Q4_K's pairs took 1.16 to 1.40 times the tiles' time and Q5_K's 1.01 to 1.27.
+/// every one of them Q4_K's pairs took 1.16 to 1.40 times the tiles' time and Q5_K's 1.01 to 1.27. The other cards with
+/// native FP4 products (GB10) take the same numbers, which are not measured there.
 #[must_use]
 pub const fn pair_mean_cols(ty: GemmWeight) -> Option<usize> {
     match ty {
@@ -308,6 +309,7 @@ pub enum RoutedForm {
     /// layer, [`DOWN_PAIR_MEAN_COLS`] for a down; the tiles otherwise.
     Rule,
     /// The launches over pairs of tiles, refused by name where there is no entry. A gate and up: two types, a
+    /// type the tiles take less time for ([`pair_mean_cols`]), a
     /// stack a 32-bit offset does not address, every slot's SwiGLU, or a down that reads the native FP4 form. A
     /// down: weights that are neither Q2_0 nor IQ4_NL file blocks, or such a stack.
     Pairs,

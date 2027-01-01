@@ -3575,7 +3575,9 @@ impl DownForm {
 }
 
 /// The most columns at which a cut row's parts run in the fine tile: the widest
-/// measured at which it takes less time than the whole one ([`DownForm::of`]).
+/// measured at which it takes less time than the whole one ([`DownForm::of`]),
+/// on an RTX 5090. A card of fewer multiprocessors crosses over at fewer
+/// columns [derived]; none is measured.
 const FINE_MOST: usize = 1_024;
 
 /// [`HcWideKernels::enqueue_down`]'s arguments: the BF16 down
