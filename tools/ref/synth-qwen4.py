@@ -70,8 +70,13 @@ N_VOCAB = 248320
 NAME_ROUTED = "qwen4exp-synth4-routed.gguf"
 ROUTED = {0: (42, 10), 1: (11, 11), 2: (10, 42), 3: (42, 12)}
 ROUTED_DOWN_SCALE = 16.0
-# (PIN(2026-12-31): measured by `--routed --print-sha` on the first run.)
-EXPECTED_SHA256_ROUTED = "4ee9531580225ae2e5009a5f733f877479ed45fb18d610988dca5cc13caf03d7"
+# PIN(2027-01-01): measured by `--routed --print-sha` on a Mac, where the generator before it gave its own pin (4ee95315...).
+# It differs from that file in the sign bit of the Q2_0 blocks' scales alone (`quant`). With every scale positive, layer
+# 2's Q2_0 down wrote its rounding into the sum of a stream's values and layer 3's Q2_0 gate and up read that sum in every
+# row, 0.41 * sqrt(2048) = 18 times what they read of any other direction: rounding alone put a row of the ubatch walk
+# 0.35 to 1.2 from the step's (the narrow gate's clause (g), band 0.136, read 0.543), and a swapped gate and up in layer 3
+# left the middle row at 0.11. [derived: a numpy forward of both files] With the signs drawn, rounding reads 0.060 to 0.066.
+EXPECTED_SHA256_ROUTED = "36a700d03f46644c4e93516e594b8d6695495966aa8008cbe9497cdb87edd494"
 
 # ggml tensor types used below -> (elements per block, bytes per block).
 F32, F16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16, Q2_0 = 0, 1, 8, 10, 11, 12, 13, 14, 20, 30, 42
@@ -382,7 +387,11 @@ def ssm_a(name, n):
 
 
 def quant(name, ty, blocks, wide=1.0):
-    """Random block payloads, each block's f16 scale fields set to finite values for weights near SD (`wide` times it)."""
+    """Random block payloads, each block's f16 scale fields set to finite values for weights near SD (`wide` times it).
+
+    A Q2_0 block's four codes are the values -1, 0, 1 and 2 of its scale, half a scale each on the mean, so its scale's
+    sign is drawn too: with one sign, every row of a stack would hold the same mean, and a routed gate and up would read
+    the sum of their input in every row at once."""
     el, by = BLOCK[ty]
     out = bytearray(stream(name, blocks * by))
     if ty == Q2_K:
@@ -409,7 +418,9 @@ def quant(name, ty, blocks, wide=1.0):
     for col, v in scales:
         lo, hi = struct.pack("<e", v)
         out[col::by] = bytes([lo]) * blocks
-        out[col + 1::by] = bytes([hi]) * blocks
+        # The payload's own top bit is the drawn sign.
+        high = bytes(hi | (b & 0x80 if ty == Q2_0 else 0) for b in range(256))
+        out[col + 1::by] = out[col + 1::by].translate(high)
     return bytes(out)
 
 
