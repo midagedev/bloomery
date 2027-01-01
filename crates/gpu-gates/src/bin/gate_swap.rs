@@ -60,8 +60,9 @@
 //!   the same history (its mutant: the rule's clock counting passes).
 //! - eager: the trace under the `eager` word's own parameters (a plan at every
 //!   pass, flips live at the next boundary, every row a pass ran counted),
-//!   with the copies prompt and with the staging window closed: both runs'
-//!   values are clean, the same and a static replay's, every flip lands one
+//!   with the copies prompt, with the staging window closed, and with every
+//!   boundary made ahead of its pass, where the lane stages side by side: the
+//!   runs' values are clean, the same and a static replay's, every flip lands one
 //!   boundary after the one that made it, and the flips are an independent
 //!   rule's under those parameters and not the rule's that counts the kept
 //!   rows alone (its mutants: the word at the model's live delay; the
@@ -138,7 +139,12 @@
 //!   landing opened several at once (`peak_open` 2 or more), the held run
 //!   with the prompt run's values and every landing late (its mutants: the
 //!   receive lock released before a window job's stage; a job's gate judged
-//!   outside the lock — each a `peak_window` past 1).
+//!   outside the lock — each a `peak_window` past 1). With every boundary made
+//!   ahead and its jobs given the time to stage before the launch, the `eager`
+//!   word's machine stages them several at once (`peak_open` 2 or more) with
+//!   no landing late, and c1's, whose flips land later, one at a time
+//!   (`peak_open` 0) (its mutants: the time between two passes never said to
+//!   the lane; said whatever the live delay).
 //! - lane-c: a pick of more admits than the ring holds, its copies held on
 //!   the copy stream while the lane stages, leaves every admitted slot with
 //!   its admit's bytes once released: a job that takes a ring slot again
@@ -443,6 +449,10 @@ mod gate {
     /// thread's wake from the receive lock, so a job the lane takes while
     /// another stages overlaps it.
     const PACE: Duration = Duration::from_millis(5);
+    /// What the between clause gives a boundary's jobs before the launch: the
+    /// pace of every job one boundary can make (a spare a layer), one after
+    /// another, twice over.
+    const BETWEEN: Duration = Duration::from_millis(5 * 2 * L as u64);
     const DELAY: u64 = 3;
     /// Copy stream commands the queue arm's source adds to each part it
     /// copies: one job then carries thousands and a reset's seed copies tens
@@ -1856,12 +1866,14 @@ mod gate {
     /// (the first made), the graph, the ids noted and the pass's end, the
     /// next pass's boundary made ahead ([`SwapMachine::boundary_ahead`]),
     /// then the bounded drain and the readback, the value read against the
-    /// map the pass ran on.
+    /// map the pass ran on. A boundary made ahead that made flips is given
+    /// `rest` before its launch.
     fn drive_ahead(
         gpu: &Gpu,
         run: &mut Run,
         trace: &Trace,
         passes: Range<usize>,
+        rest: Duration,
     ) -> Result<(), GateError> {
         let stream = gpu.stream();
         let delay = run.delay;
@@ -1890,7 +1902,11 @@ mod gate {
             m.end_pass(&mut tally, KeptRows::prefix(*kept))?;
             let ran_on = run.slots.clone();
             if p + 1 < end {
-                pre = Some(m.boundary_ahead(stream, &mut run.slots)?);
+                let made = m.boundary_ahead(stream, &mut run.slots)?;
+                if made.made > 0 {
+                    std::thread::sleep(rest);
+                }
+                pre = Some(made);
             }
             drain(gpu).map_err(|e| format!("pass {p}: {e}"))?;
             let out = run.card.read(gpu)?;
@@ -1918,7 +1934,7 @@ mod gate {
     ) -> Result<bool, GateError> {
         let stream = gpu.stream();
         let mut r = plain(gpu, pm, Faults::default(), DELAY)?;
-        drive_ahead(gpu, &mut r, trace, 0..PASSES)?;
+        drive_ahead(gpu, &mut r, trace, 0..PASSES, Duration::ZERO)?;
         let same = r.err.is_none()
             && r.values.len() == PASSES
             && fnvs(&r.values) == fnvs(&a.values)
@@ -2438,6 +2454,16 @@ mod gate {
         Ok(ok)
     }
 
+    /// The `eager` word of this gate's pinned count, and its parameters at
+    /// this gate's live delay.
+    fn eager_params() -> Result<(String, SwapParams), GateError> {
+        let word = bloomery_levers::RuleSet::Eager.word(PINNED, 1);
+        let (params, _) = Residency::parse(&word)?
+            .params(DELAY)
+            .ok_or("gate_swap: the eager word runs no machine")?;
+        Ok((word, params))
+    }
+
     /// The machine under the `eager` word's parameters, whose flips land a
     /// boundary after the one that makes them, prompt and with the staging
     /// window closed for the whole run.
@@ -2446,10 +2472,7 @@ mod gate {
         pm: &probe_kernels::LoadedModule,
         trace: &Trace,
     ) -> Result<bool, GateError> {
-        let word = bloomery_levers::RuleSet::Eager.word(PINNED, 1);
-        let (params, _) = Residency::parse(&word)?
-            .params(DELAY)
-            .ok_or("gate_swap: the eager word runs no machine")?;
+        let (word, params) = eager_params()?;
         let mut runs = Vec::new();
         for copies in [Copies::Prompt, Copies::Held] {
             let cfg = MachineCfg {
@@ -2460,6 +2483,12 @@ mod gate {
             drive(gpu, &mut r, trace, 0..PASSES, copies, Hold::None)?;
             runs.push(r);
         }
+        let cfg = MachineCfg {
+            params,
+            ..cfg(DELAY, DEADLINE)
+        };
+        let mut early = start(gpu, pm, seed_map(&[])?, Faults::default(), cfg)?;
+        drive_ahead(gpu, &mut early, trace, 0..PASSES, Duration::ZERO)?;
         let (r, held) = (&runs[0], &runs[1]);
         let fixed = static_replay(gpu, pm, trace, &r.sets)?;
         let want = rule_replay_under(trace, params)?;
@@ -2471,29 +2500,35 @@ mod gate {
             },
         )?;
         let next = r.flips.iter().all(|(b, f)| f.live_at == b + 1);
-        let same = fnvs(&r.values) == fnvs(&held.values) && fnvs(&r.values) == fnvs(&fixed);
-        let ruled = r.flips == want && held.flips == want && want != kept;
+        let same = [&held.values, &early.values, &fixed]
+            .iter()
+            .all(|v| fnvs(v) == fnvs(&r.values));
+        let ruled = [r, held, &early].iter().all(|run| run.flips == want) && want != kept;
         let ok = r.err.is_none()
             && held.err.is_none()
+            && early.err.is_none()
             && flips_everywhere(r)
             && next
             && same
             && ruled
             && clean(&r.values)
-            && clean(&held.values);
+            && clean(&held.values)
+            && clean(&early.values);
         println!(
             "eager: {word}: {} flips on every card layer {}, each live at the next boundary {next}, \
              an independent rule's {} ({} where only kept rows count) {ruled}; the values prompt, \
-             held and placed by hand the same {same}, errors (stale, double, miss) {:?} and {:?}; \
-             run errors {} and {} {}",
+             held, ahead and placed by hand the same {same}, errors (stale, double, miss) {:?}, \
+             {:?} and {:?}; run errors {}, {} and {} {}",
             r.flips.len(),
             flips_everywhere(r),
             want.len(),
             kept.len(),
             errs(&r.values),
             errs(&held.values),
+            errs(&early.values),
             show(&r.err),
             show(&held.err),
+            show(&early.err),
             verdict(ok)
         );
         Ok(ok)
@@ -6252,6 +6287,58 @@ mod gate {
         Ok(ok)
     }
 
+    /// lane-b (between): the trace with every boundary made ahead, every job's
+    /// staging paced and [`BETWEEN`] given before each launch, so every job
+    /// stages between two passes and no landing makes one due: under the
+    /// `eager` word, whose flips land at the next boundary, several at once,
+    /// and under c1's parameters one at a time. Its mutants: the time between
+    /// two passes never said to the lane; said whatever the live delay.
+    fn lane_between(
+        gpu: &Gpu,
+        pm: &probe_kernels::LoadedModule,
+        trace: &Trace,
+    ) -> Result<bool, GateError> {
+        let mut ok = true;
+        for (name, params, several) in [
+            ("eager's", eager_params()?.1, true),
+            ("c1's", params(DELAY), false),
+        ] {
+            let faults = Faults {
+                pace: Some(Arc::new(Pace::new(true))),
+                ..Faults::default()
+            };
+            let cfg = MachineCfg {
+                params,
+                ..cfg(DELAY, DEADLINE)
+            };
+            let mut r = start(gpu, pm, seed_map(&[])?, faults, cfg)?;
+            drive_ahead(gpu, &mut r, trace, 0..PASSES, BETWEEN)?;
+            let st = lane_stats(&r)?;
+            let most = r.reports.iter().map(|p| p.made).max().unwrap_or(0);
+            let late: usize = r.reports.iter().map(|p| p.late).sum();
+            let as_said = match several {
+                true => st.peak_open >= 2 && st.peak_window <= 1,
+                false => st.peak_open == 0 && st.peak_window == 1,
+            };
+            let good = r.err.is_none() && clean(&r.values) && most >= 2 && late == 0 && as_said;
+            println!(
+                "lane-b between: {name} parameters, every boundary made ahead with {BETWEEN:?} \
+                 before its launch, every job's staging paced {PACE:?}, the most flips one \
+                 boundary made {most} (want 2 or more): peak_open {} (want {}), peak_window {} \
+                 (want {}), late landings {late} (want 0), jobs taken {:?}; error {} {}",
+                st.peak_open,
+                if several { "2 or more" } else { "0" },
+                st.peak_window,
+                if several { "1 at most" } else { "1" },
+                st.taken,
+                show(&r.err),
+                verdict(good)
+            );
+            ok &= good;
+        }
+        Ok(ok)
+    }
+
     /// lane-b (due): c3's history, the window closed for the whole run, with
     /// every job's staging paced: a boundary that lands two flips or more
     /// makes their jobs due at once, and the lane stages them on several
@@ -6483,6 +6570,7 @@ mod gate {
         ok &= placement(&gpu, &pm)?;
         ok &= hints(&gpu, &pm, &trace)?;
         ok &= lane_window(&gpu, &pm, &trace, &a)?;
+        ok &= lane_between(&gpu, &pm, &trace)?;
         ok &= lane_due(&gpu, &pm, &trace, &a)?;
         ok &= lane_flush(&gpu, &pm, &trace, &a)?;
         ok &= lane_reuse(&gpu, &pm)?;

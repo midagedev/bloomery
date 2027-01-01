@@ -2534,6 +2534,9 @@ pub struct SwapMachine {
     /// A boundary made ahead of its pass ([`SwapMachine::boundary_ahead`])
     /// that no launch has taken yet ([`SwapMachine::take_ahead`]).
     ahead: Option<u64>,
+    /// The rule's flips land at the boundary after the one that makes them
+    /// ([`SwapParams::delay`] of 1).
+    lands_next: bool,
     kept: KeptRows,
     /// Host microseconds the last pass's end took (the fold into the rule),
     /// for the next boundary's report.
@@ -2763,6 +2766,7 @@ impl SwapMachine {
             jobs_issued: 0,
             planned: None,
             ahead: None,
+            lands_next: cfg.params.delay == 1,
             end_us: 0,
             kept: KeptRows::prefix(0),
             ops: Vec::with_capacity(BATCH_OPS),
@@ -3430,14 +3434,26 @@ impl SwapMachine {
     /// boundary's at the launch: its waits, the card's words and its event
     /// follow the pass before it and precede the next launch. The pass it
     /// opens takes it exactly once ([`SwapMachine::take_ahead`]); until then
-    /// every boundary, end of pass and prompt call is refused by name. Its
-    /// refusals are [`SwapMachine::boundary`]'s.
+    /// every boundary, end of pass and prompt call is refused by name. Under
+    /// a rule whose flips land at the next boundary its jobs stage side by
+    /// side until that launch, while no pass computes on the host: staged one
+    /// at a time they would run on into the pass's layers. Its refusals are
+    /// [`SwapMachine::boundary`]'s.
     pub fn boundary_ahead(
         &mut self,
         stream: &CudaStream,
         slots: &mut SlotMap,
     ) -> Result<PassReport, GpuError> {
-        let mut report = self.boundary(stream, slots)?;
+        // Before the boundary issues its first job, and off again when it is
+        // refused: then no launch takes it.
+        self.shared
+            .between
+            .store(self.lands_next, Ordering::Release);
+        let made = self.boundary(stream, slots);
+        if made.is_err() {
+            self.shared.between.store(false, Ordering::Release);
+        }
+        let mut report = made?;
         self.ahead = Some(report.boundary);
         report.ahead = true;
         Ok(report)
@@ -3449,6 +3465,8 @@ impl SwapMachine {
     /// second take), a broken machine and an open call.
     pub fn take_ahead(&mut self) -> Result<u64, GpuError> {
         const WHAT: &str = "SwapMachine::take_ahead";
+        // A pass follows, or a refusal: either way the host may compute.
+        self.shared.between.store(false, Ordering::Release);
         self.refuse_if_broken(WHAT)?;
         self.refuse_in_call(WHAT)?;
         let b = self.ahead.ok_or_else(|| {
@@ -4241,6 +4259,7 @@ impl SwapMachine {
         self.rule.reset();
         self.planned = None;
         self.ahead = None;
+        self.shared.between.store(false, Ordering::Release);
         self.kept = KeptRows::prefix(0);
         self.end_us = 0;
         for (i, l) in self.layers.clone().enumerate() {
