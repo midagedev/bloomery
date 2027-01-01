@@ -122,7 +122,7 @@ fn mins_of(by16: bool, (f0, f1): ([u32; 2], [u32; 2]), c: usize) -> [u32; 4] {
 /// # Safety
 /// The whole warp issues it, `p` the lane's 16-byte aligned row of the block's shared memory.
 #[inline(always)]
-unsafe fn quad(p: *mut u32) -> [u32; 4] {
+pub(super) unsafe fn quad(p: *mut u32) -> [u32; 4] {
     // SAFETY: this fn's contract.
     unsafe { ldmatrix_x4_shared_u32(cvta_generic_to_shared_u32(p.cast_const().cast::<u8>())) }
 }
@@ -601,12 +601,12 @@ impl Place<'_> {
 /// A block's output tile: `y[slot · rows + r]` of the `len` slots from `cols[start]` on, and the warp's first
 /// row.
 #[derive(Clone, Copy)]
-struct Tile<'a> {
-    cols: &'a [u32],
-    start: usize,
-    len: usize,
-    rows: usize,
-    row0: usize,
+pub(super) struct Tile<'a> {
+    pub(super) cols: &'a [u32],
+    pub(super) start: usize,
+    pub(super) len: usize,
+    pub(super) rows: usize,
+    pub(super) row0: usize,
 }
 
 impl Tile<'_> {
@@ -616,7 +616,7 @@ impl Tile<'_> {
     /// # Safety
     /// The warp's rows are the matrix's, and each lane stores an n-tile once.
     #[inline(always)]
-    unsafe fn store<Y: ProductCell>(
+    pub(super) unsafe fn store<Y: ProductCell>(
         &self,
         y: &mut DisjointSlice<Y>,
         (c0, nt): (usize, usize),

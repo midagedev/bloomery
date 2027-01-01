@@ -87,6 +87,8 @@ mod kernels32;
 mod mxfp8gemm;
 // After `grouped`: their blocks take that module's vote.
 mod pair;
+mod pair_down;
+mod pair_walk;
 mod wide;
 mod wide_rows;
 
@@ -114,7 +116,8 @@ pub use gemm32::{GateUp32Args, Gemm32Args, Gemm32Weight, Q8_0pEntry};
 pub use grouped::{GemmArgs, GemmInput, GemmWeight};
 pub use kernels::GemmKernels;
 pub use kernels32::Gemm32Kernels;
-pub use pair::{GateUpSwiglu, RoutedForm};
+pub use pair::GateUpSwiglu;
+pub use pair_walk::RoutedForm;
 pub use remap::{RouteForm, place_map};
 pub use route::{BlockOrder, GemmRoute, GemmTile, RouteSet};
 pub(crate) use swiglu::q8_planes;

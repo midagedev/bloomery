@@ -51,7 +51,7 @@ pub enum DownW<'a> {
 }
 
 /// A run's window of a card route's down rows: F32, or the BF16 bits a
-/// 32-value down product stores (`enqueue_gemm32_bf16`).
+/// 32-value down product stores (`GemmKernels::enqueue_down_bf16`).
 pub enum DownWin {
     F32(WindowMut<'static, f32>),
     Bf16(WindowMut<'static, u16>),
@@ -113,7 +113,7 @@ pub fn enqueue_gemm_batch(
         }
         match y {
             DownWin::F32(y) => g32.enqueue_gemm32(stream, down_args!(y)),
-            DownWin::Bf16(y) => g32.enqueue_gemm32_bf16(stream, down_args!(y)),
+            DownWin::Bf16(y) => gemm.enqueue_down_bf16(g32, stream, down_args!(y), map.len()),
         }
     };
     match (fold, gate_up, down) {
