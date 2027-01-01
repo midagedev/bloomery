@@ -1,0 +1,105 @@
+# The proofs, models and replays behind docs/guarantees.md, where a change touches them or the code they stand on. Each
+# also has to refuse its planted defects. tools/check-guarantees.sh, in every PR check, keeps these paths complete.
+name: guards
+
+on:
+  pull_request:
+    paths: &paths
+      - "proof/**"
+      - "docs/guarantees.md"
+      - "tools/check-guarantees.sh"
+      - "tools/prove.py"
+      - "tools/model-check.sh"
+      - "tools/bound/**"
+      - "tools/ref/gguf-ranges.py"
+      - ".github/workflows/guards.yml"
+      - "crates/runtime/src/bulk.rs"
+      - "crates/runtime/src/loan.rs"
+      # What proof/*/lib.rt.in takes its bodies from.
+      - "crates/placement/src/slots.rs"
+      - "crates/placement/src/placement/elastic.rs"
+      - "crates/gpu/src/host/bulk.rs"
+      - "crates/gpu/src/arch/qwen3moe/body35.rs"
+      - "crates/gpu/src/arch/qwen3moe/plan38.rs"
+      - "crates/gpu/src/arch/qwen3moe/wide38.rs"
+  push:
+    branches:
+      - main
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guards-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  models:
+    name: models and replays
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Protocol models, and their planted defects
+        run: java -version && tools/model-check.sh
+
+      - name: The check of the table sees what goes missing
+        run: tools/check-guarantees.sh --self-test
+
+      - name: Speed bounds on the stored samples
+        run: python3 tools/bound/bound.py --self-test
+
+      - name: Install pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml | head -1)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+      - name: The loan's record through every short sequence of calls
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: |
+          cargo test -p bloomery-runtime --lib loan::
+          cargo test -p bloomery-runtime --lib bulk::
+
+  proofs:
+    name: proofs
+    # The prover's release is for Apple silicon.
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      RELEASE: https://github.com/punnerud/rattle-macos/releases/download/rattle-native-aarch64-macos-2026-12-22b
+      SHA256: 05f614ad5bede6a1458276c4a89bca8214e7f8834dce2878b129820a6de05654
+      THREADS: 3
+      JOBS: 2
+      LIMIT: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # What was checked of the library, which takes most of a first run.
+      - name: Cache the checked library
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/prove/assuming
+            target/prove/source
+          key: proofs-${{ hashFiles('tools/prove.py') }}
+
+      - name: The prover
+        run: |
+          mkdir -p target/rattle
+          curl -sSfL -o target/rattle/rattle "$RELEASE/rattle-aarch64-macos"
+          echo "$SHA256  target/rattle/rattle" | shasum -a 256 -c
+          chmod +x target/rattle/rattle
+          echo "RATTLE=$PWD/target/rattle/rattle" >> "$GITHUB_ENV"
+
+      - name: Prove
+        run: python3 tools/prove.py
+
+      - name: Refuse what is broken
+        run: python3 tools/prove.py --broken

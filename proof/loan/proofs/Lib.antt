@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget, ◌*◌
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+mod Multiples
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.loan.crate.needs use
+    tail_bytes-returns-clause-first-goal, tail_bytes-returns-clause-pages-goal, tail_room-returns-clause-pages-goal
+from Rattle.loan.crate.proofs.Multiples use between, next_is_multiple, next_is_near
+
+pub ruleset default_tactic = (auto)
+
+pub tail_bytes-returns-clause-pages {𝓁} : tail_bytes-returns-clause-pages-goal {𝓁}
+tail_bytes-returns-clause-pages known = 
+    let fact = next_is_multiple (known.div_ceil.result * known.args.per) known.args.page in grind
+
+pub tail_bytes-returns-clause-first {𝓁} : tail_bytes-returns-clause-first-goal {𝓁}
+tail_bytes-returns-clause-first known =
+    let fact = next_is_near (known.div_ceil.result * known.args.per) known.args.page in grind
+
+pub tail_room-returns-clause-pages {𝓁} : tail_room-returns-clause-pages-goal {𝓁}
+tail_room-returns-clause-pages known =
+    let upper = next_is_multiple known.tail_bytes-from.result.1 known.args.page in
+    let fact = between known.next_multiple_of.result known.tail_bytes-from.result.0 known.args.page in
+    grind
