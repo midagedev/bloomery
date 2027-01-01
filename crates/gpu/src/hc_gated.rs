@@ -1769,6 +1769,13 @@ pub enum Before<'a> {
     /// The previous site's combine: `res += wgt · y` per stream, `wgt` the
     /// scratch's, written by the previous inject site's mix.
     Combine { y: &'a DeviceBuffer<f32> },
+    /// [`Before::Combine`] of a mix that goes on with the previous mix's rows
+    /// from row `row` alone: its column `c` takes the weights that mix left
+    /// for row `row + c`, `y` and the streams those of its own columns.
+    CombineFrom {
+        y: &'a DeviceBuffer<f32>,
+        row: usize,
+    },
     /// The first layer's streams: every stream a copy of `y` (the token's
     /// embedding).
     Init { y: &'a DeviceBuffer<f32> },
@@ -1924,6 +1931,15 @@ pub(crate) fn refused(what: &'static str, e: HcRefused) -> GpuError {
     GpuError::shape(what, e.to_string())
 }
 
+/// The refusal of [`Before::CombineFrom`] by a mix that reads the combine
+/// weights from the scratch's first row alone.
+pub(crate) fn from_row(what: &'static str, row: usize) -> GpuError {
+    GpuError::shape(
+        what,
+        format!("a combine from row {row}: this mix reads the weights from row 0"),
+    )
+}
+
 /// The checks both arms' mixes run before their first launch, named `what`:
 /// the streams, the sub-layer's input `y` (when `before` reads one) and the
 /// mixed output hold the `z` of their columns, and the site's weights are
@@ -2013,16 +2029,19 @@ impl HcGatedKernels {
         let what = "hc_gated::enqueue_mix";
         let geo = a.scratch.geo;
         let m = geo.cols(a.m).map_err(|e| refused(what, e))?;
-        let (y, combine, init) = match a.before {
-            Before::Plain => (None, 0u32, 0u32),
-            Before::Combine { y } => (Some(y), 1, 0),
-            Before::Init { y } => (Some(y), 0, 1),
+        let (y, combine, init, row) = match a.before {
+            Before::Plain => (None, 0u32, 0u32, 0),
+            Before::Combine { y } => (Some(y), 1, 0, 0),
+            Before::CombineFrom { y, row } => (Some(y), 1, 0, row),
+            Before::Init { y } => (Some(y), 0, 1, 0),
         };
-        check_mix(what, (geo, geo.sizes(m)), (a.res.len(), y, &*a.mixed), &a.w)?;
+        let z = geo.sizes(m);
+        check_mix(what, (geo, z), (a.res.len(), y, &*a.mixed), &a.w)?;
         let hidden = launch_u32(what, "hidden", geo.d())?;
         let mu = launch_u32(what, "m", m)?;
         let inject = u32::from(a.w.inject.is_some());
         let s = &mut *a.scratch;
+        let wgt = Window::<f32>::of(&s.wgt, row * geo.s() * size_of::<f32>(), z.wgt)?;
         let prep = self.module.prepare_hc_gated_norm_4(LaunchConfig1D::new(
             launch_u32(what, "norm grid", STREAMS * m)?,
             NORM_THREADS as u32,
@@ -2034,7 +2053,7 @@ impl HcGatedKernels {
             stream,
             &prep,
             y.unwrap_or(a.w.gamma),
-            &s.wgt,
+            &wgt,
             a.w.gamma,
             hidden,
             a.eps,
@@ -2045,6 +2064,7 @@ impl HcGatedKernels {
             a.res,
             &mut s.xn,
         )?;
+        drop(wgt);
         let grid = down_q8_blocks(geo.r()) + if inject == 1 { DOWN_INJ_BLOCKS } else { 0 };
         let cfg = LaunchConfig1D::new(launch_u32(what, "down grid", grid)?, DOWN_THREADS, 0);
         let inj_buf = match a.w.inject {
@@ -3362,6 +3382,7 @@ impl HcWideKernels {
         let (y, combine, init) = match a.before {
             Before::Plain => (None, 0u32, 0u32),
             Before::Combine { y } => (Some(y), 1, 0),
+            Before::CombineFrom { row, .. } => return Err(from_row(what, row)),
             Before::Init { y } => (Some(y), 0, 1),
         };
         check_mix(what, (geo, z), (a.res.len(), y, &*a.mixed), &a.w)?;
