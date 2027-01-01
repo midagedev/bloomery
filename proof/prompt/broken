@@ -1,5 +1,6 @@
 # FUNCTION: FROM @@ TO, one place of the code and what comes instead. tools/prove.py --broken expects a refusal.
 reads_all: end <= TWIN_ALL_TO @@ end < TWIN_ALL_TO
 prompt_end: to < end @@ to <= end
+prompt_end: Some(to) if to < end => Err( @@ Some(to) if to < end => Ok(end), Some(to) if false => Err(
 prompt_end: Some(to) => Ok(to) @@ Some(to) => Ok(end)
 prompt_end: None => Ok(end) @@ None => Ok(pos0)

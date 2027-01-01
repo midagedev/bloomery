@@ -158,18 +158,24 @@ def bounds(trace, model, rows, topk, share, schedule):
 
 # ---- Samples
 
+SAMPLES = ("attention-and-delta", "host-tier")
+
 
 def self_test():
-    """Each stored sample gives the stored output, letter for letter."""
+    """Each stored sample gives the stored output, letter for letter. One that is gone is red, and so are none at all."""
     red = 0
-    for asked in sorted(it for it in os.listdir(os.path.join(HERE, "sample")) if it.endswith(".args")):
-        at = os.path.join(HERE, "sample", asked[: -len(".args")])
+    for name in SAMPLES:
+        at = os.path.join(HERE, "sample", name)
+        if not all(os.path.exists(at + it) for it in (".args", ".tsv", ".json", ".out")):
+            red += 1
+            print(f"{name}: NOT THERE, or not all of it, in sample/")
+            continue
         flags = open(at + ".args").read().split()
         words = [sys.executable, __file__, at + ".tsv", at + ".json", *flags]
         done = subprocess.run(words, capture_output=True, text=True)
         same = done.stdout == open(at + ".out").read() and done.returncode == 0
         red += not same
-        print(f"{asked[:-len('.args')]}: {'as stored' if same else 'DIFFERS from sample/*.out'}")
+        print(f"{name}: {'as stored' if same else 'DIFFERS from sample/*.out'}")
         if not same:
             print(done.stdout + done.stderr)
     return red

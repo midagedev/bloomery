@@ -51,9 +51,14 @@ impl UnitSpans {
     // body gpu/src/arch/qwen3moe/wide38.rs
 }
 
-const fn carry_lens(g: Geo38, rows: usize) -> [usize; 4]
-    requires { 0 < g.hidden }
-    requires { types.geo-STREAMS * g.hidden < 2 ^ 64 }
-    requires { rows * (types.geo-STREAMS * g.hidden) < 2 ^ 64 }
-    ensures { specs.HoldsUnit g rows result }
-// body gpu/src/arch/qwen3moe/wide38.rs
+/// Stands for a walk's carried buffers, which are the card's: what is proved is the lengths they are cut with.
+pub struct Carried38 {}
+
+impl Carried38 {
+    const fn lens(g: Geo38, rows: usize) -> [usize; 4]
+        requires { 0 < g.hidden }
+        requires { types.geo-STREAMS * g.hidden < 2 ^ 64 }
+        requires { rows * (types.geo-STREAMS * g.hidden) < 2 ^ 64 }
+        ensures { specs.HoldsUnit g rows result }
+    // body gpu/src/arch/qwen3moe/wide38.rs
+}

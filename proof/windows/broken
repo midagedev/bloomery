@@ -5,5 +5,5 @@ rows: r0 * stride @@ r0
 record_rows: _ => None @@ _ => Some(tok)
 of: res: Span::rows(r0, m, wide) @@ res: Span::rows(0, m, wide)
 of: hsum: Span::rows(r0, m, hidden) @@ hsum: Span::rows(r0, m, wide)
-carry_lens: .div_ceil(2) @@ .div_ceil(4)
-carry_lens: rows * geo::STREAMS @@ rows
+lens: .div_ceil(2) @@ .div_ceil(4)
+lens: rows * geo::STREAMS @@ rows

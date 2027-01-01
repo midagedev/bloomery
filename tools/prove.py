@@ -17,6 +17,7 @@ of github.com/punnerud/rattle-macos. PROVE (default: target/prove) keeps what wa
 compiler's repository with the logic: 2.5 GB in all. THREADS is 4, and JOBS, 3, is how many runs --broken does at a time.
 A step that takes more than LIMIT GB, 6, is killed.
 """
+import functools
 import hashlib
 import os
 import re
@@ -142,8 +143,16 @@ def matching(text, at):
 FUNCTION = re.compile(r"^[ \t]*(?:pub(?:\([a-z]+\))? )?(?:const )?fn (\w+)", re.M)
 
 
+@functools.cache
 def functions(text):
-    """(signature, start of the body, its end) of each function."""
+    """Where the bodies open of the functions with each signature."""
+    places = {}
+    for signature, opens in each_function(text):
+        places.setdefault(signature, []).append(opens)
+    return places
+
+
+def each_function(text):
     for found in FUNCTION.finditer(text):
         opens = re.compile(r"[{;]").search(text, found.end())
         # An array type has a `;` too.
@@ -152,11 +161,11 @@ def functions(text):
         ):
             opens = re.compile(r"[{;]").search(text, opens.end())
         if opens and text[opens.start()] == "{":
-            yield signature_of(text[found.start() : opens.start()]), opens.start(), matching(text, opens.start())
+            yield signature_of(text[found.start() : opens.start()]), opens.start()
 
 
-def item(file, path):
-    text = read(os.path.join(HERE, "crates", file))
+@functools.cache
+def item(text, file, path):
     *modules, name = path.split("::")
     for module in modules:
         opens = re.search(rf"^[ \t]*(?:pub(?:\([a-z: ]+\))? )?mod {module} \{{", text, re.M)
@@ -183,10 +192,10 @@ def source(name, breaks=()):
     for number, line in enumerate(lines):
         words = line.split()
         if words[:2] == ["//", "item"]:
-            out.append(item(words[2], words[3]))
+            out.append(item(read(os.path.join(HERE, "crates", words[2])), words[2], words[3]))
         elif words[:2] == ["//", "body"]:
             text = read(os.path.join(HERE, "crates", words[2]))
-            bodies = [text[start:end] for it, start, end in functions(text) if it == signature_of(asked)]
+            bodies = [text[it : matching(text, it)] for it in functions(text).get(signature_of(asked), [])]
             if len(bodies) != 1:
                 fail(f"{words[2]} has {len(bodies)} functions with the signature {signature_of(asked)}")
             body, called = bodies[0], re.search(r"fn (\w+)", asked).group(1)
@@ -312,6 +321,7 @@ def main():
     if any(it.startswith("-") for it in names):
         fail(__doc__)
     names = names or sorted(it for it in os.listdir(PROOF) if os.path.exists(os.path.join(PROOF, it, "lib.rt.in")))
+    names or fail("nothing to prove in proof/")
     os.makedirs(AT, exist_ok=True)
     tools = assuming(compiler()), logic()
     peak = [0.0]
@@ -329,4 +339,6 @@ def main():
         print(f"{name}: {time.time() - started:.0f} s, at most {peak[0]:.1f} GB in a step", flush=True)
 
 
-main()
+# tools/check-guarantees.sh asks `source` what the code still has.
+if __name__ == "__main__":
+    main()
