@@ -1218,12 +1218,8 @@ macro_rules! gemm32_block {
                 }
             }
         }
-        // Block-uniform: the grid's bound is the tiles' worst case.
-        let Some((e, start, len)) =
-            gemm32_block!(@tile [$($tile)?] tile, $tiles, $n_tiles, $n_slots, $max_tiles)
-        else {
-            return;
-        };
+        let (e, start, len) =
+            gemm32_block!(@tile [$($tile)?] tile, $tiles, $n_tiles, $n_slots, $max_tiles);
         let tid = thread::threadIdx_x() as usize;
         let lane = warp::lane_id() as usize;
         let wid = tid / 32;
@@ -1291,22 +1287,24 @@ macro_rules! gemm32_block {
             votes
         );
     }};
-    // Tile `tile` as `(expert, first index, length)`, or `None` past the live ones: the table's.
+    // Tile `tile` as `(expert, first index, length)`, the table's. A block past the live ones returns from
+    // the entry here, block-uniform: the grid's bound is the tiles' worst case. Handed to the caller in an
+    // `Option` instead, the two halves of the packed word lose their ranges, every test of an n-tile against
+    // the length compares 64-bit values, and the slab and NVFP4 entries, at their register cap, spill more.
     (@tile [] $tile:ident, $tiles:ident, $n_tiles:ident, $n_slots:ident, $max_tiles:ident) => {{
         // SAFETY: n_tiles.len() >= 2 by the launch contract.
         if $tile >= unsafe { *$n_tiles.get_unchecked(0) } as usize {
-            None
-        } else {
-            // SAFETY: tile < n_tiles <= max_tiles, and tiles.len() >= 2*max_tiles.
-            let (e, packed) = unsafe {
-                (
-                    *$tiles.get_unchecked(2 * $tile) as usize,
-                    *$tiles.get_unchecked(2 * $tile + 1),
-                )
-            };
-            let (start, len) = tile_parts(packed);
-            Some((e, start as usize, len as usize))
+            return;
         }
+        // SAFETY: tile < n_tiles <= max_tiles, and tiles.len() >= 2*max_tiles.
+        let (e, packed) = unsafe {
+            (
+                *$tiles.get_unchecked(2 * $tile) as usize,
+                *$tiles.get_unchecked(2 * $tile + 1),
+            )
+        };
+        let (start, len) = tile_parts(packed);
+        (e, start as usize, len as usize)
     }};
     // The launch's own, `max_tiles` of a one-expert table ([`even_tile`]).
     (@tile [even] $tile:ident, $tiles:ident, $n_tiles:ident, $n_slots:ident, $max_tiles:ident) => {{
@@ -1314,8 +1312,12 @@ macro_rules! gemm32_block {
         // ceil(n_slots / GEMM_BN) tiles of one expert, and `tiles` is whole tiles of two words
         // (`GemmRoute::new`), so the contract's 32 · tiles.len() >= n_slots holds them all.
         let listed = unsafe { one_expert_listed($tiles, $n_tiles) };
-        even_tile($tile, listed, $n_slots as usize, $max_tiles as usize)
-            .map(|(start, len)| (0usize, start, len))
+        let Some((start, len)) =
+            even_tile($tile, listed, $n_slots as usize, $max_tiles as usize)
+        else {
+            return;
+        };
+        (0usize, start, len)
     }};
     (
         @walk $mode:ident, $nx:expr, $acc:ident, $off:ident, nvfp4p($qs:ident, $e:ident, $sc:ident),
