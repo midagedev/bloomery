@@ -119,8 +119,8 @@ use super::image::{
     MediaCarrier, MediaRows, imrope_sections, media_call, section_order, window_spans,
 };
 use super::mtp38::{
-    CHAIN_PAIRS, DraftRows38, DraftSeq38, Mtp38, MtpCtx, MtpKey, MtpTaps, RowsOut, StoreBlock,
-    Target38, TargetRows, check_target_rows,
+    CHAIN_PAIRS, ChainQueued, DraftRows38, DraftSeq38, Mtp38, MtpCtx, MtpKey, MtpTaps, RowsOut,
+    StoreBlock, Target38, TargetRows, check_target_rows,
 };
 use super::narrow_tap::{NarrowSite, NarrowTaps38};
 use super::plan::beta_alpha;
@@ -3082,9 +3082,10 @@ impl Body38 {
         )
     }
 
-    /// One window's chain of the draft's program ([`Mtp38::run_chain`])
-    /// beside this body: `refresh`'s walk then `own` own walks, one readback.
-    fn mtp_run_chain(
+    /// One window's chain of the draft's program ([`Mtp38::launch_chain`])
+    /// beside this body, queued: `refresh`'s walk then `own` own walks and
+    /// the copy of their one readback.
+    fn mtp_launch_chain(
         &mut self,
         gpu: &Gpu,
         w: &Weights,
@@ -3092,7 +3093,7 @@ impl Body38 {
         own: usize,
         head: DraftHead,
         mode: WalkMode,
-    ) -> Result<Proposal, GpuError> {
+    ) -> Result<ChainQueued, GpuError> {
         if mode == WalkMode::Graph && self.mtp.is_some() {
             let key = |m, own| MtpKey::of(m, own, head, RowsOut::Last);
             if let DraftFeed::Rows(f) = refresh {
@@ -3120,7 +3121,7 @@ impl Body38 {
             "an MTP draft (Body38::open_placed_mtp)",
         ))?;
         let target = mtp_target(plans, [s, a, wa], wrote, refresh);
-        d.run_chain(
+        d.launch_chain(
             &mtp_ctx(gpu, w, k, *eps, rope_table(rope, seq_rope.as_ref())),
             target,
             refresh,
@@ -6917,8 +6918,12 @@ impl GpuModel<Body38> {
     /// [`DraftFeed::Rows`] feed — walked, then `own` own walks, each reading
     /// the walk before it on the card, into `head`, eager or captured, and
     /// the proposal's ids (1 + `own` of them) and their probabilities read
-    /// back once. A poisoned model is refused; a fault any walk of the chain
-    /// raised is its error and poisons the model as the target's would.
+    /// back once. The next pass's residency boundary is made between the
+    /// two, when one is due ([`GpuModel::boundary_under_draft`]): the chain
+    /// reads the draft's own expert stacks, never a seat the boundary moves.
+    /// A poisoned model is refused; a fault any walk of the chain raised is
+    /// its error and poisons the model as the target's would. A boundary that
+    /// fails is the call's error once the chain is read.
     pub fn mtp_chain(
         &mut self,
         refresh: DraftFeed<'_, TargetRows>,
@@ -6929,10 +6934,15 @@ impl GpuModel<Body38> {
         const WHAT_D: &str = "qwen4exp mtp_chain";
         self.refuse_if_poisoned(WHAT_D)?;
         let (gpu, w, body) = self.body_parts(WHAT_D)?;
-        let r = body.mtp_run_chain(gpu, w, refresh, own, head, mode);
+        let r = body.mtp_launch_chain(gpu, w, refresh, own, head, mode);
         // A fault a walk of the chain raised poisons the model as the
         // target's would.
-        self.note_fault(WHAT_D, r)
+        let chain = self.note_fault(WHAT_D, r)?;
+        let made = self.boundary_under_draft();
+        let (gpu, _, body) = self.body_parts(WHAT_D)?;
+        let r = body.draft_ref().and_then(|d| d.read_chain(gpu, chain));
+        let out = self.note_fault(WHAT_D, r)?;
+        made.map(|()| out)
     }
 
     /// The last draft walk's taps ([`Mtp38::taps`]). Blocking.

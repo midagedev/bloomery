@@ -1,5 +1,5 @@
-//! A drafted round's time, split at its marks: the walks of a chain draft, one readback of their ids, then one verify
-//! of them. The engine thread passes the [`Mark`]s in the order they are declared, and those [`Mark::on_card`] names
+//! A drafted round's time, split at its marks: the walks of a chain draft or the one launch of a block draft, one
+//! readback of the drafted ids, then one verify of them. The engine thread passes the [`Mark`]s in the order they are declared, and those [`Mark::on_card`] names
 //! are also events on the engine's stream, so the round is split twice: the thread's wall ([`HostTimes`]) and the
 //! card's ([`CardTimes`]), each split's parts summing to one round.
 
@@ -13,7 +13,12 @@ pub enum Mark {
     Walks,
     /// A walk and the copies of what it drafted are queued: one a walk.
     Walk,
-    /// The chain's ids are on the host.
+    /// A block draft, which proposes every id in one launch, is about to be staged and launched. The block runs on the
+    /// draft's own stream, so neither of its marks is an event on the engine's.
+    Block,
+    /// The block's launches are queued.
+    Queued,
+    /// The drafted ids are on the host.
     Drafted,
     /// The verify's graph is about to be launched.
     Launch,
@@ -43,13 +48,14 @@ pub struct HostTimes {
     /// The last round's end to this one's begin: the reply, the caller's turn and its next command. `None` where the
     /// engine ran anything else between them.
     pub turn: Option<u64>,
-    /// The begin to the first walk's launch.
+    /// The begin to the first walk's launch, or the block's.
     pub propose: u64,
-    /// The walks' launches.
+    /// The walks' launches, or the block's.
     pub queue: u64,
-    /// The wait for the chain's ids.
+    /// The queued draft to its ids on the host: the wait for them, and the next pass's residency boundary where it is
+    /// made under the draft.
     pub draft_wait: u64,
-    /// The ids to the verify's launch call; from the begin where no chain is marked.
+    /// The ids to the verify's launch call; from the begin where no draft is marked.
     pub plan: u64,
     /// The launch call.
     pub launch: u64,
@@ -78,9 +84,9 @@ impl HostTimes {
 }
 
 /// The walks and the thread's times of a round that began at `begin` and ended at `end`, `marks` its marks in the
-/// order they were passed and `last` the end of the round just before it, all ns of one clock. `None` where the marks
-/// are not one chain, or none, and then one verify: a plain step, a verify whose graph was captured by this round, two
-/// verifies.
+/// order they were passed and `last` the end of the round just before it, all ns of one clock. A block draft has no walk.
+/// `None` where the marks are not one draft, or none, and then one verify: a plain step, a verify whose graph was
+/// captured by this round, two verifies.
 #[must_use]
 pub fn split(
     last: Option<u64>,
@@ -109,6 +115,11 @@ pub fn split(
         ] if walks.iter().all(|w| w.0 == Mark::Walk) => {
             (walks.len() + 1, [*first, *queued, *drafted])
         }
+        [
+            (Mark::Block, first),
+            (Mark::Queued, queued),
+            (Mark::Drafted, drafted),
+        ] => (0, [*first, *queued, *drafted]),
         _ => return None,
     };
     let [first, queued, drafted] = ends;
@@ -137,7 +148,8 @@ pub struct CardTimes {
     pub to_draft: Option<f64>,
     /// Each walk.
     pub drafts: Vec<f64>,
-    /// The last walk's end to the verify's launch, the last verify's end to it where no chain is marked.
+    /// The last walk's end to the verify's launch, the last verify's end to it where no chain is marked: a block draft's
+    /// time is in it.
     pub to_verify: Option<f64>,
     pub verify: f64,
 }
@@ -168,7 +180,7 @@ impl CardTimes {
 
 #[cfg(test)]
 mod tests {
-    use super::Mark::{Drafted, Launch, Launched, Read, Served, Walk, Walks};
+    use super::Mark::{Block, Drafted, Launch, Launched, Queued, Read, Served, Walk, Walks};
     use super::{CARD_MARKS, CardTimes, HostTimes, Mark, split};
 
     /// A round of two walks, its marks at distinct distances.
@@ -218,6 +230,26 @@ mod tests {
         assert_eq!(t.wall(), 864);
     }
 
+    /// A block draft's time is its own and not the plan's: its launches in `queue`, the wait for its ids in
+    /// `draft_wait`, and `plan` the ids to the verify alone. It has no walk, and the card's split, whose events are the
+    /// verify's two, holds. Mutant: the block's arm of `split` taken out answers no round at all; one that drops its
+    /// marks (`(0, [begin; 3])`) gives `plan` the whole 44.
+    #[test]
+    fn a_block_drafts_time_is_not_the_plans() {
+        let block = [(Block, 1_001), (Queued, 1_008), (Drafted, 1_020)];
+        let marks = [&block[..], &ROUND[4..]].concat();
+        let (walks, t) = split(Some(900), 1_000, &marks, 1_764).expect("a round");
+        assert_eq!(walks, 0);
+        assert_eq!(
+            (t.propose, t.queue, t.draft_wait, t.plan),
+            (1, 7, 12, 24),
+            "{t:?}"
+        );
+        assert_eq!(t.wall(), 864);
+        assert_eq!(marks.iter().filter(|m| m.0.on_card()).count(), 2);
+        assert!(CardTimes::of(walks, Some(1.0), &[5.0]).is_some());
+    }
+
     /// Marks that are not one chain and one verify are no round: a plain step's (nothing read as a verify), a chain
     /// with no verify, two verifies, a chain that read nothing back, no mark at all. Mutant: a `split` that takes the
     /// first four marks from the launch on (`verify.get(..4)`) answers for two verifies.
@@ -231,6 +263,10 @@ mod tests {
         no(&[&ROUND[..3], &ROUND[4..]].concat());
         no(&[&ROUND[..1], &ROUND[3..]].concat());
         no(&[&ROUND[..4], &ROUND[..]].concat());
+        let block = [(Block, 1_001), (Queued, 1_008), (Drafted, 1_020)];
+        no(&[&block[..2], &ROUND[4..]].concat());
+        no(&[&block[1..], &ROUND[4..]].concat());
+        no(&[&block[..], &ROUND[..]].concat());
     }
 
     /// The card's parts of a round are its event spans by place, the gap before a chain's first walk or, with no chain,

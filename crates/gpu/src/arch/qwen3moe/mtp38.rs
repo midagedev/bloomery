@@ -106,7 +106,7 @@
 //! rows, the three projections read q8 activations: the two stores agree to
 //! the error of that quantization and are not bit-equal.
 //!
-//! A window's chain ([`Mtp38::run_chain`]) reads one row of each walk, the
+//! A window's chain ([`Mtp38::launch_chain`]) reads one row of each walk, the
 //! last: past the append of its rows' keys and values, a walk of a chain
 //! computes that row alone ([`RowsOut::Last`]).
 //!
@@ -1558,6 +1558,14 @@ fn copy_hidden(
     Ok(())
 }
 
+/// A chain whose walks and readback's copy are queued
+/// ([`Mtp38::launch_chain`]): its ids are [`Mtp38::read_chain`]'s.
+#[must_use = "the chain's ids and its fault are read by Mtp38::read_chain"]
+pub(super) struct ChainQueued {
+    /// The walks it ran, one id each.
+    walks: usize,
+}
+
 /// A walk's rows as [`Mtp38::checked`] passed them: their count and first
 /// position, the call's rows (`None` for the draft's own row) and the
 /// target's streams their hidden rows copy from, with the row they start at.
@@ -1914,7 +1922,7 @@ struct MtpArena {
     no_map: DeviceBuffer<u32>,
     /// A window chain's readback: each walk's last row's id and probability
     /// bits (two words a walk), then the last walk's fault word and site
-    /// mask — read once a window ([`Mtp38::run_chain`]).
+    /// mask — read once a window ([`Mtp38::read_chain`]).
     chain: DeviceBuffer<u32>,
     /// Reusable pinned host readback buffers for `out`, `chain`, and `read_chains`.
     out_read: std::sync::Mutex<crate::tensor::PinnedRead<u32>>,
@@ -2723,7 +2731,9 @@ impl Mtp38 {
     /// walk's fault word with it: the tokens are the proposal's ids in
     /// order (1 + `own` of them). Refused as [`Mtp38::run`] refuses each
     /// walk, before the first one moves anything the chain's feeds name.
-    pub(super) fn run_chain(
+    /// Returns with the walks and the readback's copy queued: the ids are
+    /// [`Mtp38::read_chain`]'s, which the caller takes before another walk.
+    pub(super) fn launch_chain(
         &mut self,
         c: &MtpCtx<'_>,
         target: Option<Target38<'_>>,
@@ -2731,7 +2741,7 @@ impl Mtp38 {
         own: usize,
         head: DraftHead,
         mode: WalkMode,
-    ) -> Result<Proposal, GpuError> {
+    ) -> Result<ChainQueued, GpuError> {
         let stream = c.gpu.stream();
         refuse_store(
             mode,
@@ -2810,13 +2820,25 @@ impl Mtp38 {
         };
         word.copy_from_device_raw(&w_word, stream)?;
         sites.copy_from_device_raw(&w_sites, stream)?;
+        a.chain_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start(stream, &a.chain)?;
+        Ok(ChainQueued { walks: walks.len() })
+    }
+
+    /// The proposal of the chain [`Mtp38::launch_chain`] queued: waits for
+    /// its one readback. A fault any walk of the chain raised is
+    /// [`GpuError::Fault`].
+    pub(super) fn read_chain(&self, gpu: &Gpu, chain: ChainQueued) -> Result<Proposal, GpuError> {
+        let a = self.arena_ref()?;
         let mut rd = a
             .chain_read
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let out = rd.read_all(stream, &a.chain)?;
-        c.gpu.round_mark(Mark::Drafted)?;
-        let n = walks.len();
+        let out = rd.landed()?;
+        gpu.round_mark(Mark::Drafted)?;
+        let n = chain.walks;
         let (Some(&word), Some(&sites)) =
             (out.get(2 * MTP_GRAPH_ROWS), out.get(2 * MTP_GRAPH_ROWS + 1))
         else {
@@ -2869,7 +2891,7 @@ impl Mtp38 {
     /// and staged on this sequence, the live one, as the round's block
     /// `block` at arena rows `at ..`, its readback pairs from `pair`:
     /// `refresh`'s rows — the target's kept rows with its hidden rows, as
-    /// [`Mtp38::run_chain`] takes them — then `own` own walks into `head`.
+    /// [`Mtp38::launch_chain`] takes them — then `own` own walks into `head`.
     /// Each walk of the round runs over every block it reaches
     /// ([`Mtp38::chain_in`], [`Mtp38::attend`], [`Mtp38::chain_out`]),
     /// launch by launch whatever `mode` names: its launches address every
@@ -3006,7 +3028,7 @@ impl Mtp38 {
 
     /// A round of several sequences' chains ended for `b`'s sequence, the
     /// live one: its store holds the sequence through the refresh, as
-    /// [`Mtp38::run_chain`] leaves it. The arena's rows are the round's, so
+    /// [`Mtp38::launch_chain`] leaves it. The arena's rows are the round's, so
     /// no walk of the sequence is read back and an own row needs a Rows
     /// refresh first.
     pub(super) fn end_chain(&mut self, b: &ChainBlock) {

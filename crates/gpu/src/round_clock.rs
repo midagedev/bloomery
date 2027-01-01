@@ -3,14 +3,16 @@
 //! stream. A `Gpu` whose clock was never started reads no clock and records no event: a mark is one load of an empty
 //! cell.
 //!
-//! The seat brackets a round ([`Gpu::begin_round`], [`Gpu::end_round`]); the marks inside are the chain's own
-//! (`arch::qwen3moe::mtp38`) and the verify's (`GpuModel::launch_rows`, `read_rows`). A chain replay outside a round
+//! The seat brackets a round ([`Gpu::begin_round`], [`Gpu::end_round`]); the marks inside are the draft's own (a chain's
+//! in `arch::qwen3moe::mtp38`, a block's in the app's `CardDspark`, on the target's `Gpu` whatever its own) and the
+//! verify's (`GpuModel::launch_rows`, `read_rows`). A chain replay outside a round
 //! and a prompt call part the rounds around them, so no round's first gap holds another call's work.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use bloomery_device::round::{CARD_MARKS, CardTimes, HostTimes, Mark, split};
+pub use bloomery_device::round::Mark;
+use bloomery_device::round::{CARD_MARKS, CardTimes, HostTimes, split};
 use cuda_core::{CudaContext, CudaEvent, CudaStream};
 
 use crate::host::nanos;
@@ -160,7 +162,7 @@ impl Gpu {
 
     /// The engine passes `m`: outside a round it parts the rounds around it. Never inside a capture. Nothing without a
     /// clock.
-    pub(crate) fn round_mark(&self, m: Mark) -> Result<(), GpuError> {
+    pub fn round_mark(&self, m: Mark) -> Result<(), GpuError> {
         match self.round_clock() {
             Some(mut c) => c.mark(self.stream(), m),
             None => Ok(()),

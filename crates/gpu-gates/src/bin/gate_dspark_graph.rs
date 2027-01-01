@@ -78,9 +78,9 @@
 //! body's buffers.
 //!
 //! FAIL-first: a graph replay that does not restage its inputs
-//! (`DsparkBody::propose_as_with` staging for the eager arm only) turns the
+//! (`DsparkBody::launch_block` staging for the eager arm only) turns the
 //! graph rows red; dropping the `replayable` check before a graph replay in
-//! `propose_as_with`, or in `append_as_with`, turns the refusal row red.
+//! `launch_block`, or in `append_as_with`, turns the refusal row red.
 
 #[cfg(feature = "deepseek41")]
 fn main() -> std::process::ExitCode {
