@@ -3387,7 +3387,8 @@ fn qsa(
                 cells_view(attn, r * g.attn(), n * g.attn()),
             )
         };
-        c.k.qsa.enqueue_select(
+        // The last row's keys are the most one of the run sees.
+        c.k.qsa.enqueue_select_live(
             stream,
             SelectArgs {
                 q: &qi,
@@ -3402,6 +3403,7 @@ fn qsa(
                 fault: sink,
                 scratch: &mut q.sel,
             },
+            u.pos0 + r + n,
         )?;
         c.k.prefill.enqueue_256_p12_sel_gated(
             stream,
