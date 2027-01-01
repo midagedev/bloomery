@@ -29,7 +29,7 @@
 //! end. `t_end_picks_sites`: told to end at that position it reads every twin and its last row is the untold call's, bit for
 //! bit; told one further it reads none of a delta layer's sites nor an attention layer's k and v, and its row is another.
 //! `t_parts_are_the_call`: under either end the prompt cut into two calls, each told the prompt's end, leaves the one call's row, bit
-//! for bit. `t_end_is_one_prompts`: the next prompt, told nothing, reads every twin again. On a build with no native FP4 product
+//! for bit. `t_end_is_one_prompts`: the next call, told nothing and with no reset, reads every twin again. On a build with no native FP4 product
 //! the word is refused by name (`t_refused`). Mutants: `stand_twin` by the call's own end (`prompt_end` answering `pos0 + n`:
 //! `t_end_picks_sites` reads every site under the longer end); `late_sites` without `ssm_out` (the same clause's count); the told end kept
 //! past its call (`self.told` in place of its `take`: `t_end_is_one_prompts`); `Wide::twin` never hung (`hang_twin` without its assignment: `t_block_is_file`
@@ -262,8 +262,8 @@ mod twin {
             })
         };
         let (near, far) = (at(TWIN_ALL_TO)?, at(TWIN_ALL_TO + 1)?);
-        m.reset()?;
-        <Body35 as app::Prompt>::prompt(m, ids)?;
+        // Behind the told prompt and with no reset, which would drop a told end that the call left standing.
+        <Body35 as app::Prompt>::prompt(m, &ids[..CUT])?;
         Ok(Ends {
             near,
             far,
