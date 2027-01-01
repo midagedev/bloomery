@@ -422,24 +422,24 @@ pub(super) fn pass_launches_on(
     1 + usize::from(wide) + plans.iter().map(per_layer).sum::<usize>()
 }
 
-/// How many products of the dense blocks of `plans` read a pass's rows side by side at some count
-/// where the device does as `beside` says ([`PassForms::stands`]): those of the normed rows (the gates
-/// and the ups), then those of the SwiGLU's (the downs).
+/// How many products of the dense blocks of `plans` read the rows of a pass of `m` side by side where
+/// the device does as `beside` says ([`PassForms::stands`]): those of the normed rows (the gates and the
+/// ups), then those of the SwiGLU's (the downs). A product that does at some count does at every wider
+/// one of a bank, so [`COLS`](crate::cols4::COLS) rows count them all.
 pub(super) fn side_sites(
     plans: &[LayerPlan],
+    m: usize,
     beside: narrow::Beside,
     (hidden, ff): (usize, usize),
 ) -> [usize; 2] {
-    // The least such count: a type that stands at a wider pass stands at this.
-    const M: usize = 2;
     let forms = PassForms { tile: None, beside };
     let count =
-        |tys: &[SiteTy], k: usize| tys.iter().filter(|&&t| forms.stands(M, &[t], k)).count();
+        |tys: &[SiteTy], k: usize| tys.iter().filter(|&&t| forms.stands(m, &[t], k)).count();
     let of = |p: &LayerPlan| {
         let f = &p.ffn;
         [
-            usize::from(!gate_up_fused(f, M)) * count(&[f.gate_ty, f.up_ty], hidden),
-            usize::from(!down_sel(f, M, ff)) * count(&[f.down_ty], ff),
+            usize::from(!gate_up_fused(f, m)) * count(&[f.gate_ty, f.up_ty], hidden),
+            usize::from(!down_sel(f, m, ff)) * count(&[f.down_ty], ff),
         ]
     };
     (plans.iter().map(of)).fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
@@ -746,8 +746,9 @@ pub(super) fn site_gemv_on(
     const WHAT: &str = "qwen3moe::site_gemv";
     let gpu = c.gpu;
     let q35 = c.k.q35(WHAT)?;
+    // The form is there for every product that reads it at `m` rows; another of the block may not.
     if let Some(rows) = side
-        && narrow::among(ty.ggml(), &narrow::INTERLEAVED)
+        && narrow::beside_from(ty.ggml()).is_some_and(|from| m >= from)
     {
         return site::side_by_side(stream, &q35.kgemv, (ty, c.w, name), rows, y);
     }
@@ -2181,12 +2182,14 @@ mod tests {
     /// A pass whose dense blocks read their rows side by side at two to four: the normed rows are
     /// quantized so once for the gate and the up, the SwiGLU's once for the down, and each product is
     /// one launch, with a tile or without; the attention goes by the tile's own count. From five rows on
-    /// the pass is the tile's, or the gemvs' with no tile, whichever banks the device reads. Mutants:
-    /// `PassForms::tiles` by the tile's count alone (the gate's pairs are packed beside its rows, a launch
-    /// more at 3 rows); a down that keeps its columns' quantizer.
+    /// the pass is the tile's, or the gemvs' with no tile, whichever banks the device reads. An IQ2_XS
+    /// product reads its own columns at two rows, beside one that stands or alone, and is counted from
+    /// three on. Mutants: `PassForms::tiles` by the tile's count alone (the gate's pairs are packed beside
+    /// its rows, a launch more at 3 rows); a down that keeps its columns' quantizer; `side_sites` at two
+    /// rows whatever `m` (IQ2_XS's are 0 at 4).
     #[test]
     fn a_dense_block_reads_a_few_rows_side_by_side() {
-        use SiteTy::{Iq3Xxs, Nvfp4, Q4K, Q5K};
+        use SiteTy::{Iq2Xs, Iq3Xxs, Nvfp4, Q4K, Q5K};
         let plan = |gate: SiteTy, up: SiteTy, down: SiteTy| {
             let mut p = layer(GqaKind::Gated256, [Iq3Xxs; 4]);
             p.ffn.route = FfnRoute::Dense;
@@ -2236,21 +2239,38 @@ mod tests {
                     );
                 }
             }
-            let sites = |tys: [SiteTy; 3]| {
+            // At two rows an IQ2_XS product reads the columns the norm wrote, or its own quantizer's: the
+            // form is the other products', where there are any.
+            for (tys, two) in [
+                ([Iq2Xs; 3], 7),
+                ([Iq2Xs, Iq3Xxs, Iq2Xs], 8),
+                ([Iq3Xxs, Iq3Xxs, Iq2Xs], 8),
+                ([Iq2Xs, Iq2Xs, Iq3Xxs], 7),
+            ] {
+                assert_eq!(on(tys, 2, None, beside), 1 + 10 + two, "{tys:?}");
+                assert_eq!(on(tys, 3, None, beside), 1 + 10 + 8, "{tys:?}");
+            }
+            let sites = |tys: [SiteTy; 3], m: usize| {
                 let [gate, up, down] = tys;
-                side_sites(&plan(gate, up, down), beside, (HIDDEN, FF))
+                side_sites(&plan(gate, up, down), m, beside, (HIDDEN, FF))
             };
-            assert_eq!(sites([Iq3Xxs; 3]), [2, 1]);
-            assert_eq!(sites([Iq3Xxs, Nvfp4, Nvfp4]), [1, 0]);
+            for (m, side, xs) in [
+                (1, [0, 0], [0, 0]),
+                (2, [2, 1], [1, 0]),
+                (3, [2, 1], [2, 1]),
+                (4, [2, 1], [2, 1]),
+                (5, [0, 0], [0, 0]),
+            ] {
+                assert_eq!(sites([Iq3Xxs; 3], m), side, "{m} rows");
+                assert_eq!(sites([Iq2Xs, Iq3Xxs, Iq2Xs], m), xs, "{m} rows");
+            }
+            assert_eq!(sites([Iq3Xxs, Nvfp4, Nvfp4], 4), [1, 0]);
         }
-        let none = side_sites(&plan(Iq3Xxs, Iq3Xxs, Iq3Xxs), Beside::Never, (HIDDEN, FF));
-        assert_eq!(none, [0, 0]);
+        let none = plan(Iq3Xxs, Iq3Xxs, Iq3Xxs);
+        assert_eq!(side_sites(&none, 4, Beside::Never, (HIDDEN, FF)), [0, 0]);
+        let routed = [layer(GqaKind::Neox128, [Q4K; 4])];
         assert_eq!(
-            side_sites(
-                &[layer(GqaKind::Neox128, [Q4K; 4])],
-                Beside::OneBank,
-                (HIDDEN, FF)
-            ),
+            side_sites(&routed, 4, Beside::OneBank, (HIDDEN, FF)),
             [0, 0]
         );
     }

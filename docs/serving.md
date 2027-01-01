@@ -2083,7 +2083,9 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   `BLOOMERY_DRAFT=lookup` serves the n-gram lookup draft on the same whole-card load.
   The feed-forward products of a dense trunk read the rows of a pass of two to four side by side, each weight read once
   for all of them and each row its step's bit for bit, where the card has its own memory and the weights are Q2_K,
-  Q2_0, Q4_K, Q5_K, Q6_K or a raw i-quant: the load prints `load side_by_side rows=2..4 sites=<n>`.
+  Q2_0, Q4_K, Q5_K, Q6_K or a raw i-quant: the load prints `load side_by_side rows=2..4 sites=<n>`. IQ2_XS costs
+  less at two rows read one after the other, so it reads only three and four side by side, and the line counts its
+  products apart: `rows=3..4 sites=<n>` behind the others.
   `BLOOMERY_COLS8=none` keeps the launches that read a row after another.
   A drafted load of a dense trunk on one slot runs the rest of its verifies of three rows and more, and all of one of five
   and more, on the card's BF16 tensor cores,

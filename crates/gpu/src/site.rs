@@ -3894,6 +3894,7 @@ mod tests {
             (SiteTy::Q5K, 1, 1, 1),
             (SiteTy::Iq4Xs, 1, 1, 1),
             (SiteTy::Iq1S, 1, 1, 1),
+            (SiteTy::Iq2Xs, 1, 1, 1),
             (SiteTy::Q2K, 1, 1, 1),
             (SiteTy::Q2_0, 1, 1, 1),
             (SiteTy::Nvfp4, 1, 1, 1),

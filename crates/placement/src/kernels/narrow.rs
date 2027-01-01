@@ -27,7 +27,7 @@ const _: () = assert!(COLS == 2 * INTERLEAVED_COLS);
 pub const RUNS: usize = 5;
 
 /// The types whose gemv past one row reads the interleaved form (`bloomery_gpu::cols4`, whose entries the
-/// build holds to this list).
+/// build holds to this list), from the count [`beside_from`] says.
 pub const INTERLEAVED: [GgmlType; 13] = [
     GgmlType::IQ1_S,
     GgmlType::IQ1_M,
@@ -74,6 +74,22 @@ pub const fn among(ty: GgmlType, list: &[GgmlType]) -> bool {
         i += 1;
     }
     false
+}
+
+/// The fewest rows a weight of type `ty` reads side by side; `None` for a type that reads none so. Two,
+/// but for IQ2_XS: side by side it takes 3 to 8 % longer than its own columns at two rows and 17 to 20 %
+/// less at four (17,408 rows of 5,120 values and 5,120 of 17,408, RTX 5090, `bench_picks`' `kcal dense`
+/// rows). Three, which no run has timed, goes with four: the columns' time grows by the row, the other's
+/// hardly.
+#[must_use]
+pub const fn beside_from(ty: GgmlType) -> Option<usize> {
+    if !among(ty, &INTERLEAVED) {
+        return None;
+    }
+    Some(match ty {
+        GgmlType::IQ2_XS => 3,
+        _ => 2,
+    })
 }
 
 /// A quantized form of a launch's rows.
@@ -144,7 +160,7 @@ pub fn by_name(ty: GgmlType, m: usize, beside: Beside) -> Option<Act> {
     if dense(ty)?.reads() != SiteAct::Q8x128 {
         return None;
     }
-    let side_by_side = (2..=beside.rows()).contains(&m) && among(ty, &INTERLEAVED);
+    let side_by_side = beside_from(ty).is_some_and(|from| (from..=beside.rows()).contains(&m));
     Some(if side_by_side {
         Act::Interleaved(beside.rows())
     } else {
@@ -165,7 +181,8 @@ pub enum Reads {
 /// whose tile takes it from `tile` rows on (`None`: at no count); `None` for one that reads neither.
 /// Side by side a weight is read and decoded once for a bank of rows, as the tile reads it once for
 /// all of a pass's, and a row keeps its step's bits, which the tile rounds: so the rows of one bank
-/// stand side by side, and the tile has the counts past it.
+/// stand side by side from the type's count on ([`beside_from`]), and the tile has the counts past the
+/// bank, and those before the type's where `tile` is as low.
 #[must_use]
 pub fn by_name_or_tile(
     ty: GgmlType,
@@ -355,8 +372,10 @@ mod tests {
     }
 
     /// An interleaved type's rows past the first stand side by side as far as the device reads them so, in
-    /// one form; no other type's do. Mutant: [`Beside::rows`] of two banks [`INTERLEAVED_COLS`]: IQ1_S
-    /// at 2 rows has room for four.
+    /// one form, but IQ2_XS's two, which its own columns read; no other type's do. Mutants:
+    /// [`Beside::rows`] of two banks [`INTERLEAVED_COLS`]: IQ1_S at 2 rows has room for four;
+    /// [`beside_from`] 2 for every type: IQ2_XS at 2 rows; 3 for every type: Q2_K at 2; 4 for IQ2_XS:
+    /// at 3.
     #[test]
     fn rows_stand_side_by_side_up_to_the_devices_count() {
         for ty in types() {
@@ -367,19 +386,23 @@ mod tests {
                         (2..=8, Beside::TwoBanks) => Some(Act::Interleaved(8)),
                         _ => None,
                     };
-                    let want = want.filter(|_| among(ty, &INTERLEAVED));
-                    let got = by_name(ty, m, beside);
-                    let got = got.filter(|a| matches!(a, Act::Interleaved(_)));
-                    assert_eq!(got, want, "{ty}, {m} rows, {beside:?}");
+                    let plain = (ty, m) == (GgmlType::IQ2_XS, 2);
+                    let want = want.filter(|_| among(ty, &INTERLEAVED) && !plain);
+                    let case = format!("{ty}, {m} rows, {beside:?}");
+                    let act = by_name(ty, m, beside);
+                    let got = act.filter(|a| matches!(a, Act::Interleaved(_)));
+                    assert_eq!(got, want, "{case}");
+                    assert!(!plain || act == Some(Act::Columns(2)), "{case}: {act:?}");
                 }
             }
         }
     }
 
-    /// Beside a tile from three rows on, an interleaved type's rows stand side by side at two to four and
-    /// go to the tile at five to eight, whichever banks the device reads; where it reads none side by side
-    /// the tile has them from its own count. A type with no interleaved entry goes by the tile's count
-    /// alone, and with no tile every type reads what its own gemv does over one bank. Mutant: the tile's
+    /// Beside a tile from three rows on, an interleaved type's rows stand side by side at two to four
+    /// (IQ2_XS's at three and four, its own columns at two) and go to the tile at five to eight, whichever
+    /// banks the device reads; where it reads none side by side the tile has them from its own count. A
+    /// type with no interleaved entry goes by the tile's count alone, and with no tile every type reads
+    /// what its own gemv does over one bank. A tile from two rows on has IQ2_XS's two. Mutant: the tile's
     /// arm first: IQ3_XXS at 3 rows reads the pairs.
     #[test]
     fn a_bank_of_rows_stands_before_the_tile() {
@@ -389,8 +412,10 @@ mod tests {
                     let case = format!("{ty}, {m} rows, {beside:?}");
                     let own = by_name(ty, m, beside.one_bank()).map(Reads::Act);
                     assert_eq!(by_name_or_tile(ty, m, beside, None), own, "{case}");
-                    let stands =
-                        beside != Beside::Never && among(ty, &INTERLEAVED) && (2..=4).contains(&m);
+                    let from = if ty == GgmlType::IQ2_XS { 3 } else { 2 };
+                    let stands = beside != Beside::Never
+                        && among(ty, &INTERLEAVED)
+                        && (from..=4).contains(&m);
                     let want = match (stands, m >= 3) {
                         (true, _) => Some(Reads::Act(Act::Interleaved(4))),
                         (false, true) => Some(Reads::Pairs),
@@ -400,6 +425,10 @@ mod tests {
                 }
             }
         }
+        let at_two = |ty| by_name_or_tile(ty, 2, Beside::OneBank, Some(2));
+        assert_eq!(at_two(GgmlType::IQ2_XS), Some(Reads::Pairs));
+        let side = Some(Reads::Act(Act::Interleaved(4)));
+        assert_eq!(at_two(GgmlType::IQ3_XXS), side);
     }
 
     /// The bytes of the form's two sizes, a place counted by hand: at 12 super-blocks (three whole groups)

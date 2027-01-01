@@ -43,7 +43,7 @@ use bloomery_gpu_gates::{
     GateError, checks_failed, data_dir, gpu_census, kld, quantile, ref_model_path, verdict,
 };
 use gguf::{GgmlType, Split};
-use model::placement::kernels::narrow::Beside;
+use model::placement::kernels::narrow::{Beside, INTERLEAVED_COLS};
 use refset::arch::forced_logits::{ForcedLogits, Kind};
 use std::path::Path;
 
@@ -233,7 +233,7 @@ fn pass_nodes(row: &Row, m: &mut Qwen35moeModel) -> Result<bool, GateError> {
         (4, m.capture_rows::<4>()?),
         (5, m.capture_rows::<5>()?),
     ];
-    let (sites, beside) = (m.side_sites()?, m.gpu().beside());
+    let (sites, beside) = (m.side_sites(INTERLEAVED_COLS)?, m.gpu().beside());
     let body = m.body(row.gate)?;
     let want = got.map(|(rows, _)| (rows, body.pass_launches(rows) + q35::pass_head_nodes(rows)));
     let ok = got == want && (sites > 0) == (beside != Beside::Never);

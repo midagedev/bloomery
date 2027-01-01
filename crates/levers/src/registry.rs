@@ -873,7 +873,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         kind: Kind::Words(&["on", "off", "none"]),
         default: Unset::Is("on"),
         doc: "Whether a dense product of Q4_K, Q5_K, Q6_K, Q2_K, Q2_0 or a raw i-quant over 5 to 8 rows, a site's own or a \
-              one-expert head's, reads the rows side by side, as it does at 2 to 4 (`crates/gpu/src/cols4.rs`): `on` is \
+              one-expert head's, reads the rows side by side, as it does at 2 to 4, IQ2_XS at 3 and 4 \
+              (`crates/gpu/src/cols4.rs`): `on` is \
               the entries over two banks of four rows, a warp walking one matrix row or two by the matrix's rows and the \
               card's multiprocessors; `off` the entries that read a row after another, the same-binary arm. Both write \
               the same bits. `none` reads a row after another at 2 to 4 rows too, the same bits, but for a \
@@ -1419,7 +1420,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              base 10.07 tok/s, D=512, ctx 32768, RTX 5090, 2026-12-06, a host running at half its \
              earlier rate that day for an unknown cause; +23.7 % [derived] at the earlier 21.03 \
              tok/s base); a Mistral 5 placed load (`generate_mistral5 --placed` and the Mistral 5 seat of \
-             `bloomery-serve`, `shared/mistral5_levers.rs`) `mid-p0-s1` by the same pair rule, `off` at passes \
+             `bloomery-serve`, `shared/mistral5_levers.rs`) `quick-p0-s2` by the same pair rule, `off` at passes \
              of one row and beside `--draft-check` or `--mtp-check`; `off` in every other binary",
         ),
         doc: "Adaptive expert residency (`host::swap`): `off` keeps the load's slot map for the \
@@ -1687,7 +1688,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               (`site::a16_beside`): each weight is read and decoded once for every row, so a pass's \
               cost hardly depends on its rows. The feed-forward products of a dense trunk read 2 to 4 rows \
               side by side (`BLOOMERY_COLS8`), each row its step's bit for bit, and go to the tile from 5 \
-              rows on whatever smaller count is named. The tile rounds a row's values and the weights' \
+              rows on whatever smaller count is named (IQ2_XS reads 3 and 4 so, and 2 on the tile where \
+              the count is 2). The tile rounds a row's values and the weights' \
               scales to BF16 where the gemv rounds the row to q8_1, so a row of such a pass is not \
               its step's bit for bit, and a drafted run's text can part from the plain one's: a mean \
               KL divergence of 0.0013 from the gemv's rows and the same first id on 98.6 % of \

@@ -544,8 +544,15 @@ fn ftype_name(v: u64) -> Option<&'static str> {
         28 => "IQ2_S",
         29 => "IQ2_M",
         30 => "IQ4_XS",
+        31 => "IQ1_M",
         32 => "BF16",
+        36 => "TQ1_0",
+        37 => "TQ2_0",
+        38 => "MXFP4_MOE",
         39 => "NVFP4",
+        40 => "Q1_0",
+        41 => "Q2_0",
+        42 => "F8_E4M3",
         _ => return None,
     })
 }
@@ -940,7 +947,7 @@ mod tests {
 
     /// A file type of 19 to 29 is told as the number with llama.cpp's name for it, a plain one by its
     /// name, one without a name by the number. Mutants: the name alone at 19 (an IQ2_XS mix that
-    /// carries 19 reads as an IQ2_XXS file); 23 and 26 swapped.
+    /// carries 19 reads as an IQ2_XXS file); 23 and 26 swapped; 40 and 41 swapped.
     #[test]
     fn a_file_type_is_llama_cpps_name_for_the_number() {
         for (v, want) in [
@@ -952,7 +959,15 @@ mod tests {
             (26, "file_type 26 (llama.cpp's IQ3_S)"),
             (29, "file_type 29 (llama.cpp's IQ2_M)"),
             (30, "IQ4_XS"),
+            (31, "IQ1_M"),
             (33, "file_type 33"),
+            (36, "TQ1_0"),
+            (37, "TQ2_0"),
+            (38, "MXFP4_MOE"),
+            (40, "Q1_0"),
+            (41, "Q2_0"),
+            (42, "F8_E4M3"),
+            (43, "file_type 43"),
         ] {
             assert_eq!(file_type_word(v), want);
         }

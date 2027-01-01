@@ -39,14 +39,16 @@
 //!
 //! The side-by-side clauses (module `side`, real tier, `--only s` alone) hold the dense blocks' products that read a pass of two
 //! to four rows side by side (`bloomery_gpu::cols4`), on any file of the family by its path, with no reference set and every other
-//! site of a pass on its own gemv (no BF16 tile). `s_sites`: the FFN matrices of a type read so, counted off the file's header, are
-//! some, and the number the load reports in the line a server prints. `s_rows_launch`: a captured pass of two, three and four rows
-//! launches that many of them. `s_rows_are_steps`: two such passes, one behind the other, leave each row's logits and token and every
-//! layer's store bit for bit as the same ids step by step: a row's codes, sums and scales are the ones its step quantizes, and its
-//! terms are added in its step's order. Mutants: two columns swapped where the entries store them (`cols4::eight`), and the block a
-//! column's codes are written to off by one inside its bank (`cols4::seat`): `s_rows_are_steps` is red at every width, its stores from
-//! layer 1 on, as layer 0's are written before any FFN. A pass of up to four rows holds one bank, so no clause here reaches the
-//! second's place.
+//! site of a pass on its own gemv (no BF16 tile). `s_sites`: the FFN matrices of a type read so, counted off the file's header by the
+//! fewest rows each is (`narrow::beside_from`: three for IQ2_XS, two for the others), are some, and the numbers the load reports in
+//! the line a server prints. `s_rows_launch`: a captured pass of two, three and four rows launches as many as are read so at its
+//! count. `s_rows_are_steps`: two such passes, one behind the other, leave each row's logits and token and every layer's store bit for
+//! bit as the same ids step by step: a row's codes, sums and scales are the ones its step quantizes, and its terms are added in its
+//! step's order. Mutants: two columns swapped where the entries store them (`cols4::eight`), and the block a column's codes are
+//! written to off by one inside its bank (`cols4::seat`): `s_rows_are_steps` is red at every width, its stores from the layer behind
+//! the first block read so on, never layer 0's, which are written before any FFN; `site_gemv_on` taking the form by its type's list
+//! whatever the rows: `s_rows_launch` at two rows counts more than the header on a file with an IQ2_XS gate beside an up of another
+//! type. A pass of up to four rows holds one bank, so no clause here reaches the second's place.
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {
@@ -434,26 +436,43 @@ mod side {
 
     /// What the file's header says of its first `layers` dense blocks.
     struct Header {
-        /// The matrices of a type read side by side.
-        sites: usize,
+        /// The fewest rows each matrix of a type read side by side reads so.
+        from: Vec<usize>,
         /// The rows of the tallest matrix.
         rows: usize,
     }
 
     impl Header {
+        /// The matrices a pass of `rows` rows reads its rows side by side at.
+        fn sites(&self, rows: usize) -> usize {
+            self.from.iter().filter(|&&from| rows >= from).count()
+        }
+
+        /// The line of a load that reads them so.
+        fn line(&self) -> String {
+            let mut line = "load side_by_side".to_owned();
+            for from in 2..=WIDEST {
+                let sites = self.from.iter().filter(|&&f| f == from).count();
+                if sites > 0 {
+                    line += &format!(" rows={from}..{WIDEST} sites={sites}");
+                }
+            }
+            line
+        }
+
         fn of(split: &Split, layers: usize) -> Result<Header, GateError> {
-            let (mut sites, mut rows) = (0, 0);
+            let (mut from, mut rows) = (Vec::new(), 0);
             for l in 0..layers {
                 for stem in ["ffn_gate", "ffn_up", "ffn_down"] {
                     let name = format!("blk.{l}.{stem}.weight");
                     let (_, t) = split
                         .find(&name)
                         .ok_or_else(|| format!("the file holds no {name}"))?;
-                    sites += usize::from(narrow::among(t.ty, &narrow::INTERLEAVED));
+                    from.extend(narrow::beside_from(t.ty));
                     rows = rows.max(usize::try_from(t.dims[1])?);
                 }
             }
-            Ok(Header { sites, rows })
+            Ok(Header { from, rows })
         }
     }
 
@@ -501,12 +520,12 @@ mod side {
         ids: &[u32],
     ) -> Result<bool, GateError> {
         let [one, two] = launched::<N>(m, file)?;
-        let launch = one + two == file.sites;
+        let sites = file.sites(N);
+        let launch = one + two == sites;
         println!(
             "  s_rows_launch: a pass of {N} rows reads them side by side in {} launches of its dense blocks ({one} at one matrix \
-             row a warp, {two} at two), the header {} {}",
+             row a warp, {two} at two), the header {sites} {}",
             one + two,
-            file.sites,
             verdict(launch)
         );
         let ids = &ids[..PASSES * N];
@@ -540,11 +559,10 @@ mod side {
         m.set_tile(None)?;
         m.set_mode(StepMode::Graph);
         let line = side35(&m)?.ok_or("a trunk with no line for its dense blocks")?;
-        let sites = file.sites > 0
-            && line == format!("load side_by_side rows=2..{WIDEST} sites={}", file.sites);
+        let (said, all) = (file.line(), file.sites(WIDEST));
+        let sites = all > 0 && line == said && m.side_sites(WIDEST)? == all;
         println!(
-            "  s_sites: {line:?}, the header {} {}",
-            file.sites,
+            "  s_sites: {line:?}, the header {said:?}, {all} in all {}",
             verdict(sites)
         );
         let ids = lcg_ids(PASSES * WIDEST, m.n_vocab()?);

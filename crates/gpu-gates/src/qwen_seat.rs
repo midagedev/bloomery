@@ -117,7 +117,7 @@ pub fn decode_mma(head: usize, group: usize) -> Result<bool, GateError> {
 
 /// The least rows of a pass `BLOOMERY_QWEN35_TILE` unset puts on the BF16 tile: the least verify of
 /// a proposal of two ids. A pass of two rows costs its two gemvs no more than the tile's one read. A dense
-/// block's products that read two to four rows side by side go there from five rows on
+/// block's products that read a few rows side by side, up to four, go there from five rows on
 /// (`narrow::by_name_or_tile`).
 pub const TILE_FROM: usize = 3;
 

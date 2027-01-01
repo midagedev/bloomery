@@ -109,6 +109,7 @@ use super::ubatch::UBATCH;
 use super::wide::{self, GEMV_COLS, arena_bytes, flash_gates};
 use super::wide38::STREAM_FLOOR;
 use crate::checkpoint::{self, Checkpoints};
+use crate::cols4::COLS;
 use crate::flash_gqa_rows::GROUP_6;
 use crate::folder::{Model, Origin};
 use crate::gemm::{
@@ -1984,7 +1985,7 @@ impl Body35 {
         if placed.is_none() {
             s.fork(gpu)?;
             a.fork(gpu)?;
-            let sites = dispatch::side_sites(&plans, gpu.beside(), (d.hidden, d.ff));
+            let sites = dispatch::side_sites(&plans, COLS, gpu.beside(), (d.hidden, d.ff));
             a.set_beside(stream, gpu.beside(), sites.map(|n| n > 0))?;
         }
         Ok(Body35 {
@@ -2814,14 +2815,16 @@ impl GpuModel<Body35> {
         Ok(plans.iter().any(router))
     }
 
-    /// How many products of the trunk's dense blocks read the rows of a pass of two to four side by
+    /// How many products of the trunk's dense blocks read the rows of a pass of `rows` side by
     /// side, each weight read and decoded once for the rows and each row its step's bit for bit, the
-    /// BF16 tile or none: 0 on a placed load, on a trunk with no dense block, and on a card whose
+    /// BF16 tile or none: none at one row and past four, at two those of every type read so but IQ2_XS
+    /// (`narrow::beside_from`); 0 on a placed load, on a trunk with no dense block, and on a card whose
     /// launches read a row after another ([`Gpu::beside`](crate::Gpu::beside)).
-    pub fn side_sites(&self) -> Result<usize, GpuError> {
+    pub fn side_sites(&self, rows: usize) -> Result<usize, GpuError> {
         let body = self.body("qwen35moe::side_sites")?;
         let d = &body.a.dims;
-        let sites = dispatch::side_sites(&body.plans, body.a.forms().beside, (d.hidden, d.ff));
+        let forms = body.a.forms();
+        let sites = dispatch::side_sites(&body.plans, rows, forms.beside, (d.hidden, d.ff));
         Ok(sites.into_iter().sum())
     }
 

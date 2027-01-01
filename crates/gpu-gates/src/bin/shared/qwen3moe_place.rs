@@ -1600,8 +1600,9 @@ pub fn tile35(
     }
 }
 
-/// The line of a Body35 load whose trunk has dense blocks that says whether their products read the rows of a pass of two
-/// to four side by side ([`GpuModel::side_sites`]), or why not; `None` for a trunk that routes and a placed load.
+/// The line of a Body35 load whose trunk has dense blocks that says how many of their products read the rows of a pass side
+/// by side ([`GpuModel::side_sites`]), by the row counts they do at, or why none does; `None` for a trunk that routes and a
+/// placed load.
 ///
 /// # Errors
 /// A model with no body, which an open one is not.
@@ -1613,9 +1614,17 @@ pub fn side35(m: &Qwen35moeModel) -> Result<Option<String>, GateError> {
     if m.routed()? || m.body("qwen3moe_place::side35")?.placed().is_some() {
         return Ok(None);
     }
-    let sites = m.side_sites()?;
-    Ok(Some(if sites > 0 {
-        format!("load side_by_side rows=2..4 sites={sites}")
+    const WIDEST: usize = narrow::INTERLEAVED_COLS;
+    let (mut said, mut before) = (String::new(), 0);
+    for from in 2..=WIDEST {
+        let sites = m.side_sites(from)?;
+        if sites > before {
+            said += &format!(" rows={from}..{WIDEST} sites={}", sites - before);
+        }
+        before = sites;
+    }
+    Ok(Some(if !said.is_empty() {
+        format!("load side_by_side{said}")
     } else if m.gpu().beside() == narrow::Beside::Never {
         "load side_by_side=off (the card's launches read a row after another)".to_owned()
     } else {

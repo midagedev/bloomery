@@ -570,7 +570,8 @@
 //!   [`MTP_N`] ids accepted at least [`MTP_FLOOR`] of its proposals. A row of the tile is rounded
 //!   another way than a step's, and the attention of a verify of three rows or more runs there, so the
 //!   text is not held to the plain one's. The dense blocks' products of a verify of two to four rows do
-//!   not: the dense file says `load side_by_side rows=2..4 sites=<n>` with `n` above 0, or `off` on a
+//!   not: the dense file says `load side_by_side rows=2..4 sites=<n>` with `n` above 0 (and behind it
+//!   `rows=3..4 sites=<n>` of its IQ2_XS ones), or `off` on a
 //!   card whose launches read a row after another, and the routed file says neither. Their rows are the
 //!   steps' bit for bit, which the two clauses above hold over the whole pass.
 //!   FAIL-first: a seat that leaves an unset lever on the gemvs prints `tile=off` for the dense file;
@@ -5082,6 +5083,7 @@ mod gate {
                         && (l
                             == "load side_by_side=off (the card's launches read a row after another)"
                             || l.strip_prefix("load side_by_side rows=2..4 sites=")
+                                .and_then(|l| l.split(' ').next())
                                 .and_then(|n| n.parse::<usize>().ok())
                                 .is_some_and(|n| n > 0))
                 }
