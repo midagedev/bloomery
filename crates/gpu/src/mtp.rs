@@ -15,14 +15,15 @@
 //!   columns. A thread takes values `t, t + 256, …` of a row by fused
 //!   multiply-adds, each warp's by the xor butterfly, the eight warps' in
 //!   order from warp 0 — the hyper-connection norm's order
-//!   (`crate::hc_gated`).
+//!   (`crate::hc_gated`). A thread's values are read [`AHEAD`] at a time,
+//!   their loads in flight together ([`share`]), and folded in that order.
 //! - [`mtp_kernels::argmax_p_rows_fault`] — one block a row of the head's
 //!   logits in the gemvs' layout (`x[i·m + c]`, `n` rows of the head): the
 //!   argmax walk of `crate::elem`'s argmax kernels (ties to the lower row,
 //!   [`crate::elem`]'s `argmax_take`), then `p = 1/Σ exp(x_i − max)` over the
 //!   same rows — the draft's largest probability among the head's rows, each
 //!   thread's share in increasing `i`, the butterfly, the warp slots in
-//!   order. Row `i` names token `map[i]` when the head is a row list
+//!   order; both walks read their share as the input pack does. Row `i` names token `map[i]` when the head is a row list
 //!   (`mapped`), `i` itself otherwise. Block `c` writes the token to
 //!   `out[c]` and `p`'s bits to `out[m + c]`; the block that draws the last
 //!   ticket copies the fault word and its site mask to `out[2m]` and
@@ -56,6 +57,128 @@ const ARGMAX_THREADS: usize = 1024;
 const ARGMAX_WARPS: usize = ARGMAX_THREADS / 32;
 // The entries' launch attributes spell the blocks out as literals.
 const _: () = assert!(INPUT_THREADS == 256 && ARGMAX_THREADS == 1024 && STREAMS == 4);
+
+/// Values of its share of a row a thread reads at a time, their loads in flight together.
+const AHEAD: usize = 8;
+
+/// `x[at + j · step]` for j = 0..[`AHEAD`]: each load issued before any value is used.
+///
+/// # Safety
+/// `at + (AHEAD − 1) · step < x.len()`.
+#[inline(always)]
+unsafe fn share(x: &[f32], at: usize, step: usize) -> [f32; AHEAD] {
+    // SAFETY: at + j · step <= at + 7 · step < x.len() by this fn's contract.
+    unsafe {
+        [
+            *x.get_unchecked(at),
+            *x.get_unchecked(at + step),
+            *x.get_unchecked(at + 2 * step),
+            *x.get_unchecked(at + 3 * step),
+            *x.get_unchecked(at + 4 * step),
+            *x.get_unchecked(at + 5 * step),
+            *x.get_unchecked(at + 6 * step),
+            *x.get_unchecked(at + 7 * step),
+        ]
+    }
+}
+
+/// `acc` with [`share`]'s values folded in by `f`, in their order.
+#[inline(always)]
+fn fold<A>(acc: A, v: [f32; AHEAD], f: impl Fn(A, usize, f32) -> A) -> A {
+    let [v0, v1, v2, v3, v4, v5, v6, v7] = v;
+    let acc = f(acc, 0, v0);
+    let acc = f(acc, 1, v1);
+    let acc = f(acc, 2, v2);
+    let acc = f(acc, 3, v3);
+    let acc = f(acc, 4, v4);
+    let acc = f(acc, 5, v5);
+    let acc = f(acc, 6, v6);
+    f(acc, 7, v7)
+}
+
+/// `acc` with a thread's values of the `n` of a row folded in by `f`, in increasing `i`: value `i` is
+/// `x[base + i · stride]`, the thread's `i = tid, tid + threads, …`.
+///
+/// # Safety
+/// `base + (n − 1) · stride < x.len()` where `n > 0`.
+#[inline(always)]
+unsafe fn strided<A>(
+    x: &[f32],
+    (base, stride): (usize, usize),
+    n: usize,
+    (tid, threads): (usize, usize),
+    mut acc: A,
+    f: impl Fn(A, usize, f32) -> A,
+) -> A {
+    let mut i = tid;
+    while i + (AHEAD - 1) * threads < n {
+        // SAFETY: the share's last value, i + 7 · threads, is below n (the guard), so inside x by this fn's contract.
+        let v = unsafe { share(x, base + i * stride, threads * stride) };
+        acc = fold(acc, v, |acc, j, v| f(acc, i + j * threads, v));
+        i += AHEAD * threads;
+    }
+    while i < n {
+        // SAFETY: i < n, inside x by this fn's contract.
+        acc = f(acc, i, unsafe { *x.get_unchecked(base + i * stride) });
+        i += threads;
+    }
+    acc
+}
+
+/// A thread's sum of squares of the `n` values of `x` from `base`, by fused multiply-adds ([`strided`]).
+///
+/// # Safety
+/// `base + n <= x.len()`.
+#[inline(always)]
+unsafe fn squares(x: &[f32], base: usize, n: usize, tid: usize) -> f32 {
+    // SAFETY: value n − 1 is x[base + n − 1].
+    unsafe {
+        strided(x, (base, 1), n, (tid, INPUT_THREADS), 0.0, |acc, _, v| {
+            f32::mul_add(v, v, acc)
+        })
+    }
+}
+
+/// `put(i, (x[base + i] · r) · g[i])` for a thread's values `i` of `n`.
+///
+/// # Safety
+/// `base + n <= x.len()`, `n <= g.len()`.
+#[inline(always)]
+unsafe fn scaled(
+    (x, base): (&[f32], usize),
+    r: f32,
+    g: &[f32],
+    n: usize,
+    tid: usize,
+    mut put: impl FnMut(usize, f32),
+) {
+    let mut i = tid;
+    while i + (AHEAD - 1) * INPUT_THREADS < n {
+        // SAFETY: the shares' last value, i + 7 · INPUT_THREADS, is below n (the guard), base + n <= x.len() and
+        // n <= g.len().
+        let (v, g) = unsafe {
+            (
+                share(x, base + i, INPUT_THREADS),
+                share(g, i, INPUT_THREADS),
+            )
+        };
+        put(i, (v[0] * r) * g[0]);
+        put(i + INPUT_THREADS, (v[1] * r) * g[1]);
+        put(i + 2 * INPUT_THREADS, (v[2] * r) * g[2]);
+        put(i + 3 * INPUT_THREADS, (v[3] * r) * g[3]);
+        put(i + 4 * INPUT_THREADS, (v[4] * r) * g[4]);
+        put(i + 5 * INPUT_THREADS, (v[5] * r) * g[5]);
+        put(i + 6 * INPUT_THREADS, (v[6] * r) * g[6]);
+        put(i + 7 * INPUT_THREADS, (v[7] * r) * g[7]);
+        i += AHEAD * INPUT_THREADS;
+    }
+    while i < n {
+        // SAFETY: i < n, base + n <= x.len(), n <= g.len().
+        let (v, g) = unsafe { (*x.get_unchecked(base + i), *g.get_unchecked(i)) };
+        put(i, (v * r) * g);
+        i += INPUT_THREADS;
+    }
+}
 
 /// The block-wide sum of `v` over an [`INPUT_THREADS`] block: each warp's by
 /// the butterfly, then the warps' in order from warp 0. Every thread calls
@@ -129,24 +252,12 @@ mod mtp_kernels {
         // SAFETY: this block's own shared allocation, reached without a
         // reference; `input_sum` is its only user.
         let ws = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WS) };
-        let mut acc = 0.0f32;
-        let mut i = tid;
-        while i < hid {
-            // SAFETY: t·hidden + i < m·hidden <= e.len().
-            let x = unsafe { *e.get_unchecked(t * hid + i) };
-            acc = f32::mul_add(x, x, acc);
-            i += INPUT_THREADS;
-        }
+        // SAFETY: row t of e, t < m: t·hidden + hidden <= m·hidden <= e.len().
+        let acc = unsafe { squares(e, t * hid, hid, tid) };
         // SAFETY: `ws` is INPUT_WARPS f32 of this block's shared memory.
         let se = unsafe { input_sum(acc, tid, ws) };
-        let mut acc = 0.0f32;
-        let mut j = tid;
-        while j < wide {
-            // SAFETY: t·streams·hidden + j < m·streams·hidden <= h.len().
-            let x = unsafe { *h.get_unchecked(t * wide + j) };
-            acc = f32::mul_add(x, x, acc);
-            j += INPUT_THREADS;
-        }
+        // SAFETY: row t of h, t < m: (t + 1)·streams·hidden <= h.len().
+        let acc = unsafe { squares(h, t * wide, wide, tid) };
         // SAFETY: as above; `input_sum`'s closing barrier ends the first use.
         let sh = unsafe { input_sum(acc, tid, ws) };
         if tid == 0 && !(se.is_finite() && sh.is_finite()) {
@@ -155,35 +266,30 @@ mod mtp_kernels {
         let re = 1.0 / (se / hidden as f32 + eps).sqrt();
         let rh = 1.0 / (sh / wide as f32 + eps).sqrt();
         let pitch = 2 * hid;
-        let mut i = tid;
-        while i < hid {
-            // SAFETY: t·hidden + i < e.len() and i < hidden <= enorm.len(); the
-            // slots (t·streams + s)·2·hidden + i, s < streams, lie below
-            // m·streams·2·hidden <= out.len(), and value i of row t is this
-            // thread's alone.
-            unsafe {
-                let v = (*e.get_unchecked(t * hid + i) * re) * *enorm.get_unchecked(i);
+        // SAFETY: row t of e as above, hidden <= enorm.len(); the slots
+        // (t·streams + s)·2·hidden + i, s < streams, i < hidden, lie below
+        // m·streams·2·hidden <= out.len(), and value i of row t is this
+        // thread's alone.
+        unsafe {
+            scaled((e, t * hid), re, enorm, hid, tid, |i, v| {
                 let base = t * n_streams * pitch + i;
                 let mut s = 0;
                 while s < n_streams {
                     *out.get_unchecked_mut(base + s * pitch) = v;
                     s += 1;
                 }
-            }
-            i += INPUT_THREADS;
+            });
         }
-        let mut j = tid;
-        while j < wide {
-            let (s, i) = (j / hid, j % hid);
-            // SAFETY: t·streams·hidden + j < h.len() and j < streams·hidden <=
-            // hnorm.len(); (t·streams + s)·2·hidden + hidden + i <
-            // m·streams·2·hidden <= out.len(), and value j of row t is this
-            // thread's alone.
-            unsafe {
-                let v = (*h.get_unchecked(t * wide + j) * rh) * *hnorm.get_unchecked(j);
+        // SAFETY: row t of h as above, streams·hidden <= hnorm.len();
+        // (t·streams + s)·2·hidden + hidden + i < m·streams·2·hidden <=
+        // out.len(), and value j = s·hidden + i of row t is this thread's
+        // alone.
+        unsafe {
+            scaled((h, t * wide), rh, hnorm, wide, tid, |j, v| {
+                let s = (j as u32 / hidden) as usize;
+                let i = j - s * hid;
                 *out.get_unchecked_mut((t * n_streams + s) * pitch + hid + i) = v;
-            }
-            j += INPUT_THREADS;
+            });
         }
     }
 
@@ -240,20 +346,26 @@ mod mtp_kernels {
                 SharedArray::as_raw_mut_ptr(&raw mut TOP),
             )
         };
-        let mut finite = true;
-        let mut best_v = f32::NEG_INFINITY;
-        let mut best_i = 0u32;
-        let mut i = tid;
-        while i < n {
-            // SAFETY: i < n and c < m, so i·m + c < n·m <= x.len().
-            let v = unsafe { *x.get_unchecked((i * m + c) as usize) };
-            finite &= v.is_finite();
-            if argmax_take(v, i, best_v, best_i) {
-                best_v = v;
-                best_i = i;
-            }
-            i += ARGMAX_THREADS as u32;
-        }
+        let (row, share) = ((c as usize, m as usize), (tid as usize, ARGMAX_THREADS));
+        // SAFETY: c < m, so value n − 1 of row c, x[(n − 1)·m + c], is below
+        // n·m <= x.len().
+        let (finite, mut best_v, mut best_i) = unsafe {
+            strided(
+                x,
+                row,
+                n as usize,
+                share,
+                (true, f32::NEG_INFINITY, 0u32),
+                |(finite, best_v, best_i), i, v| {
+                    let finite = finite & v.is_finite();
+                    if argmax_take(v, i as u32, best_v, best_i) {
+                        (finite, v, i as u32)
+                    } else {
+                        (finite, best_v, best_i)
+                    }
+                },
+            )
+        };
         let bad = warp::ballot(!finite);
         let mut off = 16u32;
         while off > 0 {
@@ -301,14 +413,12 @@ mod mtp_kernels {
         thread::sync_threads();
         // SAFETY: written by thread 0 before the barrier above.
         let (fv, fi) = unsafe { (*top.add(0), *bi.add(0)) };
-        let mut z = 0.0f32;
-        let mut i = tid;
-        while i < n {
-            // SAFETY: as the walk above.
-            let v = unsafe { *x.get_unchecked((i * m + c) as usize) };
-            z += (v - fv).exp();
-            i += ARGMAX_THREADS as u32;
-        }
+        // SAFETY: as the walk above.
+        let z = unsafe {
+            strided(x, row, n as usize, share, 0.0f32, |z, _, v| {
+                z + (v - fv).exp()
+            })
+        };
         let zs = warp::reduce_sum_f32(z);
         if warp::lane_id() == 0 {
             // SAFETY: tid / 32 < ARGMAX_WARPS; lane 0 of each warp owns its slot.
@@ -530,5 +640,77 @@ impl MtpKernels {
             a.done,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thread's walk of a row folds the values of the walk one at a time, in its order: the shares' and the rest's,
+    /// at the input rows' lengths, a length no share fits, one that ends inside a share, and the head's row layout.
+    /// Mutants: two values of `fold` exchanged; the guard of `strided` one thread short (`AHEAD − 2`), which reads past
+    /// the row; `i += AHEAD · threads` one share short.
+    #[test]
+    fn a_share_folds_the_values_of_the_walk_one_at_a_time() {
+        for (n, stride, threads) in [
+            (2048, 1, INPUT_THREADS),
+            (2560, 1, INPUT_THREADS),
+            (10240, 1, INPUT_THREADS),
+            (300, 1, INPUT_THREADS),
+            (40_525, 3, ARGMAX_THREADS),
+            (76_000, 4, ARGMAX_THREADS),
+        ] {
+            let base = 2;
+            let x: Vec<f32> = (0..base + n * stride - (stride - 1))
+                .map(|i| i as f32)
+                .collect();
+            for tid in [0, 1, 43, 44, threads - 1] {
+                let want: Vec<(usize, f32)> = (tid..n)
+                    .step_by(threads)
+                    .map(|i| (i, x[base + i * stride]))
+                    .collect();
+                // SAFETY: value n − 1, base + (n − 1) · stride, is x's last.
+                let got = unsafe {
+                    strided(
+                        &x,
+                        (base, stride),
+                        n,
+                        (tid, threads),
+                        Vec::new(),
+                        |mut v, i, x| {
+                            v.push((i, x));
+                            v
+                        },
+                    )
+                };
+                assert_eq!(
+                    got, want,
+                    "{n} values, stride {stride}, thread {tid} of {threads}"
+                );
+            }
+        }
+    }
+
+    /// The pack's gains: every value of a row once, `(x · r) · g` at its own place, for a row of whole shares and of a
+    /// share and a rest. Mutant: a gain of the value beside.
+    #[test]
+    fn the_gains_land_on_their_own_values() {
+        for n in [2048usize, 2560, 300] {
+            let x: Vec<f32> = (0..n + 5).map(|i| (i as f32).sin()).collect();
+            let g: Vec<f32> = (0..n).map(|i| (i as f32).cos()).collect();
+            let mut out = vec![f32::NAN; n];
+            for tid in 0..INPUT_THREADS {
+                // SAFETY: x holds n values from 5, g holds n.
+                unsafe { scaled((&x, 5), 1.7, &g, n, tid, |i, v| out[i] = v) };
+            }
+            for i in 0..n {
+                assert_eq!(
+                    out[i].to_bits(),
+                    ((x[5 + i] * 1.7) * g[i]).to_bits(),
+                    "{i} of {n}"
+                );
+            }
+        }
     }
 }
