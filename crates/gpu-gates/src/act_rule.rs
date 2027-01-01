@@ -555,6 +555,7 @@ pub fn q3k_rows(w: &Q3kWeight, x: &[f32], rows_per_window: usize) -> Vec<Q3kRow>
     std::thread::scope(|s| {
         for (c, part) in rows.chunks_mut(chunk).enumerate() {
             s.spawn(move || {
+                crate::float_lane();
                 for (i, o) in part.iter_mut().enumerate() {
                     let j = c * chunk + i;
                     let x0 = j / rows_per_window * k;

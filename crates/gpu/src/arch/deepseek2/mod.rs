@@ -57,6 +57,8 @@ use names::LayerNames;
 use scratch::{LayerScratch, MoeDims};
 use seed::{seed_cache, seed_pattern};
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// deepseek2's per-replay host values: the token the chain embeds and the
 /// cache row it lands in. Everything else the captured graph reads — the rope
@@ -563,6 +565,16 @@ impl HostServed for Body {
         match self.hybrid.as_mut() {
             Some(h) => h.serve_captured_of(chain),
             None => Ok(()),
+        }
+    }
+
+    fn serves(&self, chain: Chain) -> bool {
+        self.hybrid.as_ref().is_some_and(|h| h.serves(chain))
+    }
+
+    fn watch_launch(&mut self, failed: &Arc<AtomicBool>) {
+        if let Some(h) = self.hybrid.as_mut() {
+            h.watch_launch(failed);
         }
     }
 

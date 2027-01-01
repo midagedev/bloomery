@@ -195,6 +195,7 @@ pub use graph::{
     MappedHost, NodeInfo, StagedRows, VariantCensus, Waits, capture_template, capturing, histogram,
     mem_batch, node_info, op_add, op_barrier_sys, op_wait_geq, op_write, variant_census,
 };
+pub use model::launcher::{HostLaunches, OnStep};
 pub use model::{GpuModel, Slots};
 pub use replay_scratch::{POISON, ReplayLeft, ReplayScratch, ReplaySpan, ReplayStep};
 pub use room::elastic::{
@@ -226,8 +227,8 @@ pub type NemotronHModel = GpuModel<arch::nemotron_h::Body>;
 pub type NemotronHMoeModel = GpuModel<arch::nemotron_h_moe::Body>;
 pub use tensor::{
     DeviceTensor, HostFill, LentUploads, PartedBuffer, PinnedStage, Pitched, Q8Act, TensorWindow,
-    Window, WindowMut, copy_row, dtod_2d, fill_u32_async, host_filled, host_filled_beside, to_host,
-    upload_2d, window, write_u32_async,
+    Window, WindowMut, copy_row, dtod_2d, fill_u32_async, host_filled, host_filled_beside,
+    pinned_zeroed, to_host, upload_2d, window, write_u32_async,
 };
 
 /// Host-side failure: context creation, module loading, device allocation,
@@ -367,6 +368,22 @@ pub enum GpuError {
         held_polls: u32,
         held_now: usize,
     },
+    /// The driver had no memory for a buffer ([`room::elastic::no_buffer`]). `what` is the entry
+    /// point that asked and `name` the tensor or the part of the load the buffer is for, `None`
+    /// until a caller that knows it says so ([`GpuError::for_buffer`]). `memory` says whose memory
+    /// was asked, which the driver's code does not: it is one code for the card's and for the
+    /// host's page-locked memory. `bytes` is what was asked, `None` where the allocation was made
+    /// below any entry of ours. `free` holds the card's free bytes and the host's available bytes,
+    /// both read right after the refusal, `None` when one could not be read; `source` is the
+    /// driver's refusal.
+    NoBuffer {
+        what: &'static str,
+        name: Option<String>,
+        memory: Memory,
+        bytes: Option<usize>,
+        free: FreeBytes,
+        source: cuda_core::DriverError,
+    },
     /// A room's fit could not back the pages the rows a sequence reached
     /// lie on: the device holds fewer free bytes than the fit asked, and
     /// nothing made room. `what` names the store the room backs; `detail`
@@ -395,6 +412,49 @@ pub enum GpuError {
     /// moved and the model is not poisoned; the slot's own reset gives its
     /// pages back and leaves it whole.
     SlotRoom { slot: usize, source: Box<GpuError> },
+}
+
+/// Whose memory a refused buffer asked for ([`GpuError::NoBuffer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Memory {
+    /// The card's.
+    Card,
+    /// The host's, page-locked for the card (`cuMemAllocHost`, `cuMemHostAlloc`,
+    /// `cuMemHostRegister`).
+    Host,
+    /// The refusal came from a call that does not say: the driver answers both with one code.
+    Unsaid,
+}
+
+impl std::fmt::Display for Memory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Memory::Card => "card memory",
+            Memory::Host => "page-locked host memory",
+            Memory::Unsaid => "memory (the card's or the host's, the driver does not say)",
+        })
+    }
+}
+
+/// What a refused buffer left ([`GpuError::NoBuffer`]): the card's free bytes and the host's
+/// available bytes, `None` for one that could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeBytes {
+    pub card: Option<usize>,
+    pub host: Option<u64>,
+}
+
+impl std::fmt::Display for FreeBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.card {
+            Some(b) => write!(f, "the card has {b} B free")?,
+            None => write!(f, "the card's free bytes could not be read")?,
+        }
+        match self.host {
+            Some(b) => write!(f, " and the host {b} B available"),
+            None => write!(f, " and the host's available bytes could not be read"),
+        }
+    }
 }
 
 impl GpuError {
@@ -439,6 +499,32 @@ impl GpuError {
                 spill,
                 page,
             },
+            other => other,
+        }
+    }
+
+    /// This refusal of card memory with the tensor `name` it was for: a [`GpuError::NoBuffer`]
+    /// that has no name yet, or a [`GpuError::NoRoom`], whose own name is its store's. Any other
+    /// error is returned as it is.
+    #[must_use]
+    pub(crate) fn for_buffer(self, name: &str) -> GpuError {
+        match self {
+            GpuError::NoBuffer {
+                what,
+                name: None,
+                memory,
+                bytes,
+                free,
+                source,
+            } => GpuError::NoBuffer {
+                what,
+                name: Some(name.to_owned()),
+                memory,
+                bytes,
+                free,
+                source,
+            },
+            e @ GpuError::NoRoom { .. } => e.noting_room(format_args!("for {name}")),
             other => other,
         }
     }
@@ -756,6 +842,22 @@ impl std::fmt::Display for GpuError {
                     "no hold: the thread is behind the cleanups ahead of the marker"
                 }
             ),
+            GpuError::NoBuffer {
+                what,
+                name,
+                memory,
+                bytes,
+                free,
+                source,
+            } => {
+                let name = name.as_deref().unwrap_or("an unnamed buffer");
+                write!(f, "{what}: no {memory} for {name}: ")?;
+                match bytes {
+                    Some(b) => write!(f, "{b} B asked; ")?,
+                    None => write!(f, "its bytes are not known here; ")?,
+                }
+                write!(f, "after the refusal {free}: {source}")
+            }
             GpuError::NoRoom {
                 what,
                 detail,
@@ -788,7 +890,7 @@ impl std::fmt::Display for GpuError {
 impl std::error::Error for GpuError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            GpuError::Driver { source, .. } => Some(source),
+            GpuError::Driver { source, .. } | GpuError::NoBuffer { source, .. } => Some(source),
             GpuError::Module(e) => Some(&**e),
             GpuError::Launch(e) => Some(&**e),
             GpuError::Load(e) => Some(&**e),
@@ -2891,6 +2993,8 @@ pub struct Gpu {
     card_pages_kept: Option<bool>,
     /// The clock of drafted rounds; empty until [`Gpu::clock_rounds`] starts it.
     rounds: OnceLock<Mutex<round_clock::Clock>>,
+    /// The thread that launches the replays a host serves ([`Gpu::start_launcher`]), and how each was launched.
+    launches: model::launcher::Launches,
 }
 
 /// The sink over a `Gpu`'s fault allocation ([`Gpu::fault_word`]), for
@@ -3392,6 +3496,7 @@ impl Gpu {
             opened_free,
             card_pages_kept: None,
             rounds: OnceLock::new(),
+            launches: model::launcher::Launches::default(),
         })
     }
 
@@ -3681,9 +3786,10 @@ impl Gpu {
     ///
     /// [`GpuError::Retirement`] when the thread ran no marker in `tensor::RETIREMENT_BOUND`
     /// (10 s): it is the process's one thread, behind a backlog of frees or held by another
-    /// thread's [`capsync::Frees`]. The engine calls it nowhere (a reset's give-back reads the
-    /// same free bytes without it); the gates that read the card after a model's drop do, and a
-    /// wedged thread is their named error. A thread that holds frees itself is refused by name.
+    /// thread's [`capsync::Frees`]. No serving call makes it (a reset's give-back reads the same
+    /// free bytes without it); the gates that read the card after a model's drop do, and a wedged
+    /// thread is their named error. A load waits for the same thread between the weights it
+    /// rewrites ([`weights::OWED`]). A thread that holds frees itself is refused by name.
     pub fn settle_frees(&self) -> Result<(), GpuError> {
         self.ctx.bind_to_thread()?;
         tensor::try_settle_retirements(self.stream())

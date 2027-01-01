@@ -561,9 +561,11 @@ impl HostHead {
         let st = &mut *guard;
         let x_pin = match st.x_pin.as_mut() {
             Some(buf) => buf,
-            None => st
-                .x_pin
-                .insert(PinnedHostBuffer::zeroed(stream.context(), x.len())?),
+            None => st.x_pin.insert(crate::tensor::pinned_zeroed(
+                stream.context(),
+                x.len(),
+                "cuMemAllocHost (the host head's input)",
+            )?),
         };
         // SAFETY: `x_pin` has `x.len()` elements and `stream.synchronize()`
         // completes before `x_pin` is read or `HostState` is dropped.
@@ -696,7 +698,7 @@ impl TokenReadback {
     pub fn new(gpu: &Gpu, len: usize) -> Result<TokenReadback, GpuError> {
         let ctx = gpu.context();
         Ok(TokenReadback {
-            words: PinnedHostBuffer::zeroed(ctx, len)?,
+            words: crate::tensor::pinned_zeroed(ctx, len, "cuMemAllocHost (the token readback)")?,
             at: ctx.new_event_with_flags(None)?,
         })
     }
@@ -1856,7 +1858,11 @@ impl Head {
         let pl = match slot.as_mut() {
             Some(pl) => pl,
             None => slot.insert(PinnedLogits {
-                vals: PinnedHostBuffer::zeroed(stream.context(), self.logits.len())?,
+                vals: crate::tensor::pinned_zeroed(
+                    stream.context(),
+                    self.logits.len(),
+                    "cuMemAllocHost (the logits' copy)",
+                )?,
                 at: stream.context().new_event_with_flags(None)?,
             }),
         };

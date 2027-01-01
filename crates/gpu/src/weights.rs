@@ -459,7 +459,21 @@ pub struct Weights {
     /// The table the plan leaves on the host for the card to read in place ([`HostTable`]): its
     /// weight is a view of it, so it too drops after the map.
     table: Option<HostTable>,
+    /// Device bytes of the weights this set dropped since it last waited for their frees
+    /// ([`Weights::owe`]): the most the card may still hold of them.
+    owed: usize,
 }
+
+/// Device bytes of replaced weights a set leaves to cuda-core's retirement thread before it waits
+/// for them. A weight that leaves the set is not free on the card yet: its drop queues a
+/// `cuMemFree` on that one thread, which may run it well after the next weight is allocated. A load
+/// that joins or splits its weights one after another would so hold, beside the plan's bytes, the
+/// parts of every rewrite the thread is behind on, up to all of them, and no plan term counts those.
+/// With the wait the card holds at most this much, the parts being rewritten and what is made of
+/// them: what the plan keeps for the caches, the scratch and its margin, which a load allocates
+/// after its rewrites or not at all, has room for it. Under it nothing is waited for, so a set of
+/// small joins pays no wait.
+pub(crate) const OWED: usize = 64 << 20;
 
 /// A card's dense tensors in one allocation ([`DenseSlab`], which the plan counts): each weight it
 /// holds is a view of its place here, which a drop frees nothing of. It is zeroed whole at the
@@ -585,7 +599,10 @@ impl Slab {
             .ok()
             .filter(|b| b.is_multiple_of(size_of::<u32>()))
             .ok_or_else(|| GpuError::shape(PLACED, format!("a slab of {} bytes", plan.bytes())))?;
-        let words = DeviceBuffer::zeroed(stream, bytes / size_of::<u32>())?;
+        let words = DeviceBuffer::zeroed(stream, bytes / size_of::<u32>()).map_err(|e| {
+            crate::room::elastic::no_buffer(PLACED, Some(bytes), e)
+                .for_buffer("the slab of the card's dense tensors")
+        })?;
         Ok(Some(Slab { plan, words }))
     }
 
@@ -643,6 +660,22 @@ impl Alloc<'_> {
     }
 }
 
+/// [`DeviceTensor::unfilled`] for a buffer of the weight `name`, which a refusal of card memory
+/// then names.
+///
+/// # Safety
+///
+/// [`DeviceTensor::unfilled`]'s contract.
+unsafe fn unfilled_for<T: DeviceCopy>(
+    stream: &CudaStream,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<DeviceTensor<T>, GpuError> {
+    // SAFETY: the caller's contract.
+    unsafe { DeviceTensor::unfilled(stream, rows, cols) }.map_err(|e| e.for_buffer(name))
+}
+
 /// Where one tensor's upload gets its device buffers, one after another in upload order: its
 /// places in the card's slab or in the host's table ([`HostTable`]), or an allocation a buffer.
 struct Buffers<'s> {
@@ -682,7 +715,7 @@ impl<'s> Buffers<'s> {
     ) -> Result<DeviceTensor<T>, GpuError> {
         let Some((alloc, places)) = &mut self.places else {
             // SAFETY: the caller's contract.
-            return unsafe { DeviceTensor::unfilled(stream, rows, cols) };
+            return unsafe { unfilled_for(stream, self.name, rows, cols) };
         };
         let bytes = rows
             .checked_mul(cols)
@@ -716,7 +749,7 @@ impl<'s> Buffers<'s> {
         cols: usize,
     ) -> Result<DeviceTensor<T>, GpuError> {
         if self.places.is_none() {
-            return DeviceTensor::zeroed(stream, rows, cols);
+            return DeviceTensor::zeroed(stream, rows, cols).map_err(|e| e.for_buffer(self.name));
         }
         // SAFETY: the slab was zeroed whole on the load's stream, the host's table by the host
         // when it was made, and no other buffer has this place, so every byte is written; the
@@ -761,6 +794,7 @@ impl Weights {
             room_stream: None,
             slab: None,
             table: None,
+            owed: 0,
         }
     }
 }
@@ -1016,11 +1050,38 @@ impl Weights {
         Ok(())
     }
 
+    /// Take the weights `names` out of the set and free them, the last step of a rewrite: the
+    /// copies that read them have drained. An error is [`Weights::owe`]'s.
+    fn free_replaced(&mut self, stream: &CudaStream, names: &[&str]) -> Result<(), GpuError> {
+        let dropped = names
+            .iter()
+            .filter_map(|&name| self.by_name.remove(name))
+            .map(|w| w.resident_bytes())
+            .sum();
+        self.owe(stream, dropped)
+    }
+
+    /// Count `dropped` device bytes of weights just dropped, and past [`OWED`] of them wait until
+    /// cuda-core's retirement thread has freed every one.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Retirement`] when the thread did not get to them within its bound. The set is
+    /// then between two forms and must not be used, as after any error of a rewrite.
+    fn owe(&mut self, stream: &CudaStream, dropped: usize) -> Result<(), GpuError> {
+        self.owed = self.owed.saturating_add(dropped);
+        if self.owed > OWED {
+            crate::tensor::try_settle_retirements(stream)?;
+            self.owed = 0;
+        }
+        Ok(())
+    }
+
     /// Upload `parts` in the place of the weights held under their names: a load that reads a
     /// tensor's rows in another order than the file's. [`Weights::add_parts`]' rules hold, but each
-    /// name must be held already, by a weight of the part's device bytes. The old weights are dropped
-    /// before the new ones go up, so the card never holds both. After an error some names are missing
-    /// or replaced, and the weights must not be used.
+    /// name must be held already, by a weight of the part's device bytes. The old weights are freed
+    /// before the new ones go up, all but [`OWED`] bytes at most, so the card never holds both. After
+    /// an error some names are missing or replaced, and the weights must not be used.
     /// Load-time only, before anything keeps a buffer of these weights.
     pub fn replace_parts(
         &mut self,
@@ -1030,13 +1091,13 @@ impl Weights {
         let names: Vec<&str> = parts.iter().map(|p| p.info.name.as_str()).collect();
         self.refuse_packed(PARTS, &names)?;
         let mut old = BTreeMap::new();
-        for p in parts {
-            let name = &p.info.name;
-            let dw = self.by_name.remove(name).ok_or_else(|| {
+        for &name in &names {
+            let dw = self.by_name.get(name).ok_or_else(|| {
                 GpuError::shape(PARTS, format!("{name} replaces a weight that is not held"))
             })?;
-            old.insert(name.clone(), dw.resident_bytes());
+            old.insert(name.to_owned(), dw.resident_bytes());
         }
+        self.free_replaced(stream, &names)?;
         self.add_parts(stream, parts)?;
         for (name, bytes) in old {
             let new = self.resident(PARTS, &name)?.resident_bytes();
@@ -1143,19 +1204,23 @@ impl Weights {
                 "a resident weight",
             ));
         };
-        let halves = crate::w13_split::split_w13(stream, (fused, name), rows_half)?;
+        let halves = crate::w13_split::split_w13(stream, (fused, name), rows_half)
+            .map_err(|e| e.for_buffer(&format!("a half of {name}")))?;
         // The halves' copies read the fused stack's buffers: drain them
         // before it leaves the map and drops.
         stream.synchronize()?;
-        self.by_name.remove(name);
+        self.free_replaced(stream, &[name])?;
         for (half, w) in [(&gate, halves.0), (&up, halves.1)] {
+            let plain = w.resident_bytes();
             let (w, room) = match &self.room_stream {
-                Some(on) => roomed_half(on, w)?,
+                Some(on) => roomed_half(on, w).map_err(|e| e.for_buffer(half))?,
                 None => (w, None),
             };
             self.by_name.insert(half.clone(), w);
             if let Some(room) = room {
                 self.rooms.insert(half.clone(), Arc::new(room));
+                // The half's plain buffer went with the copy into its room.
+                self.owe(stream, plain)?;
             }
         }
         Ok((gate, up))
@@ -1208,6 +1273,7 @@ impl Weights {
             room_stream: None,
             slab: None,
             table: None,
+            owed: 0,
         })
     }
 
@@ -1349,11 +1415,11 @@ impl Weights {
             }
             _ => {}
         }
-        let (ty, k, w) = self.copy_kquant_rows(stream, WHAT, parts)?;
+        let (ty, k, w) = self
+            .copy_kquant_rows(stream, WHAT, parts)
+            .map_err(|e| e.for_buffer(&joint))?;
         stream.synchronize()?;
-        for name in parts {
-            self.by_name.remove(*name);
-        }
+        self.free_replaced(stream, parts)?;
         self.by_name.insert(joint, DevWeight::KQuant { ty, w, k });
         Ok(())
     }
@@ -1433,7 +1499,9 @@ impl Weights {
         const WHAT: &str = "Weights::join_rows_copy";
         derived_slot_free(&self.by_name, &joint)?;
         self.refuse_roomed(WHAT, parts)?;
-        let (ty, k, w) = self.copy_kquant_rows(stream, WHAT, parts)?;
+        let (ty, k, w) = self
+            .copy_kquant_rows(stream, WHAT, parts)
+            .map_err(|e| e.for_buffer(&joint))?;
         self.by_name.insert(joint, DevWeight::KQuant { ty, w, k });
         Ok(())
     }
@@ -1565,7 +1633,7 @@ impl Weights {
         // SAFETY: the parts' rows sum to `rows` and each is copied whole
         // below, one after another, so every element is written on `stream`;
         // a failed copy returns, dropping the tensor unread.
-        let w = unsafe { DeviceTensor::<T>::unfilled(stream, rows, cols)? };
+        let w = unsafe { unfilled_for::<T>(stream, &joint, rows, cols)? };
         let base = w.buf().cu_deviceptr();
         let mut at = 0usize;
         for part in found {
@@ -1590,9 +1658,7 @@ impl Weights {
             at += len;
         }
         stream.synchronize()?;
-        for name in parts {
-            self.by_name.remove(*name);
-        }
+        self.free_replaced(stream, parts)?;
         self.by_name.insert(joint, wrap(w, k));
         Ok(())
     }
@@ -1649,10 +1715,10 @@ impl Weights {
         // SAFETY: the parts' rows sum to `rows` and each part's codes are
         // copied whole below, one after another, so every code element is
         // written on `stream`; a failed copy returns, dropping it unread.
-        let qs = unsafe { DeviceTensor::<u32>::unfilled(stream, rows, code_cols)? };
+        let qs = unsafe { unfilled_for::<u32>(stream, &joint, rows, code_cols)? };
         // SAFETY: as the codes, each part's scales are copied whole below, so
         // every scale element is written; a failed copy drops it unread.
-        let d = unsafe { DeviceTensor::<S>::unfilled(stream, rows, scale_cols)? };
+        let d = unsafe { unfilled_for::<S>(stream, &joint, rows, scale_cols)? };
         let (qs_base, d_base) = (qs.buf().cu_deviceptr(), d.buf().cu_deviceptr());
         let mut at = 0usize;
         for (part_qs, part_d) in found {
@@ -1686,9 +1752,7 @@ impl Weights {
             at += n;
         }
         stream.synchronize()?;
-        for name in parts {
-            self.by_name.remove(*name);
-        }
+        self.free_replaced(stream, parts)?;
         self.by_name.insert(joint, wrap(qs, d, k));
         Ok(())
     }
@@ -1709,10 +1773,10 @@ impl Weights {
         Ok(())
     }
 
-    /// Copy rows `r0 .. r0 + n` of `src` into a fresh `n × src.cols()` tensor
-    /// on `stream`.
+    /// Copy rows `r0 .. r0 + n` of `src`, a plane of the weight `name`, into a fresh
+    /// `n × src.cols()` tensor on `stream`.
     fn slice_plane<T: DeviceCopy>(
-        what: &'static str,
+        (what, name): (&'static str, &str),
         stream: &CudaStream,
         src: &DeviceTensor<T>,
         r0: usize,
@@ -1721,7 +1785,7 @@ impl Weights {
         let cols = src.cols();
         // SAFETY: all `n * cols` elements are written by the copy below on
         // `stream`; a failed copy drops the tensor unread.
-        let out = unsafe { DeviceTensor::<T>::unfilled(stream, n, cols)? };
+        let out = unsafe { unfilled_for::<T>(stream, name, n, cols)? };
         let len = n * cols;
         let off = u64::try_from(r0 * cols * size_of::<T>())
             .map_err(|_| GpuError::shape(what, format!("row {r0} passes u64")))?;
@@ -1780,71 +1844,71 @@ impl Weights {
         let (wa, wb) = match orig {
             DevWeight::F32 { w, k } => (
                 DevWeight::F32 {
-                    w: Self::slice_plane(WHAT, stream, w, 0, first_rows)?,
+                    w: Self::slice_plane((WHAT, src), stream, w, 0, first_rows)?,
                     k: *k,
                 },
                 DevWeight::F32 {
-                    w: Self::slice_plane(WHAT, stream, w, first_rows, second_rows)?,
+                    w: Self::slice_plane((WHAT, src), stream, w, first_rows, second_rows)?,
                     k: *k,
                 },
             ),
             DevWeight::Bf16 { w, k } => (
                 DevWeight::Bf16 {
-                    w: Self::slice_plane(WHAT, stream, w, 0, first_rows)?,
+                    w: Self::slice_plane((WHAT, src), stream, w, 0, first_rows)?,
                     k: *k,
                 },
                 DevWeight::Bf16 {
-                    w: Self::slice_plane(WHAT, stream, w, first_rows, second_rows)?,
+                    w: Self::slice_plane((WHAT, src), stream, w, first_rows, second_rows)?,
                     k: *k,
                 },
             ),
             DevWeight::Q8_0 { qs, d, k } => (
                 DevWeight::Q8_0 {
-                    qs: Self::slice_plane(WHAT, stream, qs, 0, first_rows)?,
-                    d: Self::slice_plane(WHAT, stream, d, 0, first_rows)?,
+                    qs: Self::slice_plane((WHAT, src), stream, qs, 0, first_rows)?,
+                    d: Self::slice_plane((WHAT, src), stream, d, 0, first_rows)?,
                     k: *k,
                 },
                 DevWeight::Q8_0 {
-                    qs: Self::slice_plane(WHAT, stream, qs, first_rows, second_rows)?,
-                    d: Self::slice_plane(WHAT, stream, d, first_rows, second_rows)?,
+                    qs: Self::slice_plane((WHAT, src), stream, qs, first_rows, second_rows)?,
+                    d: Self::slice_plane((WHAT, src), stream, d, first_rows, second_rows)?,
                     k: *k,
                 },
             ),
             DevWeight::Mxfp8 { qs, e, k } => (
                 DevWeight::Mxfp8 {
-                    qs: Self::slice_plane(WHAT, stream, qs, 0, first_rows)?,
-                    e: Self::slice_plane(WHAT, stream, e, 0, first_rows)?,
+                    qs: Self::slice_plane((WHAT, src), stream, qs, 0, first_rows)?,
+                    e: Self::slice_plane((WHAT, src), stream, e, 0, first_rows)?,
                     k: *k,
                 },
                 DevWeight::Mxfp8 {
-                    qs: Self::slice_plane(WHAT, stream, qs, first_rows, second_rows)?,
-                    e: Self::slice_plane(WHAT, stream, e, first_rows, second_rows)?,
+                    qs: Self::slice_plane((WHAT, src), stream, qs, first_rows, second_rows)?,
+                    e: Self::slice_plane((WHAT, src), stream, e, first_rows, second_rows)?,
                     k: *k,
                 },
             ),
             DevWeight::Mxfp6 { qs, e, k } => (
                 DevWeight::Mxfp6 {
-                    qs: Self::slice_plane(WHAT, stream, qs, 0, first_rows)?,
-                    e: Self::slice_plane(WHAT, stream, e, 0, first_rows)?,
+                    qs: Self::slice_plane((WHAT, src), stream, qs, 0, first_rows)?,
+                    e: Self::slice_plane((WHAT, src), stream, e, 0, first_rows)?,
                     k: *k,
                 },
                 DevWeight::Mxfp6 {
-                    qs: Self::slice_plane(WHAT, stream, qs, first_rows, second_rows)?,
-                    e: Self::slice_plane(WHAT, stream, e, first_rows, second_rows)?,
+                    qs: Self::slice_plane((WHAT, src), stream, qs, first_rows, second_rows)?,
+                    e: Self::slice_plane((WHAT, src), stream, e, first_rows, second_rows)?,
                     k: *k,
                 },
             ),
             DevWeight::Fp8B128 { qs, e, k, scales } => (
                 DevWeight::Fp8B128 {
                     scales: *scales,
-                    qs: Self::slice_plane(WHAT, stream, qs, 0, first_rows)?,
-                    e: Self::slice_plane(WHAT, stream, e, 0, first_rows)?,
+                    qs: Self::slice_plane((WHAT, src), stream, qs, 0, first_rows)?,
+                    e: Self::slice_plane((WHAT, src), stream, e, 0, first_rows)?,
                     k: *k,
                 },
                 DevWeight::Fp8B128 {
                     scales: *scales,
-                    qs: Self::slice_plane(WHAT, stream, qs, first_rows, second_rows)?,
-                    e: Self::slice_plane(WHAT, stream, e, first_rows, second_rows)?,
+                    qs: Self::slice_plane((WHAT, src), stream, qs, first_rows, second_rows)?,
+                    e: Self::slice_plane((WHAT, src), stream, e, first_rows, second_rows)?,
                     k: *k,
                 },
             ),
@@ -1874,7 +1938,8 @@ impl Weights {
                 let cols = w.cols();
                 let copy_span =
                     |r: usize, off_w: usize, n_w: usize| -> Result<DeviceTensor<u32>, GpuError> {
-                        let out = DeviceTensor::<u32>::zeroed(stream, r, cols)?;
+                        let out = DeviceTensor::<u32>::zeroed(stream, r, cols)
+                            .map_err(|e| e.for_buffer(src))?;
                         let off = u64::try_from(off_w * size_of::<u32>()).map_err(|_| {
                             GpuError::shape(WHAT, format!("word {off_w} passes u64"))
                         })?;
@@ -1914,7 +1979,7 @@ impl Weights {
             }
         };
         stream.synchronize()?;
-        self.by_name.remove(src);
+        self.free_replaced(stream, &[src])?;
         self.by_name.insert(dst_a, wa);
         self.by_name.insert(dst_b, wb);
         Ok(())
@@ -1963,8 +2028,8 @@ impl Weights {
         let second_rows = total - first_rows;
         if let DevWeight::Q8_0 { qs, d, k } = orig {
             let k = *k;
-            let tail_qs = Self::slice_plane(WHAT, stream, qs, first_rows, second_rows)?;
-            let tail_d = Self::slice_plane(WHAT, stream, d, first_rows, second_rows)?;
+            let tail_qs = Self::slice_plane((WHAT, src), stream, qs, first_rows, second_rows)?;
+            let tail_d = Self::slice_plane((WHAT, src), stream, d, first_rows, second_rows)?;
             let hqs = tail_qs.buf().to_host_vec(stream)?;
             let hd = tail_d.buf().to_host_vec(stream)?;
             let mut vals = vec![0.0f32; second_rows * k];
@@ -1980,7 +2045,8 @@ impl Weights {
                 }
             }
             let wb = DevWeight::F32 {
-                w: DeviceTensor::upload(stream, &vals, second_rows, k)?,
+                w: DeviceTensor::upload(stream, &vals, second_rows, k)
+                    .map_err(|e| e.for_buffer(&dst_b))?,
                 k,
             };
             // Pad `dst_a` to a multiple of 16 rows (zero-padded tail) so wide
@@ -1993,19 +2059,17 @@ impl Weights {
                 self.by_name.remove(src).expect("checked above")
             } else {
                 let (qs_cols, d_cols) = (qs.cols(), d.cols());
-                let mut pqs = DeviceBuffer::<u32>::zeroed(stream, pad_rows * qs_cols)?;
-                let mut pd = DeviceBuffer::<u16>::zeroed(stream, pad_rows * d_cols)?;
-                crate::WindowMut::of_mut(&mut pqs, 0, qs.buf().len())?
+                let mut pqs = DeviceTensor::<u32>::zeroed(stream, pad_rows, qs_cols)
+                    .map_err(|e| e.for_buffer(&dst_a))?;
+                let mut pd = DeviceTensor::<u16>::zeroed(stream, pad_rows, d_cols)
+                    .map_err(|e| e.for_buffer(&dst_a))?;
+                crate::WindowMut::of_mut(pqs.buf_mut(), 0, qs.buf().len())?
                     .copy_from_device_raw(qs.buf(), stream)?;
-                crate::WindowMut::of_mut(&mut pd, 0, d.buf().len())?
+                crate::WindowMut::of_mut(pd.buf_mut(), 0, d.buf().len())?
                     .copy_from_device_raw(d.buf(), stream)?;
                 stream.synchronize()?;
-                let _ = self.by_name.remove(src);
-                DevWeight::Q8_0 {
-                    qs: DeviceTensor::from_buf(pqs, pad_rows, qs_cols)?,
-                    d: DeviceTensor::from_buf(pd, pad_rows, d_cols)?,
-                    k,
-                }
+                self.free_replaced(stream, &[src])?;
+                DevWeight::Q8_0 { qs: pqs, d: pd, k }
             };
             self.by_name.insert(dst_a, wa);
             self.by_name.insert(dst_b, wb);
@@ -2015,10 +2079,10 @@ impl Weights {
             DevWeight::Bf16 { w, k } => {
                 let k = *k;
                 let a = DevWeight::Bf16 {
-                    w: Self::slice_plane(WHAT, stream, w, 0, first_rows)?,
+                    w: Self::slice_plane((WHAT, src), stream, w, 0, first_rows)?,
                     k,
                 };
-                let tail = Self::slice_plane(WHAT, stream, w, first_rows, second_rows)?;
+                let tail = Self::slice_plane((WHAT, src), stream, w, first_rows, second_rows)?;
                 let hw = tail.buf().to_host_vec(stream)?;
                 let mut vals = Vec::with_capacity(second_rows * k);
                 for word in hw {
@@ -2026,7 +2090,8 @@ impl Weights {
                     vals.push(f32::from_bits(word & 0xffff_0000));
                 }
                 let b = DevWeight::F32 {
-                    w: DeviceTensor::upload(stream, &vals, second_rows, k)?,
+                    w: DeviceTensor::upload(stream, &vals, second_rows, k)
+                        .map_err(|e| e.for_buffer(&dst_b))?,
                     k,
                 };
                 (a, b)
@@ -2039,7 +2104,7 @@ impl Weights {
             }
         };
         stream.synchronize()?;
-        self.by_name.remove(src);
+        self.free_replaced(stream, &[src])?;
         self.by_name.insert(dst_a, wa);
         self.by_name.insert(dst_b, wb);
         Ok(())
@@ -2175,9 +2240,10 @@ impl Weights {
         let src = gguf.data(t)?;
         self.refuse_roomed(WHAT, &[name])?;
         self.refuse_packed(WHAT, &[name])?;
-        if self.by_name.remove(name).is_none() {
+        if !self.by_name.contains_key(name) {
             return Err(GpuError::tensor(WHAT, name, "a resident weight"));
         }
+        self.free_replaced(stream, &[name])?;
         let mut ring = UploadRing::new(stream, upload_budget(t))?;
         let dw = upload_rows(
             stream,
@@ -3134,13 +3200,9 @@ fn upload_rows_in(
             let cols = words / rows;
             let (w, room) = match roomed {
                 Some(r) => {
-                    let (w, room) = StackRoom::tensor_backed(
-                        Arc::clone(&r.stream),
-                        capacity,
-                        cols,
-                        rows,
-                        what,
-                    )?;
+                    let (w, room) =
+                        StackRoom::tensor_backed(Arc::clone(&r.stream), capacity, cols, rows, what)
+                            .map_err(|e| e.for_buffer(name))?;
                     (w, Some(room))
                 }
                 // SAFETY: the weight is filed in the set that holds the slab, or dropped here.
@@ -3555,8 +3617,8 @@ pub fn q8_0_planes(blocks: &[Q8Block]) -> (Vec<u32>, Vec<u16>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Buffers, DevWeight, HEAD_TENSOR, Homes, PlaneFormat, Q8Block, TensorPart, UploadRing,
-        derived_slot_free, file_slot, head_tensor, part_format, part_formats, q8_0_planes,
+        Buffers, DevWeight, HEAD_TENSOR, Homes, OWED, PlaneFormat, Q8Block, TensorPart, UploadRing,
+        Weights, derived_slot_free, file_slot, head_tensor, part_format, part_formats, q8_0_planes,
         upload_budget, upload_rows, upload_split, upload_whole,
     };
     use cuda_core::DeviceBuffer;
@@ -3565,6 +3627,116 @@ mod tests {
     use gguf::write::{Layout, TensorDecl, Writer};
     use gguf::{GgmlType, TensorInfo};
     use std::collections::BTreeMap;
+
+    /// A load that joins its weights one after another holds at most [`OWED`] device bytes of the
+    /// parts it replaced, however far cuda-core's retirement thread is behind: here the thread
+    /// sleeps a second while six pairs of 20 MiB parts are joined, and the free bytes read after
+    /// each join lack no more than that. Runs alone (`hw_held_`): it waits for the retirement
+    /// thread and reads the card's free bytes.
+    ///
+    /// FAIL-first: a [`Weights::owe`] that does not wait leaves every part on the card, and the
+    /// second join reads 80 MiB missing.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_load_of_joins_holds_a_bounded_share_of_the_parts_it_freed() {
+        use crate::DeviceTensor;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        /// Runs on the retirement thread: says it is there, then keeps it.
+        struct Busy(mpsc::Sender<()>);
+        impl Drop for Busy {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+
+        const JOINS: usize = 6;
+        // BF16 rows of 2,048 values, 4 KiB each: 20 MiB a part, a whole number of 2 MiB granules.
+        const K: usize = 2048;
+        const ROWS: usize = (20 << 20) / (2 * K);
+        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let mut w = Weights::empty();
+        let name = |j: usize, part: &str| format!("derived.test.{j}.{part}");
+        for j in 0..JOINS {
+            for part in ["a", "b"] {
+                let t = DeviceTensor::<u32>::zeroed(&stream, ROWS, K / 2).expect("a part");
+                w.insert_derived(name(j, part), DevWeight::Bf16 { w: t, k: K })
+                    .expect("a free name");
+            }
+        }
+        stream.synchronize().expect("the parts are zeroed");
+        crate::tensor::settle_retirements(&stream);
+        let free = || crate::current_mem_info().expect("the card's free bytes").0;
+        let before = free();
+        let (started, busy) = mpsc::channel();
+        cuda_core::completion::retain_until_complete(Busy(started), &stream)
+            .expect("work for the retirement thread");
+        busy.recv_timeout(Duration::from_secs(5))
+            .expect("the retirement thread is busy");
+        for j in 0..JOINS {
+            let (a, b) = (name(j, "a"), name(j, "b"));
+            w.join_rows(&stream, &[&a, &b], name(j, "joint"))
+                .expect("the join");
+            let held = before.saturating_sub(free());
+            assert!(
+                held <= OWED,
+                "after join {j} the card holds {held} B beside the joined weights, over {OWED}"
+            );
+        }
+        drop(w);
+        crate::tensor::settle_retirements(&stream);
+    }
+
+    /// A buffer the card has no memory for is refused with the tensor it was for, the bytes asked
+    /// and the card's free bytes, by an upload's buffers, zeroed or not, and by a joint's, and is
+    /// known as the card's out-of-memory. 64 TiB is past any card.
+    ///
+    /// FAIL-first: `no_buffer` returning the driver's error as it is, or a site that drops its
+    /// `for_buffer`, loses the name, and the match goes red.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_refused_weight_names_its_tensor_its_bytes_and_the_cards_free_bytes() {
+        const SIDE: usize = 1 << 22;
+        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let bufs = |name| Buffers::of(name, Homes::default());
+        // SAFETY: neither allocation is made, so no byte is read or left unwritten; neither set of
+        // buffers has an allocation of the load's.
+        let refused = unsafe {
+            [
+                (
+                    "blk.0.raw",
+                    bufs("blk.0.raw").unfilled::<u32>(&stream, SIDE, SIDE),
+                ),
+                (
+                    "blk.0.zeroed",
+                    bufs("blk.0.zeroed").zeroed::<u32>(&stream, SIDE, SIDE),
+                ),
+                (
+                    "derived.joint",
+                    super::unfilled_for::<u32>(&stream, "derived.joint", SIDE, SIDE),
+                ),
+            ]
+        };
+        for (want, got) in refused {
+            let e = got.err().expect("64 TiB on a card");
+            assert!(crate::is_card_oom(&e), "{e}");
+            let crate::GpuError::NoBuffer {
+                name,
+                memory: crate::Memory::Card,
+                bytes,
+                free,
+                ..
+            } = &e
+            else {
+                panic!("{want}: {e}");
+            };
+            assert_eq!(name.as_deref(), Some(want));
+            assert_eq!(*bytes, Some(SIDE * SIDE * 4));
+            assert!(free.card.is_some_and(|b| b > 0), "{e}");
+        }
+    }
 
     /// A GGUF of F32 tensors of two rows of four named `names`, at `path`.
     fn write_file(path: &std::path::Path, names: &[&str]) {
