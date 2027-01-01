@@ -9,8 +9,8 @@
 //! writes the down rows the model's sum reads.
 
 use super::{
-    GateUp32Args, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput,
-    GemmKernels, GemmRoute, GemmWeight, SwigluSlots,
+    GateUp32Args, GateUpSwiglu, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32,
+    GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmWeight, SwigluSlots,
 };
 use crate::GpuError;
 use crate::fault::FaultSink;
@@ -65,15 +65,15 @@ pub enum DownWin {
 /// form `down` carries, and the down GEMM of `down` into the rows its case
 /// holds: `ff` rows a gate and up expert, `hidden` a down expert. The
 /// launches between the table and the down are the forms' [`BatchFold`]: a
-/// 32-value down reads the 32-value quantizer's rows, which the up GEMM's
-/// SwiGLU epilogue writes where its type has one
-/// (`GemmKernels::enqueue_up_swiglu32`,
-/// `Gemm32Kernels::enqueue_gate_up_sel32`); a grouped down the K-quant
-/// quantizer's under the case's rule, over the f32 rows `g` and `u` the
-/// gate's and up's own GEMMs write, of either form. Five launches, four with
-/// the epilogue; only the batch's slots are touched, so a pass's batches
-/// write the rows the whole pass always wrote, the same values in the same
-/// order — the bits do not move.
+/// 32-value down reads the 32-value quantizer's rows, which one launch of the
+/// gate, the up and the SwiGLU writes where the slots fill its tiles
+/// (`GemmKernels::enqueue_gate_up_swiglu32`,
+/// `Gemm32Kernels::enqueue_gate_up_sel32`), or the up GEMM's SwiGLU epilogue
+/// where its type has one; a grouped down the K-quant quantizer's under the
+/// case's rule, over the f32 rows `g` and `u` the gate's and up's own GEMMs
+/// write, of either form. Three to five launches; only the batch's slots are
+/// touched, so a pass's batches write the rows the whole pass always wrote,
+/// the same values in the same order — the bits do not move.
 #[allow(
     clippy::too_many_arguments,
     reason = "the two GEMM kernel sets, the ids and map, the weights, the widths and places bound, the sink and the buffers (rust-quality R8)"
@@ -117,36 +117,20 @@ pub fn enqueue_gemm_batch(
         }
     };
     match (fold, gate_up, down) {
-        (
-            BatchFold::UpEpilogue32,
-            GateUp::Grouped([gate_ty, up_ty], [gate, up], x),
-            DownW::Blocks32(w, act, y),
-        ) => {
-            gemm.enqueue_gemm(
-                stream,
-                GemmArgs {
-                    ty: gate_ty,
-                    w: gate,
-                    rows_per_expert: ff,
-                    act: x,
-                    route,
-                    input,
-                    y: &mut *g,
-                },
-            )?;
-            gemm.enqueue_up_swiglu32(
+        (BatchFold::UpEpilogue32, GateUp::Grouped(ty, stacks, x), DownW::Blocks32(w, act, y)) => {
+            gemm.enqueue_gate_up_swiglu32(
                 g32,
                 stream,
-                GemmArgs {
-                    ty: up_ty,
-                    w: up,
+                GateUpSwiglu {
+                    ty,
+                    w: stacks,
                     rows_per_expert: ff,
                     act: x,
                     route,
                     input,
-                    y: u,
+                    picks: map.len(),
+                    rows: [g, u],
                 },
-                g,
                 SwigluSlots::Card { sel, n_card },
                 act,
                 sink,

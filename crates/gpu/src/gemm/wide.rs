@@ -209,7 +209,7 @@ unsafe fn isums<R: WideRow>(
 /// What a lane holds of a step's sixteen staged rows: the A fragments of the four sub-blocks, and of its two
 /// rows the factors ([`scales_of`]), the minima ([`mins_of`]) and the floats `[d, min]`.
 #[derive(Clone, Copy)]
-struct Rows {
+pub(super) struct Rows {
     a: [[u32; 4]; 4],
     sc: [[i32; 4]; 4],
     mins: [[u32; 4]; 4],
@@ -222,7 +222,7 @@ struct Rows {
 /// The whole warp calls it on sixteen rows of [`A_ROW_W`] words of its shared memory, 16-byte aligned and
 /// published by a barrier.
 #[inline(always)]
-unsafe fn read_rows<R: WideRow>(rows: *mut u32, lane: usize) -> Rows {
+pub(super) unsafe fn read_rows<R: WideRow>(rows: *mut u32, lane: usize) -> Rows {
     // SAFETY: this fn's contract.
     let (a, r0, r1) = unsafe {
         let p = rows.add((lane % 16) * A_ROW_W + 4 * (lane / 16));
@@ -273,7 +273,7 @@ unsafe fn read_rows<R: WideRow>(rows: *mut u32, lane: usize) -> Rows {
 /// The whole warp calls it; the pointers are into published stages, `b` 16-byte and the others 8-byte
 /// aligned, `ct` read for a type of [`Sum::Odd`] alone.
 #[inline(always)]
-unsafe fn ntile<R: WideRow, const EXACT: bool>(
+pub(super) unsafe fn ntile<R: WideRow, const EXACT: bool>(
     rows: Rows,
     b: *const u32,
     dt: *const f32,
@@ -339,7 +339,13 @@ unsafe fn copy_codes(to: *mut u32, from: *const u32) {
 /// `row` is a row of [`A_ROW_W`] words of a stage no thread reads before the next barrier, 16-byte aligned,
 /// and each of its eight units is one thread's.
 #[inline(always)]
-unsafe fn land_row<R: WideRow>(row: *mut u32, raw: &[u32; 8], x: u32, hh: u32, u: usize) {
+pub(super) unsafe fn land_row<R: WideRow>(
+    row: *mut u32,
+    raw: &[u32; 8],
+    x: u32,
+    hh: u32,
+    u: usize,
+) {
     let c = R::codes(raw, x, hh, u as u32);
     // SAFETY: this fn's contract; the eight units write words 0..32 once each, unit 0 the words from
     // A_SCALE and unit `u` byte `u` of the factor words.
