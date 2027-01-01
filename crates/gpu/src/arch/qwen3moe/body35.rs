@@ -1984,6 +1984,8 @@ impl Body35 {
         if placed.is_none() {
             s.fork(gpu)?;
             a.fork(gpu)?;
+            let sites = dispatch::side_sites(&plans, gpu.beside(), (d.hidden, d.ff));
+            a.set_beside(stream, gpu.beside(), sites.map(|n| n > 0))?;
         }
         Ok(Body35 {
             vocab,
@@ -2079,7 +2081,8 @@ impl Body35 {
     #[must_use]
     pub fn pass_launches(&self, m: usize) -> usize {
         let dims = (self.s.dims.hidden, self.s.dims.ff);
-        dispatch::pass_launches_on(&self.plans, m, m, dims, self.a.tile_count())
+        let forms = (self.a.forms(), self.a.dims.attn_len());
+        dispatch::pass_launches_on(&self.plans, m, m, dims, forms)
     }
 
     /// The flash pass this body runs: `true` for the tensor-core pass.
@@ -2811,8 +2814,19 @@ impl GpuModel<Body35> {
         Ok(plans.iter().any(router))
     }
 
-    /// How many sites [`GpuModel::set_tile`] would put on the BF16 tile from passes of `from` rows
-    /// on: 0 on a placed load, whose passes keep their gemvs, and on a file none of whose sites the
+    /// How many products of the trunk's dense blocks read the rows of a pass of two to four side by
+    /// side, each weight read and decoded once for the rows and each row its step's bit for bit, the
+    /// BF16 tile or none: 0 on a placed load, on a trunk with no dense block, and on a card whose
+    /// launches read a row after another ([`Gpu::beside`](crate::Gpu::beside)).
+    pub fn side_sites(&self) -> Result<usize, GpuError> {
+        let body = self.body("qwen35moe::side_sites")?;
+        let d = &body.a.dims;
+        let sites = dispatch::side_sites(&body.plans, body.a.forms().beside, (d.hidden, d.ff));
+        Ok(sites.into_iter().sum())
+    }
+
+    /// How many sites [`GpuModel::set_tile`] would put on the BF16 tile in the widest of the passes of
+    /// `from` rows on: 0 on a placed load, whose passes keep their gemvs, and on a file none of whose sites the
     /// tile reads.
     pub fn tile_sites(&self, from: usize) -> Result<usize, GpuError> {
         let body = self.body("qwen35moe::tile_sites")?;
@@ -2826,11 +2840,12 @@ impl GpuModel<Body35> {
 
     /// Run the passes of at least `from` rows — a verify of drafted rows, a pass of several slots —
     /// with their low-bit sites on the BF16 tile (`site::a16_beside`), each weight read and decoded
-    /// once for every row, from the next pass on; `None` puts every pass on its gemvs. The step and
-    /// a shorter pass keep their gemvs, so a row on the tile is not its step's bit for bit: its
-    /// weights and activations are rounded to BF16, where the gemv rounds the activations to q8_1.
-    /// The number of the chain's sites on the tile, 0 for `None`. Captured graphs are dropped first.
-    /// Load-time allocation. Refused by name: `from` outside 2 to [`MAX_PASS_ROWS`], a placed
+    /// once for every row, from the next pass on; `None` puts every pass on its gemvs. The products of
+    /// a dense block that read two to four rows side by side ([`GpuModel::side_sites`]) go to the tile
+    /// from five on. The step and a shorter pass keep their gemvs, so a row on the tile is not its
+    /// step's bit for bit: its weights and activations are rounded to BF16, where the gemv rounds the
+    /// activations to q8_1. The number of the chain's sites on the tile in its widest pass, 0 for
+    /// `None`. Captured graphs are dropped first. Load-time allocation. Refused by name: `from` outside 2 to [`MAX_PASS_ROWS`], a placed
     /// load, and a file none of whose sites the tile reads.
     pub fn set_tile(&mut self, from: Option<usize>) -> Result<usize, GpuError> {
         const WHAT_T: &str = "qwen35moe::set_tile";

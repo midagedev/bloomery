@@ -82,7 +82,7 @@ pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
 /// Whether the experts' large products run behind the path beside them ([`crate::behind`]).
 pub const BEHIND: &str = "BLOOMERY_BEHIND";
 pub const KV_BESIDE: &str = "BLOOMERY_KV_BESIDE";
-/// Whether a dense product over five to eight rows reads them side by side.
+/// How far past one row a dense product reads its rows side by side.
 pub const COLS8: &str = "BLOOMERY_COLS8";
 pub const PROMPT_ATTENTION: &str = "BLOOMERY_PROMPT_ATTENTION";
 /// The word an unset [`PROMPT_ATTENTION`] stands for.
@@ -870,15 +870,17 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     LeverSpec {
         name: COLS8,
         class: Class::A,
-        kind: Kind::Words(&["on", "one", "two", "off"]),
+        kind: Kind::Words(&["on", "one", "two", "off", "none"]),
         default: Unset::Is("on"),
         doc: "Whether a dense product of Q4_K, Q5_K, Q6_K, Q2_K, Q2_0 or a raw i-quant over 5 to 8 rows, a site's own or a \
               one-expert head's, reads the rows side by side, as it does at 2 to 4 (`crates/gpu/src/cols4.rs`): `on` is \
               the entries over two banks of four rows, a warp walking one matrix row or two by the matrix's rows and the \
               card's multiprocessors; `one` and `two` are the same entries at that many matrix rows a warp for every \
               matrix, the arms that time the two forms; `off` the entries that read a row after another, the same-binary \
-              arm. All write the same bits. An integrated device runs the last either way. Read where a card's context \
-              is opened and where the entries are loaded.",
+              arm. All write the same bits. `none` reads a row after another at 2 to 4 rows too, the same bits, but for a \
+              whole-card Qwen3.5-family load's dense blocks, whose rows then go to the BF16 tile from the count \
+              `BLOOMERY_QWEN35_TILE` says and not from 5: the same-binary arm of that choice. An integrated device runs \
+              as under `none` either way. Read where a card's context is opened and where the entries are loaded.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -1673,11 +1675,14 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         doc: "The least rows of a whole-card qwen35 or qwen35moe pass (a verify of drafted rows, a \
               pass of several slots) whose low-bit sites run on the BF16 tensor cores \
               (`site::a16_beside`): each weight is read and decoded once for every row, so a pass's \
-              cost hardly depends on its rows. The tile rounds a row's values and the weights' \
+              cost hardly depends on its rows. The feed-forward products of a dense trunk read 2 to 4 rows \
+              side by side (`BLOOMERY_COLS8`), each row its step's bit for bit, and go to the tile from 5 \
+              rows on whatever smaller count is named. The tile rounds a row's values and the weights' \
               scales to BF16 where the gemv rounds the row to q8_1, so a row of such a pass is not \
               its step's bit for bit, and a drafted run's text can part from the plain one's: a mean \
               KL divergence of 0.0013 from the gemv's rows and the same first id on 98.6 % of \
-              positions (Qwen3.8-27B IQ3_XXS, 48 documents, 8,695 positions). On a trunk that routes \
+              positions (Qwen3.8-27B IQ3_XXS, 48 documents, 8,695 positions, 4 rows a pass with the \
+              feed-forward products on the tile too). On a trunk that routes \
               experts the other rounding can move a pick too, which that number does not cover, so \
               only a set count puts it on the tile. `off` keeps every pass \
               on its q8_1 gemvs, the exact rows. The step, a shorter pass and the prompt's ubatches \

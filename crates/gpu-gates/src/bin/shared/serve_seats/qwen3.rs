@@ -989,6 +989,9 @@ impl Body3 for Body35 {
         if let Some(line) = q3place::tile35(&mut m, levers, long_rounds)? {
             eprintln!("{line}");
         }
+        if let Some(line) = q3place::side35(&m)? {
+            eprintln!("{line}");
+        }
         if let Some(line) = q3place::flash35(&mut m, levers)? {
             eprintln!("{line}");
         }
@@ -1914,6 +1917,9 @@ impl Q35Mtp {
             }
         };
         if let Some(line) = q3place::tile35(&mut m, levers, true)? {
+            eprintln!("{line}");
+        }
+        if let Some(line) = q3place::side35(&m)? {
             eprintln!("{line}");
         }
         if let Some(line) = q3place::flash35(&mut m, levers)? {

@@ -56,6 +56,7 @@ use model::arch::qwen3moe::place as q3;
 use model::arch::qwen35moe::place as q35;
 use model::placement::accepts::{Program, routed_rule};
 use model::placement::ctx_ask::{Chosen, Probe};
+use model::placement::kernels::narrow;
 use model::placement::workstation::{self, CardSpec, DeviceInfo};
 use model::placement::{
     self, Device, KvBytes, Machine, ModelTensors, PlacementError, Plan, PlanLevers, Role,
@@ -1597,6 +1598,29 @@ pub fn tile35(
             )))
         }
     }
+}
+
+/// The line of a Body35 load whose trunk has dense blocks that says whether their products read the rows of a pass of two
+/// to four side by side ([`GpuModel::side_sites`]), or why not; `None` for a trunk that routes and a placed load.
+///
+/// # Errors
+/// A model with no body, which an open one is not.
+#[allow(
+    dead_code,
+    reason = "the serve seat reads it; the gates and the CLI include the planner without it"
+)]
+pub fn side35(m: &Qwen35moeModel) -> Result<Option<String>, GateError> {
+    if m.routed()? || m.body("qwen3moe_place::side35")?.placed().is_some() {
+        return Ok(None);
+    }
+    let sites = m.side_sites()?;
+    Ok(Some(if sites > 0 {
+        format!("load side_by_side rows=2..4 sites={sites}")
+    } else if m.gpu().beside() == narrow::Beside::Never {
+        "load side_by_side=off (the card's launches read a row after another)".to_owned()
+    } else {
+        "load side_by_side=off (no dense block of a type read so)".to_owned()
+    }))
 }
 
 /// `BLOOMERY_QWEN35_FLASH=rows` on a Body35 load ([`GpuModel::set_row_flash`]) and the line that

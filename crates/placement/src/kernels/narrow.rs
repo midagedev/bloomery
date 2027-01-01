@@ -125,6 +125,15 @@ impl Beside {
             Beside::TwoBanks => COLS,
         }
     }
+
+    /// This, over the columns of one bank at most.
+    #[must_use]
+    pub const fn one_bank(self) -> Beside {
+        match self {
+            Beside::Never => Beside::Never,
+            Beside::OneBank | Beside::TwoBanks => Beside::OneBank,
+        }
+    }
 }
 
 /// The form a weight of type `ty`'s own gemv reads over `m` (1..=[`COLS`]) rows on a device of
@@ -141,6 +150,34 @@ pub fn by_name(ty: GgmlType, m: usize, beside: Beside) -> Option<Act> {
     } else {
         Act::Columns(m)
     })
+}
+
+/// What a site's launch reads on a load that may hold its rows as BF16 pairs too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reads {
+    /// A quantized form, by the weight's own gemv.
+    Act(Act),
+    /// The BF16 pairs, by the tensor-core tile.
+    Pairs,
+}
+
+/// What a weight of type `ty` reads over `m` (1..=[`COLS`]) rows on a device of `beside` and a load
+/// whose tile takes it from `tile` rows on (`None`: at no count); `None` for one that reads neither.
+/// Side by side a weight is read and decoded once for a bank of rows, as the tile reads it once for
+/// all of a pass's, and a row keeps its step's bits, which the tile rounds: so the rows of one bank
+/// stand side by side, and the tile has the counts past it.
+#[must_use]
+pub fn by_name_or_tile(
+    ty: GgmlType,
+    m: usize,
+    beside: Beside,
+    tile: Option<usize>,
+) -> Option<Reads> {
+    match by_name(ty, m, beside.one_bank()) {
+        Some(act @ Act::Interleaved(_)) => Some(Reads::Act(act)),
+        _ if tile.is_some_and(|from| m >= from) => Some(Reads::Pairs),
+        act => act.map(Reads::Act),
+    }
 }
 
 /// Whether one launch over every weight of a site runs it.
@@ -334,6 +371,32 @@ mod tests {
                     let got = by_name(ty, m, beside);
                     let got = got.filter(|a| matches!(a, Act::Interleaved(_)));
                     assert_eq!(got, want, "{ty}, {m} rows, {beside:?}");
+                }
+            }
+        }
+    }
+
+    /// Beside a tile from three rows on, an interleaved type's rows stand side by side at two to four and
+    /// go to the tile at five to eight, whichever banks the device reads; where it reads none side by side
+    /// the tile has them from its own count. A type with no interleaved entry goes by the tile's count
+    /// alone, and with no tile every type reads what its own gemv does over one bank. Mutant: the tile's
+    /// arm first: IQ3_XXS at 3 rows reads the pairs.
+    #[test]
+    fn a_bank_of_rows_stands_before_the_tile() {
+        for ty in types() {
+            for beside in BESIDE {
+                for m in 1..=COLS {
+                    let case = format!("{ty}, {m} rows, {beside:?}");
+                    let own = by_name(ty, m, beside.one_bank()).map(Reads::Act);
+                    assert_eq!(by_name_or_tile(ty, m, beside, None), own, "{case}");
+                    let stands =
+                        beside != Beside::Never && among(ty, &INTERLEAVED) && (2..=4).contains(&m);
+                    let want = match (stands, m >= 3) {
+                        (true, _) => Some(Reads::Act(Act::Interleaved(4))),
+                        (false, true) => Some(Reads::Pairs),
+                        (false, false) => own,
+                    };
+                    assert_eq!(by_name_or_tile(ty, m, beside, Some(3)), want, "{case}");
                 }
             }
         }

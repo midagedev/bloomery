@@ -314,7 +314,7 @@ impl Body35 {
             rows,
             self.a.rows,
             (self.a.dims.hidden, self.a.dims.ff),
-            self.a.tile_count(),
+            (self.a.forms(), self.a.dims.attn_len()),
         ) + key.len().saturating_sub(1) * seq_launches(&self.plans, self.kv_format())
     }
 
