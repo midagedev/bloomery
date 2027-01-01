@@ -8,6 +8,11 @@
 # and 3 rows: 96 mixes a pass, 190 to 460 us. The registers are estimates, no compiler ran here: a down and an up that do not fit side by
 # side give back the up's 3.9 us and the term falls under the band.
 # The run: 16 shapes, 3 to 4 graphs of 64 launches each: under 60 s with the uploads, the build in front.
+# RESULT (2027-01-01, bench-picks on the round's tree, rc 0, no other process on the card, every form the one-column mixes' bits)
+# [measured], Flash-Next, us a mix from memory at 1/2/3/4/6/8 rows, the engine's form 14.32/15.14/15.34/17.42/20.81/23.84, held
+# 14.27/14.69/16.62/17.02/20.01/22.11: it saves 0.05/0.45/-1.28/0.40/0.81/1.73. Out of L2 at 2/4 rows 0.61/-0.15.
+# OUTCOME: the term is -1.28 us, under 0.5: decide-below. The two entries, the form and its bench arm did not land, and
+# docs/perf-tried.md has the row. Eight rows alone pay, 1.73 us a mix, 166 us a pass [derived, 96 mixes].
 kind: profile
 question: does a mix read both its matrices under its norm once the two blocks fit one multiprocessor side by side?
 term: held_saved_us in `kcal hcmix model=fnext m=3 weights=memory`, RTX 5090 (just bench-picks --arm hcmix_)

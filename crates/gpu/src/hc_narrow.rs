@@ -766,7 +766,7 @@ impl HcNarrowKernels {
     }
 
     /// [`HcNarrowKernels::enqueue_mix`] in the form `form`, the same bits in
-    /// either. [`MixForm::Held`], a BF16 site's, is refused by name.
+    /// either.
     pub fn enqueue_mix_in(
         &self,
         stream: &CudaStream,
@@ -776,16 +776,6 @@ impl HcNarrowKernels {
         pairs: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let what = "hc_narrow::enqueue_mix";
-        let ahead = match form {
-            MixForm::Behind => false,
-            MixForm::Ahead => true,
-            MixForm::Held => {
-                return Err(GpuError::shape(
-                    what,
-                    "the form whose down and up hold their rows runs BF16 sites",
-                ));
-            }
-        };
         let geo = a.scratch.geometry();
         let m = geo.cols(a.m).map_err(|e| refused(what, e))?;
         let SiteWeights {
@@ -856,10 +846,9 @@ impl HcNarrowKernels {
                 )?;
             }};
         }
-        if ahead {
-            norm!(prepare_hc_narrow_norm_ahead_4, hc_narrow_norm_ahead_4);
-        } else {
-            norm!(prepare_hc_narrow_norm_4, hc_narrow_norm_4);
+        match form {
+            MixForm::Behind => norm!(prepare_hc_narrow_norm_4, hc_narrow_norm_4),
+            MixForm::Ahead => norm!(prepare_hc_narrow_norm_ahead_4, hc_narrow_norm_ahead_4),
         }
         let grid = STREAMS * rank / DOWN_ROWS + if inj == 1 { DOWN_INJ_BLOCKS } else { 0 };
         let prep = self.module.prepare_hc_narrow_down_4(LaunchConfig1D::new(
@@ -909,14 +898,13 @@ impl HcNarrowKernels {
                 )?;
             }};
         }
-        if ahead {
-            up!(
+        match form {
+            MixForm::Behind => up!(UP_THREADS, prepare_hc_narrow_up_mix_4, hc_narrow_up_mix_4),
+            MixForm::Ahead => up!(
                 UP_AHEAD_THREADS,
                 prepare_hc_narrow_up_mix_ahead_4,
                 hc_narrow_up_mix_ahead_4
-            );
-        } else {
-            up!(UP_THREADS, prepare_hc_narrow_up_mix_4, hc_narrow_up_mix_4);
+            ),
         }
         Ok(())
     }

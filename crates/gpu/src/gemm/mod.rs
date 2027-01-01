@@ -105,7 +105,7 @@ pub(crate) use f32tile::{
     MMA_COLS, MMA_ROWS, MMA_THREADS, MMA_WARP_COLS, MMA_WARP_ROWS, MMA_WARP_SCRATCH, MmaCols,
     MmaRows, MmaTile, NARROW_ROWS, NARROW_WORDS, OutForm, STAGE_FLOATS, STAGES, TileRows,
     bf16_mma_body, bf16_mma_fine_body, bf16_mma_launch, bf16_mma_narrow, bf16_mma_tile,
-    f32_tile_body, fine_grid, form_col, land_values, mma_launch, mma_launch_words, mma_tile_origin,
+    f32_tile_body, fine_launch_words, form_col, land_values, mma_launch, mma_tile_origin,
     store_refused, tile_launch,
 };
 pub use f32tile::{Mxfp8NormGateArgs, ProductOut};

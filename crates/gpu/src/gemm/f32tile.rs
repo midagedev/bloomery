@@ -53,13 +53,16 @@
 //! available. A narrow block ([`bf16_mma_narrow`]: sixteen rows of a BF16
 //! weight against up to eight columns, one fragment) runs the same
 //! arithmetic, so its cells are the tile's bits; a decode launch that must
-//! match a prompt launch per token uses it.
+//! match a prompt launch per token uses it. So does a finer block
+//! ([`bf16_mma_fine_body`]), for a product whose whole tiles are too few to
+//! fill the card.
+
+mod fine;
+
+pub(crate) use fine::bf16_mma_fine_body;
 
 use super::act32::ColsForm;
 use super::gemm32::{GEMM32_GROUP, raster32};
-mod fine;
-pub(crate) use fine::{bf16_mma_fine_body, fine_grid};
-
 use super::kernels32::Gemm32Kernels;
 use super::{GemmAct32, MmaForm};
 use crate::fault::FaultSink;
@@ -1108,7 +1111,7 @@ pub(crate) struct MmaTile {
 /// writes one `MMACENSUS call` line a launch (block 0, from [`bf16_mma_tile`]) and one `MMACENSUS replay` line a block
 /// whose operands sent it to the exact owner (from [`MmaTile::needs_replay`]). A replay line belongs to the call line
 /// of its rows, units, columns and grid; units count 16-bit units of K, as the tile does. The narrow tile
-/// ([`bf16_mma_narrow`]) prints nothing.
+/// ([`bf16_mma_narrow`]) and the fine one ([`bf16_mma_fine_body`]) print nothing.
 #[cfg(bloomery_mma_census)]
 #[inline(always)]
 fn census_call(rows: usize, units: usize, n: usize, scaled: bool) {
@@ -2594,9 +2597,9 @@ pub(crate) fn mma_launch<T>(
     Ok(launch)
 }
 
-/// [`mma_launch`] over an `x` that holds its values as BF16 words, two a
-/// word: `x` holds `n·k / 2` words.
-pub(crate) fn mma_launch_words(
+/// The launch of [`bf16_mma_fine_body`] over an `x` that holds its values as
+/// BF16 words, two a word: `x` holds `n·k / 2` words.
+pub(crate) fn fine_launch_words(
     what: &'static str,
     rows: usize,
     k: usize,
@@ -2609,7 +2612,7 @@ pub(crate) fn mma_launch_words(
         .checked_mul(2)
         .ok_or_else(|| GpuError::shape(what, "x's BF16 words to values overflows"))?;
     let mut launch = tile_spans(what, rows, k, (values, x.cu_deviceptr()), n, y)?;
-    launch.grid = launch_u32(what, "grid", n.div_ceil(MMA_COLS) * rows.div_ceil(MMA_ROWS))?;
+    launch.grid = launch_u32(what, "grid", fine::fine_grid(rows, n))?;
     Ok(launch)
 }
 

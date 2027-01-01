@@ -93,15 +93,8 @@
 //!     captured in either form, every launch of `MixForm::Ahead` but the first
 //!     starting under the one before it on a build for sm_90 or later, and the
 //!     arm's own pick is that form from two columns on, where the device and
-//!     `BLOOMERY_HC_AHEAD` allow it. `MixForm::Held`, which no pick names,
-//!     leaves those bits and that fault too over the BF16 sites, its down and
-//!     up the entries that hold their rows, each started under the one before
-//!     it. A Q8_0 site of rank 320 in either form, and the narrow arm in
-//!     `MixForm::Held`, are refused by name.
-//! 13. tile: on a dense MMA card the BF16 site's wide mix whose down runs in
-//!     blocks of 32 rows by 64 columns (`DownTile::Fine`) is the one of
-//!     128-by-128 blocks bit for bit in every output, at 9 and 37 columns,
-//!     with the inject and without, and with a column of subnormal values.
+//!     `BLOOMERY_HC_AHEAD` allow it. A Q8_0 site of rank 320 in that form is
+//!     refused by name.
 //!
 //! A BF16 site (down and up in their words, `HcMatrix::Bf16`, values on
 //! the Q8_0 site's ranges) runs clauses 1, 2, 3 and 8 again: its down and
@@ -148,8 +141,8 @@ mod gate {
     use gguf::quant::{GgmlType, Q8Block, bf16_bits_to_f32, fp32_to_bf16_bits, half_to_f32};
     use runtime::hc_gated::card::{self, Act};
     use runtime::hc_gated::{
-        DownTile, Geometry, HcRefused, LO_BAND, MAX_COLS, MIXED_BAND, MixForm, MixWeights, XN_BAND,
-        combine, mix_ref,
+        Geometry, HcRefused, LO_BAND, MAX_COLS, MIXED_BAND, MixForm, MixWeights, XN_BAND, combine,
+        mix_ref,
     };
 
     const S: usize = 4;
@@ -608,7 +601,6 @@ mod gate {
         ok &= check_wide_forms(&mut c, &bf16)?;
         ok &= check_overflow(&mut c)?;
         ok &= check_ahead(&mut c, &site, &bf16)?;
-        ok &= check_down_tile(&mut c, &bf16)?;
         ok &= no_local_depot(&[
             "hc_gated_norm_4",
             "hc_gated_down_4x320",
@@ -627,12 +619,9 @@ mod gate {
             "hc_gated_up_mma_mix_4",
             "hc_gated_up_mma_mix_4_bf16",
             "hc_gated_down_mma_4",
-            "hc_gated_down_fine_4",
             "hc_ahead_norm_4",
             "hc_ahead_down_bf16_4",
             "hc_ahead_up_mix_bf16_4",
-            "hc_held_down_bf16_4",
-            "hc_held_up_mix_bf16_4",
             "hc_narrow_norm_ahead_4",
             "hc_narrow_down_4",
             "hc_narrow_up_mix_4",
@@ -656,8 +645,7 @@ mod gate {
              both arms; the narrow tensor-core arm's streams and weights the f32 arm's bits, its \
              mix within the BF16 operands' band, each column its own; a BF16 site the same over \
              its widened values; the launches ahead of their waits the same bits at 1 to 8 columns, \
-             alone and captured in a row; the prompt's down in small blocks the large ones' bits; no \
-             local depot"
+             alone and captured in a row; no local depot"
         );
         Ok(())
     }
@@ -1469,19 +1457,15 @@ mod gate {
 
     // ------------------------------------------- 12. the launches ahead of their waits
 
-    /// Clause 12 (module doc): the refusals, the BF16 site of the file's shape, `bf16`, then the sites of the other shape
+    /// Clause 12 (module doc): the refusal, the BF16 site of the file's shape, `bf16`, then the sites of the other shape
     /// with the context's geometry and scratch swapped in and restored.
     fn check_ahead(c: &mut Ctx, q8_0: &Site, bf16: &Site) -> Result<bool, GateError> {
         let res = activations(WIDE, 1, 0x0c10);
-        let mut ok = true;
-        for form in [MixForm::Ahead, MixForm::Held] {
-            let by = &mut By::Form(form);
-            let named = mix_by(c, by, (q8_0, true), &res, Pre::Plain, 1)
-                .is_err_and(|e| e.to_string().contains("run BF16 sites"));
-            println!("ahead[refuse:q8_0 {form:?}] by name {}", verdict(named));
-            ok &= named;
-        }
-        ok &= forms_lines(c, "bf16_320x2560", bf16, None)?;
+        let by = &mut By::Form(MixForm::Ahead);
+        let named = mix_by(c, by, (q8_0, true), &res, Pre::Plain, 1)
+            .is_err_and(|e| e.to_string().contains("run BF16 sites"));
+        println!("ahead[refuse:q8_0] by name {}", verdict(named));
+        let mut ok = named & forms_lines(c, "bf16_320x2560", bf16, None)?;
         let geo = Geometry::new(S as u32, NARROW_R as u32, NARROW_D as u32)?;
         let scratch = HcScratch::new(c.gpu.stream(), geo)?;
         let geo0 = std::mem::replace(&mut c.geo, geo);
@@ -1492,13 +1476,7 @@ mod gate {
             let ok = forms_lines(c, "bf16_256x2048", &bf16, None)?;
             let q8_0 = Site::ranked(&c.gpu, 0x38c0_0007, shape)?;
             let k = HcNarrowKernels::load(c.gpu.context())?;
-            let mut pairs = HcPairs::new(c.gpu.stream(), c.geo, MAX_COLS)?;
-            let by = &mut By::Narrow(&k, &mut pairs, Some(MixForm::Held));
-            let res = activations(c.geo.wide(), 1, 0x0c13);
-            let named = mix_by(c, by, (&q8_0, true), &res, Pre::Plain, 1)
-                .is_err_and(|e| e.to_string().contains("runs BF16 sites"));
-            println!("ahead[refuse:narrow Held] by name {}", verdict(named));
-            Ok(ok & named & forms_lines(c, "narrow_256x2048", &q8_0, Some(&k))?)
+            Ok(ok & forms_lines(c, "narrow_256x2048", &q8_0, Some(&k))?)
         };
         let lines = lines();
         c.geo = geo0;
@@ -1535,8 +1513,6 @@ mod gate {
         let y = activations(d, MAX_COLS, 0x0c12);
         let mut pairs = HcPairs::new(c.gpu.stream(), c.geo, MAX_COLS)?;
         let (behind, ahead) = (Some(MixForm::Behind), Some(MixForm::Ahead));
-        // The narrow arm has no rows to hold.
-        let held = narrow.is_none().then_some(MixForm::Held);
         let device = bloomery_levers::hc_ahead()?;
         let device = device.map_or_else(
             || bloomery_gpu::device_integrated(0).map(|integrated| !integrated),
@@ -1560,7 +1536,7 @@ mod gate {
             let mut parted = Vec::new();
             for (case, r, pre, inject) in cases {
                 let mut left = Vec::new();
-                for form in [behind, ahead].into_iter().chain(held.map(Some)) {
+                for form in [behind, ahead] {
                     // Every column's weights, which a combine reads and the head leaves.
                     let first = mix_by(
                         c,
@@ -1585,21 +1561,19 @@ mod gate {
                     }
                     left.push(o);
                 }
-                let a = &left[0];
-                for (form, b) in ["ahead", "held"].iter().zip(&left[1..]) {
-                    for (output, a, b) in [
-                        ("res", &a.res, &b.res),
-                        ("xn", &a.xn, &b.xn),
-                        ("down_parts", &a.dpart, &b.dpart),
-                        ("inject_parts", &a.ipart, &b.ipart),
-                        ("lo", &a.lo, &b.lo),
-                        ("wgt", &a.wgt, &b.wgt),
-                        ("mixed", &a.mixed, &b.mixed),
-                        ("pairs", &a.pairs, &b.pairs),
-                    ] {
-                        if !alike(a, b) {
-                            parted.push(format!("{case} {form}: {output}"));
-                        }
+                let (a, b) = (&left[0], &left[1]);
+                for (output, a, b) in [
+                    ("res", &a.res, &b.res),
+                    ("xn", &a.xn, &b.xn),
+                    ("down_parts", &a.dpart, &b.dpart),
+                    ("inject_parts", &a.ipart, &b.ipart),
+                    ("lo", &a.lo, &b.lo),
+                    ("wgt", &a.wgt, &b.wgt),
+                    ("mixed", &a.mixed, &b.mixed),
+                    ("pairs", &a.pairs, &b.pairs),
+                ] {
+                    if !alike(a, b) {
+                        parted.push(format!("{case}: {output}"));
                     }
                 }
             }
@@ -1617,7 +1591,7 @@ mod gate {
                 (r, y),
                 (m, true),
             )?;
-            let (early_rows, shape) = chain(
+            let (held, shape) = chain(
                 c,
                 &mut By::of((narrow, &mut pairs), ahead),
                 site,
@@ -1631,37 +1605,23 @@ mod gate {
                 (r, y),
                 (m, true),
             )?;
-            let rows = [&graph, &early_rows, &picked].map(|o| bits_equal(o, &one));
+            let rows = [&graph, &held, &picked].map(|o| bits_equal(o, &one));
             let early = if starts_early() { CHAIN - 1 } else { 0 };
             let form = m > 1 && device && starts_early();
             // Of a mix's launches the narrow down alone is one of both forms.
             let own = CHAIN - if narrow.is_some() { CHAIN / 3 } else { 0 };
-            let shaped = shape == (CHAIN, early, [own, 0])
-                && (pick.0, pick.2) == (CHAIN, [if form { own } else { 0 }, 0]);
+            let shaped = shape == (CHAIN, early, own)
+                && (pick.0, pick.2) == (CHAIN, if form { own } else { 0 });
             let pass = parted.is_empty() && rows == [true; 3] && shaped;
             ok &= pass;
             println!(
                 "ahead[{name}:m{m}] outputs that part {parted:?}; four in a row against one launch by one, captured: \
-                 behind {} ahead {} the arm's pick {}; launches, started early, entries ahead and held: ahead {shape:?} \
-                 (want {:?}), the pick {pick:?} (the form {form}) {}",
+                 behind {} ahead {} the arm's pick {}; launches, started early, the form's own: ahead {shape:?} (want \
+                 {:?}), the pick {pick:?} (the form {form}) {}",
                 rows[0],
                 rows[1],
                 rows[2],
-                (CHAIN, early, [own, 0]),
-                verdict(pass)
-            );
-            if held.is_none() {
-                continue;
-            }
-            let by = &mut By::of((narrow, &mut pairs), held);
-            let (o, shape) = chain(c, by, site, (r, y), (m, true))?;
-            // The norm is the ahead form's, the down and the up its own.
-            let want = (CHAIN, early, [CHAIN / 3, 2 * CHAIN / 3]);
-            let same = bits_equal(&o, &one);
-            let pass = same && shape == want;
-            ok &= pass;
-            println!(
-                "held[{name}:m{m}] four in a row, captured {same}; launches {shape:?} (want {want:?}) {}",
+                (CHAIN, early, own),
                 verdict(pass)
             );
         }
@@ -1670,9 +1630,8 @@ mod gate {
 
     /// Launches of [`chain`]: four mixes of three.
     const CHAIN: usize = 12;
-    /// A graph's launches, those that start early, and those of entries that run ahead of their waits by name: the ones
-    /// [`MixForm::Ahead`] brought and the ones [`MixForm::Held`] alone runs.
-    type Launches = (usize, usize, [usize; 2]);
+    /// A graph's launches, those that start early and those of entries [`MixForm::Ahead`] alone runs.
+    type Launches = (usize, usize, usize);
 
     /// An inject site's mix after an init, two more after a combine of the rows the mix before left, and the head's after
     /// another, from the streams `res` and the embedding `y`: what each mixed, then the last streams, weights and pairs.
@@ -1693,7 +1652,7 @@ mod gate {
         let mut mixed = (0..CHAIN / 3)
             .map(|_| DeviceBuffer::<f32>::zeroed(st, z.mixed))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut shape = (0, 0, [0; 2]);
+        let mut shape = (0, 0, 0);
         let mut one = |st: &CudaStream, i: usize| -> Result<(), GpuError> {
             let (done, rest) = mixed.split_at_mut(i);
             let a = MixArgs {
@@ -1718,10 +1677,8 @@ mod gate {
             }
             st.synchronize()?;
             let nodes = graph.nodes()?;
-            let own = ["_ahead_", "_held_"].map(|form| {
-                let entries = nodes.iter().filter_map(|n| n.kernel.as_ref());
-                entries.filter(|k| k.name.contains(form)).count()
-            });
+            let entries = nodes.iter().filter_map(|n| n.kernel.as_ref());
+            let own = entries.filter(|k| k.name.contains("_ahead_")).count();
             shape = (graph.node_count(), graph.overlapped(), own);
         } else {
             (0..CHAIN / 3).try_for_each(|i| one(st, i))?;
@@ -1836,8 +1793,6 @@ mod gate {
         gemm: GemmKernels,
         route: GemmRoute,
         scratch: HcWideScratch,
-        /// The tile of a dense BF16 down.
-        tile: DownTile,
     }
 
     impl Wide {
@@ -1848,7 +1803,6 @@ mod gate {
                 gemm: GemmKernels::load(c.gpu.context())?,
                 route: GemmRoute::new(c.gpu.stream(), WIDE_COLS, 1)?,
                 scratch: HcWideScratch::new(c.gpu.stream(), c.geo, WIDE_COLS, false)?,
-                tile: DownTile::Whole,
             })
         }
     }
@@ -1884,14 +1838,13 @@ mod gate {
         let before = pre.before(y_d.as_ref());
         w.gemm
             .enqueue_route_dense(st, m, &mut w.route, c.gpu.unlabelled_sink())?;
-        let (hcw, g32, route, tile) = (&w.hcw, &w.g32, &w.route, w.tile);
+        let (hcw, g32, route) = (&w.hcw, &w.g32, &w.route);
         let enqueue = |st: &CudaStream,
                        res: &mut DeviceBuffer<f32>,
                        mixed: &mut DeviceBuffer<f32>,
                        scratch: &mut HcWideScratch| {
-            hcw.enqueue_mix_in(
+            hcw.enqueue_mix(
                 st,
-                tile,
                 WideMixArgs {
                     res: Streams::F32(res),
                     before,
@@ -2151,50 +2104,6 @@ mod gate {
         }
         let r = (num / den.max(f64::MIN_POSITIVE)).sqrt();
         if r.is_nan() { f64::INFINITY } else { r }
-    }
-
-    /// Clause 13 (module doc).
-    fn check_down_tile(c: &mut Ctx, site: &Site) -> Result<bool, GateError> {
-        if !bloomery_gpu::dense_mma(c.gpu.context())? {
-            println!("wide[tile] skipped: no dense MMA tile on this card");
-            return Ok(true);
-        }
-        let mut w = Wide::new(c)?;
-        let mut ok = true;
-        for m in [9, WIDE_COLS] {
-            let res = activations(WIDE, m, 0x0d00 + m as u32);
-            let mut odd = res.clone();
-            odd[(m - 1) * WIDE..].fill(f32::from_bits(0x0001_0000));
-            for (case, res) in [("noise", &res), ("a subnormal column", &odd)] {
-                for inject in [true, false] {
-                    let [whole, fine] = [DownTile::Whole, DownTile::Fine].map(|tile| {
-                        w.tile = tile;
-                        wide_mix(c, &mut w, site, inject, res, Pre::Plain, m)
-                    });
-                    let (whole, fine) = (whole?, fine?);
-                    let parted: Vec<&str> = [
-                        ("down", &whole.down, &fine.down),
-                        ("inject", &whole.inj, &fine.inj),
-                        ("lo", &whole.lo, &fine.lo),
-                        ("wgt", &whole.wgt, &fine.wgt),
-                        ("mixed", &whole.mixed, &fine.mixed),
-                    ]
-                    .iter()
-                    .filter_map(|(name, a, b)| (!alike(a, b)).then_some(*name))
-                    .collect();
-                    let pass = parted.is_empty() && whole.fault == fine.fault;
-                    ok &= pass;
-                    println!(
-                        "wide[tile] m={m} {case} inject={inject} outputs that part {parted:?} fault=\"{}\" \
-                         want=\"{}\" {}",
-                        shown(fine.fault),
-                        shown(whole.fault),
-                        verdict(pass)
-                    );
-                }
-            }
-        }
-        Ok(ok)
     }
 
     /// Clause 9 (module doc).

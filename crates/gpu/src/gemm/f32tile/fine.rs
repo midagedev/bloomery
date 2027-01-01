@@ -1,5 +1,15 @@
-//! The dense BF16 product in blocks of [`FINE_ROWS`] rows by [`FINE_COLS`] columns, for a launch whose
-//! [`MMA_ROWS`]-by-[`MMA_COLS`] tiles are fewer than the card's multiprocessors: [`bf16_mma_body`]'s values bit for bit.
+//! The dense BF16 product in blocks of [`FINE_ROWS`] rows by [`FINE_COLS`] columns, for a weight of few, long rows:
+//! [`bf16_mma_body`]'s values bit for bit. The hyper-connections' wide down runs it (`hc_gated_down_mma_4`).
+//!
+//! Why finer. While a launch has fewer blocks than the card has multiprocessors it lasts as long as one block, and a
+//! block lasts as long as its own products: one of [`MMA_ROWS`] by [`MMA_COLS`] gives each tensor core 64 `m16n8k16` for
+//! every 32 values of K, however few of its columns exist. Flash-Next's down, 324 rows of 10,240 values, is three such
+//! blocks for up to 128 columns: three of an RTX 5090's 170 multiprocessors work, 348 us [measured], while the weight is
+//! 4 us of the card's memory [derived]. Here a tensor core does 16 for every 64 values, an eighth, and 64 columns are 11
+//! blocks. The price is reads: a line of the weight is read once every 64 columns instead of 128, a column once every 32
+//! rows instead of 128, all but the first out of L2. So the whole tile is the better one where its own blocks fill the
+//! card. The down never gets there: at 4,096 columns, the widest walk, its 96 whole blocks and the 704 here take the
+//! same time [measured: prompts of 9.5 to 130 thousand ids on a server].
 //!
 //! A cell is one `m16n8k16` chain from zero over K in increasing order, whatever the tile around it, and the cells that go
 //! to the exact owner are those whose row or column holds an operand [`mma_fits`] refuses, a fact of the two lines alone.
@@ -41,7 +51,7 @@ const _: () = assert!(FINE_ROWS == TILE_ROWS && FINE_COLS.is_multiple_of(TILE_CO
 const _: () = assert!(LINE.is_multiple_of(LINE_VALUES));
 
 /// Blocks of a launch over `rows` rows and `n` columns.
-pub(crate) fn fine_grid(rows: usize, n: usize) -> usize {
+pub(super) fn fine_grid(rows: usize, n: usize) -> usize {
     n.div_ceil(FINE_COLS) * rows.div_ceil(FINE_ROWS)
 }
 

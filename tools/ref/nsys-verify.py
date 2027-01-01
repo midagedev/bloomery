@@ -37,7 +37,7 @@ from collections import Counter, defaultdict
 
 WAIT = 2000
 KINDS = ["attn=qsa_|gqa_flash", "ffn=router", "gdn=gdn_"]
-SITE = r"hc_(gated|narrow|ahead|held)_(norm|down|up|enter|lo|mix)"
+SITE = r"hc_(gated|narrow|ahead)_(norm|down|up|enter|lo|mix)"
 # The hyper-connection launches that belong to no site: they go with what runs around them.
 NO_SITE = r"hc_gated_combine"
 
@@ -214,10 +214,9 @@ def self_test():
             except SystemExit as e:
                 return str(e)
 
-        # A site's first launch in each form, a down of another form, and a name no form has.
+        # A site's first launch in each form, and a name no form has.
         norms = {n: renamed("hc_narrow_norm_4", n) for n in
                  ("hc_ahead_norm_4", "hc_narrow_norm_ahead_4", "hc_gated_norm_4", "hc_gated_enter_4x256")}
-        norms["hc_held_down_bf16_4"] = renamed("hc_narrow_down_4", "hc_held_down_bf16_4")
         odd, alone = renamed("hc_narrow_norm_4", "hc_novel_norm_4"), renamed("gdn_conv", "hc_gated_combine_4")
     got = by[2][0]
     unit = lambda k, v: v if k == "n gaps" else v / 1e3

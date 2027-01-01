@@ -70,8 +70,6 @@ const EARLY: &[Early] = &[
         ..early("hc_ahead_norm_4", &[2], &[0, 1, 3])
     },
     early("hc_ahead_up_mix_bf16_4", &[0], &[1, 2, 3]),
-    early("hc_held_down_bf16_4", &[0, 1], &[2]),
-    early("hc_held_up_mix_bf16_4", &[0], &[1, 2, 3]),
     early("hc_narrow_down_4", &[0, 1, 2], &[3, 4]),
     Early {
         updates: &[3],

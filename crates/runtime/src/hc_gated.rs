@@ -49,8 +49,8 @@ pub const MAX_COLS: usize = 8;
 /// stream across eight warps of whole 32-value lane chunks.
 pub const HIDDEN_ALIGN: u32 = 256;
 
-/// The launches of one site's mix over up to [`MAX_COLS`] columns. Every form
-/// gives the same bits.
+/// The launches of one site's mix over up to [`MAX_COLS`] columns. Both forms
+/// give the same bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MixForm {
     /// The down and the up start once the norm has ended.
@@ -58,22 +58,6 @@ pub enum MixForm {
     /// The norm lets the down and the up start under it, and each has its
     /// weights on their way before the launch ahead of it has ended.
     Ahead,
-    /// [`MixForm::Ahead`] of a BF16 site whose down and up both hold their
-    /// weights in registers, in blocks small enough to be resident side by
-    /// side. [`mix_form`] does not name it: a bench arm and the gate ask for it.
-    Held,
-}
-
-/// The tile of the prompt's BF16 down product (`hc_gated_down_mma_4` and
-/// `hc_gated_down_fine_4`). Both give the same bits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DownTile {
-    /// 128 rows by 128 columns a block, 3 blocks for 324 rows and up to 128
-    /// columns.
-    Whole,
-    /// 32 rows by 64 columns a block. The engine's mix does not pick it: a
-    /// bench arm and the gate ask for it.
-    Fine,
 }
 
 /// Columns from which a mix runs [`MixForm::Ahead`]. Microseconds a mix on an
