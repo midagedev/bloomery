@@ -10,6 +10,7 @@ use super::f32tile::{
     refuse_or, store_refused,
 };
 use super::{BlockOrder, GemmAct32, GemmRoute};
+use crate::DeviceBufferRaw;
 use crate::GpuError;
 use crate::elem::{RMS_THREADS, RMS_WARPS, gated_value, rms_scale_checked, rms_warp_tree};
 use crate::host::bulk::Rooms;
@@ -87,6 +88,28 @@ impl Act {
             }),
             ..self
         })
+    }
+
+    /// [`Act::cut`] with [`Act::for_gate_up`]'s frames and arrivals, views of `room` too. The arrivals hold
+    /// what lay there: [`Act::clear_arrivals`] goes ahead of the first launch.
+    pub(super) fn cut_gate_up(room: &mut Rooms, cols: usize, k: usize) -> Result<Self, GpuError> {
+        let act = Self::cut(room, cols, k)?;
+        Ok(Self {
+            gate_up: Some(GateUpFrames {
+                frames: room.take(act.e.len())?,
+                arrivals: room.take(act.scale.len())?,
+            }),
+            ..act
+        })
+    }
+
+    /// Every tile's arrivals at 0 on `stream`, which a launch counts up from and returns to. Nothing on a
+    /// scratch without them.
+    pub(super) fn clear_arrivals(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        match &mut self.gate_up {
+            Some(f) => Ok(f.arrivals.zero_raw(stream)?),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn bytes(&self) -> usize {

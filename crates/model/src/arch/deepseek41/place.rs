@@ -469,8 +469,10 @@ impl PlanInputs {
                 .ok_or_else(past)
         };
         let held = match (host, floor) {
-            (KvHost::Off, _) | (KvHost::Spill, None) => 0,
-            (KvHost::Spill, Some(floor)) => paged(ctx_max)?.saturating_sub(paged(floor)?),
+            (KvHost::Off, _) | (KvHost::Spill | KvHost::Experts, None) => 0,
+            (KvHost::Spill | KvHost::Experts, Some(floor)) => {
+                paged(ctx_max)?.saturating_sub(paged(floor)?)
+            }
             (KvHost::All, _) => paged(ctx_max)?,
         };
         held.checked_mul(slots).ok_or_else(past)

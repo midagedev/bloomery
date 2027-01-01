@@ -32,13 +32,17 @@
 //! is refused by name: its copies would land under the card routes still to
 //! read it.
 //!
-//! **The maps.** Per half two rows of the router's experts, in mapped host
-//! memory the card reads in place: the ring row (a streamed expert's slot
-//! in the half, [`HOST`] for every other) and the union row (the stage map's
-//! card places, `n_card + i` for the `i`-th streamed expert, [`HOST`] for
-//! the rest), which the card sum reads with `n_card + n` card places. A
-//! half's rows are written when its layer streams, after the host has seen
-//! the download of a layer past the half's last reader.
+//! **The maps.** Per half the rows of the router's experts the card route
+//! reads: the ring row (a streamed expert's slot in the half, [`HOST`] for
+//! every other), the union row (the stage map's card places, `n_card + i` for
+//! the `i`-th streamed expert, [`HOST`] for the rest), which the card sum
+//! reads with `n_card + n` card places, and a row a landing batch. The host
+//! writes a half's rows when its layer streams, after it has seen the
+//! download of a layer past the half's last reader, and
+//! [`XStream::layer`] copies them to the card on the engine stream
+//! (`super::place_rows`): behind the card routes that read the half's rows
+//! before, which are enqueued by the read that let the half go
+//! ([`XStream::read`]), and ahead of this layer's, enqueued after the call.
 //!
 //! **The group.** A walk whose units share one pick a layer holds one stream
 //! for them all ([`XStream::share`]): the layer's exclusion set stands for
@@ -81,6 +85,7 @@ use runtime::xsplit::{self, Constants, Tail};
 use super::batch::BatchKey;
 use super::costs::{self, CardRates, ExpertShape, Source, UnionCosts};
 use super::nvtier::DirectScratch;
+use super::place_rows::PlaceRows;
 use super::slots::HOST;
 use super::swap::{SwapSource, Transform};
 use super::{Drain, poll_drained};
@@ -310,7 +315,7 @@ pub const LAND_BATCHES: usize = 3;
 /// [`HOST`]: super::slots::HOST
 #[derive(Clone)]
 pub struct LandBatch {
-    /// The batch's map row, host-mapped and device-visible: `experts` words.
+    /// The batch's map row on the card: `experts` words.
     pub map: sys::CUdeviceptr,
     /// The copy stream's event after the batch's last copy; `None` when no
     /// copy lands in the batch's slots.
@@ -339,10 +344,10 @@ impl LandBatch {
         experts: usize,
         f: impl FnOnce(&DeviceBuffer<u32>) -> Result<T, GpuError>,
     ) -> Result<T, GpuError> {
-        // The batch's map row is `experts` words of the pool's host-mapped
-        // rows ([`LandRows::row_dev`]); its contents are the landing path's
-        // contract: filled before the launches `f` enqueues were issued,
-        // rewritten only once they have run.
+        // The batch's map row is `experts` words of the landing path's card
+        // rows, whose contents are that path's contract: copied there on the
+        // stream of the launches `f` enqueues, ahead of them, and the next
+        // table's copy behind them.
         with_row(self.map, ctx, experts, f)
     }
 }
@@ -362,74 +367,91 @@ pub fn land_batch_size(n: usize) -> usize {
     n.div_ceil(LAND_BATCHES).max(1)
 }
 
-/// Per layer of a map, the landing batches' map rows (host-mapped,
-/// device-visible, one a batch past a leading batch-0 row) and events: the
-/// pool both landing paths write their [`LandBatch`]s through. A layer's
-/// rows are written by the host at its landing (before the launches that read
-/// them are enqueued) and read by the card routes of that layer's units in
-/// that walk alone: the layer's next landing is the next walk's pick, which
-/// the host runs only after it has seen the next walk's first-unit download of
-/// the layer complete, and the engine stream runs that download after every
-/// card route of this walk.
+/// Per layer of a map, [`LAND_BATCHES`] events, each recorded on the copy
+/// stream after its batch's last copy.
+struct LandEvents(Vec<Vec<Arc<CudaEvent>>>);
+
+impl LandEvents {
+    fn new(ctx: &Arc<CudaContext>, layers: usize) -> Result<LandEvents, GpuError> {
+        let batch = |_| ctx.new_event_with_flags(None).map(Arc::new);
+        let layer = |_| (0..LAND_BATCHES).map(batch).collect::<Result<Vec<_>, _>>();
+        Ok(LandEvents(
+            (0..layers).map(layer).collect::<Result<_, _>>()?,
+        ))
+    }
+
+    /// Batch `batch`'s event of `layer` (`0..LAND_BATCHES`).
+    fn of(&self, layer: usize, batch: usize) -> Arc<CudaEvent> {
+        Arc::clone(&self.0[layer][batch])
+    }
+}
+
+/// Per layer of a map, the landing batches' map rows (one a batch past a
+/// leading batch-0 row) and events: what the residency machine's pick writes
+/// its [`LandBatch`]s through. The host writes a layer's rows at its landing,
+/// [`LandRows::publish`] copies them to the card's on the engine stream
+/// (`super::place_rows`), ahead of the launches that read them, and the card
+/// routes of that layer's units in that walk alone read them: the layer's
+/// next landing is the next walk's pick, which the host runs only after it
+/// has seen the next walk's first-unit download of the layer complete, and
+/// the engine stream runs that download after every card route of this walk.
 pub struct LandRows {
-    rows: MappedHost,
-    /// Per layer, [`LAND_BATCHES`] events.
-    events: Vec<Vec<Arc<CudaEvent>>>,
-    experts: usize,
+    rows: PlaceRows,
+    events: LandEvents,
 }
 
 impl LandRows {
     /// `layers` layers of `experts` experts, their batch rows and events.
     /// Load-time only.
-    pub fn new(
-        ctx: &Arc<CudaContext>,
-        layers: usize,
-        experts: usize,
-    ) -> Result<LandRows, GpuError> {
-        let rows = MappedHost::new(
-            ctx,
-            layers * (1 + LAND_BATCHES) * experts * 4,
-            "cuMemHostAlloc (landing batches)",
-        )?;
-        let events = (0..layers)
-            .map(|_| {
-                (0..LAND_BATCHES)
-                    .map(|_| ctx.new_event_with_flags(None).map(Arc::new))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+    pub fn new(stream: &CudaStream, layers: usize, experts: usize) -> Result<LandRows, GpuError> {
+        let rows = layers * (1 + LAND_BATCHES);
         Ok(LandRows {
-            rows,
-            events,
-            experts,
+            rows: PlaceRows::new(stream, experts, (rows, rows))?,
+            events: LandEvents::new(stream.context(), layers)?,
         })
     }
 
     /// Batch `batch`'s map row of `layer`, `experts` words for the host to
-    /// fill. Batch 0 is each landing path's own leading row (the slots no
+    /// fill. Batch 0 is the landing path's own leading row (the slots no
     /// copy lands in); the batches after it hold the landing batches.
-    #[must_use]
-    pub fn row_mut(&mut self, layer: usize, batch: usize) -> &mut [u32] {
-        let at = (layer * (1 + LAND_BATCHES) + batch) * self.experts * 4;
-        // SAFETY: the row is `experts` words inside the rows page (sized
-        // `(1 + LAND_BATCHES)` rows a layer, page-aligned): inside it and
-        // 4-aligned. Nothing reads the row on the card until the landing
-        // path publishes this fill by enqueuing the launches that name it.
-        unsafe { std::slice::from_raw_parts_mut(self.rows.host_at(at).cast::<u32>(), self.experts) }
+    ///
+    /// # Errors
+    /// A layer or a batch past the rows, by name.
+    pub fn row_mut(&mut self, layer: usize, batch: usize) -> Result<&mut [u32], GpuError> {
+        let at = layer * (1 + LAND_BATCHES) + batch;
+        // SAFETY: the layer's last copy ran before the card routes of its
+        // last walk, which the host has seen done (the struct's doc).
+        unsafe { self.rows.rows_mut(at..at + 1) }
+    }
+
+    /// Copy the leading row and `batches` landing batches' of `layer` to the
+    /// card on `engine`, the stream of the card routes that read them.
+    ///
+    /// # Errors
+    /// A layer or a batch past the rows, by name, and the copy's.
+    pub fn publish(
+        &self,
+        engine: &CudaStream,
+        layer: usize,
+        batches: usize,
+    ) -> Result<(), GpuError> {
+        let at = layer * (1 + LAND_BATCHES);
+        self.rows.publish(engine, at..at + 1 + batches, at)?;
+        Ok(())
     }
 
     /// Batch `batch`'s event of `layer` (`0..LAND_BATCHES`), recorded on the
     /// copy stream after that batch's last copy.
     #[must_use]
     pub fn event(&self, layer: usize, batch: usize) -> Arc<CudaEvent> {
-        Arc::clone(&self.events[layer][batch])
+        self.events.of(layer, batch)
     }
 
-    /// The batch's map row's device address, for a [`LandBatch`].
+    /// The batch's map row on the card ([`LandRows::publish`]), for a
+    /// [`LandBatch`].
     #[must_use]
     pub fn row_dev(&self, layer: usize, batch: usize) -> sys::CUdeviceptr {
-        self.rows
-            .dev_at((layer * (1 + LAND_BATCHES) + batch) * self.experts * 4)
+        self.rows.card_at(layer * (1 + LAND_BATCHES) + batch)
     }
 }
 
@@ -445,7 +467,7 @@ pub struct RingLayer {
     /// router's experts of `u32`.
     pub ring_map: sys::CUdeviceptr,
     pub union_map: sys::CUdeviceptr,
-    /// The card's own places in place of the slot map's row, `experts` host-mapped words: a call that
+    /// The card's own places in place of the slot map's row, `experts` words on the card: a call that
     /// borrows slots routes to none of them ([`super::bulk_layers`]). `None` reads the slot map.
     pub card_map: Option<sys::CUdeviceptr>,
     /// Per part the half's first slot, in the source's part order: gate, up
@@ -472,14 +494,14 @@ impl RingLayer {
         experts: usize,
         f: impl FnOnce(&DeviceBuffer<u32>) -> Result<T, GpuError>,
     ) -> Result<T, GpuError> {
-        // The union row is `experts` words of the stream's mapped host rows
-        // (`XStream::ring_layer`), written when the layer streams, before the
-        // card route that reads it is enqueued.
+        // The union row is `experts` words of the stream's card rows
+        // (`XStream::ring_layer`), copied there when the layer streams, before
+        // the card route that reads it is enqueued.
         with_row(self.union_map, ctx, experts, f)
     }
 }
 
-/// `f` over `experts` words of the stream's host-mapped rows at `row`
+/// `f` over `experts` words of a landing path's card rows at `row`
 /// ([`LandBatch::with_map`], [`RingLayer::with_union`]) as a non-owning
 /// window, given back after `f` on every path. `f`'s error is returned whole.
 pub(crate) fn with_row<T>(
@@ -488,9 +510,9 @@ pub(crate) fn with_row<T>(
     experts: usize,
     f: impl FnOnce(&DeviceBuffer<u32>) -> Result<T, GpuError>,
 ) -> Result<T, GpuError> {
-    // SAFETY: `row` is `experts` words of the stream's mapped host rows, which
-    // stay in place for the stream's life, past the launches `f` enqueues; the
-    // window owns nothing and frees nothing.
+    // SAFETY: `row` is `experts` words of a landing path's card rows, which
+    // stay in place for its life, past the launches `f` enqueues; the window
+    // owns nothing and frees nothing.
     let window = unsafe { crate::tensor::window::<u32>(row, experts, ctx) };
     let ran = f(&window);
     drop(std::mem::ManuallyDrop::into_inner(window));
@@ -588,6 +610,11 @@ pub const XSTREAM_NO_HOST: &str = "XStream host experts";
 
 /// The ring's halves.
 const HALVES: usize = 2;
+
+/// A half's rows (module doc): the ring row, the union row, then from
+/// [`LAND_ROW`] on a row a landing batch.
+const HALF_ROWS: usize = LAND_ROW + LAND_BATCHES;
+const LAND_ROW: usize = 2;
 
 /// Bytes between two words of the staging page: a cache line each.
 const WORD_STRIDE: usize = 64;
@@ -858,8 +885,9 @@ pub struct XStream {
     cfg: XCfg,
     copy: Arc<CudaStream>,
     ring: DeviceRing,
-    /// Per half the ring row and the union row, `experts` words each.
-    rows: MappedHost,
+    /// Per half the ring row, the union row and the landing batches'
+    /// ([`HALF_ROWS`]), on the host and on the card.
+    rows: PlaceRows,
     lane: Lane,
     /// Per half: the engine stream's event after that stream's last reader.
     used: Vec<CudaEvent>,
@@ -902,9 +930,9 @@ pub struct XStream {
     /// Per layer the rule's constants: `None` for a layer the source holds
     /// no stage stack of.
     consts: Vec<Option<Constants>>,
-    /// The landing batches' rows and events ([`LandRows`]), and per layer
-    /// how many batches its last stream took.
-    land: LandRows,
+    /// The landing batches' events, and per layer how many batches its last
+    /// stream took.
+    landed: LandEvents,
     land_n: Vec<usize>,
 }
 
@@ -1000,11 +1028,8 @@ impl XStream {
             widest,
             half,
         };
-        let rows = MappedHost::new(
-            ctx,
-            HALVES * 2 * cfg.experts * 4,
-            "cuMemHostAlloc (xstream rows)",
-        )?;
+        let rows = HALVES * HALF_ROWS;
+        let rows = PlaceRows::new(stream, cfg.experts, (rows, rows))?;
         let copy = crate::role_stream(ctx, crate::StreamRole::Background)?;
         let new_events = |n| {
             (0..n)
@@ -1012,7 +1037,7 @@ impl XStream {
                 .collect::<Result<Vec<_>, _>>()
         };
         let used = new_events(HALVES)?;
-        let land = LandRows::new(ctx, layers, cfg.experts)?;
+        let landed = LandEvents::new(ctx, layers)?;
         // A layer's stream is at most a half of experts: the staging, pinned for the load's life,
         // holds one stream and no more.
         cfg.staging_slots = cfg.staging_slots.min(half);
@@ -1041,7 +1066,7 @@ impl XStream {
             card,
             set: None,
             report: XReport::default(),
-            land,
+            landed,
             land_n: vec![0; layers],
         };
         // The first pass reads the paged experts from the drive, as the tier's copies do;
@@ -1305,7 +1330,8 @@ impl XStream {
     /// copy stream behind the half's last reader, a batch event recorded
     /// after each batch's last copy ([`land_batch_size`]) — the engine stream
     /// waits for none of them here; the layer's card route waits each batch
-    /// before the GEMM batch over its slots. A layer that streams nothing issues nothing.
+    /// before the GEMM batch over its slots. What `engine` takes here is the
+    /// copy of the half's rows, ahead of that route. A layer that streams nothing issues nothing.
     /// Refused by name: a layer with no stage stack, a layer streaming twice
     /// before its read, a stream into a half another layer's open stream
     /// still holds, a staging failure, and the rule's own refusals.
@@ -1315,10 +1341,10 @@ impl XStream {
     )]
     pub fn layer(
         &mut self,
-        // The engine stream: no longer waited here — the layer's card route
-        // waits each batch before the GEMM batch over its slots
-        // (`XStream::wait_layer` for the wholesale form).
-        _engine: &CudaStream,
+        // The stream of the layer's card routes, which wait each batch before
+        // the GEMM batch over its slots (`XStream::wait_layer` for the
+        // wholesale form).
+        engine: &CudaStream,
         unit: BatchKey,
         cols: usize,
         counts: &[u32],
@@ -1405,8 +1431,13 @@ impl XStream {
                     ),
                 ));
             }
-            self.write_rows(half, stage, n_card)?;
-            self.write_land_rows(layer);
+            let batches = self.write_rows(half, stage, n_card)?;
+            // Behind the half's last readers, whose card routes were all
+            // enqueued when the half was let go (the refusal above), and
+            // ahead of this layer's.
+            let at = half * HALF_ROWS;
+            (self.rows).publish(engine, at..at + LAND_ROW + batches, at)?;
+            self.land_n[layer] = batches;
             let (bytes, backlog) = self.issue(layer, half)?;
             self.issued += 1;
             self.cur[layer] = Some(Batch { half, n: take });
@@ -1429,9 +1460,11 @@ impl XStream {
     }
 
     /// The half's rows for the ranked stream in `self.rank`: the ring row
-    /// (slot `i` for the `i`-th, [`HOST`] for every other expert) and the
-    /// union row (`stage`, with `n_card + i` for the `i`-th).
-    fn write_rows(&mut self, half: usize, stage: &[u32], n_card: usize) -> Result<(), GpuError> {
+    /// (slot `i` for the `i`-th, [`HOST`] for every other expert), the union
+    /// row (`stage`, with `n_card + i` for the `i`-th), and a row a landing
+    /// batch, the ring row's places of the batch's own ranks alone. How many
+    /// batches those are.
+    fn write_rows(&mut self, half: usize, stage: &[u32], n_card: usize) -> Result<usize, GpuError> {
         let e = self.cfg.experts;
         let base = u32::try_from(n_card)
             .ok()
@@ -1445,51 +1478,27 @@ impl XStream {
                     ),
                 )
             })?;
-        // SAFETY: the half's two rows are `e` words each at
-        // `(2 · half + r) · e · 4` of the rows page (`HALVES · 2 · e · 4`
-        // bytes, page-aligned): inside it and 4-aligned. The card's last
-        // reads of this half were the card routes of the stream two back, the
-        // last unit's of its group ([`XStream::read`]), which the engine
-        // stream ran before the download of a later layer the host has
-        // already waited for (the caller's count), so nothing reads these
-        // words while they are written.
-        let (ring, union) = unsafe {
-            (
-                std::slice::from_raw_parts_mut(
-                    self.rows.host_at(2 * half * e * 4).cast::<u32>(),
-                    e,
-                ),
-                std::slice::from_raw_parts_mut(
-                    self.rows.host_at((2 * half + 1) * e * 4).cast::<u32>(),
-                    e,
-                ),
-            )
-        };
+        let per = land_batch_size(self.rank.len());
+        let batches = self.rank.len().div_ceil(per);
+        let at = half * HALF_ROWS;
+        // SAFETY: the copy of this half's rows before ran ahead of the card
+        // routes of the stream two back, which the engine stream ran before
+        // the download of a later layer the host has already waited for (the
+        // caller's count).
+        let rows = unsafe { self.rows.rows_mut(at..at + LAND_ROW + batches)? };
+        let (ring, rest) = rows.split_at_mut(e);
+        let (union, land) = rest.split_at_mut(e);
         ring.fill(HOST);
         union.copy_from_slice(stage);
+        land.fill(HOST);
         for (i, &id) in self.rank.iter().enumerate() {
+            let (batch, id) = (i / per, id as usize);
             let i = u32::try_from(i).expect("a half's slots fit u32");
-            ring[id as usize] = i;
-            union[id as usize] = base + i;
+            ring[id] = i;
+            union[id] = base + i;
+            land[batch * e + id] = i;
         }
-        Ok(())
-    }
-
-    /// The ring batch rows of the ranked stream in `self.rank` for layer
-    /// `layer` ([`LandRows`]'s rows past the leading one): batch `b`'s row
-    /// names only its own ranks' experts, at their ring slots (slot `i` the
-    /// `i`-th ranked), every other expert [`HOST`].
-    fn write_land_rows(&mut self, layer: usize) {
-        let n = self.rank.len();
-        let per = land_batch_size(n);
-        self.land_n[layer] = n.div_ceil(per);
-        for b in 0..self.land_n[layer] {
-            let row = self.land.row_mut(layer, b + 1);
-            row.fill(HOST);
-            for i in (b * per)..n.min((b + 1) * per) {
-                row[self.rank[i] as usize] = u32::try_from(i).expect("a half's slots fit u32");
-            }
-        }
+        Ok(batches)
     }
 
     /// Issue the ranked stream in `self.rank` of layer `layer` into half
@@ -1511,7 +1520,7 @@ impl XStream {
                 backlog += micros(t);
                 bytes += self.copy_expert(layer, id, half, i)?;
                 if (i + 1) % per == 0 || i + 1 == rank.len() {
-                    self.land.event(layer, i / per).record(&self.copy)?;
+                    self.landed.of(layer, i / per).record(&self.copy)?;
                 }
             }
             Ok::<(), GpuError>(())
@@ -1693,7 +1702,6 @@ impl XStream {
     pub fn ring_layer(&self, layer: usize) -> Option<RingLayer> {
         let b = self.cur.get(layer)?.as_ref()?;
         let parts = self.source().part_bytes(layer);
-        let e = self.cfg.experts;
         let mut at = [0; MAX_PARTS];
         for (p, a) in at.iter_mut().enumerate().take(self.ring.widest.len()) {
             *a = self
@@ -1703,15 +1711,15 @@ impl XStream {
         Some(RingLayer {
             n: b.n,
             half_slots: self.ring.half,
-            ring_map: self.rows.dev_at(2 * b.half * e * 4),
-            union_map: self.rows.dev_at((2 * b.half + 1) * e * 4),
+            ring_map: self.rows.card_at(b.half * HALF_ROWS),
+            union_map: self.rows.card_at(b.half * HALF_ROWS + 1),
             card_map: None,
             parts: at,
             planes: self.ring.widest.len() / PARTS,
             batches: (0..self.land_n.get(layer).copied().unwrap_or(0))
-                .map(|b| LandBatch {
-                    map: self.land.row_dev(layer, b + 1),
-                    event: Some(self.land.event(layer, b)),
+                .map(|batch| LandBatch {
+                    map: (self.rows).card_at(b.half * HALF_ROWS + LAND_ROW + batch),
+                    event: Some(self.landed.of(layer, batch)),
                 })
                 .collect(),
         })
@@ -1723,7 +1731,7 @@ impl XStream {
     /// streamed nothing.
     pub fn wait_layer(&self, engine: &CudaStream, layer: usize) -> Result<(), GpuError> {
         for b in 0..self.land_n.get(layer).copied().unwrap_or(0) {
-            engine.wait(&self.land.event(layer, b))?;
+            engine.wait(&self.landed.of(layer, b))?;
         }
         Ok(())
     }

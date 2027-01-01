@@ -415,6 +415,7 @@ mod gate {
             residency: Residency::Off,
             kv: KvQ8::F16,
             kv_host: KvHost::Off,
+            mtp: None,
         }
         .plan(open_split(&path)?)?
         .open_dflash2()?

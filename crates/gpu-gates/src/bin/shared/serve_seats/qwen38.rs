@@ -135,13 +135,16 @@
 //! machine frees bytes for it); the `plan` line prints `kv_floor=` beside
 //! `ctx_max=`. Unset the floor is 8,192 positions (none where the context is
 //! no more) and `BLOOMERY_KV_HOST` is `spill`, so the K/V grows past the floor
-//! on the host once the card's margin is reached; `BLOOMERY_KV_FLOOR=off` and
+//! on the host once the card's margin is reached; `BLOOMERY_KV_HOST=experts` has the
+//! residency machine's experts make room for it on the card first, which a load that
+//! cannot do that refuses; `BLOOMERY_KV_FLOOR=off` and
 //! `BLOOMERY_KV_HOST=off` give the plan of the context alone (a device that cannot
 //! back a host page takes `off` for an unset `BLOOMERY_KV_HOST`, with a stderr line
-//! saying so). Where the backing is `spill`, the user set no cache format (no
+//! saying so). Where the backing is `spill` or `experts`, the user set no cache format (no
 //! `--cache-type-k`, no `BLOOMERY_QWEN3_KV`) and the f16 cache does not stay on the card for a
 //! whole slot, one `kv spill` line at the load names the positions of a slot the card keeps,
-//! read from its free bytes with the load's buffers made, the host bytes at the context and
+//! read from its free bytes with the load's buffers made (and what the experts give, under
+//! `experts`), the host bytes at the context and
 //! whether `--cache-type-k q8_0` would keep the slot whole ([`kv_spill38`]). An unset MTP draft
 //! yields to the
 //! context:
@@ -477,6 +480,15 @@
 //! else. The open resolves it last, after the slots and the drafts, and
 //! prints its `xstream=` line (the word, then why) after the capture lines.
 //!
+//! `BLOOMERY_BULK_PROMPT` says whether a long prompt reads whole layers
+//! (`Body38::arm_bulk`): every expert the card does not hold crosses a layer
+//! ahead of a walk of several ubatches into room the card's own experts lend,
+//! and the host sums none. Unset it is on wherever the load can, for a call of
+//! the ids the `xstream=` line's `bulk_prompt=` words name (`least=`) and
+//! more; `BLOOMERY_BULK_ROUTE` is how many rows of it go through the experts
+//! at once. Why a long prompt stopped running so is said once (`bulk prompt:`),
+//! and each such call prints its `stat bulk` under `BLOOMERY_STEP_STATS`.
+//!
 //! An engine error ends the process: the request gets a 500, `/health` a 503
 //! for a moment, then the crash block (card, position, error) goes to stderr
 //! and the exit code is 70.
@@ -493,7 +505,8 @@
 //! `BLOOMERY_CARD_BUDGET` bounding its card plan, the host
 //! tier's load settings, `BLOOMERY_PIN_MAIN` with `BLOOMERY_HOST_LANES`,
 //! the draft's levers,
-//! `BLOOMERY_RESIDENCY`, `BLOOMERY_XSTREAM`, `BLOOMERY_PREFILL`,
+//! `BLOOMERY_RESIDENCY`, `BLOOMERY_XSTREAM`, `BLOOMERY_BULK_PROMPT`,
+//! `BLOOMERY_BULK_ROUTE`, `BLOOMERY_PREFILL`,
 //! `BLOOMERY_ROUTE_TRACE` and `BLOOMERY_STEP_STATS` (the `slots round` record
 //! a round of several slots prints, and the `stat round` record a drafted round
 //! of one slot prints); the ubatch size
@@ -521,6 +534,7 @@ use bloomery_gpu::checkpoint::restore::restore_streamed;
 use bloomery_gpu::checkpoint::saved::SaveLane;
 use bloomery_gpu::host::costs::{Source, Store};
 use bloomery_gpu::host::route_trace::RouteTrace;
+use bloomery_gpu::host::served::TierBody as _;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::kv_format::{KvChoice, KvFrom, KvQ8};
 use bloomery_gpu::model::ChainBody;
@@ -642,6 +656,10 @@ const CTX: usize = 4096;
 const LEAST_RUN: usize = 400;
 // Each run of a cut that pays is a ubatch walk.
 const _: () = assert!(LEAST_RUN >= Prompt38::GEMM_FROM);
+
+/// `BLOOMERY_BULK_PROMPT=on` on a load whose prompts run a step an id.
+const STEPS_NO_BULK: &str = "BLOOMERY_BULK_PROMPT=on: BLOOMERY_PREFILL=steps runs a prompt a step \
+                             an id, which walks no layer whole";
 
 /// Why a cut leaves the MTP draft proposing nothing
 /// ([`SlotDrafts::turn_off`]): the body did not keep its side at the kept
@@ -1344,6 +1362,26 @@ fn residency38_at(
         lever,
         Record::eprint,
     )
+}
+
+/// The backing the load of `plan` opens its K/V under, `machine` whether it runs a residency
+/// machine: the plan's word, or `spill`, named on stderr, for an `experts` nobody set on a load whose
+/// card experts cannot make room ([`bloomery_levers::KvHost::on`]). The plan is the same under either.
+fn kv_host_on(
+    levers: &bloomery_levers::Levers,
+    plan: &Plan<'_>,
+    machine: bool,
+) -> bloomery_levers::KvHost {
+    let can = machine && plan.host.grow.yields.is_empty();
+    let word = plan.kv_host.on(levers.kv_host_set().is_some(), can);
+    if word != plan.kv_host {
+        eprintln!(
+            "bloomery-serve-qwen38: BLOOMERY_KV_HOST is unset and no card expert of this load can \
+             make room for the K/V; its pages go to the host past the card's room (kv_host={})",
+            word.name()
+        );
+    }
+    word
 }
 
 /// The plans the seat can load, by context: the file's inputs at `place`
@@ -2790,6 +2828,10 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // The encoder's seat and the reserve it takes on the stage card, with the plan.
     vision_seat::print_seat(vision.as_ref());
     let (residency, pool) = residency38_at(&plan, (a.place, feed), set)?;
+    let plan_levers = PlanLevers {
+        kv_host: kv_host_on(&levers, &plan, residency != Residency::Off),
+        ..plan_levers
+    };
     let giveback = match a.cache.giveback() {
         serve::cachepolicy::Giveback::Off => bloomery_gpu::KvGiveback::Off,
         serve::cachepolicy::Giveback::Reset => {
@@ -2886,6 +2928,8 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         feed: feed.prompt,
         trace,
         xstream: levers.xstream(),
+        bulk: levers.bulk_prompt(),
+        bulk_route: levers.bulk_route(),
         stats: levers.step_stats(),
         width,
         cache_ram: cache.ram,
@@ -3020,7 +3064,9 @@ pub fn kv_format_set(cache: KvChoice) -> bool {
 
 /// The `kv spill` record of a slot whose default f16 cache spills to the host inside its context
 /// (`spill`, from [`KvSpillTerms::hint`] on a card with `card_free` bytes free after the load, of
-/// which the draft's stores may still take `draft_grow`): the positions of a slot the card holds
+/// which the draft's stores may still take `draft_grow`, and with the `experts_give` the residency
+/// machine gives up for the planes, `None` under a word that takes none): the positions of a slot
+/// the card holds
 /// before the first host page, the host bytes at the context, whether q8_0 keeps the slot whole
 /// or where it stops, and in plain words what that means. `beside` is what the card holds of f16
 /// once a prompt has the copy it reads host K/V from ([`kv_stage38`]), whose bytes the planes give
@@ -3031,6 +3077,7 @@ pub fn kv_spill38(
     spill: &KvSpill,
     beside: Option<&KvOnCard>,
     (card_free, draft_grow): (u64, u64),
+    experts_give: Option<u64>,
 ) -> Record {
     let q8 = if spill.q8.holds(spill.ctx) {
         "fits".to_owned()
@@ -3050,12 +3097,16 @@ pub fn kv_spill38(
         ),
         None => "the prompt and the decode read them there".to_owned(),
     };
-    Record::new(&record::KV_SPILL38)
+    let r = Record::new(&record::KV_SPILL38)
         .w("cache", KvQ8::F16.name())
         .u("slot_ctx", spill.ctx)
         .u("card_free", card_free)
-        .u("draft_grow", draft_grow)
-        .u("on_card_positions", spill.f16.positions)
+        .u("draft_grow", draft_grow);
+    let r = match experts_give {
+        Some(bytes) => r.u("experts_give", bytes),
+        None => r,
+    };
+    r.u("on_card_positions", spill.f16.positions)
         .u("host_bytes_at_ctx", beside.unwrap_or(&spill.f16).host_bytes)
         .w("q8_0", q8)
         .w(
@@ -3079,8 +3130,9 @@ fn kv_stage38(stage: &KvStage38) -> Record {
             "a prompt with K/V on the host reads it a layer at a time from a card copy; the copy \
              takes layer_bytes of the K/V's own share of the card, whose last pages go to the host \
              for it, at the first such prompt long enough to pay for that, and gives them back at the \
-             reset that leaves no slot K/V on the host; a shorter prompt, and one with no room for the \
-             copy on the card, reads the host in place",
+             reset that leaves no slot K/V on the host; a prompt of whole layers (bulk_prompt=on) has \
+             the copy in room the card's experts lend it for the call; a shorter prompt, and one with \
+             no room for the copy on the card, reads the host in place",
         )
 }
 
@@ -3228,6 +3280,10 @@ struct SeatArgs {
     /// `BLOOMERY_XSTREAM` as set, or unset for the shared rule
     /// ([`xstream_rule`]).
     xstream: Option<&'static str>,
+    /// `BLOOMERY_BULK_PROMPT` as set (`Body38::arm_bulk`).
+    bulk: Option<bool>,
+    /// `BLOOMERY_BULK_ROUTE` as set.
+    bulk_route: Option<usize>,
     /// `BLOOMERY_STEP_STATS`, the round records the seat prints.
     stats: bool,
     /// `BLOOMERY_MTP_WIDTH`: the width a drafted window verifies, the
@@ -3772,8 +3828,9 @@ impl Q38 {
         // Where the default f16 cache leaves the card: the plan's terms read against what the
         // card has free with the load's buffers made and before the ring takes its bytes, the
         // reading the room's first pages are given from, less what the draft's stores still
-        // take as the sequences grow (they give way to the pooled keys, not to the K/V pages). The
-        // copy a prompt reads host K/V from takes its bytes of the same room.
+        // take as the sequences grow (they give way to the pooled keys, not to the K/V pages), and
+        // with what the experts give the planes under the word that has them make room. The copy a
+        // prompt reads host K/V from takes its bytes of the same room.
         let kv_stage = s.model().body(WHAT)?.kv_stage();
         if let Some(terms) = &a.kv_spill {
             let (gpu, _, body) = s.model_mut().body_parts(WHAT)?;
@@ -3781,7 +3838,8 @@ impl Q38 {
             let draft = body
                 .draft_store_card()
                 .map_or(0, |store| draft_store_grow(a.slots, store));
-            let room = u64::try_from(free.saturating_sub(draft))?;
+            let gives = body.planes_yield()?;
+            let room = u64::try_from(free.saturating_sub(draft))?.saturating_add(gives);
             let holds = body.held_growth().is_some();
             if let Some(spill) = terms.hint(room, holds) {
                 let beside = kv_stage
@@ -3792,6 +3850,7 @@ impl Q38 {
                     &spill,
                     beside.as_ref(),
                     (u64::try_from(free)?, u64::try_from(draft)?),
+                    (a.plan_levers.kv_host == bloomery_levers::KvHost::Experts).then_some(gives),
                 )
                 .eprint();
             }
@@ -3802,9 +3861,16 @@ impl Q38 {
         bloomery_gpu_gates::start::stage("stream");
         // The expert stream last: a started ring takes the card's free bytes
         // past its keep, so every card buffer the open makes comes before it.
-        let (gpu, _, body) = s.model_mut().body_parts(WHAT)?;
+        let (gpu, w, body) = s.model_mut().body_parts(WHAT)?;
         let line = xstream_rule(gpu, body, a.xstream, a.place.stage38(), a.residency)?;
-        eprintln!("{line}");
+        let bulk = match (a.feed, a.bulk) {
+            (Prompt38::Step, Some(true)) => {
+                return Err(STEPS_NO_BULK.into());
+            }
+            (Prompt38::Step, None) => "bulk_prompt=off (a prompt runs a step an id)".to_owned(),
+            (_, set) => body.arm_bulk(gpu, w, (set, a.bulk_route))?,
+        };
+        eprintln!("{line} {bulk}");
         if a.stats {
             gpu.clock_rounds()?;
         }
@@ -3974,13 +4040,21 @@ impl Q38 {
         Ok(n)
     }
 
-    /// What the reset's K/V give-back did, as `elastic` records and the `kv_giveback reset` line.
+    /// What the reset's K/V give-back did, as `elastic` records and the `kv_giveback reset` line:
+    /// under `--kv-giveback reset` at every reset, and where the experts got the room back they had
+    /// lent the planes (`BLOOMERY_KV_HOST=experts`). The moves of the fits before it are printed
+    /// alone then.
     fn note_giveback(&mut self, wall: std::time::Duration) -> Result<(), GateError> {
-        if self.giveback != bloomery_gpu::KvGiveback::Reset {
-            return Ok(());
-        }
         let (_, _, body) = self.s.model_mut().body_parts("bloomery-serve-qwen38")?;
         let moves = body.take_giveback_moves();
+        if self.giveback != bloomery_gpu::KvGiveback::Reset
+            && !(moves.iter()).any(|e| e.site() == bloomery_gpu::LENT_SITE)
+        {
+            for e in &moves {
+                super::elastic::settle(e).eprint();
+            }
+            return Ok(());
+        }
         super::elastic::note_giveback(
             wall,
             &moves,
@@ -4172,7 +4246,9 @@ impl Q38 {
     /// then its end — its `xstream end` record when the expert stream ran it
     /// (the layers and experts it streamed), and the `residency pass` records
     /// of the boundaries since, on stderr, nothing of them without the
-    /// residency.
+    /// residency; last, why a long prompt stopped reading whole layers, said
+    /// once, and under [`Q38::stats`] what the call's walks of them took and
+    /// the pick of the card's experts behind it.
     fn print_passes(&mut self) -> Result<(), GateError> {
         self.print_host_yields()?;
         if self.warming {
@@ -4204,14 +4280,21 @@ impl Q38 {
         if let Some(r) = xend {
             record::xstream_end(&r).eprint();
         }
-        for (kind, r) in self
-            .s
-            .model_mut()
-            .body_parts("bloomery-serve-qwen38")?
-            .2
-            .take_residency_passes()
-        {
+        let body = self.s.model_mut().body_parts("bloomery-serve-qwen38")?.2;
+        for (kind, r) in body.take_residency_passes() {
             record::residency_pass_of(kind, &r).eprint();
+        }
+        if let Some(why) = body.bulk_went() {
+            eprintln!("bloomery-serve-qwen38: bulk prompt: {why}");
+        }
+        let (took, picked) = (body.take_bulk(), body.take_bulk_reseat());
+        if self.stats {
+            if let Some(took) = &took {
+                record::stat_bulk(took).eprint();
+            }
+            if let Some(did) = &picked {
+                record::reseat(did).eprint();
+            }
         }
         Ok(())
     }
@@ -4234,9 +4317,12 @@ impl Q38 {
             return Ok(());
         }
         let body = self.s.model_mut().body_parts("bloomery-serve-qwen38")?.2;
+        // The pick behind a long call is made now, so that its record is not the next call's.
+        body.residency_ready()?;
         drop(body.take_stream_records());
         drop(body.take_xstream_records());
         drop(body.take_residency_passes());
+        let _ = (body.take_bulk(), body.take_bulk_reseat());
         Ok(())
     }
 
@@ -4252,9 +4338,17 @@ impl Q38 {
     /// too, the host bytes the planes hold, what the slot's last prompt call
     /// read them from ([`KvStage38::since`]), and their unrounded layout
     /// bytes. The machine reserves page rounding separately before
-    /// admission.
+    /// admission. Before it, what the K/V fits since the last one took off the experts
+    /// (`elastic give-back` at site `fit`, or why they took nothing), on a load whose
+    /// resets and quiet boundaries print none.
     fn print_room(&mut self) -> Result<(), GateError> {
         let slot = self.s.selected();
+        if self.elastic.is_none() && self.giveback == bloomery_gpu::KvGiveback::Off {
+            let body = self.s.model_mut().body_parts("bloomery-serve-qwen38")?.2;
+            for e in &body.take_giveback_moves() {
+                super::elastic::settle(e).eprint();
+            }
+        }
         let body = self.s.model().body("bloomery-serve-qwen38")?;
         let ((mapped, layout), shared) = (body.store_room(), body.store_shared());
         let hosted = body.kv_planes_room().1;
@@ -4560,7 +4654,11 @@ impl Seat for Q38 {
     /// checkpoints, and a part that starts or ends on the grid runs as the
     /// ubatch walk whatever its length (`Body38::resolve_call`), as the one
     /// call's units there do; the walk leaves each position's bits a function
-    /// of its own inputs. None with an image encoder ([`Seat::media_model`]):
+    /// of its own inputs. A call long enough to read whole layers
+    /// (`Body38::arm_bulk`) runs them in one go and ubatches in parts, whose
+    /// sums of the host's experts differ from the card's in their last bits:
+    /// such a prompt's bits are its load's with no other slot at work, and
+    /// beside one the parts'. None with an image encoder ([`Seat::media_model`]):
     /// a prompt whose image lies before its last
     /// call would close that call by the fold, where the one call runs its
     /// image and steps its last id (`SeatEngine::prefill_next`).

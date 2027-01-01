@@ -297,29 +297,7 @@ impl Family for Hy4 {
         m: &mut GpuModel<bloomery_gpu_hy4::Body>,
     ) -> Result<Option<record::Record>, GateError> {
         let took = m.body_parts(NAME)?.2.take_bulk();
-        Ok(took.map(|t| {
-            let us = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
-            let row = record::Record::new(&record::STAT_BULK)
-                .u("ids", t.ids as u64)
-                .u("experts", t.lane.experts)
-                .u("bytes", t.lane.bytes)
-                .u("fill_us", t.lane.fill_us)
-                .u("asleep_us", t.lane.asleep_us)
-                .u("open_us", us(t.open))
-                .u("walk_us", us(t.walk))
-                .u("back_us", us(t.back));
-            [
-                "split_layers",
-                "idle",
-                "hosted",
-                "host_slots",
-                "wait_us",
-                "split_us",
-                "serve_us",
-            ]
-            .into_iter()
-            .fold(row, |row, share| row.u(share, 0))
-        }))
+        Ok(took.as_ref().map(record::stat_bulk))
     }
 
     /// The rows of the pass the placed load holds ([`bloomery_gpu_hy4::Body::pass_rows`]), which

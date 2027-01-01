@@ -333,6 +333,18 @@ pub enum SwapRuleError {
         layer: usize,
         id: u32,
     },
+    /// An expert put into an empty card slot that is not off the card: live,
+    /// away, or in a flip in flight.
+    AdmitNotOff {
+        layer: usize,
+        id: u32,
+    },
+    /// More experts put into a layer's empty card slots than its bound leaves.
+    AdmitPastCapacity {
+        layer: usize,
+        want: usize,
+        room: usize,
+    },
     /// A stream index past the rule's streams.
     StreamOutOfRange {
         stream: usize,
@@ -494,6 +506,16 @@ impl fmt::Display for SwapRuleError {
                 f,
                 "layer {layer}'s expert {id} taken off the card, which is not a live unpinned \
                  resident outside every flip in flight"
+            ),
+            SwapRuleError::AdmitNotOff { layer, id } => write!(
+                f,
+                "layer {layer}'s expert {id} put into an empty card slot, which is not off the \
+                 card and outside every flip in flight"
+            ),
+            SwapRuleError::AdmitPastCapacity { layer, want, room } => write!(
+                f,
+                "{want} experts put into layer {layer}'s empty card slots, of which its bound \
+                 leaves {room}"
             ),
             SwapRuleError::StreamOutOfRange { stream, streams } => {
                 write!(f, "stream {stream} of a rule over {streams} streams")
@@ -1968,6 +1990,73 @@ impl SwapRule {
         Ok(cap)
     }
 
+    /// The experts that fill layer `layer`'s empty card slots, as many as its
+    /// bound leaves past its card set ([`SwapRule::give`] grows the bound and
+    /// moves none): those off the card with the most uses by the live streams'
+    /// blended heat, the blend a planning pass's own, then in the seed's order,
+    /// then by id. Away experts and those in a flip in flight are none of them.
+    /// The rule does not move ([`SwapRule::admit`] does).
+    pub fn warmest_off(&mut self, layer: usize) -> Result<Vec<u32>, SwapRuleError> {
+        let room = self.room(layer)?;
+        self.blend();
+        let e = self.shape.experts;
+        let at = layer * e..(layer + 1) * e;
+        let mut off: Vec<(f64, u32, u32)> = (self.slot[at.clone()].iter())
+            .zip(&self.counts[at.clone()])
+            .zip(&self.rank[at.clone()])
+            .zip(&self.away[at])
+            .zip(0u32..)
+            .filter(|&((((&s, _), _), &away), _)| s == Slot::Off && !away)
+            .map(|((((_, &c), &rank), _), id)| (c, rank, id))
+            .collect();
+        off.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+        off.truncate(room);
+        Ok(off.into_iter().map(|(_, _, id)| id).collect())
+    }
+
+    /// Layer `layer`'s experts `ids` into its card set, each in an empty slot:
+    /// the other half of a [`SwapRule::take`] whose bound [`SwapRule::give`]
+    /// put back. All or nothing; the counts do not move. Refused by name: an
+    /// expert that is not off the card, and more than the layer's bound leaves.
+    pub fn admit(&mut self, layer: usize, ids: &[u32]) -> Result<(), SwapRuleError> {
+        let room = self.room(layer)?;
+        if ids.len() > room {
+            return Err(SwapRuleError::AdmitPastCapacity {
+                layer,
+                want: ids.len(),
+                room,
+            });
+        }
+        let e = self.shape.experts;
+        let mut done: Vec<usize> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let at = Self::index_of(layer, id, e).and_then(|i| {
+                let off = self.slot[i] == Slot::Off && !self.away[i];
+                off.then_some(i)
+                    .ok_or(SwapRuleError::AdmitNotOff { layer, id })
+            });
+            match at {
+                Ok(i) => {
+                    self.slot[i] = Slot::Live;
+                    done.push(i);
+                }
+                Err(x) => {
+                    for i in done {
+                        self.slot[i] = Slot::Off;
+                    }
+                    return Err(x);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The experts layer `layer`'s bound leaves past its card set.
+    fn room(&self, layer: usize) -> Result<usize, SwapRuleError> {
+        let held = self.live(layer)?.count();
+        Ok(self.capacity[layer].saturating_sub(held))
+    }
+
     /// Whether the rule holds any decode history of the sequence at hand: a
     /// live stream's heat over 0, which only an ended pass's fold writes
     /// ([`SwapRule::end_pass`]; a prompt call's rows are not counted, and its
@@ -2830,6 +2919,62 @@ mod tests {
             [0, 1, 2, 3, 4],
             "the reset returns to the grown bound's seed"
         );
+    }
+
+    /// Empty slots a grown bound leaves are filled with the experts off the card the streams used
+    /// most, then in the seed's order, never an away one; each refusal leaves the rule unchanged.
+    ///
+    /// FAIL-first: a `warmest_off` by id alone answers [1, 2] on the first assertion, one that
+    /// ignores the heat [4, 3]; an `admit` that skips the bound takes the third expert.
+    #[test]
+    fn empty_slots_take_the_warmest_experts_off_the_card() {
+        let shape = Shape {
+            experts: 8,
+            top_k: 1,
+            max_rows: 2,
+        };
+        let seed: [&[u32]; 1] = [&[0, 5, 4, 3, 2, 1, 6]];
+        let p = params(100, 96, 1.5, 2.0, 1.0);
+        let mut r =
+            SwapRule::new_placed(p, shape, &seed, &[4], &[1], &[&[7]]).expect("a valid rule");
+        assert_eq!(r.warmest_off(0).expect("a layer"), [0u32; 0], "a full set");
+        r.take(0, &[4, 3]).expect("two off the card");
+        assert_eq!(r.warmest_off(0).expect("a layer"), [0u32; 0], "its bound");
+        r.give(0, 2).expect("the bound back");
+        assert_eq!(r.warmest_off(0).expect("a layer"), [4, 3], "the seed's");
+        for (pass, id) in [(1, 2), (2, 7)] {
+            r.observe(0, 0, &[id]).expect("a row");
+            r.end_pass(KeptRows::prefix(1)).expect("kept");
+            r.plan(pass).expect("a boundary");
+        }
+        assert_eq!(r.warmest_off(0).expect("a layer"), [2, 4], "the used one");
+
+        let before = r.clone();
+        for (ids, why) in [
+            (
+                &[2, 5][..],
+                "layer 0's expert 5 put into an empty card slot, which is not off the card and \
+                 outside every flip in flight",
+            ),
+            (
+                &[7],
+                "layer 0's expert 7 put into an empty card slot, which is not off the card and \
+                 outside every flip in flight",
+            ),
+            (
+                &[2, 4, 3],
+                "3 experts put into layer 0's empty card slots, of which its bound leaves 2",
+            ),
+        ] {
+            assert_eq!(r.admit(0, ids).expect_err("refused").to_string(), why);
+            assert_eq!(r, before, "a refused admit leaves the rule unchanged");
+        }
+        r.admit(0, &[2, 4]).expect("both slots");
+        assert_eq!(
+            r.live(0).expect("a layer").collect::<Vec<_>>(),
+            [0, 2, 4, 5]
+        );
+        assert_eq!(r.warmest_off(0).expect("a layer"), [0u32; 0]);
     }
 
     /// A fill past the seed's own experts needs the seed list to rank them: a layer of 8

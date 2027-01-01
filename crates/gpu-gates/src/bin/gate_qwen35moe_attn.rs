@@ -147,6 +147,10 @@
 //!     test of the two cuts).
 //!     A finite gain whose four finite head dots sum past f32 raises
 //!     `pool_select` and stores the overflowing sum as computed.
+//!     The live form (`enqueue_select_live`) leaves the same heads, scores,
+//!     lists and lengths at the same counts, over the live pools and over the
+//!     whole cache, and raises `pool_select` for a NaN head and for a row that
+//!     sees more pools than its launch takes.
 //! 11. The selected flash (`flash_gqa::enqueue_pass_256_p12_sel`) at counts up
 //!     to 2,051, over the lists the selection wrote (every token), bit for bit
 //!     the dense pack-of-four tensor-core flash at those counts — one-row and
@@ -175,7 +179,7 @@
 //!     for bit its clean output, in both entries, each raising the same word;
 //!     a group that is not eight or twelve heads a key head refused by name by
 //!     both entries.
-//! 14. The selector's three entries, the two selected flashes and their q8
+//! 14. The selector's five entries, the two selected flashes and their q8
 //!     entries (clause 21) compile with no local depot.
 //! 15. Deep: the selector and the selected flash at a cache of 262,144 rows
 //!     (Qwen3.8's `context_length`, the most a load serves), synthetic keys,
@@ -3164,25 +3168,40 @@ mod gate {
         counts: &[u32],
         scratch: &mut QsaScratch,
     ) -> Result<Sel, GateError> {
+        select_form(qk, stream, fault, (idx, pooled), (q, counts), scratch, None)
+    }
+
+    /// The selection of `counts` rows in the form of [`QsaKernels::enqueue_select`], or for `live` cache rows
+    /// in [`QsaKernels::enqueue_select_live`]'s.
+    fn select_form(
+        qk: &QsaKernels,
+        stream: &CudaStream,
+        fault: FaultSink,
+        (idx, pooled): (&Idx, &DeviceBuffer<u16>),
+        (q, counts): (&[f32], &[u32]),
+        scratch: &mut QsaScratch,
+        live: Option<usize>,
+    ) -> Result<Sel, GateError> {
         let m = counts.len();
         let qd = DeviceBuffer::from_host(stream, q)?;
         let nk = DeviceBuffer::from_host(stream, counts)?;
-        qk.enqueue_select(
-            stream,
-            SelectArgs {
-                q: &qd,
-                gain: &idx.gq_d,
-                table: &idx.table_d,
-                n_keys: &nk,
-                pooled,
-                eps: EPS,
-                ctx: idx.ctx,
-                kept: KEPT,
-                m,
-                fault,
-                scratch,
-            },
-        )?;
+        let a = SelectArgs {
+            q: &qd,
+            gain: &idx.gq_d,
+            table: &idx.table_d,
+            n_keys: &nk,
+            pooled,
+            eps: EPS,
+            ctx: idx.ctx,
+            kept: KEPT,
+            m,
+            fault,
+            scratch,
+        };
+        match live {
+            None => qk.enqueue_select(stream, a)?,
+            Some(rows) => qk.enqueue_select_live(stream, a, rows)?,
+        }
         stream.synchronize()?;
         let pools = pools_for(idx.ctx);
         let take = |v: Vec<f32>, n: usize| v[..n].to_vec();
@@ -3551,6 +3570,90 @@ mod gate {
             verdict(append_ok)
         );
         Ok(pass && fault_ok && gap_ok && skip_ok && append_ok)
+    }
+
+    /// The live form of the selection against the other (module doc, 10).
+    fn select_live_check(gpu: &Gpu, qk: &QsaKernels) -> Result<bool, GateError> {
+        let (stream, unl) = (gpu.stream(), gpu.unlabelled_sink());
+        let idx = idx_inputs(stream, SEL_CTX, 501, false)?;
+        let (pooled, _) = pool_plane(qk, stream, &idx, SEL_N, SEL_N, unl)?;
+        let pools = pools_for(SEL_CTX);
+        let verify: Vec<usize> = (SEL_ROWS0..=SEL_N).collect();
+        let refused = vec![0, SEL_CTX + 1, TIE_COUNT, 2051];
+        let mut ok = true;
+        for (name, counts, seed) in [
+            ("rows", SEL_COUNTS.to_vec(), 561u32),
+            ("verify", verify, 562),
+            ("wide", wide_counts(), 563),
+            ("refused", refused, 564),
+            // The last block takes part of its pools: 1,944 are 30 tiles of 64 and 24.
+            ("part tile", vec![3001, 2500, 7779], 565),
+        ] {
+            let most = (counts.iter().copied().filter(|&c| c <= SEL_CTX).max()).unwrap_or(1);
+            let q = idx_queries(counts.len(), seed);
+            let cu: Vec<u32> =
+                (counts.iter().map(|&v| u32::try_from(v))).collect::<Result<_, _>>()?;
+            // A scratch a form: what one leaves cannot stand in for the other's.
+            let run = |live| -> Result<Sel, GateError> {
+                let mut left = QsaScratch::new(stream, counts.len(), SEL_CTX, KEPT)?;
+                select_form(qk, stream, unl, (&idx, &pooled), (&q, &cu), &mut left, live)
+            };
+            let grid = run(None)?;
+            for live in [most, SEL_CTX] {
+                let s = run(Some(live))?;
+                let heads = bits_equal(&s.q_out, &grid.q_out);
+                let scores = (counts.iter().enumerate()).all(|(t, &c)| {
+                    let nb = if qsa_shape().scored(c, SEL_CTX) {
+                        c / POOL
+                    } else {
+                        0
+                    };
+                    let at = t * pools..t * pools + nb;
+                    bits_equal(&s.scores[at.clone()], &grid.scores[at])
+                });
+                let lists = s.n_sel == grid.n_sel
+                    && (0..counts.len()).all(|t| row_list(&s, t) == row_list(&grid, t));
+                let pass = heads && scores && lists && gpu.fault()?.is_none();
+                println!(
+                    "qsa select live {name} m={} live={live}: heads={heads} scores={scores} lists={lists} \
+                     bit-equal to the whole cache's form {}",
+                    counts.len(),
+                    verdict(pass)
+                );
+                ok &= pass;
+            }
+        }
+
+        // A head that is not finite, and a row that sees more pools than the launch's blocks take.
+        let counts = [4097u32, u32::try_from(SEL_N)?];
+        let q = idx_queries(2, 571);
+        let mut bad = q.clone();
+        bad[(IDX_HEADS + 2) * IDX_DIM + 40] = f32::NAN;
+        let want = Some(Fault::at(u32::try_from(LAYER)?, FaultSite::PoolSelect));
+        for (what, q, live) in [
+            ("a NaN head", &bad, SEL_N),
+            ("a row past the live", &q, 4097),
+        ] {
+            let mut left = QsaScratch::new(stream, 2, SEL_CTX, KEPT)?;
+            let sink = gpu.layer_sink(LAYER)?;
+            select_form(
+                qk,
+                stream,
+                sink,
+                (&idx, &pooled),
+                (q, &counts),
+                &mut left,
+                Some(live),
+            )?;
+            let raised = gpu.take_fault()?;
+            let pass = raised == want;
+            println!(
+                "qsa select live fault: {what}, layer {LAYER}: word {raised:?} (want {want:?}) {}",
+                verdict(pass)
+            );
+            ok &= pass;
+        }
+        Ok(ok)
     }
 
     /// The selection clause (module doc, 10).
@@ -4450,7 +4553,7 @@ mod gate {
                 let named = matches!(
                     &r,
                     Err(GpuError::Shape { what, detail })
-                        if *what == want && detail.contains("in one block")
+                        if *what == want && detail.contains("query heads in groups of")
                 );
                 println!(
                     "qsa {name} group refusal {n_head} heads over {N_KV}: {} {}",
@@ -5971,6 +6074,8 @@ mod gate {
         no_local_depot(&[
             "qsa_pool",
             "qsa_score",
+            "qsa_heads",
+            "qsa_score_live",
             "qsa_topk",
             "gqa_flash_seg_mma_256_p12_sel",
             "gqa_prefill_flash_256_p12_sel",
@@ -6089,7 +6194,9 @@ mod gate {
         println!("qsa pool {}", verdict(s));
         ok &= s;
         tier::sc("10 qsa select: the score pass and the top-k")?;
-        let s = select_check(&gpu, &qk)? && score_sum_check(&gpu, &qk)?;
+        let s = select_check(&gpu, &qk)?
+            && select_live_check(&gpu, &qk)?
+            && score_sum_check(&gpu, &qk)?;
         println!("qsa select {}", verdict(s));
         ok &= s;
         tier::sc("11-13 qsa selected flash: against the dense flash and the exact attention")?;

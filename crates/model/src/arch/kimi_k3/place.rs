@@ -731,6 +731,14 @@ mod tests {
             host_bytes(&inputs, &levers(KvHost::Off, Some(8_192)), CTX),
             0
         );
+        // No card expert of the family makes room for the run's pages.
+        let refused = inputs
+            .plan(&machine, CTX, &levers(KvHost::Experts, Some(8_192)))
+            .expect_err("the word is refused where no expert gives");
+        assert!(
+            refused.to_string().contains("BLOOMERY_KV_HOST=experts"),
+            "{refused}"
+        );
 
         inputs.kv_host_page = None;
         let refused = inputs

@@ -159,12 +159,16 @@ impl KvBytes for SlotsOf<'_> {
     fn host_yields(&self) -> bool {
         self.kv.host_yields()
     }
+
+    fn experts_give(&self) -> bool {
+        self.kv.experts_give()
+    }
 }
 
 /// The host bytes a host-backed K/V room holds at `positions` positions under the planes' backing
 /// `host` (`BLOOMERY_KV_HOST`), `rooms` already times the slots ([`PosLayout::times`]): every
 /// `Select` buffer's run rounded up to whole pages of `page`, the page a host-capable room takes.
-/// `all` holds them whole; `spill` holds what the card's floor (`floor`, the positions the plan
+/// `all` holds them whole; `spill` and `experts` hold what the card's floor (`floor`, the positions the plan
 /// reads the rooms at) does not, the pages past it, and nothing where the plan has no floor (the
 /// card holds the cap); `off` holds none. What a plan counts against its host room
 /// ([`Plan::kv_host_planes`]) so a session's growth meets no host `NoRoom`; one function for every
@@ -189,7 +193,7 @@ pub fn kv_host_room(
     match host {
         KvHost::Off => 0,
         KvHost::All => held(positions),
-        KvHost::Spill => floor.map_or(0, |f| {
+        KvHost::Spill | KvHost::Experts => floor.map_or(0, |f| {
             held(positions).saturating_sub(held(f.min(positions)))
         }),
     }
@@ -368,7 +372,7 @@ pub fn kv_spill_hint(
     (host, format_set): (KvHost, bool),
     room: KvCardRoom,
 ) -> Option<KvSpill> {
-    let floor = floor.filter(|_| host == KvHost::Spill && !format_set)?;
+    let floor = floor.filter(|_| host.spills() && !format_set)?;
     let on_f16 = kv_on_card(f16, (floor, ctx), room);
     (!on_f16.holds(ctx)).then(|| KvSpill {
         ctx,
@@ -401,14 +405,14 @@ pub fn layer_padding(
         Class::Card => Some(card_page),
         Class::Host => match host {
             KvHost::Off => Some(card_page),
-            KvHost::Spill => host_page,
+            KvHost::Spill | KvHost::Experts => host_page,
             KvHost::All => None,
         },
     })
 }
 
 /// The device's spare pages a card holding a room keeps beside its rooms: the card rooms' shared
-/// spare page and, where `spill` or `all` backs a room on the host at another page, that room's
+/// spare page and, where any word but `off` backs a room on the host at another page, that room's
 /// own. `None` past u64.
 #[must_use]
 pub fn room_spare((card_page, host_page): (u64, Option<u64>), host: KvHost) -> Option<u64> {

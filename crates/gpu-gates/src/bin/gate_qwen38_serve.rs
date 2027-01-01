@@ -88,7 +88,8 @@
 //!   from the seat's resolver — `off` at `--place gate` (the first),
 //!   `split` at `--place a` with the adaptive residency (the second, the
 //!   user's case; `admit` only with the ring's room refusal named on the
-//!   line). FAIL-first mutants: the seat resolving no stream prints no
+//!   line) — and the long prompt's `bulk_prompt=` words behind it, `off` for
+//!   want of a residency machine on the first. FAIL-first mutants: the seat resolving no stream prints no
 //!   line, red on both; the seat handing the rule `--place gate`'s stage,
 //!   or no residency, prints `off` on the second, red there;
 //! - the positions the server serves: `/props`' `n_ctx` is the context it
@@ -1869,14 +1870,24 @@ mod gate {
                 .word("residency")?
                 .to_owned(),
         };
-        let word = line["xstream=".len()..].split(' ').next().unwrap_or("");
-        let agrees = match (place_a && residency != "off", word) {
-            (true, "split") => line.ends_with("(unset: --place a with a residency)"),
+        // The long prompt's words end the line, behind the stream's why: each part is judged by itself.
+        let Some((stream, bulk)) = line.split_once(" bulk_prompt=") else {
+            println!("{line}: no `bulk_prompt=` words behind the stream's");
+            return Ok(false);
+        };
+        let word = stream["xstream=".len()..].split(' ').next().unwrap_or("");
+        let runs = place_a && residency != "off";
+        let agrees = match (runs, word) {
+            (true, "split") => stream.ends_with("(unset: --place a with a residency)"),
             (true, "admit") => {
-                line.contains("(unset: split has no room: ") && line.contains(XSTREAM_ROOM)
+                stream.contains("(unset: split has no room: ") && stream.contains(XSTREAM_ROOM)
             }
-            (false, "off") => line.ends_with("(unset: no residency or not --place a)"),
+            (false, "off") => stream.ends_with("(unset: no residency or not --place a)"),
             _ => false,
+        } && if runs {
+            bulk.starts_with("on ") || (bulk.starts_with("off (") && bulk.ends_with(')'))
+        } else {
+            bulk == "off (no residency machine to borrow slots from)"
         };
         println!("{line} (residency {residency}, --place a {place_a}): agrees {agrees}");
         Ok(agrees)

@@ -81,6 +81,9 @@ pub struct DraftTaps {
     /// The rows the last walk laid in, set where the host plans the walk (a
     /// replayed graph runs no host code): what a read may ask for.
     last: usize,
+    /// Where they lie, for a walk that lays its last rows alone
+    /// ([`DraftTaps::plan_from`]).
+    laid: Laid,
     /// Pinned host memory [`DraftTaps::read_into`] lands its single 2D async
     /// D2H copy in: `[tap][row][hidden]`, grown once via [`DraftTaps::warm_host`]
     /// or on first read.
@@ -96,6 +99,25 @@ pub struct DraftTaps {
 impl Drop for DraftTaps {
     fn drop(&mut self) {
         let _ = self.copied.synchronize();
+    }
+}
+
+/// Where a walk's rows lie in the buffer: those from its row `skip` on, from
+/// the buffer's row `at`. The whole walk from the buffer's first row by
+/// default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Laid {
+    skip: usize,
+    at: usize,
+}
+
+impl Laid {
+    /// The part of the walk's rows `r0 .. r0 + m` the buffer takes: the rows
+    /// of it passed over, the buffer's row of the next one and how many they
+    /// are; `None` where it takes none.
+    fn part(&self, r0: usize, m: usize) -> Option<(usize, usize, usize)> {
+        let over = self.skip.saturating_sub(r0);
+        (over < m).then(|| (over, self.at + r0 + over - self.skip, m - over))
     }
 }
 
@@ -169,7 +191,7 @@ impl CardTaps<'_> {
         let laid = (0..taps.layers.len()).try_for_each(|slot| {
             dtod_2d(
                 to,
-                (&taps.buf, taps.offset(slot, from)),
+                (&taps.buf, taps.laid_at(slot, from)),
                 (&mut *dst, slot * row),
                 shape,
             )
@@ -188,11 +210,23 @@ impl DraftTaps {
         stream: &'a CudaStream,
         rows: usize,
     ) -> Result<CardTaps<'a>, GpuError> {
-        self.check_rows(0, rows)?;
+        self.run_on_card(stream, 0, rows)
+    }
+
+    /// [`DraftTaps::on_card`] of the `rows` rows from the walk's row `from`
+    /// on, which a walk that lays its last rows alone holds
+    /// ([`DraftTaps::plan_from`]).
+    pub fn run_on_card<'a>(
+        &'a mut self,
+        stream: &'a CudaStream,
+        from: usize,
+        rows: usize,
+    ) -> Result<CardTaps<'a>, GpuError> {
+        self.check_rows(from, rows)?;
         Ok(CardTaps {
             taps: self,
             stream,
-            from: 0,
+            from,
             rows,
         })
     }
@@ -219,6 +253,7 @@ impl DraftTaps {
             rows_cap,
             buf: DeviceBuffer::<f32>::zeroed(stream, len)?,
             last: 0,
+            laid: Laid::default(),
             stage: None,
             copied,
             rows_out: Vec::new(),
@@ -300,11 +335,54 @@ impl DraftTaps {
     /// may ask for until the next walk is planned.
     pub fn plan(&mut self, rows: usize) {
         self.last = rows;
+        self.laid = Laid::default();
     }
 
-    /// Byte offset of row `row` of tap slot `slot`.
+    /// [`DraftTaps::plan`] for a walk of `rows` rows that lays those from
+    /// `skip` on alone, from the buffer's row `at`: one of several walks
+    /// whose rows stand in the buffer together until each is read. A read
+    /// before `skip` is refused by name. Refused by name past the buffer's
+    /// rows.
+    pub fn plan_from(&mut self, rows: usize, skip: usize, at: usize) -> Result<(), GpuError> {
+        let skip = skip.min(rows);
+        if at + (rows - skip) > self.rows_cap {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "rows {skip}..{rows} of a walk from row {at} of taps of {} rows",
+                    self.rows_cap
+                ),
+            ));
+        }
+        self.last = rows;
+        self.laid = Laid { skip, at };
+        Ok(())
+    }
+
+    /// The part of the walk's rows `r0 .. r0 + m` the taps take: how many
+    /// of them come before it, the buffer's row it starts at
+    /// ([`DraftTaps::slot_window_mut`], [`DraftTaps::enter_at`]) and its
+    /// rows; `None` where they take none ([`DraftTaps::plan_from`]).
+    #[must_use]
+    pub fn part(&self, r0: usize, m: usize) -> Option<(usize, usize, usize)> {
+        self.laid.part(r0, m)
+    }
+
+    /// The rows the buffer holds a tap.
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        self.rows_cap
+    }
+
+    /// Byte offset of the buffer's row `row` of tap slot `slot`.
     fn offset(&self, slot: usize, row: usize) -> usize {
         (slot * self.rows_cap + row) * self.hidden * size_of::<f32>()
+    }
+
+    /// Byte offset of the last walk's row `row` of tap slot `slot`, a row it
+    /// laid ([`DraftTaps::check_rows`]).
+    fn laid_at(&self, slot: usize, row: usize) -> usize {
+        self.offset(slot, self.laid.at + row - self.laid.skip)
     }
 
     /// Enqueue the copy of the first `m` rows of `x`, the rows entering the
@@ -392,7 +470,7 @@ impl DraftTaps {
         let width = self.width();
         let span = rows * hidden;
         let total = rows * width;
-        let dev_off = self.offset(0, from);
+        let dev_off = self.laid_at(0, from);
         let stage = self
             .stage
             .as_mut()
@@ -434,12 +512,14 @@ impl DraftTaps {
     /// Refused by name unless `from .. from + rows` are rows the last walk
     /// laid in.
     fn check_rows(&self, from: usize, rows: usize) -> Result<(), GpuError> {
-        if rows == 0 || from + rows > self.last {
+        if rows == 0 || from < self.laid.skip || from + rows > self.last {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
-                    "rows {from}..{} of the last walk, which laid in {} (a walk before the read)",
+                    "rows {from}..{} of the last walk, which laid in {}..{} (a walk before the \
+                     read)",
                     from + rows,
+                    self.laid.skip,
                     self.last
                 ),
             ));
@@ -460,7 +540,7 @@ impl DraftTaps {
     ) -> Result<(), GpuError> {
         let width = self.width();
         for slot in 0..self.layers.len() {
-            Window::<f32>::of(&self.buf, self.offset(slot, from), stage.len())?
+            Window::<f32>::of(&self.buf, self.laid_at(slot, from), stage.len())?
                 .copy_to_host(stream, stage)?;
             for (r, row) in stage.chunks_exact(self.hidden).enumerate() {
                 let at = r * width + slot * self.hidden;
@@ -473,7 +553,7 @@ impl DraftTaps {
 
 #[cfg(test)]
 mod tests {
-    use super::{DraftTaps, FIT_RESERVE, buffer_len};
+    use super::{DraftTaps, FIT_RESERVE, Laid, buffer_len};
     use cuda_core::DeviceBuffer;
 
     /// Qwen3.6-35B-A3B's shape: 40 layers of 2,048 values, a 4,096-row
@@ -491,6 +571,22 @@ mod tests {
         assert!(buffer_len(&layers, 40, SHAPE, need + FIT_RESERVE).is_ok());
         let short = buffer_len(&layers, 40, SHAPE, need + FIT_RESERVE - 1).unwrap_err();
         assert!(short.to_string().contains("stay free"), "{short}");
+    }
+
+    /// A walk laid whole takes every run where its rows are. One that lays its rows from 1,000 on, from the
+    /// buffer's row 30, takes nothing of a run before them, the end of the run they begin in and the next
+    /// run whole, one behind the other. Mutant: `at + r0 + over` without the rows passed over leaves the
+    /// second run 1,000 rows past the first's.
+    #[test]
+    fn a_walk_that_lays_its_last_rows_takes_the_runs_from_there() {
+        let whole = Laid::default();
+        assert_eq!(whole.part(0, 512), Some((0, 0, 512)));
+        assert_eq!(whole.part(512, 88), Some((0, 512, 88)));
+        let last = Laid { skip: 1000, at: 30 };
+        assert_eq!(last.part(0, 512), None);
+        assert_eq!(last.part(488, 512), None);
+        assert_eq!(last.part(512, 512), Some((488, 30, 24)));
+        assert_eq!(last.part(1024, 512), Some((0, 54, 512)));
     }
 
     /// Layers out of order, repeated or past the model are refused by name.

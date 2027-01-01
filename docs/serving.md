@@ -178,9 +178,21 @@ set is never cut: one that does not fit is refused by name, with the largest one
 levers unset it spreads its routed experts at a floor of 8,192 positions (`BLOOMERY_KV_FLOOR`; a context of 8,192 or fewer
 has none) and backs a K/V page on the host once the card's free bytes would fall below the plan's margin
 (`BLOOMERY_KV_HOST=spill`). The rest of the card holds experts, and a sequence that grows past the floor pays host
-pages instead of an expert's room. `BLOOMERY_KV_FLOOR=off` and `BLOOMERY_KV_HOST=off` give the plan of the whole
-context on the card's own memory; `BLOOMERY_KV_HOST=all` (every plane page on the host) is opt-in. The `plan` line
-prints `kv_floor=` and `kv_host=`. Where the backing is `spill`, you set no cache format and the f16 cache would not stay
+pages instead of an expert's room. `BLOOMERY_KV_HOST=experts` (opt-in) is `spill` with one step before the host: the
+residency machine gives up card experts for the page, down to one in eight of a layer's, and only past that does a page
+go to the host. The `elastic give-back site=fit` lines name what they gave. The experts have that room back at a reset
+(a new conversation's, a `POST /cache/clear`'s) once the server has run 1,024 steps without needing it, which an
+`elastic fill site=lent` line and a `kv_giveback reset` line with the phases of its wall say. None of it goes back
+earlier, or while a request runs: the experts of a 2 MiB page gain a step some 0.24 us and bringing them back takes
+0.26 ms [derived], so a return at every reset would cost more than it gains. A load whose experts
+cannot make the room (another family, `BLOOMERY_RESIDENCY=off`, a card that shares the host's memory) refuses the word
+by name. Measured with every prompt run as ubatches, as under `BLOOMERY_BULK_PROMPT=off`, on an RTX 5090
+(Qwen3.8-Flash-Next at the GSQ-RCO IQ3_XXS file, `--ctx-size 131072`, two runs each), 38,987 ids read at 4,015-4,050
+tok/s under `experts` and 730 under `spill`, 129,736 ids at 3,690-3,740 and 514, and the 384 tokens after them ran at
+238-256 and 213 tok/s against 179-186 and 150. A prompt that reads whole layers (section 5) has the K/V that lies on the
+host copied into room the card's experts lend for the call, under either word; the decode after it reads the host.
+`BLOOMERY_KV_FLOOR=off` and `BLOOMERY_KV_HOST=off` give the plan of the whole context on the card's own memory;
+`BLOOMERY_KV_HOST=all` (every plane page on the host) is opt-in. The `plan` line prints `kv_floor=` and `kv_host=`. Where the backing is `spill`, you set no cache format and the f16 cache would not stay
 on the card for a whole slot, one `kv spill` line at the load says from about which position of a slot K/V pages go
 to the host (`on_card_positions=`; past it a prompt long enough to pay for it reads them through a card copy,
 `kv stage`, and the decode and shorter prompts read them on the host), the host bytes at the slot's context with that
@@ -632,6 +644,27 @@ The same files leave more of the card to experts in three ways. Their dense weig
 would take a 2 MiB page of its own. A layer's parts use one scratch room in turn. And the token embedding stays in host
 memory where that seats more experts on the card (a file that uses the embedding as its head keeps it on the card). Of
 these files, only Qwen3.8-Flash-Next was measured with the rule and the three changes.
+
+**A long prompt of these files reads whole layers** (`BLOOMERY_BULK_PROMPT`; on by default where the load can). From 8,192
+ids on, or more where the host's experts take over 1.1 s to cross the link, every expert the card does not hold crosses a
+layer ahead of a walk of up to 16,384 ids into room the card's own experts lend for the call, and the host sums none.
+Without it each 4,096 ids run every layer once, and share its experts with the host. Behind a layer's last ubatch the walk
+sends 8,192 rows at a time through the experts, where a ubatch sends 2,048 and leaves half of the products' tiles empty.
+That room is lent too, about 1.0 GB and 0.3 GB for the rows that wait for it [derived]; `BLOOMERY_BULK_ROUTE=N` (2,048 to
+12,288) sets the rows, and `2048` borrows none. A shorter turn of a deep conversation does the same where part of its K/V
+lies on the host and the card has no room for a copy of it: every row would read 2,048 positions of it over the link, and a
+walk brings it over once. About 850 ids are enough at 39,000 positions [derived]. The lent experts are back before the first
+decode step, and a prompt that begins a conversation leaves the card with the experts its last 2,048 rows routed to. The
+load line says `bulk_prompt=` with the sizes, the rows a walk and a run of its experts take (`walk_rows=`, `route_rows=`,
+`own` for a ubatch's), the fewest ids (`least=`, or `none` where the link is so slow that no walk pays) and the link's rate
+they follow from (`link_gbs=`), or why it is off: all experts on the card, a second card that holds a part of them, a card
+that shares the host's memory, too few on this one to lend two layers' room and the rows' (about 2.9 GB for Flash-Next's
+GSQ-RCO IQ3_XXS file [derived]), or `BLOOMERY_PREFILL=steps`. A prompt that holds an image, and one read in parts beside a
+busy slot, run as before. When a long prompt finds too little room later, as a deep conversation takes it, the server says
+why once (`bulk prompt:`) and runs it in walks of half the rows, in walks whose ubatches send their own rows through the
+experts, or as before. Its bits are those of a card that holds every expert; the host's sums differ from them in the last
+bits. `BLOOMERY_BULK_PROMPT=off` keeps every prompt shared with the host, and a load that cannot run it refuses `on` by
+name.
 
 Residency makes tokens depend on history: section 12 says how, and `BLOOMERY_RESIDENCY=off` gives repeatable tokens at
 its cost in speed. `POST /residency/reset` returns to the load's placement.
@@ -1538,9 +1571,10 @@ the sequence before its prompt, and when that request leaves before it runs, the
 serving defaults), and a sequence that grows past it takes card room from experts: the residency machine demotes card
 experts to the host for its K/V pages (on `qwen38` and `ds41`, where selected K/V planes default to
 `BLOOMERY_KV_HOST=spill`, K/V planes spill to host RAM past the card margin without demoting experts unless
-`BLOOMERY_KV_HOST=off` keeps them on the card or card-only rooms exhaust VRAM; `inkling2`, `hy4`,
+`BLOOMERY_KV_HOST=off` or, on `qwen38`, `experts` keeps them on the card or card-only rooms exhaust VRAM; `inkling2`, `hy4`,
 `kimik3`, `glmloop` and `ling33` back their K/V rooms on the card). With `off`, a reset leaves the pool as the sequence left it, so the next, shorter request
-runs with fewer experts on the card until the server stops. With `reset`, the reset that ends a sequence (including
+runs with fewer experts on the card until the server stops, or under `BLOOMERY_KV_HOST=experts` until the room has gone
+unused long enough (section 3). With `reset`, the reset that ends a sequence (including
 `POST /cache/release` on an idle slot) gives the K/V pages past the floor back, backs the demoted experts' slots again
 and copies their experts in from the host, so the next sequence starts with the plan's pool (`POST /cache/release`
 reports the restored bytes in `"gave_back"`). Seats without a K/V floor refuse `reset` by name in the support table's

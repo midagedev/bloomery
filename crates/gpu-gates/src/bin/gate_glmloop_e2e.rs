@@ -1831,7 +1831,7 @@ mod gate {
             let placed = match self.word {
                 KvHost::Off => rows.iter().all(|&(card, host)| card > 0 && host == 0),
                 KvHost::All => rows.iter().all(|&(card, host)| card == 0 && host > 0),
-                KvHost::Spill => !across || rows.iter().any(on_both),
+                KvHost::Spill | KvHost::Experts => !across || rows.iter().any(on_both),
             };
             (placed && keys.0 > 0 && keys.1 == 0, (rows, keys))
         }

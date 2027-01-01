@@ -1,0 +1,16 @@
+# bulkq-turn: the next turn of a deep conversation of Qwen3.8-Flash-Next (GSQ-RCO IQ3_XXS) on one RTX 5090 whose K/V lies in part on the host (BLOOMERY_KV_HOST=spill): about 4,000 ids behind 39,000 positions.
+# [measured] a 4,096-row ubatch walk at 31,000 to 39,000 positions takes 7.8 to 8.5 s there, `kv room` no-room, 738 MB of the planes on the host; the same walk with the K/V on the card 0.93 s.
+# [derived] each row reads 2,048 positions of 12 layers, 39 MB of it on the host: about 160 GB a walk over the link. A walk of whole layers brings the 0.84 GB over once beside 18.4 GB of experts:
+#   0.75 to 0.90 s of copies over 0.66 to 0.84 s of card work, 0.13 s for the lent experts' way back, so 0.9 to 1.2 s with the turn's own head and draft.
+# The load's rule asks from about 850 ids there, so the turn walks and a 200-id one does not.
+# `stat bulk` of the timed turn names its ids in the unset arm and is not there in the other; without it the arms are one path.
+kind: ab
+question: how much shorter is a 4,000-id turn behind 39,000 positions when it walks whole layers instead of reading the host's K/V in place?
+term: first-token seconds of the turn, ctx 131072, RTX 5090, BLOOMERY_KV_HOST=spill; unset over BLOOMERY_BULK_PROMPT=off
+unit: %
+predict: -90..-80
+rounds: 2
+condition: one lease, the 5090 alone, the file read into memory before the first arm; the turn finds its prefix cached (`cached_tokens` over 38,000), and `kv room` says no-room in the off arm
+decide-in: the rule stays as it is
+decide-below: read the link's rate of the reads in place from the off arm; a rate under 20 GB/s moves the least length down
+decide-above: read `stat bulk`: a walk over 1.5 s has its copies late, and the least length there is read again from 1,000 and 2,000 ids

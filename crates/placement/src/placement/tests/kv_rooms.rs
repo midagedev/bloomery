@@ -6,6 +6,7 @@
 use std::sync::LazyLock;
 
 use super::*;
+use crate::slots::{SeqTerms, SlotsOf, Stores};
 use bloomery_levers::KvHost;
 use runtime::stores::{Access, PosBuf, PosLayout};
 
@@ -109,6 +110,7 @@ fn a_set_kv_lever_on_a_load_with_no_rooms_is_refused_by_name() {
     for (floor, host, lever) in [
         (Some(8), KvHost::Off, "BLOOMERY_KV_FLOOR"),
         (None, KvHost::Spill, "BLOOMERY_KV_HOST"),
+        (None, KvHost::Experts, "BLOOMERY_KV_HOST"),
         (None, KvHost::All, "BLOOMERY_KV_HOST"),
     ] {
         match refused(false, floor, host) {
@@ -124,6 +126,65 @@ fn a_set_kv_lever_on_a_load_with_no_rooms_is_refused_by_name() {
         refused(true, Some(8), KvHost::Spill).is_none(),
         "a rooms load takes both"
     );
+}
+
+/// [`Layers`] of a family whose card experts make room for the planes.
+struct Giving(Layers);
+
+impl KvBytes for Giving {
+    fn layer_bytes(&self, layer: usize, ctx_max: u64) -> u64 {
+        self.0.layer_bytes(layer, ctx_max)
+    }
+
+    fn rooms(&self) -> Option<&PosLayout> {
+        self.0.rooms()
+    }
+
+    fn experts_give(&self) -> bool {
+        true
+    }
+}
+
+/// The four layers of `kv` over two slots, as a plan counts them.
+fn two(kv: &dyn KvBytes) -> SlotsOf<'_> {
+    let one = SeqTerms {
+        layers: Stores { kv, count: 4 },
+        draft: None,
+        beside: 0,
+    };
+    one.slots_of(2)
+}
+
+/// `BLOOMERY_KV_HOST=experts` is refused by name where no card expert makes room for the planes,
+/// over any slots, and where one does it plans as `spill`: the same card, the same host room.
+///
+/// FAIL-first: dropping the `refuse_unyielding` call in `plan_rule` plans the first two; a
+/// `SlotsOf` that does not pass the family's answer on refuses the last.
+#[test]
+fn the_experts_word_plans_as_spill_and_only_where_experts_make_room() {
+    let (model, machine) = (layered(4), machine());
+    let layers = || Layers { declares: true };
+    let of = |kv: &dyn KvBytes, kv_host| {
+        let levers = PlanLevers {
+            kv_floor: Some(8),
+            kv_host,
+            ..PlanLevers::default()
+        };
+        let plan = plan(&model, &machine, 80, kv, &levers)?;
+        Ok((kv_of(&plan), plan.n_l.clone(), plan.kv_floor))
+    };
+    let (one, giving) = (layers(), Giving(layers()));
+    for kv in [&one as &dyn KvBytes, &two(&one)] {
+        let refused: Result<_, PlacementError> = of(kv, KvHost::Experts);
+        assert!(
+            matches!(refused, Err(PlacementError::KvHostExperts)),
+            "{refused:?}"
+        );
+    }
+    for kv in [&giving as &dyn KvBytes, &two(&giving)] {
+        let experts = of(kv, KvHost::Experts).expect("a plan");
+        assert_eq!(experts, of(kv, KvHost::Spill).expect("a plan"));
+    }
 }
 
 /// A load that declares rooms reads their buffers at the floor and the rest at the cap; under

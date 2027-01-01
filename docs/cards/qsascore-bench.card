@@ -1,0 +1,24 @@
+# Qwen3.8-Flash-Next picks the 512 pools of four keys a prompt row reads by a score pass over every pool of the cache, in chunks of
+# 152 rows. On the 38,972-id prompt (trace fnext-p39k-u29, RTX 5090) qsa_score takes 299 ms: 3,060 launches, [measured, fit]
+# 26.1 us + 0.474 us a live tile of 32 pools each.
+# [derived] the 26 us are the blocks of pools no row sees: the grid covers 131,072 cache rows, 1,024 tiles for each of 19 groups.
+# A live block asks 10.6 k clocks of its SM: 7.2 k of f64 (each tile norms the group's 32 heads again, 14 f64 a lane at two a clock)
+# beside 6.1 k of shared loads (each row reads the tile's keys again). The live form norms the heads once in a launch of a block a
+# row, takes the live tiles only, 64 pools a block, and reads each key once for eight rows: about 4.6 k clocks for 64 pools, 0.09 us
+# a tile of 32 where nothing else is in the way; 0.10 to 0.20 is the band, this week's paper having run 1.5 to 3 times short.
+# [derived] at 38,912 rows, 304 tiles: heads 2, score 3 + 30..61, top-k 7.6 [measured], two joints of 1: 45..76 us against 26 + 144
+# + 9 = 179 for the grid form; at 20,480 rows 27..43 against 111, at 4,096 rows 17..21 against 50.
+# The whole prompt: 462 k tiles and 2,928 launches: 299 ms to 61..107 ms.
+# The run: 3 shapes, 3 graphs of 64, about 60 replays a graph of under 12 ms: under 10 s with the uploads.
+kind: profile
+question: does the selection over the live pools alone, its heads normed once, cost a third of today's at a prompt's depth?
+term: live_us_mean in `kcal score label=qsascore_n38912`, RTX 5090 (just bench-picks --arm qsascore_)
+unit: us
+predict: 45..76
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and both forms hold
+  the same bits of heads, scores, lists and lengths (a mismatch ends the run)
+decide-in: the prompt walk's chunks (wide38.rs, the one enqueue_select there) take enqueue_select_live at their last row's count, and
+  the 39k prompt is timed
+decide-below: as inside the band, and the decode graph's and the kpool score's blocks get the same row loop on paper next
+decide-above: under 120 us the live grid and the one-time heads still go in; over it a counter run (ncu) of qsa_score_live says
+  which unit holds the block before anything is integrated

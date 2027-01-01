@@ -349,6 +349,21 @@
 //!   copy takes, a tenth of that at most. Slot 0's prompt lies on the host beside slot 1 and on
 //!   the card after slot 1 gave, and its last logits row and id are the same bits. Every question
 //!   leaves the selection and every page where they were.
+//! - (bk) a long prompt that reads whole layers (`Body38::arm_bulk`), fixture tier only: 6,000 ids
+//!   over four layers, as one walk and as two, on a load with half of its experts on the host and on one
+//!   that lends its own experts' slots with every K/V plane on the host. The id, the last logits, every
+//!   store, the stores behind a cut to the checkpoint inside the call and a draft's tapped rows are those
+//!   of the ubatches of a load whose card holds every expert, bit for bit; the lent slots hold their
+//!   experts' bytes again; and a loan, a copy or a card that falls short is told by name. On a load whose
+//!   experts make way for the planes (`BLOOMERY_KV_HOST=experts`) the walk runs over the slots they left,
+//!   its id, last logits and rows the same (`shared/whole_layers38.rs`, where the clause's parts are
+//!   listed).
+//! - (bk-mtp) the same prompt on two loads that draft by the shared MTP file, one whose card holds every
+//!   expert and one that lends its slots: behind two walks the target's final rows after every unit, the
+//!   draft's store and its first window are the whole card's ubatches', bit for bit, and the rounds behind
+//!   them say a plain run's ids (`shared/whole_draft38.rs`).
+//! - (bk2) alone under `--two-segments FILE`, a file of eight layers (`tools/ref/synth-qwen4.py --deep`): the
+//!   walks a load arms by itself, two segments ahead in its experts' own slots, which four layers cannot lend.
 //! - (r) refusals: `Prompt38::parse` takes `step`, `pass`, `gemm` and `auto`
 //!   and refuses any other name by name; the image placeholder
 //!   the header's image placeholder (`ple.image_token_id`) as a step, as a pass and as a ubatch is refused by name
@@ -447,6 +462,14 @@ mod q38_oracle;
 #[cfg(feature = "gpu")]
 #[path = "shared/qwen38_open.rs"]
 mod qwen38_open;
+
+#[cfg(feature = "gpu")]
+#[path = "shared/quiet.rs"]
+mod quiet;
+
+#[cfg(feature = "gpu")]
+#[path = "shared/whole_layers38.rs"]
+mod whole_layers38;
 
 #[cfg(feature = "gpu")]
 mod gate {
@@ -1025,6 +1048,7 @@ mod gate {
             residency: Residency::Off,
             kv,
             kv_host,
+            mtp: None,
         }
         .plan(file)?;
         let p = planned.facts();
@@ -1188,6 +1212,7 @@ mod gate {
             residency: Residency::Off,
             kv: KvQ8::F16,
             kv_host,
+            mtp: None,
         }
         .plan(open_split()?)?
         .open()?
@@ -1518,6 +1543,7 @@ mod gate {
             residency: Residency::Off,
             kv: KvQ8::F16,
             kv_host,
+            mtp: None,
         }
         .plan(open_split()?)?
         .open()?
@@ -1982,6 +2008,7 @@ mod gate {
                 residency: Residency::Off,
                 kv: KvQ8::F16,
                 kv_host: word,
+                mtp: None,
             }
             .plan(open_split()?)?
             .open()?
@@ -2096,6 +2123,7 @@ mod gate {
             residency: Residency::Off,
             kv: KvQ8::F16,
             kv_host: KvHost::Spill,
+            mtp: None,
         }
         .plan(open_split()?)?
         .open()?
@@ -2240,7 +2268,7 @@ mod gate {
                 // Slot 1's rows are over and the card has room for its pages.
                 let hosted = match arm.word() {
                     KvHost::All => run.planes[1].1,
-                    KvHost::Off | KvHost::Spill => 0,
+                    KvHost::Off | KvHost::Spill | KvHost::Experts => 0,
                 };
                 let whole = run.stage[1].map_or(0, |s| s.whole);
                 // Two ids read their rows twice, so the copy pays where the host holds over twice
@@ -5908,6 +5936,7 @@ mod gate {
                     residency: Residency::Off,
                     kv: KvQ8::F16,
                     kv_host: bloomery_levers::KvHost::Off,
+                    mtp: None,
                 }
                 .plan(open_split()?)?
                 .open()
@@ -6910,6 +6939,7 @@ mod gate {
             residency: Residency::Off,
             kv: KvQ8::F16,
             kv_host: bloomery_levers::KvHost::Off,
+            mtp: None,
         }
         .plan(open_split()?)?
         .facts()
@@ -8074,7 +8104,25 @@ mod gate {
     const KV_YIELD_CLAUSE: &str =
         "(kvy) an idle slot's pages, a spilled slot's reset and a round with no capture: same bits";
 
+    /// The file `--two-segments FILE` names, for a run of clause (bk2) alone; `None` with no argument.
+    fn two_segments() -> Result<Option<std::path::PathBuf>, GateError> {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        match args.as_slice() {
+            [] => Ok(None),
+            [flag, file] if flag == "--two-segments" => Ok(Some(file.into())),
+            _ => {
+                Err(format!("usage: gate_qwen4exp_e2e [--two-segments FILE], not {args:?}").into())
+            }
+        }
+    }
+
     pub fn run() -> Result<(), GateError> {
+        if let Some(file) = two_segments()? {
+            let host = bloomery_levers::at_main(&[])?.host();
+            let ok = crate::whole_layers38::two_segments(&file, host)?;
+            println!("{}", tier::tally_line());
+            return if ok { Ok(()) } else { Err(checks_failed()) };
+        }
         let mut ok = init()?;
         let mut m = open(Experts::Host)?;
         tier::sc("(s) structure: the header's layer kinds, store bytes and node counts")?;
@@ -8149,6 +8197,7 @@ mod gate {
         ok &= kv_yield()?;
         tier::sc(KV_IDLE_CLAUSE)?;
         ok &= kv_idle()?;
+        ok &= crate::whole_layers38::clause(&cfg().path, cfg().host)?;
         tier::sc("(z) the PLE table on the NVMe tier = on the host")?;
         ok &= ple_nvme(&toks)?;
         tier::sc("(y) resident slots: the plan's bytes and the harness's contracts")?;
