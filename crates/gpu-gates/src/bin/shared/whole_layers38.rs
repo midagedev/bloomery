@@ -1216,13 +1216,14 @@ pub fn two_segments(path: &Path, host: HostCfg) -> Result<bool, GateError> {
     let body = m.body_parts(WHAT)?.2;
     let (took, went) = (body.take_bulk().unwrap_or_default(), body.bulk_went());
     let parts = got.parted(&want);
-    // Where the slots lend too little for one walk, the prompt is two and says so.
+    // Both widths such an arm tries hold the whole prompt, so it is one walk: in runs of the route, and where the
+    // slots lend too little for those, with each unit's experts on their own, which it says.
     let narrower = went
         .as_ref()
-        .is_none_or(|why| took.walks == 2 && why.contains("rows at a time"));
-    let walked = took.ids == IDS && (1..=2).contains(&took.walks) && narrower && parts.is_empty();
+        .is_none_or(|why| why.contains("each unit's experts on their own"));
+    let walked = took.ids == IDS && took.walks == 1 && narrower && parts.is_empty();
     println!(
-        "{WHAT} walks of the load's own segments: {} ids in {} walks of whole layers (want {IDS} in one or two), {} experts \
+        "{WHAT} walks of the load's own segments: {} ids in {} walks of whole layers (want {IDS} in one), {} experts \
          copied, said {went:?}; apart from the whole card's ubatches: {parts:?} {}",
         took.ids,
         took.walks,
