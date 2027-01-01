@@ -79,6 +79,10 @@ pub const TP_NODES: &str = "BLOOMERY_TP_NODES";
 pub const LINK_PUMP: &str = "BLOOMERY_LINK_PUMP";
 pub const WORD_OPS: &str = "BLOOMERY_WORD_OPS";
 pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
+/// Whether the gated hyper-connection mixes have their weights on their way before they wait.
+pub const HC_AHEAD: &str = "BLOOMERY_HC_AHEAD";
+/// Whether the card asks its L2 for the next layer's front while it waits for the host.
+pub const L2_AHEAD: &str = "BLOOMERY_L2_AHEAD";
 /// Whether the experts' large products run behind the path beside them ([`crate::behind`]).
 pub const BEHIND: &str = "BLOOMERY_BEHIND";
 pub const KV_BESIDE: &str = "BLOOMERY_KV_BESIDE";
@@ -848,6 +852,36 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               programmatic where it is its only edge and comes from a kernel, on a build for sm_90 or later; `off` \
               keeps the edges as captured, the same-binary arm. Both write the same bits. Read once, where the first \
               graph is captured.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: HC_AHEAD,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Means("`on` on a card with its own memory, `off` on an integrated device"),
+        doc: "Whether a Qwen3.8 or Qwen4 hyper-connection mix over 2 to 8 rows whose down and up are BF16, or on the narrow \
+              arm Q8_0, runs the launches that have their weights on their way before the launch ahead of them has ended \
+              (`crates/gpu/src/hc_gated/ahead.rs`, `hc_narrow.rs`): `on` is those, on a build for sm_90 or later; `off` \
+              the ones that start behind their norm, the same-binary arm. Both write the same bits. A mix of one row, \
+              one of F32-read Q8_0 matrices and a prompt's ubatches run the same launches either way. Read where the \
+              mix's kernels are loaded.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: L2_AHEAD,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Is("off"),
+        doc: "Whether a Qwen3.8 or Qwen4 step or verify asks the card's L2 for the weights of the next layer's mixes, mixer \
+              and router before it waits for a layer's host experts (`crates/gpu/src/l2_ask.rs`): `on` is one launch of \
+              prefetch hints a layer with a host leg, `off` none. Both write the same bits. It pays where the card waits \
+              for the host and its L2 holds a front, about 37 MB on Qwen3.8-Flash-Next. Read where the model is opened.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

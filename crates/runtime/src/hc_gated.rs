@@ -49,6 +49,36 @@ pub const MAX_COLS: usize = 8;
 /// stream across eight warps of whole 32-value lane chunks.
 pub const HIDDEN_ALIGN: u32 = 256;
 
+/// The launches of one site's mix over up to [`MAX_COLS`] columns. Both forms
+/// give the same bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixForm {
+    /// The down and the up start once the norm has ended.
+    Behind,
+    /// The norm lets the down and the up start under it, and each has its
+    /// weights on their way before the launch ahead of it has ended.
+    Ahead,
+}
+
+/// Columns from which a mix runs [`MixForm::Ahead`]. Microseconds a mix on an
+/// RTX 5090, its weights in memory (`bench_picks --arm hcmix`), behind and
+/// ahead: BF16 `4x320` over streams of 2,560 values 17.3 and 15.1 at two
+/// columns, 18.1 and 15.3 at three, 22.9 and 17.5 at four, 35.9 and 24.0 at
+/// eight; Q8_0 `4x256` over 2,048 values 9.4 and 7.6, 9.7 and 7.5, 10.1 and
+/// 7.7, 11.6 and 9.5. One column is not timed.
+pub const AHEAD_FROM: usize = 2;
+
+/// The form of a mix over `m` columns; `ahead` says whether the card and the
+/// site take [`MixForm::Ahead`] at all.
+#[must_use]
+pub const fn mix_form(ahead: bool, m: usize) -> MixForm {
+    if ahead && m >= AHEAD_FROM {
+        MixForm::Ahead
+    } else {
+        MixForm::Behind
+    }
+}
+
 /// A shape or a launch the host rules refuse, by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HcRefused {
@@ -626,6 +656,16 @@ mod tests {
 
     fn q38() -> Geometry {
         Geometry::new(4, 320, 2560).expect("Qwen3.8's shape")
+    }
+
+    /// One column keeps the launches that start behind their norm, and so does every column count where the card or the
+    /// site does not take the others. Mutants: `AHEAD_FROM` 1 or 3; `mix_form` without its `ahead`.
+    #[test]
+    fn a_mix_goes_ahead_from_two_columns_where_it_may() {
+        let forms = |ahead| (1..=MAX_COLS).map(move |m| mix_form(ahead, m));
+        assert_eq!(forms(true).next(), Some(MixForm::Behind));
+        assert!(forms(true).skip(1).all(|f| f == MixForm::Ahead));
+        assert!(forms(false).all(|f| f == MixForm::Behind));
     }
 
     #[test]

@@ -105,6 +105,7 @@ pub mod kv_format;
 pub mod kv_quant_gqa;
 pub mod kv_quant_h128;
 pub mod kv_quant_mla512;
+pub mod l2_ask;
 pub mod lane;
 pub mod latent;
 pub mod latent_gated;

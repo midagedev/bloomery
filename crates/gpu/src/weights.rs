@@ -255,6 +255,12 @@ impl DevWeight {
     /// [`CardFormat::buffer_bytes`].
     #[must_use]
     pub fn buffer_bytes(&self) -> Vec<usize> {
+        self.buffer_spans().into_iter().map(|(_, n)| n).collect()
+    }
+
+    /// Where each of [`DevWeight::buffer_bytes`]' buffers starts on the card, and its bytes.
+    #[must_use]
+    pub fn buffer_spans(&self) -> Vec<(u64, usize)> {
         match self {
             DevWeight::KQuant { w, .. } | DevWeight::Q5_0 { w, .. } | DevWeight::Q5_1 { w, .. } => {
                 vec![held(w)]
@@ -283,9 +289,12 @@ impl DevWeight {
     }
 }
 
-/// Bytes `t`'s buffer holds.
-fn held<T: cuda_core::DeviceCopy>(t: &DeviceTensor<T>) -> usize {
-    t.buf().len() * std::mem::size_of::<T>()
+/// Where `t`'s buffer starts on the card, and the bytes it holds.
+fn held<T: cuda_core::DeviceCopy>(t: &DeviceTensor<T>) -> (u64, usize) {
+    (
+        t.buf().cu_deviceptr(),
+        t.buf().len() * std::mem::size_of::<T>(),
+    )
 }
 
 /// One tensor, or one part of a tensor, to upload ([`Weights::add_parts`]): its header entry as

@@ -85,6 +85,8 @@ fn pool(r: &LeverSpec) -> bool {
         || r.name == OVERLAP
         || r.name == BEHIND
         || r.name == COLS8
+        || r.name == HC_AHEAD
+        || r.name == L2_AHEAD
         || r.name == KV_BESIDE
         || r.name == PROMPT_ATTENTION
         || r.name == PROMPT_LAST
@@ -815,6 +817,8 @@ fn accessors_read_their_rows() {
             LINK_PUMP,
             WORD_OPS,
             OVERLAP,
+            HC_AHEAD,
+            L2_AHEAD,
             BEHIND,
             COLS8,
             KV_BESIDE,
@@ -3543,6 +3547,39 @@ fn rows_past_four_stand_side_by_side_unless_asked_not_to() {
         assert!(e.to_string().contains(COLS8), "{e}");
     }
     assert!(read(&env(&[(COLS8, "off")]), NO_LEVER).is_ok());
+}
+
+/// The mixes' reading ([`Scope::HcAhead`]): unset is the device's to say and no word of the row's, `on` and `off` are the
+/// two values, anything else is refused by name, and every binary's `main` takes it. Mutant: the row's default `on`.
+#[test]
+fn the_mixes_go_ahead_as_the_device_says_unless_told() {
+    let of = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::HcAhead).map(|l| hc_ahead_of(&l));
+    assert_eq!(of(&[]).unwrap(), None);
+    assert_eq!(of(&[(HC_AHEAD, "on")]).unwrap(), Some(true));
+    assert_eq!(of(&[(HC_AHEAD, "off")]).unwrap(), Some(false));
+    let e = of(&[(HC_AHEAD, "ask")]).expect_err("a word the row does not take");
+    assert!(e.to_string().contains(HC_AHEAD), "{e}");
+    assert!(read(&env(&[(HC_AHEAD, "off")]), NO_LEVER).is_ok());
+    let row = REGISTRY
+        .iter()
+        .find(|r| r.name == HC_AHEAD)
+        .expect("its row");
+    assert!(matches!(row.default, Unset::Means(_)));
+}
+
+/// The next front's ask ([`Scope::HcAhead`]'s other row): off unless asked for, a third value refused by name, and neither
+/// row moves the other's.
+#[test]
+fn the_next_front_is_asked_for_only_when_told() {
+    let of = |pairs: &[(&str, &str)]| {
+        read(&env(pairs), Scope::HcAhead).map(|l| (l2_ahead_of(&l), hc_ahead_of(&l)))
+    };
+    assert_eq!(of(&[]).unwrap(), (false, None));
+    assert_eq!(of(&[(L2_AHEAD, "on")]).unwrap(), (true, None));
+    assert_eq!(of(&[(HC_AHEAD, "on")]).unwrap(), (false, Some(true)));
+    let e = of(&[(L2_AHEAD, "all")]).expect_err("a word the row does not take");
+    assert!(e.to_string().contains(L2_AHEAD), "{e}");
+    assert!(read(&env(&[(L2_AHEAD, "on")]), NO_LEVER).is_ok());
 }
 
 /// K and V beside q ([`Scope::Overlap`]'s other row): off unless asked for, a third value refused by name, and neither row

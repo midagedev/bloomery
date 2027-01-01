@@ -45,15 +45,15 @@ pub use registry::{
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
     DRAFT_STORE_CAP, ENGRAM_HELPER, EXPERT_RANK, FORCE_IDS, FP4_DENSE, GEN_SLOTS, GEN_SLOTS_MAX,
-    HOST_LANES, HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_BESIDE,
-    KV_FLOOR, KV_HOST, LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT, MTP_HEAD_ROWS,
-    MTP_WIDTH, MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM,
-    NVTIER_READ, OVERLAP, PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK,
-    PREFILL_BULK_DEFAULT, PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP,
-    PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX, PROMPT_ATTENTION, PROMPT_ATTENTION_UNSET,
-    PROMPT_LAST, PROMPT_LAST_UNSET, QWEN3_KV, QWEN35_FLASH, QWEN35_TILE, QWEN35_TILE_MAX,
-    QWEN38_EXPERTS, QWEN38_HC, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS,
-    THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
+    HC_AHEAD, HOST_LANES, HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM,
+    KV_BESIDE, KV_FLOOR, KV_HOST, L2_AHEAD, LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP,
+    MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH, MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES,
+    NVTIER_EVICT, NVTIER_MEM, NVTIER_READ, OVERLAP, PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL,
+    PREFILL_BULK, PREFILL_BULK_DEFAULT, PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX,
+    PREFILL_GROUP, PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX, PROMPT_ATTENTION,
+    PROMPT_ATTENTION_UNSET, PROMPT_LAST, PROMPT_LAST_UNSET, QWEN3_KV, QWEN35_FLASH, QWEN35_TILE,
+    QWEN35_TILE_MAX, QWEN38_EXPERTS, QWEN38_HC, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN,
+    SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
 };
 
 /// The trunk (layers, hidden width) whose DFlash 2 loads take the BF16 arm with
@@ -1449,6 +1449,11 @@ pub(crate) enum Scope<'a> {
     /// ([`cols8`]), read where a card's context is opened, below every binary's
     /// `main`.
     Cols8,
+    /// Whether the gated hyper-connection mixes have their weights on their way
+    /// before they wait ([`hc_ahead`]), read where the mix's kernels are loaded,
+    /// and whether a layer's wait for the host has the next front on its way
+    /// ([`l2_ahead`]), read where the model is opened, below every binary's `main`.
+    HcAhead,
     /// How a Hy4 prompt pass runs ([`prompt_attention`], [`prompt_last`]), read
     /// where the pass's shape is picked, below every binary's `main`.
     PromptPass,
@@ -1513,6 +1518,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
     let early = |name: &str| name == OVERLAP || name == KV_BESIDE;
     let behind = |name: &str| name == BEHIND;
     let cols8 = |name: &str| name == COLS8;
+    let mixes = |name: &str| name == HC_AHEAD || name == L2_AHEAD;
     let prompt = |name: &str| name == PROMPT_ATTENTION || name == PROMPT_LAST;
     let lend = |name: &str| name == NODE_LEND;
     let fp4 = |name: &str| name == FP4_DENSE;
@@ -1532,6 +1538,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
                     || early(row.name)
                     || behind(row.name)
                     || cols8(row.name)
+                    || mixes(row.name)
                     || prompt(row.name)
                     || lend(row.name)
                     || fp4(row.name)
@@ -1558,6 +1565,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
             (Site::Parsed { .. }, Scope::Overlap) if early(row.name) => true,
             (Site::Parsed { .. }, Scope::Behind) if behind(row.name) => true,
             (Site::Parsed { .. }, Scope::Cols8) if cols8(row.name) => true,
+            (Site::Parsed { .. }, Scope::HcAhead) if mixes(row.name) => true,
             (Site::Parsed { .. }, Scope::PromptPass) if prompt(row.name) => true,
             (Site::Parsed { .. }, Scope::NodeLend) if lend(row.name) => true,
             (Site::Parsed { .. }, Scope::Fp4Dense) if fp4(row.name) => true,
@@ -5091,6 +5099,38 @@ fn behind_of(levers: &Levers) -> bool {
         Some(Value::Flag(on)) => *on,
         v => panic!("{BEHIND} holds {v:?}, not on or off"),
     }
+}
+
+/// `BLOOMERY_HC_AHEAD` from the process environment ([`HC_AHEAD`]), parsed as
+/// [`at_main`] parses it, and refused when it is set to a value its kind does
+/// not take and when a retired name is set: whether the gated hyper-connection
+/// mixes have their weights on their way before they wait, `None` when unset,
+/// which leaves it to the device. Nothing else.
+pub fn hc_ahead() -> Result<Option<bool>, LeverError> {
+    let env = process_env();
+    Ok(hc_ahead_of(&read(&env, Scope::HcAhead)?))
+}
+
+/// [`hc_ahead`] of a reading that holds the row.
+fn hc_ahead_of(levers: &Levers) -> Option<bool> {
+    match &levers.entry(HC_AHEAD).value {
+        None => None,
+        Some(Value::Flag(on)) => Some(*on),
+        v => panic!("{HC_AHEAD} holds {v:?}, not on or off"),
+    }
+}
+
+/// `BLOOMERY_L2_AHEAD` from the process environment ([`L2_AHEAD`]), read as
+/// [`hc_ahead`] is: whether the card asks its L2 for the next layer's front
+/// before it waits for the host, false when unset.
+pub fn l2_ahead() -> Result<bool, LeverError> {
+    let env = process_env();
+    Ok(l2_ahead_of(&read(&env, Scope::HcAhead)?))
+}
+
+/// [`l2_ahead`] of a reading that holds the row.
+fn l2_ahead_of(levers: &Levers) -> bool {
+    levers.flag(L2_AHEAD)
 }
 
 /// `BLOOMERY_COLS8` from the process environment ([`COLS8`]), parsed as

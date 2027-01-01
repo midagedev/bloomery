@@ -374,7 +374,8 @@ gate-gpu-cand:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_cand && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_cand'
 
 # Qwen3.8의 gated-residual hyper-connection(bloomery_gpu::hc_gated)을 모델 없이 파일 모양(4×2560, rank 320)의 합성
-# 입력으로 본다: f64 규칙의 밴드, 단계마다 카드 규칙과 비트 동일, 8열과 1열, combine·init, 이름 붙은 거부, 폴트, 로컬 depot.
+# 입력으로 본다: f64 규칙의 밴드, 단계마다 카드 규칙과 비트 동일, 8열과 1열, combine·init, 이름 붙은 거부, 폴트, 로컬 depot,
+# 가중치를 기다림보다 먼저 부르는 형식(MixForm::Ahead)과 그렇지 않은 형식의 비트 동일(1~8열, 그래프로 묶은 네 mix 포함).
 gate-gpu-hc-gated:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_hc_gated && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hc_gated'
 
@@ -2365,7 +2366,8 @@ gate-gpu-qwen4exp-nvfp4:
 # The Qwen3.8 NVFP4 gate's fixture tier on any card: gate_qwen4exp_nvfp4's clauses on the qwen4exp-nvfp4 profile's cut (four
 # layers of nvidia/Qwen3.8-Flash-Next-NVFP4 in their stored bits, tools/fixture-cuts/qwen38nvfp4.json) against the oracle's
 # sets of that cut (fx_hf-qwen4exp-nvfp4, `BLOOMERY_TIER=fixture just dump-ref-qwen4exp-nvfp4 IDS`), every plan under the card
-# budget the cut records, which holds every routed expert, and (s) short of (l)'s card bytes by an eighth of them; then (l),
+# budget the cut records, which holds every routed expert, (v)'s captured verifies of 2 to 8 rows against the steps of those
+# rows, and (s) short of (l)'s card bytes by an eighth of them; then (l),
 # the route taps of (c) and (rt) on the qwen4exp-fp4l profile's cut, the same layers of FP4-Local with its csf block scales
 # (tools/fixture-cuts/qwen38fp4l.json). Fixture-only (tools/ref/fixture-only.sh): the real tier is
 # `just gate-gpu-qwen4exp-nvfp4`'s, behind its card requirement.

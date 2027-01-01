@@ -39,6 +39,12 @@
 //!   host leg, which writes the trace, and the host run holds no view (no layer holds a host
 //!   expert); the batch set's ids by eager steps as one prompt call fill a complete trace, every
 //!   slot on the card, and each step's logits are the plain load's bit for bit.
+//! - (v) a verify: on a load whose records hold a window of eight rows, as a DFlash 2 server opens
+//!   it, the captured verify of 2 to 8 rows after three of D3K's ids gives every row's token and
+//!   logits, and the step after it, bit for bit as the steps of those rows. Its graph holds three
+//!   launches for each mix whose up is BF16, the head's among them: the entries whose weights are on
+//!   their way before they wait (`hc_ahead_*`) on a build for sm_90 or later, where the device or
+//!   `BLOOMERY_HC_AHEAD` takes them, and the plain ones (`hc_gated_*`) otherwise.
 //! - Recorded, not judged: the batch run and the D3K step against the other pair of sets, the Q8_0
 //!   rounding's share of the distance.
 //!
@@ -135,6 +141,7 @@ mod gate {
         Body38, Model38, Prompt38, Qwen38Model, RouteTap, TargetRows,
     };
     use bloomery_gpu::draft::{DraftFeed, DraftHead, Feed, Hidden, WalkMode};
+    use bloomery_gpu::host::PassKind;
     use bloomery_gpu::host::route_trace::{RouteTrace, TraceHeader, TraceSet};
     use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::kv_format::{KvChoice, KvQ8};
@@ -148,11 +155,12 @@ mod gate {
     use bloomery_levers::{CardBudget, HostCfg};
     use gguf::GgmlType;
     use model::arch::models::headpick::HeadSet;
-    use model::arch::qwen35moe::names;
+    use model::arch::qwen35moe::names::{self, Sub};
     use model::arch::qwen35moe::place::{Experts, PlanInputs};
     use model::placement::{ModelTensors, PlanLevers, Role};
     use refset::arch::qwen4exp::nvfp4::{BATCH, BATCH_BF16, D3K, D3K_BF16, FX, HF, PROFILE};
     use runtime::Advance;
+    use runtime::swaprule::KeptRows;
 
     /// Cache rows: D3K's step at position 3,000, with room.
     const CTX: usize = 3072;
@@ -265,8 +273,21 @@ mod gate {
     fn open(
         path: &Path,
         d: &Dims,
+        levers: (&bloomery_levers::Levers, &PlanLevers),
+        host: HostCfg,
+    ) -> Result<(Qwen38Model, bool), GateError> {
+        open_window(path, d, levers, host, false)
+    }
+
+    /// [`open`], with `window` the records of a verify of eight rows ([`Planned38::open_dflash2`]).
+    ///
+    /// [`Planned38::open_dflash2`]: crate::qwen38_open::Planned38::open_dflash2
+    fn open_window(
+        path: &Path,
+        d: &Dims,
         (levers, plan_levers): (&bloomery_levers::Levers, &PlanLevers),
         host: HostCfg,
+        window: bool,
     ) -> Result<(Qwen38Model, bool), GateError> {
         let file = model_of(path)?;
         let specs = Place::A.on_host()?.card_specs()?;
@@ -340,7 +361,11 @@ mod gate {
             d.n_expert,
             verdict(ok)
         );
-        let o = planned.open()?;
+        let o = if window {
+            planned.open_dflash2()?
+        } else {
+            planned.open()?
+        };
         println!(
             "(l) load resident_bytes={} ctx={CTX} layers={} in {:.1} s (runtime value)",
             o.model.resident_bytes(),
@@ -614,6 +639,112 @@ mod gate {
             n_used: routed.top_k as usize,
             dense,
         })
+    }
+
+    /// Steps before (v)'s verify, and the rows of the widest.
+    const PREFIX: usize = 3;
+    const ROWS: usize = 8;
+
+    /// Each row's token and the bits of its logits.
+    type Rows = Vec<(u32, Vec<u32>)>;
+
+    fn row(token: u32, logits: &[f32]) -> (u32, Vec<u32>) {
+        (token, logits.iter().map(|v| v.to_bits()).collect())
+    }
+
+    /// The captured step of each of `ids` from where the model stands.
+    fn steps(m: &mut Qwen38Model, ids: &[u32]) -> Result<Rows, GateError> {
+        ids.iter()
+            .map(|&t| Ok(row(m.step(&[t])?, &m.logits()?)))
+            .collect()
+    }
+
+    /// (v): the verifies of `ids`' rows past [`PREFIX`] against the steps of them.
+    fn verifies(
+        path: &Path,
+        d: &Dims,
+        levers: (&bloomery_levers::Levers, &PlanLevers),
+        ids: &[u32],
+    ) -> Result<bool, GateError> {
+        let ids = ids.get(..PREFIX + ROWS + 1).ok_or("(v): too few ids")?;
+        let model = model_of(path)?;
+        let ups = (0..d.n_layer)
+            .flat_map(|l| [Sub::Attn, Sub::Ffn].map(|sub| names::hc_up(l, sub)))
+            .chain([names::output_hc_up()]);
+        let mixes = ups
+            .filter_map(|n| model.header().find(&n).map(|(_, t)| t.ty))
+            .filter(|&ty| ty == GgmlType::BF16)
+            .count();
+        let card = match bloomery_levers::hc_ahead()? {
+            Some(on) => on,
+            None => !bloomery_gpu::device_integrated(0)?,
+        };
+        let sm = bloomery_gpu::BUILD_TARGET
+            .and_then(|t| t.strip_prefix("sm_"))
+            .and_then(|t| t.trim_end_matches(char::is_alphabetic).parse::<u32>().ok());
+        let ahead = card && sm.is_some_and(|sm| sm >= 90);
+        let (mut m, mut ok) = open_window(path, d, levers, levers.0.host(), true)?;
+        m.reset()?;
+        steps(&mut m, &ids[..PREFIX])?;
+        let want = steps(&mut m, &ids[PREFIX..])?;
+        let launches = if ahead {
+            (3 * mixes, 0)
+        } else {
+            (0, 3 * mixes)
+        };
+        ok &= mixes > 0 || d.dense.ty != GgmlType::BF16;
+        ok &= verify::<2>(&mut m, ids, &want, launches)?;
+        ok &= verify::<3>(&mut m, ids, &want, launches)?;
+        ok &= verify::<4>(&mut m, ids, &want, launches)?;
+        ok &= verify::<5>(&mut m, ids, &want, launches)?;
+        ok &= verify::<6>(&mut m, ids, &want, launches)?;
+        ok &= verify::<7>(&mut m, ids, &want, launches)?;
+        ok &= verify::<8>(&mut m, ids, &want, launches)?;
+        Ok(ok)
+    }
+
+    /// (v) at `T` rows: `want` the steps of `ids` past [`PREFIX`], `launches` the graph's mix launches of the entries
+    /// whose weights are on their way before they wait and of the plain ones.
+    fn verify<const T: usize>(
+        m: &mut Qwen38Model,
+        ids: &[u32],
+        want: &Rows,
+        launches: (usize, usize),
+    ) -> Result<bool, GateError> {
+        m.capture_rows::<T>()?;
+        let nodes = m.rows_graph_nodes::<T>()?;
+        let of = |stems: &[&str]| {
+            let entries = nodes.iter().filter_map(|n| n.kernel.as_ref());
+            entries
+                .filter(|k| stems.iter().any(|s| k.name.starts_with(s)))
+                .count()
+        };
+        let ran = (
+            of(&["hc_ahead_"]),
+            of(&["hc_gated_norm_", "hc_gated_down_", "hc_gated_up_"]),
+        );
+        let (prefix, rows) = ids.split_at(PREFIX);
+        m.reset()?;
+        steps(m, prefix)?;
+        let tokens = m.step_rows::<T>(std::array::from_fn(|i| rows[i]))?;
+        let logits = m.rows_logits::<T>()?;
+        let got: Rows = tokens
+            .iter()
+            .zip(&logits)
+            .map(|(&t, l)| row(t, l))
+            .collect();
+        m.rollback((PREFIX + T) as u32)?;
+        m.keep_rows(KeptRows::prefix(T), PassKind::Pair)?;
+        let after = steps(m, &rows[T..=T])?;
+        let apart: Vec<usize> = (0..T).filter(|&r| got[r] != want[r]).collect();
+        let next = after == want[T..=T];
+        let ok = apart.is_empty() && next && ran == launches;
+        println!(
+            "(v) verify T={T}: rows whose token or logits are not the step's bit for bit {apart:?}, the step after it \
+             {next}; mix launches ahead of their waits, and plain: {ran:?} (want {launches:?}) {}",
+            verdict(ok)
+        );
+        Ok(ok)
     }
 
     /// (rt): the load of `path` made for a route trace, the trace attached and `toks` run from a
@@ -1081,6 +1212,8 @@ mod gate {
             ok &= d3k_step(&mut m, &d, vocab, (d3k_name, &d3k), (other_d3k, &d3k_other))?;
         }
         drop(m);
+        tier::sc("(v)")?;
+        ok &= verifies(&path, &d, (&levers, &plan), d3k.step()?.2)?;
         if oracle_clause("(s)")? {
             ok &= split(
                 &path,

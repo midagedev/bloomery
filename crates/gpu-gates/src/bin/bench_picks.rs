@@ -40,6 +40,12 @@
 //!   no engine path launches (`shared/head_scan.rs`): `scan_m<m>`, and `walk4_m<m>` with four rows a warp. `headscan_q6k`
 //!   is the engine's exact launch at the same widths. The scan is held to the exact launch over the matrix whose low bits
 //!   are at their middle (`SCAN_BAND`), then to its own one-column launch bit for bit.
+//! - `hcmix_<model>_m<m>`: one hyper-connection mix, norm to up, at Qwen4-35B-A3B's shapes (`qwen4`: Q8_0, four streams of
+//!   2,048, rank 256) and Qwen3.8-Flash-Next's (`fnext`: BF16, 2,560, rank 320), at one to four, six and eight rows, behind
+//!   the combine alone (`hc_gated_combine_4`), which lets nothing start under it and costs every arm the same. `behind` is
+//!   the launches that start once their norm has ended, `ahead` the ones with their weights on their way before that
+//!   (`runtime::hc_gated::MixForm`). The `_warm` rows read one weight copy over and over, out of L2: what a mix costs
+//!   without the way from memory. A `kcal hcmix` row gives the µs a mix and a pass that `ahead` saves.
 //!
 //! Every candidate of a configuration gives the same bits (checked on their first launch, a mismatch is a named error, an
 //! all-zero result too; a `fewrow` group's arms of unequal widths are held to the one-column oracle, non-finite bits and
@@ -76,6 +82,10 @@ mod picks {
         GEMM_BN, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmKernels,
         GemmRoute, Q8_0pEntry,
     };
+    use bloomery_gpu::hc_gated::{
+        Before, HcGatedKernels, HcMatrix, HcScratch, MixArgs, STREAMS, SiteWeights,
+    };
+    use bloomery_gpu::hc_narrow::{HcNarrowKernels, HcPairs};
     use bloomery_gpu::kquant::{Act, GateUpAct, SelDown};
     use bloomery_gpu::mxfp4_sel::Mxfp4SelKernels;
     use bloomery_gpu::q6k_sel::Q6kSelKernels;
@@ -88,6 +98,7 @@ mod picks {
     use bloomery_gpu_gates::{GateError, GateRng};
     use cuda_core::{CudaStream, DeviceBuffer};
     use gguf::quant::GgmlType;
+    use runtime::hc_gated::{Geometry, MAX_COLS, MixForm};
     use std::cell::RefCell;
     use std::fmt::Write as _;
     use std::time::Instant;
@@ -518,6 +529,8 @@ mod picks {
             "moe"
         } else if cfg.family == "densecols" {
             "dense"
+        } else if cfg.family == "hcmix" {
+            "mix"
         } else if cands.len() == 1 {
             "single"
         } else {
@@ -2048,6 +2061,264 @@ mod picks {
         Ok(())
     }
 
+    /// A model's hyper-connection mixes as [`hcmix`] runs them.
+    struct MixModel {
+        name: &'static str,
+        rank: usize,
+        hidden: usize,
+        /// Q8_0 planes, on the narrow arm; BF16 words, on the f32 one, otherwise.
+        q8_0: bool,
+        /// Mixes a pass.
+        mixes: f64,
+    }
+
+    const MIX_MODELS: [MixModel; 2] = [
+        MixModel {
+            name: "qwen4",
+            rank: 256,
+            hidden: 2048,
+            q8_0: true,
+            mixes: 80.0,
+        },
+        MixModel {
+            name: "fnext",
+            rank: 320,
+            hidden: 2560,
+            q8_0: false,
+            mixes: 96.0,
+        },
+    ];
+    const MIX_FORMS: [(&str, MixForm); 2] =
+        [("behind", MixForm::Behind), ("ahead", MixForm::Ahead)];
+    /// Rows of a pass, and whether its mixes read their weights from memory or, one copy over and over, from L2.
+    const MIX_ROWS: [(usize, bool); 8] = [
+        (1, true),
+        (2, true),
+        (3, true),
+        (4, true),
+        (6, true),
+        (8, true),
+        (2, false),
+        (4, false),
+    ];
+
+    /// A down or an up on the card.
+    enum MixMatrix {
+        Q8_0(DeviceTensor<u32>, DeviceTensor<u16>),
+        Bf16(DeviceTensor<u32>),
+    }
+
+    impl MixMatrix {
+        fn of(&self) -> HcMatrix<'_> {
+            match self {
+                MixMatrix::Q8_0(qs, d) => HcMatrix::Q8_0 { qs, d },
+                MixMatrix::Bf16(w) => HcMatrix::Bf16(w),
+            }
+        }
+    }
+
+    /// Two matrices of a mix and its inject rows: one copy of its weights.
+    struct MixSite {
+        down: MixMatrix,
+        up: MixMatrix,
+        inject: DeviceTensor<f32>,
+    }
+
+    /// What an arm's mixes write, its own: a combine adds to the streams in place.
+    struct MixState {
+        res: DeviceBuffer<f32>,
+        scratch: HcScratch,
+        pairs: HcPairs,
+        mixed: DeviceBuffer<f32>,
+    }
+
+    /// `n` values in -1.0..1.0, another run of them a `salt`.
+    fn mix_noise(n: usize, salt: usize) -> Vec<f32> {
+        fill_pattern_f32(n + salt).split_off(salt)
+    }
+
+    /// The host words of a `rows` by `k` matrix, which a copy of it is uploaded from.
+    enum MixWords {
+        Q8_0(Vec<u32>, Vec<u16>),
+        Bf16(Vec<u32>),
+    }
+
+    impl MixWords {
+        /// Values whose products leave the silu and the gates off their flat ends: codes at scales of 2^-12 to 2^-10, or BF16
+        /// values below 0.05.
+        fn new(q8_0: bool, rows: usize, k: usize, salt: usize) -> MixWords {
+            if q8_0 {
+                let codes = fill_pattern(rows * k / 4 + salt).split_off(salt);
+                let scales = fill_pattern(rows * k / 32 + salt).split_off(salt);
+                let half = |w: u32| ((3 + w % 3) << 10 | (w >> 8) & 0x3ff) as u16;
+                MixWords::Q8_0(codes, scales.into_iter().map(half).collect())
+            } else {
+                let high = |v: f32| (v * 0.05).to_bits() >> 16;
+                let values = mix_noise(rows * k, salt);
+                let (pairs, _) = values.as_chunks::<2>();
+                MixWords::Bf16(
+                    pairs
+                        .iter()
+                        .map(|p| high(p[0]) | high(p[1]) << 16)
+                        .collect(),
+                )
+            }
+        }
+
+        fn upload(&self, s: &CudaStream, rows: usize, k: usize) -> Result<MixMatrix, GpuError> {
+            Ok(match self {
+                MixWords::Q8_0(qs, d) => MixMatrix::Q8_0(
+                    DeviceTensor::upload(s, qs, rows, k / 4)?,
+                    DeviceTensor::upload(s, d, rows, k / 32)?,
+                ),
+                MixWords::Bf16(w) => MixMatrix::Bf16(DeviceTensor::upload(s, w, rows, k / 2)?),
+            })
+        }
+    }
+
+    /// One hyper-connection mix in the engine's form and in the ones whose weights are on their way before the launch ahead
+    /// has ended (module doc).
+    fn hcmix(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let label = |name: &str, (m, cold): (usize, bool)| {
+            format!("hcmix_{name}_m{m}{}", if cold { "" } else { "_warm" })
+        };
+        let kept = |model: &MixModel| MIX_ROWS.iter().any(|&r| o.keeps(&label(model.name, r)));
+        if !MIX_MODELS.iter().any(kept) {
+            return Ok(());
+        }
+        let gated = HcGatedKernels::load(gpu.context())?;
+        let narrow = HcNarrowKernels::load(gpu.context())?;
+        let (gated, narrow) = (&gated, &narrow);
+        for model in MIX_MODELS.iter().filter(|m| kept(m)) {
+            let (rank, hidden, wide) = (model.rank, model.hidden, STREAMS * model.hidden);
+            let geo = Geometry::new(STREAMS as u32, rank as u32, hidden as u32)
+                .map_err(|e| format!("bench_picks: {}: {e}", model.name))?;
+            let down = MixWords::new(model.q8_0, rank, wide, 1);
+            let up = MixWords::new(model.q8_0, wide, rank, 7);
+            let inject: Vec<f32> = (mix_noise(STREAMS * wide, 13).iter())
+                .map(|v| v * 0.02)
+                .collect();
+            let matrix = if model.q8_0 {
+                rank * wide + rank * wide / 16
+            } else {
+                2 * rank * wide
+            };
+            let bytes = (2 * matrix + 4 * inject.len()) as u64;
+            let sites = (0..copies(bytes))
+                .map(|_| {
+                    Ok(MixSite {
+                        down: down.upload(stream, rank, wide)?,
+                        up: up.upload(stream, wide, rank)?,
+                        inject: DeviceTensor::upload(stream, &inject, STREAMS, wide)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, GpuError>>()?;
+            let gains: Vec<f32> = mix_noise(wide, 3).iter().map(|v| 1.0 + 0.1 * v).collect();
+            let gamma = DeviceBuffer::from_host(stream, &gains)?;
+            // Column `c` on of the streams, the first combine's weights and the sub-layer's output.
+            let (starts, firsts, outs) = (
+                mix_noise(MAX_COLS * wide, 23),
+                mix_noise(MAX_COLS * STREAMS, 29),
+                mix_noise(MAX_COLS * hidden, 19),
+            );
+            let from = |c: usize| -> Result<_, GpuError> {
+                let mut scratch = HcScratch::new(stream, geo)?;
+                scratch.wgt = DeviceBuffer::from_host(stream, &firsts[c * STREAMS..])?;
+                let state = MixState {
+                    res: DeviceBuffer::from_host(stream, &starts[c * wide..])?,
+                    scratch,
+                    pairs: HcPairs::new(stream, geo, MAX_COLS)?,
+                    mixed: DeviceBuffer::zeroed(stream, MAX_COLS * hidden / 2)?,
+                };
+                let out = DeviceBuffer::from_host(stream, &outs[c * hidden..])?;
+                Ok((RefCell::new(state), out))
+            };
+            let (sites, gamma, from) = (&sites, &gamma, &from);
+            // The combine alone, then weight copy `n`'s mix over `m` columns in the form `form`.
+            let mix = move |s: &CudaStream,
+                            form: MixForm,
+                            (n, m): (usize, usize),
+                            (state, out): &(RefCell<MixState>, DeviceBuffer<f32>),
+                            y: &mut DeviceBuffer<f32>| {
+                let st = &mut *state.borrow_mut();
+                let site = &sites[n % sites.len()];
+                gated.enqueue_combine(s, &mut st.res, out, m, sink, &st.scratch)?;
+                let a = MixArgs {
+                    res: &mut st.res,
+                    before: Before::Combine { y: out },
+                    w: SiteWeights {
+                        gamma,
+                        down: site.down.of(),
+                        up: site.up.of(),
+                        inject: Some(&site.inject),
+                    },
+                    eps: 1e-6,
+                    m,
+                    fault: sink,
+                    scratch: &mut st.scratch,
+                    mixed: y,
+                };
+                if model.q8_0 {
+                    narrow.enqueue_mix_in(s, form, a, &mut st.pairs, &mut st.mixed)
+                } else {
+                    gated.enqueue_mix_in(s, form, a)
+                }
+            };
+            for (m, cold) in MIX_ROWS {
+                let label = label(model.name, (m, cold));
+                if !o.keeps(&label) {
+                    continue;
+                }
+                let states = [from(0)?, from(0)?];
+                let cands: Vec<Cand<'_>> = (MIX_FORMS.iter().zip(&states))
+                    .map(|(&(name, form), state)| {
+                        let enq: Enq<'_> = Box::new(move |s, n, y| mix(s, form, (n, m), state, y));
+                        Cand::new(name, Layout::Col, enq)
+                    })
+                    .collect();
+                // Each column mixed alone, behind its norm.
+                let oracle: Oracle<'_> = Box::new(move |s| {
+                    let mut want = Vec::with_capacity(m * hidden);
+                    for c in 0..m {
+                        let mut y = DeviceBuffer::<f32>::zeroed(s, hidden)?;
+                        mix(s, MixForm::Behind, (0, 1), &from(c)?, &mut y)?;
+                        s.synchronize()?;
+                        want.extend(y.to_host_vec(s)?.iter().map(|v| v.to_bits()));
+                    }
+                    Ok(want)
+                });
+                let cfg = Cfg {
+                    label,
+                    family: "hcmix",
+                    fields: format!(
+                        "model={} rank={rank} hidden={hidden} type={}",
+                        model.name,
+                        if model.q8_0 { "q8_0" } else { "bf16" }
+                    ),
+                    rows: hidden,
+                    m,
+                    copies: if cold { sites.len() } else { 1 },
+                    bytes,
+                    rule: "behind",
+                };
+                let us = run_cfg_with(gpu, o, &cfg, &cands, Some(&oracle))?;
+                let [behind, ahead] = us[..] else {
+                    continue;
+                };
+                let saved = behind - ahead;
+                println!(
+                    "kcal hcmix model={} m={m} weights={} behind_us={behind:.2} ahead_saved_us={saved:.2} \
+                     ahead_saved_pass_us={:.0}",
+                    model.name,
+                    if cold { "memory" } else { "l2" },
+                    saved * model.mixes
+                );
+            }
+        }
+        Ok(())
+    }
+
     const SCAN_ROWS: usize = 248_320;
     const SCAN_MS: [usize; 2] = [1, 3];
     const SCAN: [&str; 2] = ["scan_m1", "scan_m3"];
@@ -2228,6 +2499,7 @@ mod picks {
         densecols(&gpu, &o)?;
         beside(&gpu, &o)?;
         ffncols(&gpu, &o)?;
+        hcmix(&gpu, &o)?;
         headscan(&gpu, &o)?;
         Ok(())
     }

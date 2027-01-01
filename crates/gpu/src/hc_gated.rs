@@ -108,9 +108,10 @@ use cuda_device::{
 use cuda_host::cuda_module;
 use gguf::quant::GgmlType;
 use runtime::hc_gated::card::{DOWN_WARPS, NORM_THREADS, NORM_WARPS};
-use runtime::hc_gated::{Geometry, HcRefused, INSTANCES, MAX_COLS, Sizes};
+use runtime::hc_gated::{Geometry, HcRefused, INSTANCES, MAX_COLS, MixForm, Sizes, mix_form};
 use std::sync::Arc;
 
+pub mod ahead;
 mod enter;
 
 /// Streams of the instances these kernels are built for.
@@ -2060,6 +2061,22 @@ pub(crate) fn check_mix(
 pub struct HcGatedKernels {
     module: hc_kernels::LoadedModule,
     enter: enter::EnterKernels,
+    ahead: ahead::AheadKernels,
+    /// [`takes_ahead`] of the device.
+    takes_ahead: bool,
+}
+
+/// Whether the mixes of two columns or more run [`MixForm::Ahead`] on `ctx`'s device: `BLOOMERY_HC_AHEAD`, and unset on a
+/// card with its own memory. An integrated device, whose memory takes longest to answer, is not timed on them. Never on a
+/// build whose launches cannot start before the one ahead of them has ended. Load-time only.
+pub(crate) fn takes_ahead(ctx: &CudaContext) -> Result<bool, GpuError> {
+    let asked =
+        bloomery_levers::hc_ahead().map_err(|e| GpuError::plan("hc_gated::takes_ahead", e))?;
+    Ok(cfg!(bloomery_grid_wait)
+        && match asked {
+            Some(on) => on,
+            None => !crate::raw_device_integrated(ctx.cu_device())?,
+        })
 }
 
 impl HcGatedKernels {
@@ -2069,17 +2086,39 @@ impl HcGatedKernels {
         // the module above; the launchers check its launch contracts.
         let module = unsafe { crate::shared_module!(hc_kernels, ctx)? };
         let enter = enter::EnterKernels::load(ctx)?;
-        Ok(HcGatedKernels { module, enter })
+        let ahead = ahead::AheadKernels::load(ctx)?;
+        Ok(HcGatedKernels {
+            module,
+            enter,
+            ahead,
+            takes_ahead: takes_ahead(ctx)?,
+        })
     }
 
     /// Enqueue one site's mix over `m` columns: the norm (after `before`),
     /// the down, the up and mean — three launches in order on `stream`. An
     /// inject site (weights with an inject) also leaves its combine weights
     /// in the scratch for the next site's [`Before::Combine`]; the head (no
-    /// inject) leaves them as they were. Asynchronous, allocation-free,
-    /// capturable.
+    /// inject) leaves them as they were. In the form [`mix_form`] names for the
+    /// site on this device. Asynchronous, allocation-free, capturable.
     pub fn enqueue_mix(&self, stream: &CudaStream, a: MixArgs<'_>) -> Result<(), GpuError> {
+        let has = HcGatedKernels::goes_ahead(a.scratch.geo, a.w.down, a.w.up);
+        self.enqueue_mix_in(stream, mix_form(self.takes_ahead && has, a.m), a)
+    }
+
+    /// [`HcGatedKernels::enqueue_mix`] in the form `form`, the same bits in
+    /// either. [`MixForm::Ahead`] is refused by name at a site
+    /// [`HcGatedKernels::goes_ahead`] does not take.
+    pub fn enqueue_mix_in(
+        &self,
+        stream: &CudaStream,
+        form: MixForm,
+        a: MixArgs<'_>,
+    ) -> Result<(), GpuError> {
         let what = "hc_gated::enqueue_mix";
+        if form == MixForm::Ahead {
+            return self.enqueue_ahead_mix(what, stream, a);
+        }
         let geo = a.scratch.geo;
         let m = geo.cols(a.m).map_err(|e| refused(what, e))?;
         let (y, combine, init, row) = match a.before {

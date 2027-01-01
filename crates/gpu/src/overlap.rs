@@ -64,8 +64,19 @@ const EARLY: &[Early] = &[
         updates: &[10],
         ..early("gdn_conv_rows", &[1, 4, 5, 6, 10], &[0, 2, 3])
     },
+    early("hc_ahead_down_bf16_4", &[0, 1, 2], &[3]),
+    Early {
+        updates: &[3],
+        ..early("hc_ahead_norm_4", &[2], &[0, 1, 3])
+    },
+    early("hc_ahead_up_mix_bf16_4", &[0], &[1, 2, 3]),
     early("hc_narrow_down_4", &[0, 1, 2], &[3, 4]),
+    Early {
+        updates: &[3],
+        ..early("hc_narrow_norm_ahead_4", &[2], &[0, 1, 3])
+    },
     early("hc_narrow_up_mix_4", &[0, 1], &[2, 3, 4]),
+    early("hc_narrow_up_mix_ahead_4", &[0, 1], &[2, 3, 4]),
     early("iq1_m_cols4", &[0], &[1, 3]),
     early("iq1_m_cols4_two", &[0], &[1, 3]),
     early("iq1_m_cols8", &[0], &[1, 3]),
@@ -191,7 +202,12 @@ const LETS: &[(&str, &[usize])] = &[
 
 /// The entries of the two tables that read a slice of 2-byte elements, its place 1 (a Q8_0 matrix's scales); every other
 /// slice of theirs is of 4-byte ones.
-const SCALES: &[&str] = &["hc_narrow_down_4", "hc_narrow_up_mix_4", "q8_0_w8a16"];
+const SCALES: &[&str] = &[
+    "hc_narrow_down_4",
+    "hc_narrow_up_mix_4",
+    "hc_narrow_up_mix_ahead_4",
+    "q8_0_w8a16",
+];
 
 /// The bytes of an element of slice `slice` of `entry`, one of the two tables'.
 fn width(entry: &str, slice: usize) -> u64 {

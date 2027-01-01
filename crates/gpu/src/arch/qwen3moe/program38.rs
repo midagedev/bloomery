@@ -111,6 +111,7 @@ use crate::host::handoff::{Handoff, HandoffKernels, Places};
 use crate::host::run::HostRun;
 use crate::host::{BatchLeg, StepLeg};
 use crate::kv_format::KvQ8;
+use crate::l2_ask::L2Asks;
 use crate::linear::conv::{ConvArgs, ConvRows};
 use crate::linear::norm_gate::NormGateArgs;
 use crate::linear::seqs::{GdnCall, GdnRun, GdnSeq, GdnSeqsArgs};
@@ -128,7 +129,7 @@ use crate::route_steer::Steer;
 use crate::rows::RowKernels;
 use crate::site::{self, ByName, ByNameKernels, Out};
 use crate::tensor::{DeviceTensor, Window, WindowMut};
-use crate::weights::Weights;
+use crate::weights::{DevWeight, Weights};
 use crate::{Branch, Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::dflash2::FeatureTap;
@@ -327,12 +328,20 @@ pub(super) struct Kernels38 {
     pub(super) join: DenseJoinKernels,
     /// The step's routing inside its gate·up.
     pub(super) routed: super::routed::RoutedKernels,
+    /// The ask for the next layer's front that a step or a verify makes before a layer's wait for the host
+    /// ([`next_fronts`]); `None` on a load not told to ([`bloomery_levers::l2_ahead`]).
+    pub(super) asks: Option<L2Asks>,
 }
 
 impl Kernels38 {
     /// Load every module into `gpu`'s context, the by-name projections' when
-    /// `by_name` (a site reads q8_1 rows). Load-time only.
-    pub(super) fn load(gpu: &Gpu, by_name: bool) -> Result<Kernels38, GpuError> {
+    /// `by_name` (a site reads q8_1 rows), beside the walk's `asks`. Load-time
+    /// only.
+    pub(super) fn load(
+        gpu: &Gpu,
+        by_name: bool,
+        asks: Option<L2Asks>,
+    ) -> Result<Kernels38, GpuError> {
         let ctx = gpu.context();
         Ok(Kernels38 {
             q38: Q38Kernels::load(ctx)?,
@@ -355,8 +364,41 @@ impl Kernels38 {
             by: by_name.then(|| ByNameKernels::load(gpu)).transpose()?,
             join: DenseJoinKernels::load(ctx)?,
             routed: super::routed::RoutedKernels::load(ctx)?,
+            asks,
         })
     }
+}
+
+/// The weights the walk of `plans` reads behind each layer's wait for the host, up to the next layer's own go, in the
+/// order its launches read them: the next layer's two mixes, its PLE site's and its mixer's projections and its router;
+/// behind the last layer the head's mix. The shared expert and the card's experts run while the host does.
+pub(super) fn next_fronts<'w>(
+    w: &'w Weights,
+    plans: &[Layer38],
+) -> Result<Vec<Vec<&'w DevWeight>>, GpuError> {
+    let mix = |s: &HcSite| {
+        let mut names = vec![s.norm.clone(), s.down.clone()];
+        names.extend(s.inject.clone());
+        names.push(s.up.clone());
+        names
+    };
+    let front = |p: &Layer38| {
+        let mut names = mix(&p.attn_hc);
+        let sites = p.ple.iter().flat_map(PlePlan::input_sites);
+        names.extend(sites.map(str::to_owned));
+        names.extend(match &p.mixer {
+            Mixer38::Gdn(g) => g.input_sites().map(str::to_owned).to_vec(),
+            Mixer38::Qsa(q) => q.input_sites().map(str::to_owned).to_vec(),
+        });
+        names.push(p.attn_site().to_owned());
+        names.extend(mix(&p.ffn_hc));
+        names.push(p.ffn.router.clone());
+        names
+    };
+    (plans.iter().skip(1).map(front))
+        .chain([mix(&head_site())])
+        .map(|names| names.iter().map(|n| w.resident(WHAT, n)).collect())
+        .collect()
 }
 
 /// The rows a dense site reads: the f32 ones, and their BF16 pairs where the
@@ -1201,6 +1243,8 @@ impl Parts38<'_> {
     /// combine ([`Card38::enqueue_tier_join`]), else the shared add over the
     /// host's sum ([`Parts38::shared_add`]). A layer without a host leg
     /// ([`Card38::hostless`]) has no wait and fuses its card sum and shared add.
+    /// In front of a wait, the ask for what the card reads behind it
+    /// ([`next_fronts`]), on a load that makes it.
     fn step_back(
         &mut self,
         hy: &mut crate::hybrid::Hybrid<HostRun>,
@@ -1208,10 +1252,13 @@ impl Parts38<'_> {
     ) -> Result<(), GpuError> {
         let stream = self.c.gpu.stream();
         let n_tier = self.tier_k(l);
+        if n_tier == 0 && self.card.hostless(l) {
+            return self.shared_add(l, None);
+        }
+        if let Some(asks) = &self.c.k.asks {
+            asks.enqueue(stream, l)?;
+        }
         if n_tier == 0 {
-            if self.card.hostless(l) {
-                return self.shared_add(l, None);
-            }
             let b = hy.boundary();
             b.enqueue_back_of(stream, 0, l)?;
             return self.shared_add(l, Some(b.hsum_of(0)?));

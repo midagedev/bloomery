@@ -2479,6 +2479,19 @@ pub(crate) struct Held<const LOOK: usize> {
     vb: [[[u32; 4]; 2]; LOOK],
 }
 
+impl<const LOOK: usize> Held<LOOK> {
+    /// What a warp that walks no row holds.
+    #[inline(always)]
+    pub(crate) fn none() -> Held<LOOK> {
+        Held {
+            da: [0; LOOK],
+            db: [0; LOOK],
+            va: [[[0; 4]; 2]; LOOK],
+            vb: [[[0; 4]; 2]; LOOK],
+        }
+    }
+}
+
 /// Issues the loads of [`Held`]: [`w8a16_walk`]'s arguments of the same names.
 ///
 /// # Safety

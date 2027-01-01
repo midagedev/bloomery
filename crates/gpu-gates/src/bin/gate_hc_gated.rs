@@ -82,6 +82,19 @@
 //!     head's mix the same band; a NaN in one column raises the site, leaves
 //!     that column's `mixed` all NaN and the others' bits; a site of rank 320
 //!     refused by name before any launch.
+//! 12. ahead: the two forms of a mix (`MixForm`) leave the same bits in every
+//!     output and the same fault at 1 to 8 columns, over BF16 sites of rank 320
+//!     and streams of 2560 and of rank 256 and streams of 2048, and over the
+//!     narrow arm's Q8_0 site, pairs included: an inject site after an init,
+//!     after a combine and after one from a later row (not the narrow arm,
+//!     which takes none), with a NaN in its last column, and the head, which
+//!     leaves the weights as they were. Three sites and the head in a row, the
+//!     rows of each the `y` of the next, leave one launch by one's bits when
+//!     captured in either form, every launch of `MixForm::Ahead` but the first
+//!     starting under the one before it on a build for sm_90 or later, and the
+//!     arm's own pick is that form from two columns on, where the device and
+//!     `BLOOMERY_HC_AHEAD` allow it. A Q8_0 site of rank 320 in that form is
+//!     refused by name.
 //!
 //! A BF16 site (down and up in their words, `HcMatrix::Bf16`, values on
 //! the Q8_0 site's ranges) runs clauses 1, 2, 3 and 8 again: its down and
@@ -128,7 +141,8 @@ mod gate {
     use gguf::quant::{GgmlType, Q8Block, bf16_bits_to_f32, fp32_to_bf16_bits, half_to_f32};
     use runtime::hc_gated::card::{self, Act};
     use runtime::hc_gated::{
-        Geometry, HcRefused, LO_BAND, MAX_COLS, MIXED_BAND, MixWeights, XN_BAND, combine, mix_ref,
+        Geometry, HcRefused, LO_BAND, MAX_COLS, MIXED_BAND, MixForm, MixWeights, XN_BAND, combine,
+        mix_ref,
     };
 
     const S: usize = 4;
@@ -288,15 +302,20 @@ mod gate {
         /// The BF16 site: down values on `±2^-4` and up values on `±1`,
         /// the Q8_0 site's ranges.
         fn new_bf16(gpu: &Gpu, seed: u64) -> Result<Site, GateError> {
-            let st = gpu.stream();
-            let (dw, down) = bf16_rows(R * WIDE, 1.0 / 16.0, seed ^ 0xd0d0);
-            let (uw, up) = bf16_rows(WIDE * R, 1.0, seed ^ 0x0909);
+            Site::ranked_bf16(gpu, seed, (R, D))
+        }
+
+        /// [`Site::new_bf16`] at rank `r` for streams of `d` values.
+        fn ranked_bf16(gpu: &Gpu, seed: u64, (r, d): (usize, usize)) -> Result<Site, GateError> {
+            let (st, wide) = (gpu.stream(), S * d);
+            let (dw, down) = bf16_rows(r * wide, 1.0 / 16.0, seed ^ 0xd0d0);
+            let (uw, up) = bf16_rows(wide * r, 1.0, seed ^ 0x0909);
             let planes = Planes::Bf16 {
-                down: DeviceTensor::upload(st, &dw, R, WIDE / 2)?,
-                up: DeviceTensor::upload(st, &uw, WIDE, R / 2)?,
-                view: DeviceTensor::upload(st, &dw, R * S, D / 2)?,
+                down: DeviceTensor::upload(st, &dw, r, wide / 2)?,
+                up: DeviceTensor::upload(st, &uw, wide, r / 2)?,
+                view: DeviceTensor::upload(st, &dw, r * S, d / 2)?,
             };
-            Site::with(gpu, (seed, D), card::f32_dot, planes, (down, up))
+            Site::with(gpu, (seed, d), card::f32_dot, planes, (down, up))
         }
 
         fn weights(&self, inject: bool) -> SiteWeights<'_> {
@@ -403,7 +422,7 @@ mod gate {
         scratch: HcScratch,
     }
 
-    /// Everything one mix leaves, read back, for its `m` columns.
+    /// Everything one mix leaves, read back, for its `m` columns; `pairs` NaN but for a narrow mix.
     struct Out {
         res: Vec<f32>,
         xn: Vec<f32>,
@@ -412,15 +431,54 @@ mod gate {
         lo: Vec<f32>,
         wgt: Vec<f32>,
         mixed: Vec<f32>,
+        pairs: Vec<f32>,
         fault: Option<Fault>,
     }
 
-    /// What a mix starts from: nothing, or `y` for a combine or an init.
+    /// What a mix starts from: nothing, or `y` for a combine, with the weights from a row on, or an init.
     #[derive(Clone, Copy)]
     enum Pre<'a> {
         Plain,
         Combine(&'a [f32]),
+        From(&'a [f32], usize),
         Init(&'a [f32]),
+    }
+
+    /// The launches of a mix: the f32 arm's in its own pick or in a form, or the narrow arm's.
+    enum By<'a> {
+        Arm,
+        Form(MixForm),
+        Narrow(&'a HcNarrowKernels, &'a mut HcPairs, Option<MixForm>),
+    }
+
+    impl<'a> By<'a> {
+        /// The narrow arm's launches over `pairs` where `narrow` names it, else the f32 arm's, in the form `form` or, at
+        /// `None`, the arm's own pick.
+        fn of(
+            (narrow, pairs): (Option<&'a HcNarrowKernels>, &'a mut HcPairs),
+            form: Option<MixForm>,
+        ) -> By<'a> {
+            match (narrow, form) {
+                (Some(k), form) => By::Narrow(k, pairs, form),
+                (None, Some(form)) => By::Form(form),
+                (None, None) => By::Arm,
+            }
+        }
+
+        /// Enqueue `a`, a narrow mix's pairs into `pairs`.
+        fn enqueue(
+            &mut self,
+            (hc, st): (&HcGatedKernels, &CudaStream),
+            a: MixArgs<'_>,
+            pairs: &mut DeviceBuffer<f32>,
+        ) -> Result<(), GpuError> {
+            match self {
+                By::Arm => hc.enqueue_mix(st, a),
+                By::Form(form) => hc.enqueue_mix_in(st, *form, a),
+                By::Narrow(k, p, None) => k.enqueue_mix(st, a, p, pairs),
+                By::Narrow(k, p, Some(form)) => k.enqueue_mix_in(st, *form, a, p, pairs),
+            }
+        }
     }
 
     impl Pre<'_> {
@@ -428,7 +486,9 @@ mod gate {
         fn y_on(self, st: &CudaStream) -> Result<Option<DeviceBuffer<f32>>, GateError> {
             Ok(match self {
                 Pre::Plain => None,
-                Pre::Combine(y) | Pre::Init(y) => Some(DeviceBuffer::from_host(st, y)?),
+                Pre::Combine(y) | Pre::From(y, _) | Pre::Init(y) => {
+                    Some(DeviceBuffer::from_host(st, y)?)
+                }
             })
         }
 
@@ -436,6 +496,7 @@ mod gate {
         fn before<'b>(self, y: Option<&'b DeviceBuffer<f32>>) -> Before<'b> {
             match (self, y) {
                 (Pre::Combine(_), Some(y)) => Before::Combine { y },
+                (Pre::From(_, row), Some(y)) => Before::CombineFrom { y, row },
                 (Pre::Init(_), Some(y)) => Before::Init { y },
                 _ => Before::Plain,
             }
@@ -450,25 +511,35 @@ mod gate {
         pre: Pre<'_>,
         m: usize,
     ) -> Result<Out, GateError> {
+        mix_by(c, &mut By::Arm, (site, inject), res, pre, m)
+    }
+
+    /// [`mix`] by the launches `by`.
+    fn mix_by(
+        c: &mut Ctx,
+        by: &mut By<'_>,
+        (site, inject): (&Site, bool),
+        res: &[f32],
+        pre: Pre<'_>,
+        m: usize,
+    ) -> Result<Out, GateError> {
         let st = c.gpu.stream();
         let z = c.geo.sizes(m);
         let mut res_d = DeviceBuffer::from_host(st, res)?;
         let mut mixed_d = DeviceBuffer::from_host(st, &vec![f32::NAN; z.mixed])?;
+        let mut pairs_d = DeviceBuffer::from_host(st, &vec![f32::NAN; z.mixed / 2])?;
         let y_d = pre.y_on(st)?;
-        let before = pre.before(y_d.as_ref());
-        c.hc.enqueue_mix(
-            st,
-            MixArgs {
-                res: &mut res_d,
-                before,
-                w: site.weights(inject),
-                eps: EPS,
-                m,
-                fault: c.gpu.unlabelled_sink(),
-                scratch: &mut c.scratch,
-                mixed: &mut mixed_d,
-            },
-        )?;
+        let a = MixArgs {
+            res: &mut res_d,
+            before: pre.before(y_d.as_ref()),
+            w: site.weights(inject),
+            eps: EPS,
+            m,
+            fault: c.gpu.unlabelled_sink(),
+            scratch: &mut c.scratch,
+            mixed: &mut mixed_d,
+        };
+        by.enqueue((&c.hc, st), a, &mut pairs_d)?;
         let s = &c.scratch;
         let out = Out {
             res: res_d.to_host_vec(st)?,
@@ -478,6 +549,7 @@ mod gate {
             lo: s.lo.to_host_vec(st)?[..z.lo].to_vec(),
             wgt: s.wgt.to_host_vec(st)?[..z.wgt].to_vec(),
             mixed: mixed_d.to_host_vec(st)?,
+            pairs: pairs_d.to_host_vec(st)?,
             fault: c.gpu.take_fault()?,
         };
         Ok(out)
@@ -528,6 +600,7 @@ mod gate {
         ok &= check_wide(&mut c, &bf16)?;
         ok &= check_wide_forms(&mut c, &bf16)?;
         ok &= check_overflow(&mut c)?;
+        ok &= check_ahead(&mut c, &site, &bf16)?;
         ok &= no_local_depot(&[
             "hc_gated_norm_4",
             "hc_gated_down_4x320",
@@ -546,8 +619,13 @@ mod gate {
             "hc_gated_up_mma_mix_4",
             "hc_gated_up_mma_mix_4_bf16",
             "hc_gated_down_mma_4",
+            "hc_ahead_norm_4",
+            "hc_ahead_down_bf16_4",
+            "hc_ahead_up_mix_bf16_4",
+            "hc_narrow_norm_ahead_4",
             "hc_narrow_down_4",
             "hc_narrow_up_mix_4",
+            "hc_narrow_up_mix_ahead_4",
             // PIN(2026-10-23): bf16_mma_gemm_columns is gone: bf16_mma_gemm keeps every
             // cell to its own row and column, so the HC prompt products run it.
             "bf16_mma_gemm",
@@ -566,7 +644,8 @@ mod gate {
              each column its own, a NaN raised; the norm at hidden 4352 the rule's bits in \
              both arms; the narrow tensor-core arm's streams and weights the f32 arm's bits, its \
              mix within the BF16 operands' band, each column its own; a BF16 site the same over \
-             its widened values; no local depot"
+             its widened values; the launches ahead of their waits the same bits at 1 to 8 columns, \
+             alone and captured in a row; no local depot"
         );
         Ok(())
     }
@@ -1374,6 +1453,244 @@ mod gate {
             verdict(pass)
         );
         Ok(ok)
+    }
+
+    // ------------------------------------------- 12. the launches ahead of their waits
+
+    /// Clause 12 (module doc): the refusal, the BF16 site of the file's shape, `bf16`, then the sites of the other shape
+    /// with the context's geometry and scratch swapped in and restored.
+    fn check_ahead(c: &mut Ctx, q8_0: &Site, bf16: &Site) -> Result<bool, GateError> {
+        let res = activations(WIDE, 1, 0x0c10);
+        let by = &mut By::Form(MixForm::Ahead);
+        let named = mix_by(c, by, (q8_0, true), &res, Pre::Plain, 1)
+            .is_err_and(|e| e.to_string().contains("run BF16 sites"));
+        println!("ahead[refuse:q8_0] by name {}", verdict(named));
+        let mut ok = named & forms_lines(c, "bf16_320x2560", bf16, None)?;
+        let geo = Geometry::new(S as u32, NARROW_R as u32, NARROW_D as u32)?;
+        let scratch = HcScratch::new(c.gpu.stream(), geo)?;
+        let geo0 = std::mem::replace(&mut c.geo, geo);
+        let scratch0 = std::mem::replace(&mut c.scratch, scratch);
+        let mut lines = || -> Result<bool, GateError> {
+            let shape = (NARROW_R, NARROW_D);
+            let bf16 = Site::ranked_bf16(&c.gpu, 0x38c0_0006, shape)?;
+            let ok = forms_lines(c, "bf16_256x2048", &bf16, None)?;
+            let q8_0 = Site::ranked(&c.gpu, 0x38c0_0007, shape)?;
+            let k = HcNarrowKernels::load(c.gpu.context())?;
+            Ok(ok & forms_lines(c, "narrow_256x2048", &q8_0, Some(&k))?)
+        };
+        let lines = lines();
+        c.geo = geo0;
+        c.scratch = scratch0;
+        ok &= lines?;
+        Ok(ok)
+    }
+
+    /// Whether `a` and `b` are one run of values: the same bits, any NaN a NaN.
+    fn alike(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len()
+            && (a.iter().zip(b))
+                .all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan())
+    }
+
+    /// Whether this build's launches can start before the one ahead of them has ended: a target of sm_90 or later.
+    fn starts_early() -> bool {
+        bloomery_gpu::BUILD_TARGET
+            .and_then(|t| t.strip_prefix("sm_"))
+            .map(|t| t.trim_end_matches(|c: char| !c.is_ascii_digit()))
+            .and_then(|t| t.parse::<u32>().ok())
+            .is_some_and(|sm| sm >= 90)
+    }
+
+    /// [`check_ahead`]'s lines of `site` on the context's geometry, by the narrow arm where `narrow` names it.
+    fn forms_lines(
+        c: &mut Ctx,
+        name: &str,
+        site: &Site,
+        narrow: Option<&HcNarrowKernels>,
+    ) -> Result<bool, GateError> {
+        let (d, wide) = (c.geo.d(), c.geo.wide());
+        let res = activations(wide, MAX_COLS, 0x0c11);
+        let y = activations(d, MAX_COLS, 0x0c12);
+        let mut pairs = HcPairs::new(c.gpu.stream(), c.geo, MAX_COLS)?;
+        let (behind, ahead) = (Some(MixForm::Behind), Some(MixForm::Ahead));
+        let device = bloomery_levers::hc_ahead()?;
+        let device = device.map_or_else(
+            || bloomery_gpu::device_integrated(0).map(|integrated| !integrated),
+            Ok,
+        )?;
+        let raised = Some(Fault::at(LAYER_NONE, SITE));
+        let mut ok = true;
+        for m in 1..=MAX_COLS {
+            let (r, y) = (&res[..m * wide], &y[..m * d]);
+            let mut bad = r.to_vec();
+            bad[(m - 1) * wide + 2 * d + 77] = f32::NAN;
+            let mut cases = vec![
+                ("init", r, Pre::Init(y), true),
+                ("combine", r, Pre::Combine(y), true),
+                ("nan", &bad[..], Pre::Combine(y), true),
+                ("head", r, Pre::Combine(y), false),
+            ];
+            if narrow.is_none() {
+                cases.push(("from", r, Pre::From(y, MAX_COLS - m), true));
+            }
+            let mut parted = Vec::new();
+            for (case, r, pre, inject) in cases {
+                let mut left = Vec::new();
+                for form in [behind, ahead] {
+                    // Every column's weights, which a combine reads and the head leaves.
+                    let first = mix_by(
+                        c,
+                        &mut By::of((narrow, &mut pairs), behind),
+                        (site, true),
+                        &res,
+                        Pre::Plain,
+                        MAX_COLS,
+                    )?;
+                    let o = mix_by(
+                        c,
+                        &mut By::of((narrow, &mut pairs), form),
+                        (site, inject),
+                        r,
+                        pre,
+                        m,
+                    )?;
+                    let fault = (first.fault, o.fault) == (None, raised.filter(|_| case == "nan"));
+                    let kept = inject || alike(&o.wgt, &first.wgt[..o.wgt.len()]);
+                    if !(fault && kept) {
+                        parted.push(format!("{case}: fault or weights"));
+                    }
+                    left.push(o);
+                }
+                let (a, b) = (&left[0], &left[1]);
+                for (output, a, b) in [
+                    ("res", &a.res, &b.res),
+                    ("xn", &a.xn, &b.xn),
+                    ("down_parts", &a.dpart, &b.dpart),
+                    ("inject_parts", &a.ipart, &b.ipart),
+                    ("lo", &a.lo, &b.lo),
+                    ("wgt", &a.wgt, &b.wgt),
+                    ("mixed", &a.mixed, &b.mixed),
+                    ("pairs", &a.pairs, &b.pairs),
+                ] {
+                    if !alike(a, b) {
+                        parted.push(format!("{case}: {output}"));
+                    }
+                }
+            }
+            let (one, _) = chain(
+                c,
+                &mut By::of((narrow, &mut pairs), behind),
+                site,
+                (r, y),
+                (m, false),
+            )?;
+            let (graph, _) = chain(
+                c,
+                &mut By::of((narrow, &mut pairs), behind),
+                site,
+                (r, y),
+                (m, true),
+            )?;
+            let (held, shape) = chain(
+                c,
+                &mut By::of((narrow, &mut pairs), ahead),
+                site,
+                (r, y),
+                (m, true),
+            )?;
+            let (picked, pick) = chain(
+                c,
+                &mut By::of((narrow, &mut pairs), None),
+                site,
+                (r, y),
+                (m, true),
+            )?;
+            let rows = [&graph, &held, &picked].map(|o| bits_equal(o, &one));
+            let early = if starts_early() { CHAIN - 1 } else { 0 };
+            let form = m > 1 && device && starts_early();
+            // Of a mix's launches the narrow down alone is one of both forms.
+            let own = CHAIN - if narrow.is_some() { CHAIN / 3 } else { 0 };
+            let shaped = shape == (CHAIN, early, own)
+                && (pick.0, pick.2) == (CHAIN, if form { own } else { 0 });
+            let pass = parted.is_empty() && rows == [true; 3] && shaped;
+            ok &= pass;
+            println!(
+                "ahead[{name}:m{m}] outputs that part {parted:?}; four in a row against one launch by one, captured: \
+                 behind {} ahead {} the arm's pick {}; launches, started early, the form's own: ahead {shape:?} (want \
+                 {:?}), the pick {pick:?} (the form {form}) {}",
+                rows[0],
+                rows[1],
+                rows[2],
+                (CHAIN, early, own),
+                verdict(pass)
+            );
+        }
+        Ok(ok)
+    }
+
+    /// Launches of [`chain`]: four mixes of three.
+    const CHAIN: usize = 12;
+    /// A graph's launches, those that start early and those of entries [`MixForm::Ahead`] alone runs.
+    type Launches = (usize, usize, usize);
+
+    /// An inject site's mix after an init, two more after a combine of the rows the mix before left, and the head's after
+    /// another, from the streams `res` and the embedding `y`: what each mixed, then the last streams, weights and pairs.
+    /// One launch by one, or as the last of four replays of one graph, whose [`Launches`] it gives (none of the first).
+    fn chain(
+        c: &mut Ctx,
+        by: &mut By<'_>,
+        site: &Site,
+        (res, y): (&[f32], &[f32]),
+        (m, captured): (usize, bool),
+    ) -> Result<(Vec<f32>, Launches), GateError> {
+        let z = c.geo.sizes(m);
+        let (gpu, hc, scratch) = (&c.gpu, &c.hc, &mut c.scratch);
+        let st = gpu.stream();
+        let y = DeviceBuffer::from_host(st, y)?;
+        let mut streams = DeviceBuffer::from_host(st, res)?;
+        let mut pairs = DeviceBuffer::<f32>::zeroed(st, z.mixed / 2)?;
+        let mut mixed = (0..CHAIN / 3)
+            .map(|_| DeviceBuffer::<f32>::zeroed(st, z.mixed))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut shape = (0, 0, 0);
+        let mut one = |st: &CudaStream, i: usize| -> Result<(), GpuError> {
+            let (done, rest) = mixed.split_at_mut(i);
+            let a = MixArgs {
+                res: &mut streams,
+                before: match done.last() {
+                    None => Before::Init { y: &y },
+                    Some(y) => Before::Combine { y },
+                },
+                w: site.weights(rest.len() > 1),
+                eps: EPS,
+                m,
+                fault: gpu.unlabelled_sink(),
+                scratch: &mut *scratch,
+                mixed: &mut rest[0],
+            };
+            by.enqueue((hc, st), a, &mut pairs)
+        };
+        if captured {
+            let graph = gpu.capture(|st| (0..CHAIN / 3).try_for_each(|i| one(st, i)))?;
+            for _ in 0..4 {
+                graph.launch(st)?;
+            }
+            st.synchronize()?;
+            let nodes = graph.nodes()?;
+            let entries = nodes.iter().filter_map(|n| n.kernel.as_ref());
+            let own = entries.filter(|k| k.name.contains("_ahead_")).count();
+            shape = (graph.node_count(), graph.overlapped(), own);
+        } else {
+            (0..CHAIN / 3).try_for_each(|i| one(st, i))?;
+        }
+        let mut left = Vec::new();
+        for b in mixed.iter().chain([&streams, &scratch.wgt, &pairs]) {
+            left.extend(b.to_host_vec(st)?);
+        }
+        if let Some(f) = gpu.take_fault()? {
+            return Err(format!("ahead: four mixes in a row raised {f}").into());
+        }
+        Ok((left, shape))
     }
 
     // ------------------------------------------------------ 8. the wide arm
