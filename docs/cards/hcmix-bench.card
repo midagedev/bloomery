@@ -15,6 +15,10 @@
 # holding the down's rows 3.12/1.94/4.96/11.08; Qwen4 1.85/2.19/2.37/2.11 (old 9.45/9.68/10.05/11.57), its norm alone
 # 1.82/1.67/1.67/1.06. Out of L2 at 2/4 rows: 1.40/6.43, 1.94/5.51, 1.51/1.85, 1.19/1.11. The term is 3.12, under the band:
 # the asking form is the engine's from 2 rows on (`runtime::hc_gated::mix_form`), the other two are not built any more.
+# OUTCOME: at 2 rows 3.12 (holding) and 2.19 (asking) fall in decide-below, which asks for a trace. None was taken: the A/B of the
+# whole server decided it. [measured] u23, RTX 5090, 3 first requests an arm, BLOOMERY_HC_AHEAD off -> on, prose/code/Korean/8k
+# tok/s: Flash-Next 202/311/147/200 -> 211/328/155/215, its verify at 8 rows 18.39 -> 17.25 ms; Qwen4 483/832/319/564 ->
+# 494/866/346/607 with equal texts.
 kind: profile
 question: does a mix whose matrices are asked for under its norm cost the memory's time and no more?
 term: the larger of ask_saved_us and hold_saved_us in `kcal hcmix model=fnext m=2 weights=memory`, RTX 5090 (just bench-picks

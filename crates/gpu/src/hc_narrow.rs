@@ -518,7 +518,8 @@ mod hc_narrow_kernels {
 
     /// [`hc_narrow_up_mix_4`]'s values, its waits for memory one: the down's sums of the whole bottleneck and the lane's
     /// normed values are asked for together, before the first of them is used, and four more warps a block share the
-    /// bottleneck's work and leave.
+    /// bottleneck's work and leave. From `w8a16_held` on it is that entry's text, written out in both: whether one inlined body
+    /// keeps each entry's registers and spill, only a device build's scan shows.
     #[kernel]
     #[allow(
         clippy::needless_range_loop,

@@ -22,6 +22,9 @@ pass, the mean over that count's passes, so a table's lines sum to its pass:
 With a second trace the kernel table is the second's moves less the first's. --predict reads lines `NAME ROWS US` and
 puts them beside the pass, a part or a kind of that name. The tracer's launch calls take longer, so a wait is longer
 than the engine's own. Read-only.
+
+Without --site, a kernel named `hc_` that the default holds neither as a site's nor as none's is an error: its time would
+go to another line of the table.
 """
 import argparse
 import os
@@ -34,7 +37,9 @@ from collections import Counter, defaultdict
 
 WAIT = 2000
 KINDS = ["attn=qsa_|gqa_flash", "ffn=router", "gdn=gdn_"]
-SITE = r"hc_(gated|narrow)_(norm|down|up)"
+SITE = r"hc_(gated|narrow|ahead)_(norm|down|up|enter|lo|mix)"
+# The hyper-connection launches that belong to no site: they go with what runs around them.
+NO_SITE = r"hc_gated_combine"
 
 
 def load(path):
@@ -104,6 +109,10 @@ def passes(path, rows, least, site, kinds):
         if x is None or x % blocks:
             sys.exit(f"nsys-verify.py: {path}: a pass of {len(g)} kernels whose rows --rows {prefix}:{blocks} does not "
                      f"give ({'no such kernel' if x is None else f'{x} blocks'})")
+        odd = {n for _, _, n, _ in g if n.startswith("hc_") and not site.search(n) and not re.match(NO_SITE, n)}
+        if site.pattern == SITE and odd:
+            sys.exit(f"nsys-verify.py: {path}: {', '.join(sorted(odd))}: no hyper-connection launch this tool knows "
+                     "(SITE or NO_SITE names it, or --site says what opens a site)")
         out[x // blocks].append(one(g, site, kinds))
     if not out:
         sys.exit(f"nsys-verify.py: {path}: no cuGraphLaunch of {least} kernels or more (--pass-kernels, or a trace "
@@ -195,13 +204,32 @@ def self_test():
         write(path, [("cuGraphLaunch", two), ("cuGraphLaunch", three), ("cuLaunchKernel", two),
                      ("cuGraphLaunch", two[:3])])
         by = passes(path, ("embed_rows", 8), 4, re.compile(SITE), kinds)
+
+        def renamed(a, b):
+            """The kinds of `two` with the kernel `a` named `b`, or the error's text."""
+            p = os.path.join(d, b + ".sqlite")
+            write(p, [("cuGraphLaunch", [(s, e, n.replace(a, b), x) for s, e, n, x in two])])
+            try:
+                return passes(p, ("embed_rows", 8), 4, re.compile(SITE), kinds)[2][0]["kind"]
+            except SystemExit as e:
+                return str(e)
+
+        # A site's first launch in each form, and a name no form has.
+        norms = {n: renamed("hc_narrow_norm_4", n) for n in
+                 ("hc_ahead_norm_4", "hc_narrow_norm_ahead_4", "hc_gated_norm_4", "hc_gated_enter_4x256")}
+        odd, alone = renamed("hc_narrow_norm_4", "hc_novel_norm_4"), renamed("gdn_conv", "hc_gated_combine_4")
     got = by[2][0]
     unit = lambda k, v: v if k == "n gaps" else v / 1e3
     bad = [(w, k, got[w][k]) for w, d in want.items() for k, v in d.items()
            if (got[w][k] if w == "count" else unit(k, got[w][k])) != v]
     if [(r, len(ps)) for r, ps in by.items()] != [(2, 1), (3, 1)]:
         bad.append(("rows", {r: len(ps) for r, ps in by.items()}))
-    n = sum(map(len, want.values())) + 3
+    bad += [(n, k) for n, k in norms.items() if k != got["kind"]]
+    if "hc_novel_norm_4" not in odd:
+        bad.append(("an unknown hc_ launch", odd))
+    if not isinstance(alone, Counter) or alone["site"] != got["kind"]["site"]:
+        bad.append(("a combine alone", alone))
+    n = sum(map(len, want.values())) + 3 + len(norms) + 2
     if set(got["kind"]) != set(want["kind"]):
         bad.append(("kinds", set(got["kind"])))
     whole = got["part"]["runs"] + got["part"]["gaps"] == sum(got["kind"].values())

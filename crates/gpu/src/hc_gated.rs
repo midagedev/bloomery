@@ -108,7 +108,9 @@ use cuda_device::{
 use cuda_host::cuda_module;
 use gguf::quant::GgmlType;
 use runtime::hc_gated::card::{DOWN_WARPS, NORM_THREADS, NORM_WARPS};
-use runtime::hc_gated::{Geometry, HcRefused, INSTANCES, MAX_COLS, MixForm, Sizes, mix_form};
+use runtime::hc_gated::{
+    Geometry, HcRefused, INSTANCES, MAX_COLS, MixForm, Sizes, may_go_ahead, mix_form,
+};
 use std::sync::Arc;
 
 pub mod ahead;
@@ -2066,17 +2068,13 @@ pub struct HcGatedKernels {
     takes_ahead: bool,
 }
 
-/// Whether the mixes of two columns or more run [`MixForm::Ahead`] on `ctx`'s device: `BLOOMERY_HC_AHEAD`, and unset on a
-/// card with its own memory. An integrated device, whose memory takes longest to answer, is not timed on them. Never on a
-/// build whose launches cannot start before the one ahead of them has ended. Load-time only.
+/// Whether the mixes of two columns or more run [`MixForm::Ahead`] on `ctx`'s device ([`may_go_ahead`] of
+/// `BLOOMERY_HC_AHEAD`, this build and the device). Load-time only.
 pub(crate) fn takes_ahead(ctx: &CudaContext) -> Result<bool, GpuError> {
-    let asked =
-        bloomery_levers::hc_ahead().map_err(|e| GpuError::plan("hc_gated::takes_ahead", e))?;
-    Ok(cfg!(bloomery_grid_wait)
-        && match asked {
-            Some(on) => on,
-            None => !crate::raw_device_integrated(ctx.cu_device())?,
-        })
+    let what = "hc_gated::takes_ahead";
+    let asked = bloomery_levers::hc_ahead().map_err(|e| GpuError::plan(what, e))?;
+    let own_memory = !crate::raw_device_integrated(ctx.cu_device())?;
+    may_go_ahead(asked, cfg!(bloomery_grid_wait), own_memory).map_err(|e| GpuError::plan(what, e))
 }
 
 impl HcGatedKernels {

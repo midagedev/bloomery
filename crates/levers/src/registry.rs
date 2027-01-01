@@ -861,13 +861,17 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         name: HC_AHEAD,
         class: Class::A,
         kind: Kind::OnOff,
-        default: Unset::Means("`on` on a card with its own memory, `off` on an integrated device"),
+        default: Unset::Means(
+            "`on` on a card with its own memory in a build for sm_90 or later, else `off`",
+        ),
         doc: "Whether a Qwen3.8 or Qwen4 hyper-connection mix over 2 to 8 rows whose down and up are BF16, or on the narrow \
               arm Q8_0, runs the launches that have their weights on their way before the launch ahead of them has ended \
-              (`crates/gpu/src/hc_gated/ahead.rs`, `hc_narrow.rs`): `on` is those, on a build for sm_90 or later; `off` \
-              the ones that start behind their norm, the same-binary arm. Both write the same bits. A mix of one row, \
-              one of F32-read Q8_0 matrices and a prompt's ubatches run the same launches either way. Read where the \
-              mix's kernels are loaded.",
+              (`crates/gpu/src/hc_gated/ahead.rs`, `hc_narrow.rs`): `on` is those; `off` the ones that start \
+              behind their norm, the same-binary arm. Both write the same bits. A build for an arch below sm_90, where no \
+              launch can start before the one ahead of it has ended, always runs `off` and refuses `on` by name when the \
+              mix's kernels are loaded, where this is read. BLOOMERY_OVERLAP=off leaves the launches of `on` in place and \
+              takes the overlap away: each starts once the one ahead of it has ended. A mix of one row, one of F32-read \
+              Q8_0 matrices and a prompt's ubatches run the same launches either way.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

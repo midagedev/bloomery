@@ -585,7 +585,7 @@ mod ahead_kernels {
                 6 => down_rows::<6, 8>(w, xn, at, fault, &mut dpart),
                 7 => down_rows::<7, 8>(w, xn, at, fault, &mut dpart),
                 8 => down_rows::<8, 8>(w, xn, at, fault, &mut dpart),
-                _ => {}
+                _ => fault.raise(SITE),
             }
         }
     }
@@ -642,7 +642,7 @@ mod ahead_kernels {
             match rank {
                 320 => up_ahead::<RANK>(w, ins, geo, fault, outs, lo_s),
                 256 => up_ahead::<RANK_256>(w, ins, geo, fault, outs, lo_s),
-                _ => {}
+                _ => fault.raise(SITE),
             }
         }
     }
@@ -806,6 +806,38 @@ mod tests {
         (0..n)
             .map(|i| 0x3a00_3a00 | (noise(i) & 0x80ff_80ff))
             .collect()
+    }
+
+    /// An up of a rank it has no arm for raises the mix's fault, and one of a rank it has raises none. Mutant: the last arm
+    /// of `hc_ahead_up_mix_bf16_4` left empty.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_rank_without_an_arm_raises_the_fault() {
+        let gpu = Gpu::new().expect("card");
+        let stream = gpu.stream();
+        let k = AheadKernels::load(gpu.context())
+            .expect("the kernels")
+            .module;
+        let (hidden, m) = (2048usize, 2usize);
+        let w = bf16_words(STREAMS * RANK * hidden / 2);
+        let w = DeviceBuffer::from_host(stream, &w).expect("the words");
+        let floats = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n).expect("a buffer of floats");
+        let x = floats(m * STREAMS * hidden);
+        let (mut lo, mut wgt) = (floats(m * RANK), floats(m * STREAMS));
+        let mut mixed = floats(m * hidden);
+        for (rank, want) in [(RANK, None), (192, Some(SITE as u32)), (RANK_256, None)] {
+            let cfg = LaunchConfig1D::new((hidden / UP_WARPS) as u32, UP_THREADS, 0);
+            let prep = k.prepare_hc_ahead_up_mix_bf16_4(cfg).expect("the up");
+            let (r, h, mu, sink) = (rank as u32, hidden as u32, m as u32, gpu.unlabelled_sink());
+            let (lo, wgt, mixed) = (&mut lo, &mut wgt, &mut mixed);
+            k.hc_ahead_up_mix_bf16_4(
+                stream, &prep, &w, &x, &x, &x, r, h, mu, 0, sink, lo, wgt, mixed,
+            )
+            .expect("its launch");
+            stream.synchronize().expect("its end");
+            let got = gpu.take_fault().expect("the fault word").map(|f| f.code);
+            assert_eq!(got, want, "rank {rank}");
+        }
     }
 
     /// Each launch of the mix behind a slow launch whose values are what it reads of the launches before it

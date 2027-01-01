@@ -79,6 +79,24 @@ pub const fn mix_form(ahead: bool, m: usize) -> MixForm {
     }
 }
 
+/// Whether the mixes of a load may go [`MixForm::Ahead`]: as `asked`, and unasked on a card with memory of its own, the
+/// only kind the form is timed on. `early` says whether the build's launches can start before the one ahead of them has
+/// ended; without that the form has nothing to run under, so a load that asks for it there is refused.
+///
+/// # Errors
+/// [`HcRefused::NotEarly`].
+pub const fn may_go_ahead(
+    asked: Option<bool>,
+    early: bool,
+    own_memory: bool,
+) -> Result<bool, HcRefused> {
+    match asked {
+        Some(true) if !early => Err(HcRefused::NotEarly),
+        Some(on) => Ok(on),
+        None => Ok(early && own_memory),
+    }
+}
+
 /// A shape or a launch the host rules refuse, by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HcRefused {
@@ -88,6 +106,9 @@ pub enum HcRefused {
     Hidden { hidden: u32 },
     /// A launch of `m` columns, outside `1..=MAX_COLS`.
     Cols { m: usize },
+    /// [`MixForm::Ahead`] asked for on a build whose launches cannot start
+    /// before the one ahead of them has ended.
+    NotEarly,
 }
 
 impl fmt::Display for HcRefused {
@@ -111,6 +132,12 @@ impl fmt::Display for HcRefused {
             HcRefused::Cols { m } => write!(
                 f,
                 "gated-residual hyper-connections: a launch of {m} columns, not 1..={MAX_COLS}"
+            ),
+            HcRefused::NotEarly => write!(
+                f,
+                "BLOOMERY_HC_AHEAD=on: this build is for an arch below sm_90, whose launches \
+                 cannot start before the one ahead of them has ended; unset or `off` runs the \
+                 mixes that wait"
             ),
         }
     }
@@ -666,6 +693,23 @@ mod tests {
         assert_eq!(forms(true).next(), Some(MixForm::Behind));
         assert!(forms(true).skip(1).all(|f| f == MixForm::Ahead));
         assert!(forms(false).all(|f| f == MixForm::Behind));
+    }
+
+    /// Unasked, a load's mixes go ahead on a card with its own memory and a build that can; asked, as asked, but for `on` where
+    /// the build cannot, which is refused by the lever's name. Mutants: that refusal as `Ok(false)`; `early` or
+    /// `own_memory` left out of the unasked case.
+    #[test]
+    fn a_build_that_cannot_go_ahead_refuses_to_be_asked() {
+        for own in [true, false] {
+            assert_eq!(may_go_ahead(None, true, own), Ok(own));
+            assert_eq!(may_go_ahead(None, false, own), Ok(false));
+            for on in [true, false] {
+                assert_eq!(may_go_ahead(Some(on), true, own), Ok(on));
+            }
+            assert_eq!(may_go_ahead(Some(false), false, own), Ok(false));
+            let e = may_go_ahead(Some(true), false, own).expect_err("a build below sm_90");
+            assert!(e.to_string().starts_with("BLOOMERY_HC_AHEAD=on: "), "{e}");
+        }
     }
 
     #[test]
