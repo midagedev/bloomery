@@ -130,8 +130,8 @@ use super::narrow_tap::{NarrowSite, NarrowTaps38};
 use super::plan::beta_alpha;
 use super::plan38::{self, GDN, Geo38, Kind38, Layer38, Shape38, geo, router};
 use super::program38::{
-    Ctx38, HeadSide, Kernels38, PLE_ARRIVAL_NODES, Parts38, Pass38, RowsCopy, STEP_MEMOPS, Seqs38,
-    SlotSeq38, Step38, Verify38, seq_launches, step_launches, verify_launches,
+    Arrival38, Ctx38, HeadSide, Kernels38, PLE_ARRIVAL_NODES, Parts38, Pass38, RowsCopy,
+    STEP_MEMOPS, Seqs38, SlotSeq38, Step38, Verify38, seq_launches, step_launches, verify_launches,
 };
 use super::scratch::{Io, KvPlanes, LANE, LaneWord, PassRecord, RecStore, RopeRows, StepParams};
 use super::scratch38::{
@@ -1471,14 +1471,6 @@ struct WalkSide38<'a> {
     plant: &'a mut Option<Plant>,
 }
 
-/// An open end mark's take, and where its copies run: on the engine stream,
-/// each behind the layer that wrote the store, for a unit of a walk of whole
-/// layers; else on the marker's ([`EndMarker`]).
-struct EndMark {
-    open: checkpoint::Pending,
-    inline: bool,
-}
-
 /// Where a gate plants a call's failure ([`Body38::plant_before_launch`],
 /// [`Body38::plant_after_launch`]): once its plan and copies are made and
 /// before its launch, or once its chain has run and its host legs been
@@ -1575,6 +1567,8 @@ pub struct Body38 {
     k: Kernels38,
     /// The stream every walk's shared expert runs on beside its card leg.
     branch: Branch,
+    /// The stream a step's or a verify's PLE rows arrive on, and their products run on, ahead of the PLE layer.
+    ple_branch: Branch,
     /// The slot map's card copy, and the card leg over its card experts. The
     /// host tier holds the host copy, and its residency machine, when it runs
     /// one, this `Arc`: the buffer lives until both let go.
@@ -1760,7 +1754,7 @@ pub struct Body38 {
     /// A prompt call's checkpoint at the end of a ubatch, opened before the
     /// ubatch walks ([`Body38::open_end_mark`]) and sealed at the mark
     /// ([`Body38::take_mark`]).
-    end_mark: Option<EndMark>,
+    end_mark: Option<checkpoint::Pending>,
     /// Where an open end mark's copies run, made at its first use.
     marker: Option<EndMarker>,
     /// What a sequence state of this load belongs to.
@@ -1824,6 +1818,15 @@ fn experts_make_room(why: &str) -> Result<(), GpuError> {
             KvHost::Experts.name()
         ),
     ))
+}
+
+/// The positions a sequence that ends with its stores at `held` reached, the plan's `floor` at the least:
+/// stores that stand nowhere ([`LOST`]) hold no row a reset keeps pages for.
+fn reached(floor: usize, held: u32) -> usize {
+    match held {
+        LOST => floor,
+        held => floor.max(held as usize),
+    }
 }
 
 /// The last of the positions `from..to` that `holds` is true of, by bisection: it is true of `from`, and
@@ -2788,6 +2791,7 @@ impl Body38 {
             pass_hsum,
             k: Kernels38::load(gpu, by_any)?,
             branch: Branch::new(gpu.stream_handle())?,
+            ple_branch: Branch::new(gpu.stream_handle())?,
             slots,
             card,
             tier,
@@ -2906,7 +2910,7 @@ impl Body38 {
     }
 
     /// The captured step's nodes ([`super::program38`]'s launches and the PLE
-    /// rows' arrival at each PLE site, [`StagedRows`]), how many of them are
+    /// rows' arrival for each PLE site, [`StagedRows`]), how many of them are
     /// stream memory-operation batches (the go and the wait of each layer
     /// with a host leg, [`Card38::hostless`], and each arrival's wait), and
     /// how many are copies (each arrival's row, and a draft tap's that copies:
@@ -3828,7 +3832,7 @@ impl Body38 {
 
     /// The captured verify's nodes at `m` rows: its walk's launches
     /// ([`super::program38`]'s count) and its PLE rows' arrival
-    /// ([`PLE_ARRIVAL_NODES`]) at each PLE site.
+    /// ([`PLE_ARRIVAL_NODES`]) for each PLE site.
     #[must_use]
     pub fn verify_launches(&self, m: usize) -> usize {
         let sites = self.plans.iter().filter(|p| p.ple.is_some()).count();
@@ -4095,23 +4099,19 @@ impl Body38 {
             return Ok(());
         }
         self.settle(stream)?;
-        let Some(open) = self.open_mark(stream, to)? else {
-            return Ok(());
-        };
-        if self.marker.is_none() {
-            match EndMarker::new(stream, self.plans.len()) {
-                Ok(m) => self.marker = Some(m),
-                Err(e) => {
-                    self.ckpt.abandon(stream, open)?;
-                    return Err(e);
-                }
-            }
-        }
-        self.end_mark = Some(EndMark {
-            open,
-            inline: false,
-        });
+        self.copy_stream(stream)?;
+        self.end_mark = self.open_mark(stream, to)?;
         Ok(())
+    }
+
+    /// The stream a prompt's checkpoints leave the card on, the marker's ([`EndMarker`]), which the first
+    /// call makes.
+    fn copy_stream(&mut self, stream: &CudaStream) -> Result<Arc<CudaStream>, GpuError> {
+        let marker = match self.marker.take() {
+            Some(m) => m,
+            None => EndMarker::new(stream, self.plans.len())?,
+        };
+        Ok(Arc::clone(&self.marker.insert(marker).copy))
     }
 
     /// The take of a checkpoint at `to`, opened ahead of the walk that leaves
@@ -4163,8 +4163,7 @@ impl Body38 {
     /// open mark.
     fn copy_end_mark(&mut self) -> Result<(), GpuError> {
         let owners = self.mark_owners()?;
-        let (Some(EndMark { open, .. }), Some(m)) = (self.end_mark.as_mut(), self.marker.as_ref())
-        else {
+        let (Some(open), Some(m)) = (self.end_mark.as_mut(), self.marker.as_ref()) else {
             return Ok(());
         };
         let lane = self.lane.lane();
@@ -4200,12 +4199,11 @@ impl Body38 {
         &mut self,
         stream: &CudaStream,
         pos: u32,
-        EndMark { open, inline }: EndMark,
+        open: checkpoint::Pending,
         hist: History,
         edit: impl FnOnce(&mut [&mut [f32]]) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
-        let marker = self.marker.as_ref().filter(|_| !inline);
-        let copy = marker.map_or(stream, |m| &*m.copy);
+        let copy = self.marker.as_ref().map_or(stream, |m| &*m.copy);
         if open.at() != pos {
             let at = open.at();
             self.ckpt.abandon(copy, open)?;
@@ -4258,11 +4256,11 @@ impl Body38 {
     /// An open end mark given back ([`Checkpoints::abandon`]): its ubatch
     /// failed before the mark, or the mark was refused.
     fn drop_end_mark(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
-        let Some(EndMark { open, inline }) = self.end_mark.take() else {
+        let Some(open) = self.end_mark.take() else {
             return Ok(());
         };
-        let marker = self.marker.as_ref().filter(|_| !inline);
-        self.ckpt.abandon(marker.map_or(stream, |m| &*m.copy), open)
+        let copy = self.marker.as_ref().map_or(stream, |m| &*m.copy);
+        self.ckpt.abandon(copy, open)
     }
 
     /// The target's final hidden row at `pos` ([`Hidden::Target`]'s
@@ -5537,6 +5535,7 @@ impl Body38 {
                 card,
                 tier: None,
                 each: false,
+                arrival: None,
             },
         };
         let mut leg = BatchLeg::new(gpu.stream(), hybrid, pass_hsum, PASS_ROWS);
@@ -6228,14 +6227,16 @@ impl GpuModel<Body38> {
         let start = self.pos();
         let history = self.body_parts(WHAT_P)?.2.hybrid.call_history(start);
         let tapped = sink.is_some();
-        let next = heat_call(
+        // What a call of whole layers leaves behind it, the lent slots' way back and the pick of the
+        // card's experts, waits for the next call ([`Body38::settle_bulk`]), not for this one's token.
+        heat_call(
             self,
             history,
             |m, returns| m.stream_begin(resolved, tokens.len(), (returns, tapped)),
             |m| m.feed_marked(tokens, resolved, sink, head),
             |m, kept, ok| {
                 let (gpu, _, body) = m.body_parts(WHAT_P)?;
-                let back = body.end_whole(gpu);
+                let back = body.end_whole(gpu, ok);
                 let ended = m.stream_end(kept).and(back);
                 if !ok {
                     // A unit that failed past its launch recorded rows its
@@ -6248,10 +6249,7 @@ impl GpuModel<Body38> {
                 }
                 ended
             },
-        )?;
-        let (gpu, _, body) = self.body_parts(WHAT_P)?;
-        body.reseat_behind(gpu.stream())?;
-        Ok(next)
+        )
     }
 
     /// The card bytes the plan's K/V floor still counts for the planned slots but
@@ -8067,7 +8065,7 @@ impl Body38 {
             return Ok(within);
         }
         let floor = self.kv_floor.unwrap_or(0).min(self.ctx);
-        let reach = floor.max(self.held as usize);
+        let reach = reached(floor, self.held);
         let past = self.planes_past(reach);
         let free = self.card_free(self.kv_levers.keep)?;
         let spare = past + free.saturating_sub(self.kv_levers.keep.margin);
@@ -8267,7 +8265,8 @@ impl ChainBody for Body38 {
     /// stands drained by the readback of the step before; a run of several
     /// tokens waits here for each step's walk). Once it is sent the step is
     /// launched ([`Body38::launch`]) and its PLE rows are due: they arrive at
-    /// its PLE site, delivered once the walk is enqueued
+    /// its PLE site or, where the site's products run ahead of it, beside the
+    /// layer before ([`super::program38`]), delivered once the walk is enqueued
     /// ([`Body38::deliver_ple`]), so their read runs under the walk's launch
     /// and the layers before the site. What follows enqueues or replays its
     /// chain.
@@ -8381,6 +8380,7 @@ impl ChainBody for Body38 {
             ctx,
             plant,
             ple_arrival,
+            ple_branch,
             ..
         } = self;
         let prog = Step38 {
@@ -8411,9 +8411,12 @@ impl ChainBody for Body38 {
                 card,
                 tier: tier.as_mut(),
                 each: false,
+                arrival: Some(Arrival38 {
+                    rows: ple_arrival,
+                    branch: ple_branch.walk(),
+                }),
             },
             head,
-            arrival: &*ple_arrival,
         };
         let mut leg = StepLeg::new(gpu.stream(), hybrid);
         prog.walk(&mut leg)?;
@@ -8962,8 +8965,8 @@ impl Body38 {
 impl TierBody for Body38 {
     type Experts = HostRun;
 
-    /// The slots the last long prompt lent hold their experts again
-    /// ([`Body38::settle_bulk`]).
+    /// The slots the last long prompt lent hold their experts again, and the card's experts are those
+    /// it chose ([`Body38::settle_bulk`]).
     fn residency_ready(&mut self) -> Result<(), GpuError> {
         self.settle_bulk()
     }
@@ -8995,8 +8998,9 @@ impl TierBody for Body38 {
     }
 
     /// A launched step's or verify's PLE rows delivered first
-    /// ([`Body38::deliver_ple`]): the host legs its walk serves come after
-    /// its PLE site.
+    /// ([`Body38::deliver_ple`]), then the host legs its walk serves: every leg
+    /// from the PLE site's layer on waits for the rows, in either place the
+    /// walk takes them.
     fn serve_chain(&mut self, chain: Chain) -> Result<(), GpuError> {
         let delivered = self.deliver_ple();
         let served = self.hybrid.serve_captured_of(chain);
@@ -9010,11 +9014,12 @@ impl Body38 {
     /// stores stand: the ids checked as a prompt's are, the PLE rows named,
     /// the arrival's flag lowered, the record copied to the pass arena, then
     /// the verify launched ([`Body38::launch`]) and left waiting for its
-    /// commit and for its PLE rows, which arrive at its PLE site
-    /// ([`StagedRows`]): the host reads and delivers them once the walk is
-    /// enqueued ([`Body38::deliver_ple`]), so their read runs under the
-    /// layers before the site. Its graph's launch follows this plan with no
-    /// body call between. Refused by name
+    /// commit and for its PLE rows, which arrive at its PLE site or, where the
+    /// site's products run ahead of it, beside the layer before
+    /// ([`super::program38`], [`StagedRows`]): the host reads and delivers them
+    /// once the walk is enqueued ([`Body38::deliver_ple`]), so their read runs
+    /// under the layers before the site. Its graph's launch follows this plan
+    /// with no body call between. Refused by name
     /// before anything moves: a slot map with a routed expert on a tier card
     /// ([`MapCheck::refuse`]), another row count, the taps armed, a verify
     /// already waiting, a position other than the stores' or past them, an
@@ -9090,6 +9095,7 @@ impl Body38 {
             stores,
             ple_ring,
             ple_arrival,
+            ple_branch,
             rope,
             seq_rope,
             a,
@@ -9133,10 +9139,13 @@ impl Body38 {
                 card,
                 tier: tier.as_mut(),
                 each: true,
+                arrival: Some(Arrival38 {
+                    rows: ple_arrival,
+                    branch: ple_branch.walk(),
+                }),
             },
             head,
             copies: Vec::new(),
-            arrival: Some(&*ple_arrival),
         };
         let mut leg = StepLeg::new(gpu.stream(), hybrid);
         prog.walk(&mut leg)?;
@@ -9214,8 +9223,9 @@ fn lost(what: &'static str, pos: u32) -> GpuError {
     )
 }
 
-/// Where an end mark's copies run ([`Body38::copy_end_mark`]): a stream of
-/// their own and an event a layer the walk records ([`WideParts::done`]).
+/// Where a prompt's checkpoints leave the card: a stream of their own, and for
+/// a ubatch's end mark ([`Body38::copy_end_mark`]) an event a layer its walk
+/// records ([`WideParts::done`]).
 struct EndMarker {
     copy: Arc<CudaStream>,
     done: Vec<CudaEvent>,
@@ -9711,10 +9721,10 @@ impl Body38 {
                 card,
                 tier: tier.as_mut(),
                 each: !kept_whole(rows),
+                arrival: None,
             },
             head,
             copies,
-            arrival: None,
         };
         let mut leg = StepLeg::new(gpu.stream(), hybrid);
         prog.walk(&mut leg)?;
@@ -10026,6 +10036,26 @@ mod tests {
         for (lacks, unmade, want) in [(vec![0, 3], 0, 3), (vec![0, 3], 2, 19), (vec![], 1, 8)] {
             assert_eq!(floors_to_come(lacks.into_iter(), unmade, 8), want);
         }
+    }
+
+    /// The reset behind a walk that failed part-way gives the experts their room back like any other whose
+    /// sequence ran without it: its stores stand nowhere, which is no position past every one.
+    ///
+    /// FAIL-first: [`super::LOST`] read as a position reds the last row of the first check, and the room's
+    /// answer is then `u32::MAX` positions to keep the pages of.
+    #[test]
+    fn stores_that_stand_nowhere_reached_the_floor() {
+        use super::{LOST, LentRoom, reached};
+        use model::placement::elastic::LENT_STEPS;
+        for (held, want) in [(9_000, 9_000), (100, 4_096), (LOST, 4_096)] {
+            assert_eq!(reached(4_096, held), want, "the stores at {held}");
+        }
+        const PAGES: u64 = 64 << 21;
+        let mut lent = LentRoom::default();
+        lent.took(PAGES);
+        (0..LENT_STEPS).for_each(|_| lent.ran());
+        let keeps = lent.ended(reached(4_096, LOST) as u64, PAGES);
+        assert_eq!(keeps, Some(4_096));
     }
 
     /// The bisection stops at the last position its rule holds of: the first, one inside, the last.

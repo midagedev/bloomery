@@ -53,7 +53,10 @@
 //!   wait) and the rest kernels, and the program's own count
 //!   (`Body38::step_launches`) is the same; the selecting layers are every
 //!   fourth ([`qsa_layers`]); the stores' bytes equal their derivation from
-//!   the header ([`store_bytes`]).
+//!   the header ([`store_bytes`]). The step and the verifies run the PLE site's
+//!   key and value products at the site, in the one chain, as the header's Q8_0
+//!   weights say ([`PleSite::holds`]; `gate_qwen4exp_narrow`'s are BF16 and run
+//!   ahead of it).
 //! - (p) one program: the batch set's five tokens as five graph steps, as
 //!   five eager steps (the taps armed) and as one eager pass of five rows
 //!   through the batch port (`Prompt38::Pass`), each from a reset with every
@@ -354,8 +357,16 @@
 //!   that lends its own experts' slots with every K/V plane on the host. The id, the last logits, every
 //!   store, the stores behind a cut to the checkpoint inside the call and a draft's tapped rows are those
 //!   of the ubatches of a load whose card holds every expert, bit for bit; the lent slots hold their
-//!   experts' bytes again; and a loan, a copy or a card that falls short is told by name
-//!   (`shared/whole_layers38.rs`, where the clause's parts are listed).
+//!   experts' bytes again; and a loan, a copy or a card that falls short is told by name. On a load whose
+//!   experts make way for the planes (`BLOOMERY_KV_HOST=experts`) the walk runs over the slots they left,
+//!   its id, last logits and rows the same (`shared/whole_layers38.rs`, where the clause's parts are
+//!   listed).
+//! - (bk-mtp) the same prompt on two loads that draft by the shared MTP file, one whose card holds every
+//!   expert and one that lends its slots: behind two walks the target's final rows after every unit, the
+//!   draft's store and its first window are the whole card's ubatches', bit for bit, and the rounds behind
+//!   them say a plain run's ids (`shared/whole_draft38.rs`).
+//! - (bk2) alone under `--two-segments FILE`, a file of eight layers (`tools/ref/synth-qwen4.py --deep`): the
+//!   walks a load arms by itself, two segments ahead in its experts' own slots, which four layers cannot lend.
 //! - (r) refusals: `Prompt38::parse` takes `step`, `pass`, `gemm` and `auto`
 //!   and refuses any other name by name; the image placeholder
 //!   the header's image placeholder (`ple.image_token_id`) as a step, as a pass and as a ubatch is refused by name
@@ -444,6 +455,10 @@ mod gate_card;
 mod narrow38;
 
 #[cfg(feature = "gpu")]
+#[path = "shared/ple_site.rs"]
+mod ple_site;
+
+#[cfg(feature = "gpu")]
 #[path = "shared/q38_arch.rs"]
 mod q38_arch;
 
@@ -454,6 +469,10 @@ mod q38_oracle;
 #[cfg(feature = "gpu")]
 #[path = "shared/qwen38_open.rs"]
 mod qwen38_open;
+
+#[cfg(feature = "gpu")]
+#[path = "shared/quiet.rs"]
+mod quiet;
 
 #[cfg(feature = "gpu")]
 #[path = "shared/whole_layers38.rs"]
@@ -469,6 +488,7 @@ mod gate {
         print_layers, rel, same_bits, second, set_open, tap, tap_at, tie_numbers, worst_off_path,
     };
     use crate::narrow38::{self, Narrow};
+    use crate::ple_site::PleSite;
     use crate::q38_oracle::{FLIP_ERR_CAP, FREE_BAND, IkRoute, route_flips};
     use crate::qwen38_open::{Open38, Opened38, PlanFacts, Planned38};
 
@@ -689,6 +709,7 @@ mod gate {
         plan_levers: PlanLevers,
         shape: Shape,
         narrow: Narrow,
+        ple: PleSite,
         n_expert: usize,
     }
 
@@ -783,6 +804,7 @@ mod gate {
         let inputs = PlanInputs::describe(&file)?;
         let shape = crate::q38_arch::shape_of(&inputs.spec, &file)?;
         let narrow = Narrow::of(&shape, &file);
+        let ple = PleSite::of(&shape, &file)?;
         // The load reserves its stores' page rounding out of the card budget
         // (`Open38::plan`); the header's budget was planned without it.
         let page = bloomery_gpu_gates::generate::stage_page(card()?)?;
@@ -796,6 +818,7 @@ mod gate {
             plan_levers,
             shape,
             narrow,
+            ple,
             n_expert,
         };
         if CFG.set(cfg).is_err() {
@@ -1036,6 +1059,7 @@ mod gate {
             residency: Residency::Off,
             kv,
             kv_host,
+            mtp: None,
         }
         .plan(file)?;
         let p = planned.facts();
@@ -1103,7 +1127,8 @@ mod gate {
         let kernel = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_KERNEL;
         let memop = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_BATCH_MEM_OP;
         let memcpy = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_MEMCPY;
-        let ([k, b, c], other) = count_kinds(&m.step_graph_nodes()?, [kernel, memop, memcpy]);
+        let list = m.step_graph_nodes()?;
+        let ([k, b, c], other) = count_kinds(&list, [kernel, memop, memcpy]);
         let arrivals = shape().arrivals();
         let want_memops = memops() + arrivals;
         let pass = nodes == want_nodes
@@ -1122,6 +1147,9 @@ mod gate {
             verdict(pass)
         );
         ok &= pass;
+        ok &= cfg()
+            .ple
+            .holds("step", m, (&list, &m.step_graph_waits()?))?;
         Ok(ok)
     }
 
@@ -1199,6 +1227,7 @@ mod gate {
             residency: Residency::Off,
             kv: KvQ8::F16,
             kv_host,
+            mtp: None,
         }
         .plan(open_split()?)?
         .open()?
@@ -1529,6 +1558,7 @@ mod gate {
             residency: Residency::Off,
             kv: KvQ8::F16,
             kv_host,
+            mtp: None,
         }
         .plan(open_split()?)?
         .open()?
@@ -1993,6 +2023,7 @@ mod gate {
                 residency: Residency::Off,
                 kv: KvQ8::F16,
                 kv_host: word,
+                mtp: None,
             }
             .plan(open_split()?)?
             .open()?
@@ -2107,6 +2138,7 @@ mod gate {
             residency: Residency::Off,
             kv: KvQ8::F16,
             kv_host: KvHost::Spill,
+            mtp: None,
         }
         .plan(open_split()?)?
         .open()?
@@ -3304,7 +3336,7 @@ mod gate {
     /// batch mem ops (the layers' `want_memops` and each PLE rows' arrival's
     /// wait), its copies (each arrival's), its argmax and handoff launches: one
     /// of the routed slots' count a layer, but for the `fused` layers whose
-    /// gate·up reads the router's ids.
+    /// gate·up reads the router's ids; and where its PLE products run.
     fn verify_structure<const T: usize>(
         m: &mut Qwen38Model,
         (want, want_memops): (usize, usize),
@@ -3342,7 +3374,11 @@ mod gate {
              {}",
             verdict(ok)
         );
-        Ok(ok)
+        let waits = m.rows_graph_waits::<T>()?;
+        let ple = cfg()
+            .ple
+            .holds(&format!("verify T={T}"), m, (&list, &waits))?;
+        Ok(ok & ple)
     }
 
     /// One verify of `T` rows kept to `k`, against `refs[k − 1]`: the case,
@@ -5919,6 +5955,7 @@ mod gate {
                     residency: Residency::Off,
                     kv: KvQ8::F16,
                     kv_host: bloomery_levers::KvHost::Off,
+                    mtp: None,
                 }
                 .plan(open_split()?)?
                 .open()
@@ -6921,6 +6958,7 @@ mod gate {
             residency: Residency::Off,
             kv: KvQ8::F16,
             kv_host: bloomery_levers::KvHost::Off,
+            mtp: None,
         }
         .plan(open_split()?)?
         .facts()
@@ -8085,8 +8123,27 @@ mod gate {
     const KV_YIELD_CLAUSE: &str =
         "(kvy) an idle slot's pages, a spilled slot's reset and a round with no capture: same bits";
 
+    /// The file `--two-segments FILE` names, for a run of clause (bk2) alone; `None` with no argument.
+    fn two_segments() -> Result<Option<std::path::PathBuf>, GateError> {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        match args.as_slice() {
+            [] => Ok(None),
+            [flag, file] if flag == "--two-segments" => Ok(Some(file.into())),
+            _ => {
+                Err(format!("usage: gate_qwen4exp_e2e [--two-segments FILE], not {args:?}").into())
+            }
+        }
+    }
+
     pub fn run() -> Result<(), GateError> {
+        if let Some(file) = two_segments()? {
+            let host = bloomery_levers::at_main(&[])?.host();
+            let ok = crate::whole_layers38::two_segments(&file, host)?;
+            println!("{}", tier::tally_line());
+            return if ok { Ok(()) } else { Err(checks_failed()) };
+        }
         let mut ok = init()?;
+        bloomery_gpu_gates::pin_step_thread("gate_qwen4exp_e2e")?;
         let mut m = open(Experts::Host)?;
         tier::sc("(s) structure: the header's layer kinds, store bytes and node counts")?;
         ok &= structure(&mut m, nodes_decode())?;
@@ -8100,6 +8157,7 @@ mod gate {
         tier::sc("(p) one program: graph = eager = pass, reset clears")?;
         let (paths_ok, eager) = paths(&mut m, &toks)?;
         ok &= paths_ok;
+        ok &= bloomery_gpu_gates::launches_as_served(m.gpu());
         let vocab = m.body("run")?.vocab();
         tier::sc("(c) free: every route tap the top ten of its own logits")?;
         let (free_ok, firsts) = free(&man, &eager, vocab)?;
@@ -8147,6 +8205,8 @@ mod gate {
         ok &= snapshot_prefix(&mut m, &prefill_of(D1K)?)?;
         tier::sc("(r) refusals")?;
         ok &= refusals(&mut m)?;
+        // Every replay of the load, the steps launched ahead among them.
+        ok &= bloomery_gpu_gates::launches_as_served(m.gpu());
         drop(m);
         tier::sc(KV_CLAUSE)?;
         ok &= kv_q8(&toks, &mut ties)?;

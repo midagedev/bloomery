@@ -1,0 +1,13 @@
+[package]
+name = "bloomery-warp-sim"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "A warp of 32 lanes on the host, for tests that run a kernel's own source without a card"
+
+[lib]
+name = "warp_sim"
+
+[lints]
+workspace = true

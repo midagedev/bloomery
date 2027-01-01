@@ -18,7 +18,9 @@
 //!   tile; the walk's rows hold the forms their sites read and no other
 //!   ([`site::DenseActs`]);
 //! - the router the ubatch instance of the 512-expert router, in runs of
-//!   [`ROUTE_ROWS`] tokens, bit for bit the fused launch for each token;
+//!   [`ROUTE_ROWS`] tokens: bit for bit the fused launch for each token, but
+//!   over a BF16 weight on the tensor cores the same products added in another
+//!   order ([`gated`]);
 //! - the routed experts the slot map puts on the card, on a layer with card
 //!   experts, the card route ([`CardRoute38`]): per run of [`ROUTE_ROWS`]
 //!   tokens, or of the whole unit on a plan that gave the route that run
@@ -45,8 +47,8 @@
 //! - the selecting layer's rows the prefill flash while `qsa::scored` says a
 //!   row selects nothing (every key below its count), the selection and the
 //!   prefill flash over each row's list in runs of the arena's selection rows
-//!   (`scratch38::select_run`: as many as the plan's selection bytes hold at
-//!   the load's cache) from the first row that selects; the pool pass over every row first, so a pool some row of the
+//!   (`scratch38::select_run`: of the counts the plan's selection bytes hold at
+//!   the load's cache, the one that fills the attention launch's waves best) from the first row that selects; the pool pass over every row first, so a pool some row of the
 //!   unit completes is written before any row selects; both flashes store
 //!   each value under its sigmoid gate (the `_gated` entries, the out gate
 //!   in the flash's store);
@@ -1035,13 +1037,23 @@ struct RunRows38 {
     down: Down38,
 }
 
+/// Where the frames and the arrivals of a run's fused gate and up launch lie, which hold from one launch
+/// to the next.
+enum Frames {
+    /// Allocations of the load's: other scratches use the run's room between two launches.
+    Own,
+    /// The run's room, its alone while a call lends it: nothing of the card is asked for, and
+    /// [`RunRows38::clear`] goes ahead of the first launch.
+    Room,
+}
+
 impl RunRows38 {
     /// The buffers of runs of `run` tokens over `card`'s card experts, the GEMMs'
     /// rows cut from `cells`, a room, and `words`, the ids and the two sets of
     /// places, and `down` as given.
     fn new(
         stream: &CudaStream,
-        cells: &mut Cells<'_>,
+        (cells, frames): (&mut Cells<'_>, Frames),
         (geo, run): (Geo38, usize),
         card: &Card38,
         ([ids, sel, bsel], down): ([DeviceBuffer<u32>; 3], Down38),
@@ -1055,11 +1067,15 @@ impl RunRows38 {
         let room = cells
             .room()
             .ok_or(GpuError::state(WHAT, "a card route's run over a room"))?;
-        let act = if all_nvfp4 {
-            GemmAct32::cut_gate_up_output(stream, room, slots, geo.ff)?
-        } else {
-            let downs = card.routed_types().map(|(_, down)| down);
-            GemmAct32::cut_routed_for(room, slots, geo.ff, downs)?
+        let act = match frames {
+            Frames::Own if all_nvfp4 => GemmAct32::cut_gate_up_output(stream, room, slots, geo.ff)?,
+            Frames::Room if all_nvfp4 => {
+                GemmAct32::lend_gate_up_output(stream, room, slots, geo.ff)?
+            }
+            Frames::Own | Frames::Room => {
+                let downs = card.routed_types().map(|(_, down)| down);
+                GemmAct32::cut_routed_for(room, slots, geo.ff, downs)?
+            }
         };
         let fused = act.has_native_form() && all_nvfp4;
         let product_cells = if fused { 0 } else { slots * geo.ff };
@@ -1097,7 +1113,8 @@ impl RunRows38 {
         })
     }
 
-    /// Every buffer of such runs from `room`, of a route with no expert tier.
+    /// Every buffer of such runs from `room`, of a route with no expert tier: no byte is the card's own, so
+    /// a room of no memory counts them ([`CardRoute38::run_bytes`]).
     fn lent(
         stream: &CudaStream,
         room: &mut Rooms,
@@ -1108,7 +1125,18 @@ impl RunRows38 {
         let cells = &mut Cells::of(stream, room);
         let words = [cells.take(slots)?, cells.take(slots)?, cells.take(slots)?];
         let down = Down38::take(cells, card.whole_down_store(), slots * geo.hidden)?;
-        RunRows38::new(stream, cells, (geo, run), card, (words, down))
+        RunRows38::new(
+            stream,
+            (cells, Frames::Room),
+            (geo, run),
+            card,
+            (words, down),
+        )
+    }
+
+    /// What lent rows must not hold ahead of their first launch, which goes on `stream` behind this.
+    fn clear(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        self.act.clear_arrivals(stream)
     }
 
     /// Device bytes.
@@ -1310,7 +1338,7 @@ impl RouteX {
 }
 
 /// One GEMM batch of a route pass over `map` — the batch's places, a
-/// host-mapped row of a landing batch ([`LandBatch`]) or the card's own map
+/// card row of a landing batch ([`LandBatch`]) or the card's own map
 /// copy for the whole of a pass nothing batched — with the engine stream
 /// `stream` waiting `wait` first (the batch's landed event; `None` for a
 /// batch nothing lands in): the places into `sel`, `geo::N_USED + 1` columns
@@ -1433,7 +1461,13 @@ impl CardRoute38 {
         };
         Ok(CardRoute38 {
             geo,
-            own: RunRows38::new(stream, cells, (geo, run), card, (words, down))?,
+            own: RunRows38::new(
+                stream,
+                (cells, Frames::Own),
+                (geo, run),
+                card,
+                (words, down),
+            )?,
             acc: DeviceBuffer::zeroed(stream, rows * geo.hidden)?,
             tsel: tiered
                 .then(|| DeviceBuffer::zeroed(stream, rows * geo.n_used))
@@ -1501,14 +1535,15 @@ impl CardRoute38 {
         Some(run.min(rows)).filter(|&n| n > self.own.run)
     }
 
-    /// The bytes of a room the rows of runs of `run` tokens take.
+    /// The bytes of a room the rows of runs of `run` tokens take. Asks the card for nothing and waits for
+    /// nothing: every long call sizes its room, on a card with none free too.
     pub(super) fn run_bytes(
         &self,
         stream: &CudaStream,
         card: &Card38,
         run: usize,
     ) -> Result<usize, GpuError> {
-        // SAFETY: the rows are dropped with no launch enqueued over them.
+        // SAFETY: the rows are dropped with no launch enqueued over them, and [`RunRows38::clear`] not called.
         unsafe {
             Rooms::bytes_of(stream.context(), |room| {
                 RunRows38::lent(stream, room, (self.geo, run), card)
@@ -1531,7 +1566,9 @@ impl CardRoute38 {
             WHAT,
             "a card route armed for a walk's wider runs",
         ))?;
-        whole.rows = Some(RunRows38::lent(stream, room, (geo, run), card)?);
+        let mut rows = RunRows38::lent(stream, room, (geo, run), card)?;
+        rows.clear(stream)?;
+        whole.rows = Some(rows);
         Ok(())
     }
 
@@ -3352,7 +3389,8 @@ fn qsa(
                 cells_view(attn, r * g.attn(), n * g.attn()),
             )
         };
-        c.k.qsa.enqueue_select(
+        // The last row's keys are the most one of the run sees.
+        c.k.qsa.enqueue_select_live(
             stream,
             SelectArgs {
                 q: &qi,
@@ -3367,6 +3405,7 @@ fn qsa(
                 fault: sink,
                 scratch: &mut q.sel,
             },
+            u.pos0 + r + n,
         )?;
         c.k.prefill.enqueue_256_p12_sel_gated(
             stream,

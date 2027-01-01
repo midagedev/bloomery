@@ -2765,7 +2765,7 @@ impl SwapMachine {
         let call_returned = (0..layers.len())
             .map(|_| ctx.new_event_with_flags(None))
             .collect::<Result<Vec<_>, _>>()?;
-        let land = LandRows::new(ctx, layers.len(), n_expert)?;
+        let land = LandRows::new(stream, layers.len(), n_expert)?;
         // The lane starts last: from here the machine's drop owns it, and
         // nothing can fail between. A lending machine's lane also starts the
         // threads that hint the expert reads it issues.
@@ -5578,19 +5578,21 @@ impl SwapMachine {
             .ok_or_else(|| GpuError::protocol(WHAT, format!("layer {layer} outside the map")))?
             .store(order.len() as u64, Ordering::Release);
         {
-            let live = self.land.row_mut(i, 0);
+            let live = self.land.row_mut(i, 0)?;
             live.copy_from_slice(&places);
             for f in picks {
                 live[f.evict as usize] = HOST;
             }
             for b in 0..batches {
-                let row = self.land.row_mut(i, b + 1);
+                let row = self.land.row_mut(i, b + 1)?;
                 row.fill(HOST);
                 for &(j, s) in &order[b * per..order.len().min((b + 1) * per)] {
                     row[picks[j].admit as usize] = s;
                 }
             }
         }
+        // Behind the card routes of the layer's last walk, ahead of this one's.
+        self.land.publish(stream, i, batches)?;
         for (k, &(j, s)) in order.iter().enumerate() {
             let t = Instant::now();
             self.wait_backlog(WHAT)?;

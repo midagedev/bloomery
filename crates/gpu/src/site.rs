@@ -800,7 +800,7 @@ pub fn kgemv_on(
         // An odd super-block count leaves the rows unaligned to the words the
         // plain gemv reads: the `_sel` entry addresses rows by byte, so the
         // site runs as a stack of one expert, one column (where its layout
-        // is the row-major one).
+        // is the row-major one; more are `kgemv_cols_on`'s).
         SiteTy::Q6K if act.n_sb() % 2 == 1 => {
             if act.m() != 1 {
                 return Err(GpuError::shape(
@@ -917,6 +917,13 @@ pub fn a16_fits(ty: SiteTy, k: usize) -> bool {
         SiteTy::Q3K => RawA16Kernels::takes(GgmlType::Q3_K, k),
         other => other.one_expert_sel() && RawA16Kernels::takes(other.ggml(), k),
     }
+}
+
+/// Whether the gemv of the resident weight `name` is one launch over the f32 rows themselves, which holds no form and no
+/// staging a [`ByName`] shares: a BF16 site's. A name `w` does not hold is a named error.
+pub(crate) fn reads_rows_alone(w: &Weights, name: &str) -> Result<bool, GpuError> {
+    let weight = w.resident("site::reads_rows_alone", name)?;
+    Ok(matches!(weight, DevWeight::Bf16 { .. }))
 }
 
 /// Whether [`narrow_on`] runs the resident weight `name`: a Q8_0 site over rows of a multiple
@@ -1472,16 +1479,50 @@ pub const BY_NAME_COLS: usize = KGEMV_COLS;
 /// those stand one after another ([`narrow::by_name`]) a type whose gemv is
 /// row-major ([`kgemv_order`]) copies its result token-major past one column.
 /// A body counts its captured walk's launches by this and the weights'
-/// resident types.
+/// resident types and widths, `k` values a row.
 #[must_use]
-pub fn by_name_extra(ty: SiteTy, m: usize, beside: narrow::Beside) -> usize {
+pub fn by_name_extra((ty, k): (SiteTy, usize), m: usize, beside: narrow::Beside) -> usize {
     match narrow::by_name(ty.ggml(), m, beside) {
         None => 0,
         Some(Narrow::Interleaved(_)) => 1,
         Some(Narrow::Columns(m)) => {
-            1 + usize::from(m > 1 && kgemv_order(ty) == Some(Order::RowMajor))
+            1 + usize::from(m > 1 && cols_order(ty, k / 256, m) == Some(Order::RowMajor))
         }
     }
+}
+
+/// How [`kgemv_cols_on`] lays `m` columns of `n_sb` super-blocks out: as [`kgemv_order`] says of the
+/// type, but for a Q6_K site of an odd count past one column, whose launch is token-major.
+fn cols_order(ty: SiteTy, n_sb: usize, m: usize) -> Option<Order> {
+    match ty {
+        SiteTy::Q6K if m > 1 && !n_sb.is_multiple_of(2) => Some(Order::TokenMajor),
+        _ => kgemv_order(ty),
+    }
+}
+
+/// [`kgemv_on`] at every column count, laid out as [`cols_order`] says: a Q6_K site of an odd
+/// super-block count past one column, which [`kgemv_on`] refuses, runs as a stack of one expert every
+/// column names, its weights read once ([`Q6kSelKernels::enqueue_gemv_q6k_sel_cols`]).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card, the stream, the kernels, the site, the activation, the sink and the output (rust-quality R8)"
+)]
+fn kgemv_cols_on(
+    gpu: &Gpu,
+    stream: &cuda_core::CudaStream,
+    kk: &KGemvKernels,
+    (ty, w, name): (SiteTy, &Weights, &str),
+    act: &Q8Act,
+    fault: FaultSink,
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    let m = act.m();
+    if cols_order(ty, act.n_sb(), m) == kgemv_order(ty) {
+        return kgemv_on(gpu, stream, kk, (ty, w, name), act, fault, y);
+    }
+    let wt = kq(w, "site::kgemv_cols_on", name)?;
+    kk.q6
+        .enqueue_gemv_q6k_sel_cols(stream, wt, act, &kk.one, m, wt.rows(), y)
 }
 
 /// The launches a [`ByName`] projection makes beyond the f32-row gemv: the
@@ -1515,8 +1556,8 @@ impl ByNameKernels {
     }
 }
 
-/// [`kgemv_on`] into token-major rows, `y[c · rows + r]` (the layout [`gemm`]
-/// writes), whatever the type's [`kgemv_order`]: a row-major gemv of more than
+/// [`kgemv_cols_on`] into token-major rows, `y[c · rows + r]` (the layout [`gemm`]
+/// writes), whatever the launch's order: a row-major gemv of more than
 /// one column writes `stage` (`rows · act.m()` values) and copies it
 /// token-major; any other writes `y` itself. Each column is the type's
 /// one-column launch on that column bit for bit.
@@ -1536,16 +1577,16 @@ pub fn kgemv_tokens_on(
 ) -> Result<(), GpuError> {
     const WHAT: &str = "site::kgemv_tokens_on";
     let m = act.m();
-    if m > 1 && kgemv_order(ty) == Some(Order::RowMajor) {
+    if m > 1 && cols_order(ty, act.n_sb(), m) == Some(Order::RowMajor) {
         let rows = w.resident(WHAT, name)?.rows();
-        kgemv_on(gpu, stream, &k.kgemv, (ty, w, name), act, fault, stage)?;
+        kgemv_cols_on(gpu, stream, &k.kgemv, (ty, w, name), act, fault, stage)?;
         return k.tm.enqueue(stream, stage, rows, m, y);
     }
-    kgemv_on(gpu, stream, &k.kgemv, (ty, w, name), act, fault, y)
+    kgemv_cols_on(gpu, stream, &k.kgemv, (ty, w, name), act, fault, y)
 }
 
-/// [`kgemv`] into row-major rows, `y[r · m + c]` (the layout a head's argmax reads), whatever the
-/// type's [`kgemv_order`]: a token-major gemv of more than one column writes `stage` (`rows ·
+/// [`kgemv_cols_on`] into row-major rows, `y[r · m + c]` (the layout a head's argmax reads), whatever
+/// the launch's order: a token-major gemv of more than one column writes `stage` (`rows ·
 /// act.m()` values) and copies it row-major; any other writes `y` itself. The values are
 /// [`kgemv_tokens_on`]'s.
 #[allow(
@@ -1561,15 +1602,15 @@ pub fn kgemv_rows(
     stage: &mut DeviceBuffer<f32>,
     y: &mut DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
-    let m = act.m();
-    if m > 1 && kgemv_order(ty) == Some(Order::TokenMajor) {
+    let (m, stream) = (act.m(), gpu.stream());
+    if m > 1 && cols_order(ty, act.n_sb(), m) == Some(Order::TokenMajor) {
         let rows = w.resident("site::kgemv_rows", name)?.rows();
-        kgemv(gpu, &k.kgemv, (ty, w, name), act, fault, stage)?;
+        kgemv_cols_on(gpu, stream, &k.kgemv, (ty, w, name), act, fault, stage)?;
         // `y[r · m + c] = stage[c · rows + r]`: the copy of an `m`-row, `rows`-column matrix with the
         // two counts as `token_major`'s `rows` and `m`.
-        return k.tm.enqueue(gpu.stream(), stage, m, rows, y);
+        return k.tm.enqueue(stream, stage, m, rows, y);
     }
-    kgemv(gpu, &k.kgemv, (ty, w, name), act, fault, y)
+    kgemv_cols_on(gpu, stream, &k.kgemv, (ty, w, name), act, fault, y)
 }
 
 /// Where a [`ByName`] projection's output goes: column `c`, row `r` to
@@ -1617,7 +1658,7 @@ pub struct ByName {
     /// A row-major gemv's output, or a part before its strided copy:
     /// `rows · columns` values at the widest site.
     stage: DeviceBuffer<f32>,
-    /// A row-major gemv's token-major rows before a strided copy.
+    /// The token-major rows of a part that reads the columns one after another, before its strided copy.
     rows: DeviceBuffer<f32>,
 }
 
@@ -1806,6 +1847,39 @@ impl ByName {
         Ok(())
     }
 
+    /// [`ByName::gemv_on`] of the resident weights `outs` names, all of one width, over the same rows
+    /// `x`, each into its own buffer. The rows are quantized once a form, for every weight that reads it.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the card, the stream, the kernels, the weights, the sink, the rows, their count and the outputs (rust-quality R8)"
+    )]
+    pub fn gemv_each_on<'y>(
+        &mut self,
+        gpu: &Gpu,
+        stream: &cuda_core::CudaStream,
+        kernels: (Option<&ByNameKernels>, Option<&Gemm32Kernels>),
+        w: &Weights,
+        fault: FaultSink,
+        x: &DeviceBuffer<f32>,
+        m: usize,
+        outs: impl IntoIterator<Item = (&'y str, &'y mut DeviceBuffer<f32>)>,
+    ) -> Result<(), GpuError> {
+        let mut written = narrow::Written::default();
+        for (name, y) in outs {
+            self.part_on(
+                gpu,
+                stream,
+                kernels,
+                (w, name),
+                (fault, &mut written),
+                x,
+                m,
+                Out::whole(y),
+            )?;
+        }
+        Ok(())
+    }
+
     /// [`ByName::gemv_on`], where `written` names the forms of the weight's width that hold `x`'s `m`
     /// columns already ([`ByName::form`]'s, once its launch is enqueued); the one this weight reads is
     /// added.
@@ -1884,7 +1958,6 @@ impl ByName {
                     gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
                 }
                 let key = (ty, w, name);
-                let row_major = kgemv_order(ty) == Some(Order::RowMajor) && m > 1;
                 if m == 1 && !whole {
                     let mut win = WindowMut::<f32>::of_mut(y, at * size_of::<f32>(), rows)?;
                     return kgemv_on(gpu, stream, &k.kgemv, key, act, fault, &mut win);
@@ -1892,13 +1965,9 @@ impl ByName {
                 if whole {
                     return kgemv_tokens_on(gpu, stream, k, key, act, fault, &mut self.stage, y);
                 }
-                if row_major {
-                    kgemv_on(gpu, stream, &k.kgemv, key, act, fault, &mut self.stage)?;
-                    k.tm.enqueue(stream, &self.stage, rows, m, &mut self.rows)?;
-                    return scatter(stream, &self.rows, (rows, m), y, (at, stride));
-                }
-                kgemv_on(gpu, stream, &k.kgemv, key, act, fault, &mut self.stage)?;
-                scatter(stream, &self.stage, (rows, m), y, (at, stride))
+                let (stage, tokens) = (&mut self.stage, &mut self.rows);
+                kgemv_tokens_on(gpu, stream, k, key, act, fault, stage, tokens)?;
+                scatter(stream, tokens, (rows, m), y, (at, stride))
             }
             Form::Q8Blocks32 => Err(GpuError::shape(
                 WHAT,
@@ -3878,7 +3947,8 @@ mod tests {
     /// column for the row-major types alone (Q3_K, Q4_K, Q6_K), of which Q4_K and
     /// Q6_K go without it at the counts whose columns the device reads side by side.
     ///
-    /// Mutant: the copy by [`kgemv_order`] alone (Q4_K at two columns: 2, not 1).
+    /// Mutants: the copy by [`kgemv_order`] alone (Q4_K at two columns: 2, not 1), and by it past one
+    /// column (Q6_K of nine super-blocks, whose launch is token-major: 2, not 1).
     #[test]
     fn a_by_name_projection_counts_its_quantization_and_its_row_major_copy() {
         for (ty, one, few, rows) in [
@@ -3905,10 +3975,14 @@ mod tests {
                 (Beside::Never, [one, rows, rows, rows, rows]),
             ] {
                 for (m, want) in [1, 2, 4, 5, 8].into_iter().zip(at) {
-                    let got = by_name_extra(ty, m, beside);
+                    let got = by_name_extra((ty, 8 * 256), m, beside);
                     assert_eq!(got, want, "{ty}, {m} columns, {beside:?}");
                 }
             }
+        }
+        for m in 1..=8 {
+            let got = by_name_extra((SiteTy::Q6K, 9 * 256), m, Beside::Never);
+            assert_eq!(got, 1, "Q6_K of nine super-blocks, {m} columns");
         }
     }
 
@@ -4280,17 +4354,18 @@ mod tests {
     /// device of either kind picks its one-column form. Rows past the columns stay as they were. A
     /// column's rows are the host's f64 dots of the dequantized rows with its values, within the rounding of
     /// its q8_1 form, and [`kgemv_rows`](super::kgemv_rows) writes the same bits row-major from a form of
-    /// eight columns narrowed to the launch's (the draft head's launch).
+    /// eight columns narrowed to the launch's (the draft head's launch). A Q6_K row of an odd super-block
+    /// count, whose bytes do not fill its words, is among the widths.
     ///
     /// Mutants: the token-major copy left out (Q3_K, Q4_K and Q6_K rows land across the columns); a
     /// column's partial taken for another's in `walk::store_token_major` (Q5_K read once); the copy's two
     /// counts exchanged in `kgemv_rows` (Q5_K: "into rows: column 0 is not its own launch"); the form left
-    /// at its eight columns ("into rows: past").
+    /// at its eight columns ("into rows: past"); `cols_order` without its odd count (Q6_K, 9 super-blocks:
+    /// the launch refused).
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_a_k_quant_site_over_several_columns_is_each_columns_launch() {
         const COLS: usize = super::BY_NAME_COLS;
-        const ROWS: usize = 61;
         const SENT: f32 = 7.5;
         // The super-block's bytes and where its f16 scales stand: Q4_K and Q5_K lead with two, Q3_K
         // and Q6_K close with one.
@@ -4314,9 +4389,14 @@ mod tests {
         let mut rng = crate::span_test::Lcg(0x5eed_0051);
         for (ty, sb, scales) in types {
             let site = SiteTy::of_ggml(ty).expect("a site's type");
-            for n_sb in [2usize, 6, 12] {
+            // A Q6_K site of an odd count of super-blocks takes whole warps of four rows.
+            let odd = (ty == GgmlType::Q6_K).then_some((9, 64));
+            for (n_sb, n_rows) in [(2usize, 61usize), (6, 61), (12, 61)]
+                .into_iter()
+                .chain(odd)
+            {
                 let k = 256 * n_sb;
-                let mut bytes: Vec<u8> = (0..ROWS * n_sb * sb)
+                let mut bytes: Vec<u8> = (0..n_rows * n_sb * sb)
                     .map(|_| (rng.next_u32() >> 24) as u8)
                     .collect();
                 for block in bytes.chunks_mut(sb) {
@@ -4325,7 +4405,7 @@ mod tests {
                         block[at + 1] = 0x14 | (block[at + 1] & 3);
                     }
                 }
-                bytes.resize(bytes.len().next_multiple_of(4), 0);
+                bytes.resize(bytes.len().next_multiple_of(4 * n_rows), 0);
                 let words: Vec<u32> = bytes
                     .as_chunks::<4>()
                     .0
@@ -4336,7 +4416,7 @@ mod tests {
                 let mut w = crate::weights::Weights::default();
                 let held = crate::weights::DevWeight::KQuant {
                     ty,
-                    w: crate::DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS)
+                    w: crate::DeviceTensor::upload(stream, &words, n_rows, words.len() / n_rows)
                         .expect("the matrix"),
                     k,
                 };
@@ -4353,7 +4433,7 @@ mod tests {
                         "{m} x {k}"
                     );
                     gpu.enqueue_quantize_q8_1(&x, &mut act).expect("quantize");
-                    let rows = vec![SENT; (m + 1) * ROWS];
+                    let rows = vec![SENT; (m + 1) * n_rows];
                     let mut stage =
                         cuda_core::DeviceBuffer::from_host(stream, &rows).expect("the stage");
                     let mut y = cuda_core::DeviceBuffer::from_host(stream, &rows).expect("y");
@@ -4369,9 +4449,9 @@ mod tests {
                     )
                     .expect("the launch");
                     let y = y.to_host_vec(stream).expect("rows");
-                    let past = &y[m * ROWS..];
+                    let past = &y[m * n_rows..];
                     assert!(past.iter().all(|&v| v == SENT), "{ty} {n_sb} {m}: past");
-                    y[..m * ROWS].iter().map(|v| v.to_bits()).collect()
+                    y[..m * n_rows].iter().map(|v| v.to_bits()).collect()
                 };
                 let alone: Vec<Vec<u32>> = (0..COLS)
                     .map(|c| run(&forms[0].1, &x[c * k..(c + 1) * k], 1))
@@ -4381,7 +4461,7 @@ mod tests {
                     "{ty} {n_sb}: two columns of one value"
                 );
                 let mut row = vec![0.0f32; k];
-                for r in 0..ROWS {
+                for r in 0..n_rows {
                     let at = r * n_sb * sb;
                     dequant_row(ty, &bytes[at..at + n_sb * sb], &mut row).expect("a row");
                     for (c, got) in alone.iter().enumerate() {
@@ -4406,7 +4486,7 @@ mod tests {
                         act.take_cols(m).expect("a narrower form");
                         gpu.enqueue_quantize_q8_1(&held, &mut act)
                             .expect("quantize");
-                        let rows = vec![SENT; (COLS + 1) * ROWS];
+                        let rows = vec![SENT; (COLS + 1) * n_rows];
                         let mut stage =
                             cuda_core::DeviceBuffer::from_host(stream, &rows).expect("the stage");
                         let mut y = cuda_core::DeviceBuffer::from_host(stream, &rows).expect("y");
@@ -4422,12 +4502,12 @@ mod tests {
                         .expect("the launch");
                         let y = y.to_host_vec(stream).expect("rows");
                         assert!(
-                            y[m * ROWS..].iter().all(|&v| v == SENT),
+                            y[m * n_rows..].iter().all(|&v| v == SENT),
                             "{ty}, {n_sb} super-blocks, {m} columns, {form}, into rows: past"
                         );
                         for (c, want) in alone.iter().take(m).enumerate() {
                             assert!(
-                                (0..ROWS).all(|r| y[r * m + c].to_bits() == want[r]),
+                                (0..n_rows).all(|r| y[r * m + c].to_bits() == want[r]),
                                 "{ty}, {n_sb} super-blocks, {m} columns, {form}, into rows: column \
                                  {c} is not its own launch"
                             );
@@ -4439,7 +4519,7 @@ mod tests {
                         let got = run(kernels, &x[..m * k], m);
                         for (c, want) in alone.iter().take(m).enumerate() {
                             assert!(
-                                got[c * ROWS..(c + 1) * ROWS] == want[..],
+                                got[c * n_rows..(c + 1) * n_rows] == want[..],
                                 "{ty}, {n_sb} super-blocks, {m} columns, {form}: column {c} is \
                                  not its own launch"
                             );
@@ -4468,7 +4548,7 @@ mod tests {
         use cuda_core::DeviceBuffer;
         use model::placement::kernels::narrow;
         const ROWS: usize = 32;
-        // An even count of super-blocks: at an odd one Q6_K runs four columns at most, refused by name.
+        // An even count of super-blocks, which every type's gemv takes at any row count.
         const N_V: usize = 8;
         const K: usize = 128 * N_V;
         let gpu = crate::Gpu::new().expect("a card");

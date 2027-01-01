@@ -1,24 +1,29 @@
 //! GPU gate for Inkling 2's DSpark draft opened from its GGUF file (llama.cpp's DSpark convention:
-//! the one `dspark-*.gguf` beside the target, `refset::arch::draft::dspark_beside`), beside the same
-//! draft opened from the official folder, both on one load of the Mini's GGUF target, in its shadow.
+//! the one `dspark-*.gguf` beside the target, `refset::arch::draft::dspark_beside`, or the file
+//! `--gguf` names), beside the same draft opened from the official folder, both on one load of the
+//! Mini's GGUF target, in its shadow.
 //!
-//!     gate_inkling2_draft_gguf --draft <folder> --prompts <dir> [--gen <ids>]
+//!     gate_inkling2_draft_gguf --draft <folder> --prompts <dir> [--gguf <file>] [--gen <ids>]
 //!
-//! The target is the profile's file (`BLOOMERY_MODEL=inkling2`), the GGUF draft the one beside it,
-//! the folder's `config.json` and `mtp.safetensors` the same draft as its publisher trained it;
-//! `<dir>` holds each corpus's prompt as `gate_inkling2_draft` reads it. Both drafts load through
-//! the common owner's one load (`bloomery_gpu::dspark::anchor_draft::AnchorDraft`), each from its
-//! own weight source (`Bf16Source`): the GGUF's Q8_0 matrices go to the card with the file's blocks
-//! unchanged, the folder's BF16 ones are quantized on the host by the engine's Q8_0 rule. Both open
-//! through the one opener the inkling2 seat of `bloomery-serve` serves them by
-//! (`shared/inkling2_draft.rs`).
+//! The target is the profile's file (`BLOOMERY_MODEL=inkling2`), whose Q8_0 output matrix the
+//! folder's draft folds through, the folder's `config.json` and `mtp.safetensors` the same draft as
+//! its publisher trained it; `<dir>` holds each corpus's prompt as `gate_inkling2_draft` reads it.
+//! Both drafts load through the common owner's one load
+//! (`bloomery_gpu::dspark::anchor_draft::AnchorDraft`), each from its own weight source
+//! (`Bf16Source`): the GGUF's Q8_0 matrices go to the card with the file's blocks unchanged, the
+//! folder's BF16 ones are quantized on the host by the engine's Q8_0 rule. Both open through the
+//! one opener the inkling2 seat of `bloomery-serve` serves them by (`shared/inkling2_draft.rs`).
 //!
-//! Clause `gguf_states_the_folder` (host, before any card work): over the target's header the GGUF's
-//! keys state the folder config's draft (`hf::dspark::inkling2::read_gguf` equals `read`), its
-//! header holds every tensor the draft reads and no other (`check_gguf`), every F32 and BF16 tensor
-//! is the folder's bf16 bit for bit, and every Q8_0 value `d·q` lies within [`Q8_BOUND`]`·d` of the
-//! folder's bf16 value. Same-shape tensors a wrong name map would swap (the two context projections,
-//! gate and up, the two final gains) differ in value, so the clause holds the map too.
+//! Clause `gguf_states_the_folder` (host, before any card work): over the target's header the
+//! GGUF's keys state the folder config's draft (`hf::dspark::inkling2::read_gguf` equals `read`),
+//! its header holds every tensor the draft reads and no other (`check_gguf`), every F32 and BF16
+//! tensor is the folder's bf16 bit for bit, and every Q8_0 value `d·q` lies within [`q8_bound`]`·d`
+//! of the folder's bf16 value. A file whose tables are ready (`runtime::dspark::Tables`) states the
+//! same draft but for them: each mix is its `fuse_weight` row's softmax within [`MIX_BOUND`], each
+//! mask row the folder's one and the embedding gain the target's own; its fold, made from the
+//! target's trained output matrix, which no file here holds, is the later clauses'. Same-shape
+//! tensors a wrong name map would swap (the two context projections, gate and up, the two final
+//! gains) differ in value, so the clause holds the map too.
 //!
 //! The shadow: the target steps one position at a time, greedy, as in `gate_inkling2_draft`; each
 //! position's taps are appended to both drafts, and before each generated position but the end both
@@ -26,7 +31,8 @@
 //!
 //! Clause `gguf_reserves_its_bytes` (host, before any card work): a plan sets the GGUF draft's bytes
 //! aside as it does the folder's, from the opened draft: the per-position part is the folder's and
-//! not zero, and the fixed part differs from the folder's by exactly the two weight files' lengths.
+//! not zero, and the fixed part differs from the folder's by exactly the two weight files' lengths,
+//! and by the fold's tables where the GGUF holds them and the load makes none.
 //!
 //! Clause `gguf_proposes_as_the_folder` (self-consistency, real tier): over every proposal of the
 //! three corpora, the GGUF draft's first id equals the folder draft's at a share of at least
@@ -56,6 +62,7 @@ mod inkling2_draft;
 
 #[cfg(feature = "gpu")]
 mod gate {
+    use std::borrow::Cow;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -63,6 +70,7 @@ mod gate {
     use bloomery_gpu::arch::inkling2::Body;
     use bloomery_gpu::dspark::DsparkBody;
     use bloomery_gpu::dspark::ctx_dense::CtxDenseLayers;
+    use bloomery_gpu::dspark::fuse::mix_weights;
     use bloomery_gpu::{Gpu, GpuModel};
     use bloomery_gpu_gates::record::DRAFT_ACCEPTANCE;
     use bloomery_gpu_gates::tier::{self, Tag};
@@ -73,7 +81,9 @@ mod gate {
     use hf::dspark::inkling2::{self as config, Draft};
     use model::arch::Arch;
     use model::arch::inkling2::hparams::Hparams;
+    use model::arch::inkling2::names::TOKEN_EMBD_NORM;
     use refset::arch::draft::dspark_beside;
+    use runtime::dspark::Tables;
     use safetensors::Safetensors;
 
     const NAME: &str = "gate_inkling2_draft_gguf";
@@ -93,9 +103,23 @@ mod gate {
     const BAND: f64 = 0.15;
 
     /// A Q8_0 value's distance from the bf16 it was made from, in its block's stored scale `d`: half
-    /// a code, plus the f16 rounding of the scale (2^-11 of it) over at most 127 codes, plus 2^-10 of
-    /// slack for the f32 products the reference rule takes.
-    const Q8_BOUND: f64 = (0.5 + 127.0 / 2048.0) * (1.0 + 1.0 / 1024.0);
+    /// a code, plus the f16 rounding of the scale over at most 127 codes, plus 2^-10 of slack for
+    /// the f32 products the reference rule takes. In codes.
+    ///
+    /// PIN(2027-01-01): the scale's rounding is half the spacing of f16 at `d`: 2^-11 of it, and no
+    /// less than 2^-25, which is more than 2^-11 of a `d` under 2^-14, where f16 is subnormal. The
+    /// bound was 2^-11 at every `d`; the published draft's file has blocks at `d` 4.98e-5 that
+    /// stand 0.5629 codes off, over the 0.5626 that rule gives and under the 0.5766 of this one.
+    /// At 2^-14 and over the two rules are one, so what those blocks are held to is unchanged.
+    fn q8_bound(d: f64) -> f64 {
+        let scale = (d * 2f64.powi(-11)).max(2f64.powi(-25));
+        (0.5 + 127.0 * scale / d) * (1.0 + 2f64.powi(-10))
+    }
+
+    /// A ready mix's distance from the softmax of the folder's logits. [derived] Both are f32
+    /// softmaxes of a handful of taps: an exponential within 2 ulp, a sum and a division, each within
+    /// half an ulp of a value under 1, so under 1e-6 together.
+    const MIX_BOUND: f32 = 1e-6;
 
     /// PIN(2026-11-25): the GGUF draft's first id agrees with the folder draft's at this share at
     /// least. [derived] The two card images are both Q8_0 of the same bf16, by ggml's weight-file
@@ -137,16 +161,22 @@ mod gate {
 
     struct Args {
         folder: PathBuf,
+        /// The GGUF draft, where it is not the one beside the target.
+        gguf: Option<PathBuf>,
         prompts: PathBuf,
         n_gen: usize,
     }
 
     fn args() -> Result<Args, GateError> {
-        let (mut folder, mut prompts, mut n_gen) = (None, None, GEN);
+        let (mut folder, mut gguf, mut prompts, mut n_gen) = (None, None, None, GEN);
         let mut it = std::env::args().skip(1);
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--draft" => folder = it.next().map(PathBuf::from),
+                "--gguf" => {
+                    let file = it.next().ok_or(format!("{NAME}: --gguf takes a file"))?;
+                    gguf = Some(PathBuf::from(file));
+                }
                 "--prompts" => prompts = it.next().map(PathBuf::from),
                 "--gen" => {
                     let v = it.next().ok_or(format!("{NAME}: --gen takes a count"))?;
@@ -161,6 +191,7 @@ mod gate {
         }
         Ok(Args {
             folder: folder.ok_or(format!("{NAME}: --draft <folder> is required"))?,
+            gguf,
             prompts: prompts.ok_or(format!("{NAME}: --prompts <dir> is required"))?,
             n_gen,
         })
@@ -184,26 +215,107 @@ mod gate {
         Ok(ids)
     }
 
+    /// Whether the file's tensor `g`, which the draft reads as `name`, one of those only a file of
+    /// ready tables holds, is what the folder's `d` and `st` make of it, or the target `target`'s own;
+    /// `None` for a tensor the folder holds too. The fold is not held here (module doc). A difference
+    /// is printed.
+    fn ready_tensor(
+        d: &Draft,
+        (name, g): (&str, &str),
+        (split, target): (&Split, &Split),
+        st: &Safetensors,
+    ) -> Result<Option<bool>, GateError> {
+        let f32s = |split: &Split, name: &str| -> Result<Vec<f32>, GateError> {
+            let bytes = split
+                .data(name)
+                .map_err(|e| format!("{NAME}: {name}: {e}"))?;
+            Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect())
+        };
+        let mix = match name {
+            "markov_head.markov_w2.weight" | "markov_head.markov_w2.bias" => return Ok(Some(true)),
+            "embed_norm.weight" => {
+                let same = f32s(split, g)? == f32s(target, TOKEN_EMBD_NORM)?;
+                if !same {
+                    println!("clause {FILE_CLAUSE}: {g} is not the target's {TOKEN_EMBD_NORM}");
+                }
+                return Ok(Some(same));
+            }
+            "markov_head.dflare_mix" => d.backbone.layers,
+            _ => match name
+                .strip_prefix("layers.")
+                .and_then(|n| n.strip_suffix(".dflare_mix"))
+            {
+                Some(l) => l.parse()?,
+                None => return Ok(None),
+            },
+        };
+        let taps = d.shape.taps.len();
+        let (bits, _) = st.bf16("fuse_weight").map_err(|e| format!("{NAME}: {e}"))?;
+        let logits: Vec<f32> = bits
+            .iter()
+            .map(|&b| f32::from_bits(u32::from(b) << 16))
+            .collect();
+        let want = mix_weights(&logits, taps)?;
+        let (got, want) = (f32s(split, g)?, &want[mix * taps..(mix + 1) * taps]);
+        let same = got.len() == taps
+            && got
+                .iter()
+                .zip(want)
+                .all(|(a, b)| (a - b).abs() <= MIX_BOUND);
+        if !same {
+            println!("clause {FILE_CLAUSE}: {g} is {got:?}; the softmax of its logits {want:?}");
+        }
+        Ok(Some(same))
+    }
+
     /// The file-against-file clause: the GGUF's statement against the folder's, and each tensor's
-    /// values against the folder's bf16. Returns whether it holds; the first difference is printed.
+    /// values against the folder's bf16 (`target` the target's file). Returns whether it holds; the
+    /// first difference is printed.
     fn file_clause(
         d: &Draft,
         gguf_draft: &Draft,
-        split: &Split,
+        (split, target): (&Split, &Split),
         st: &Safetensors,
     ) -> Result<bool, GateError> {
-        if gguf_draft != d {
+        let tables = gguf_draft.tables;
+        let stated = Draft {
+            tables: d.tables,
+            ..gguf_draft.clone()
+        };
+        if stated != *d {
             println!("clause {FILE_CLAUSE}: the GGUF states {gguf_draft:?}, the folder {d:?}");
             return Ok(false);
         }
-        if let Err(e) = config::check_gguf(d, split) {
+        if let Err(e) = config::check_gguf(gguf_draft, split) {
             println!("clause {FILE_CLAUSE}: {e}");
             return Ok(false);
         }
         let (mut exact, mut q8, mut worst) = (0usize, 0usize, 0.0f64);
-        for (name, _) in config::tensors(d) {
-            let g = config::gguf_name(&name).ok_or(format!("{NAME}: {name} has no GGUF name"))?;
+        let mut ready = 0usize;
+        for (name, shape) in config::tensors(gguf_draft) {
+            let g = config::gguf_name(tables, &name)
+                .ok_or(format!("{NAME}: {name} has no GGUF name"))?;
+            if let Some(same) = ready_tensor(d, (&name, &g), (split, target), st)? {
+                if !same {
+                    return Ok(false);
+                }
+                ready += 1;
+                continue;
+            }
             let (bits, _) = st.bf16(&name).map_err(|e| format!("{NAME}: {e}"))?;
+            // The file's rows are the folder's first ones, or copies of its one.
+            let rows = match shape[..] {
+                [copies, _] if name == "mask_embed" => Cow::Owned(bits.repeat(copies)),
+                _ => Cow::Borrowed(bits),
+            };
+            let bits = rows
+                .get(..shape.iter().product())
+                .ok_or(format!("{NAME}: {name} holds fewer values than {g}"))?;
             let (_, info) = split
                 .find(&g)
                 .ok_or(format!("{NAME}: {g} is not in the file"))?;
@@ -241,17 +353,19 @@ mod gate {
                         let d16 = f64::from(gguf::quant::half_to_f32(b.d));
                         for (&q, &v) in b.q.iter().zip(vals) {
                             let off = (d16 * f64::from(q) - f64::from(widen(v))).abs();
-                            if off > Q8_BOUND * d16 {
+                            // A block of zeros has no scale: its values are the file's zeros exactly.
+                            let bound = if d16 > 0.0 { q8_bound(d16) } else { 0.0 };
+                            if off > bound * d16 {
                                 println!(
                                     "clause {FILE_CLAUSE}: {g} holds {} where {name} holds {}, \
-                                     past {Q8_BOUND:.4}·d (d {d16:e})",
+                                     past {bound:.4}·d (d {d16:e})",
                                     d16 * f64::from(q),
                                     widen(v)
                                 );
                                 return Ok(false);
                             }
                             if d16 > 0.0 {
-                                worst = worst.max(off / d16);
+                                worst = worst.max(off / d16 / bound);
                             }
                         }
                     }
@@ -262,7 +376,8 @@ mod gate {
         }
         println!(
             "clause {FILE_CLAUSE}: the GGUF states the folder's draft; {exact} F32/BF16 tensors bit \
-             for bit, {q8} Q8_0 tensors within {worst:.4}·d of the bf16 (bound {Q8_BOUND:.4}) {}",
+             for bit, {q8} Q8_0 tensors of the bf16, the farthest value at {worst:.4} of its bound, \
+             {ready} of its own ({tables:?} tables) {}",
             verdict(true)
         );
         Ok(true)
@@ -347,18 +462,23 @@ mod gate {
     }
 
     /// The reserve clause: a plan's bytes for the GGUF draft are the folder's terms with the GGUF's
-    /// own file, so a draft opened from a file never reserves nothing. Returns whether it holds.
+    /// own file, less the fold's tables where that file holds them, so a draft opened from a file
+    /// never reserves nothing. Returns whether it holds.
     fn reserve_clause(folder: &Opened, gguf: &Opened, hp: &Hparams) -> bool {
         let args = (8, hp.n_embd);
         let (pf, pg) = (folder.reserve_per_pos(), gguf.reserve_per_pos());
         let (ff, fg) = (folder.reserve_fixed(args), gguf.reserve_fixed(args));
         let len = |d: &Opened| std::fs::metadata(&d.file).map_or(0, |m| m.len());
         let (lf, lg) = (len(folder), len(gguf));
+        let folded = match gguf.d.tables {
+            Tables::Trained => 0,
+            Tables::Ready => gguf.d.shape.vocab.n_target() as i128 * (gguf.d.rank as i128 * 2 + 4),
+        };
         let pass = pg > 0
             && pg == pf
             && lg > 0
             && lf > 0
-            && i128::from(fg) - i128::from(ff) == i128::from(lg) - i128::from(lf)
+            && i128::from(fg) + folded - i128::from(ff) == i128::from(lg) - i128::from(lf)
             && fg > lg;
         println!(
             "clause {RESERVE_CLAUSE}: per position {pg} (the folder's {pf}), fixed {fg} over a file \
@@ -371,12 +491,18 @@ mod gate {
     pub fn run() -> Result<(), GateError> {
         let a = args()?;
         let target_path = bloomery_gpu_gates::ref_model_path()?;
-        let gguf_path = dspark_beside(&target_path)
-            .map_err(|e| format!("{NAME}: {e}"))?
-            .ok_or(format!(
-                "{NAME}: no dspark-*.gguf beside {}",
-                target_path.display()
-            ))?;
+        let (gguf_path, from) = match &a.gguf {
+            Some(file) => (file.clone(), "--gguf"),
+            None => {
+                let beside = dspark_beside(&target_path)
+                    .map_err(|e| format!("{NAME}: {e}"))?
+                    .ok_or(format!(
+                        "{NAME}: no dspark-*.gguf beside {}",
+                        target_path.display()
+                    ))?;
+                (beside, "beside it")
+            }
+        };
         let text = std::fs::read_to_string(a.folder.join("config.json"))
             .map_err(|e| format!("{}: {e}", a.folder.join("config.json").display()))?;
         let d = config::read(&text).map_err(|e| format!("{NAME}: config.json: {e}"))?;
@@ -391,14 +517,14 @@ mod gate {
         let gd = config::read_gguf(&gsplit, opener::target_of(&hp)?)
             .map_err(|e| format!("{NAME}: {}: {e}", gguf_path.display()))?;
         println!(
-            "{NAME}: target {}, GGUF draft {} (beside it), folder draft {}",
+            "{NAME}: target {}, GGUF draft {} ({from}), folder draft {}",
             target_path.display(),
             gguf_path.display(),
             a.folder.display()
         );
         let mut ok = true;
         if tier::run_clause(FILE_CLAUSE, Tag::FileBound)? {
-            ok &= file_clause(&d, &gd, &gsplit, &st)?;
+            ok &= file_clause(&d, &gd, (&gsplit, &split), &st)?;
         }
         let (folder_draft, gguf_draft) = (
             Opened::read(&a.folder)?,

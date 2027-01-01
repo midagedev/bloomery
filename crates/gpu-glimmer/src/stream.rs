@@ -213,7 +213,11 @@ impl Stream {
             tys,
             ring,
             plane,
-            back: PinnedHostBuffer::zeroed(gpu.context(), layers * 2 * kv * PASS_ROWS * HEAD)?,
+            back: bloomery_gpu::pinned_zeroed(
+                gpu.context(),
+                layers * 2 * kv * PASS_ROWS * HEAD,
+                "cuMemAllocHost (the rolled-back rows)",
+            )?,
             ctx,
         })
     }

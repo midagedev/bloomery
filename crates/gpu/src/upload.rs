@@ -118,10 +118,7 @@ impl UploadRing {
         let mut slots = Vec::with_capacity(n);
         for _ in 0..n {
             slots.push(Slot {
-                host: PinnedHostBuffer::zeroed(ctx, slot).map_err(|source| GpuError::Driver {
-                    op: Some("cuMemAllocHost (the upload ring)"),
-                    source,
-                })?,
+                host: crate::tensor::pinned_zeroed(ctx, slot, "cuMemAllocHost (the upload ring)")?,
                 done: ctx
                     .new_event_with_flags(None)
                     .map_err(|source| GpuError::Driver {

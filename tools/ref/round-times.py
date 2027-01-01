@@ -76,7 +76,7 @@ def read(path, bin_name):
 
 def self_test():
     host = "host_propose_us=1.0 host_queue_us=2.0 host_draft_wait_us=3.0 host_plan_us=4.0 host_launch_us=5.0 " \
-           "host_serve_us=6.0 host_read_wait_us=7.0 host_keep_us={k}"
+           "host_serve_us=6.0 host_answer_us=0.5 host_read_wait_us=7.0 host_keep_us={k}"
     line = "stat round proposed={p} accepted={a} card_to_draft_us={g} card_draft_us=[20.0,30.5] " \
            "card_to_verify_us=4.0 card_verify_us=100.0 host_turn_us=9.0 " + host + " left_out={l}"
     first = "stat round proposed=2 accepted=0 card_draft_us=[1.0,1.0] card_to_verify_us=1.0 card_verify_us=1.0 " \
@@ -94,7 +94,7 @@ def self_test():
            "drafts": [r[1]["draft 2"] for r in rows],
            "card": [sum(r[1].values()) for r in rows], "host": [sum(r[2].values()) for r in rows]}
     want = {"rounds": (4, 1), "tables": {(2, 2): 2, (2, 1): 1}, "replay": {1: [20.0], 2: [20.0], 3: [20.0]},
-            "drafts": [30.5, 30.5], "card": [164.5, 184.5], "host": [45.0, 47.0]}
+            "drafts": [30.5, 30.5], "card": [164.5, 184.5], "host": [45.5, 47.5]}
     bad = {k: (got[k], w) for k, w in want.items() if got[k] != w}
     print(f"round-times self-test: {len(want) - len(bad)} of {len(want)} as built" + (f", not {bad}" if bad else ""))
     sys.exit(bool(bad))

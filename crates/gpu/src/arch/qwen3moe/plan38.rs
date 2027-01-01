@@ -288,8 +288,8 @@ impl NarrowIo {
     }
 }
 
-/// The PLE site's weights: the key and value projections (Q8_0), the three
-/// gains and the conv.
+/// The PLE site's weights: the key and value projections, the three gains and
+/// the conv.
 pub(super) struct PlePlan {
     pub(super) key: String,
     pub(super) value: String,
@@ -931,9 +931,12 @@ pub(super) fn q8_1_sites<'p>(w: &Weights, plans: &'p [Layer38]) -> Result<Vec<&'
 fn by_launches(w: &Weights, layer: &Layer38, beside: Beside) -> Result<ByLaunches, GpuError> {
     let mut by = ByLaunches::default();
     for name in layer.projected() {
-        let ty = dense::resident_type(w, WHAT, name)?;
+        let site = (
+            dense::resident_type(w, WHAT, name)?,
+            w.resident(WHAT, name)?.k(),
+        );
         for (m, n) in (1..).zip(&mut by.0) {
-            *n += dense::by_name_extra(ty, m, beside);
+            *n += dense::by_name_extra(site, m, beside);
         }
     }
     // The gated norm of a delta layer quantizes its output projection's rows.

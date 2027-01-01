@@ -239,6 +239,8 @@ pub struct HeldFailure {
     /// The layer it took; `usize::MAX` before.
     layer: AtomicUsize,
     released: AtomicBool,
+    /// The passes ended with no failure of theirs since ([`BulkLane::end_pass`]).
+    ended: AtomicUsize,
 }
 
 impl HeldFailure {
@@ -247,6 +249,7 @@ impl HeldFailure {
             from,
             layer: AtomicUsize::new(usize::MAX),
             released: AtomicBool::new(false),
+            ended: AtomicUsize::new(0),
         }
     }
 
@@ -254,6 +257,13 @@ impl HeldFailure {
     #[must_use]
     pub fn layer(&self) -> Option<usize> {
         Some(self.layer.load(Ordering::Acquire)).filter(|&l| l != usize::MAX)
+    }
+
+    /// The passes that asked for a failure at their end and found none ([`BulkLane::end_pass`]): none of
+    /// them finds the one released behind this reading.
+    #[must_use]
+    pub fn ended(&self) -> usize {
+        self.ended.load(Ordering::Acquire)
     }
 
     /// Let the held copies fail; no later copy is held.
@@ -983,6 +993,9 @@ impl BulkLane {
     pub fn end_pass<T>(&self, gpu: &Gpu, ran: Result<T, GpuError>) -> Result<T, GpuError> {
         let failures = &self.shared.failures;
         if !failures.outrank(ran.as_ref().err()) {
+            if let Some(held) = &self.held {
+                held.ended.fetch_add(1, Ordering::AcqRel);
+            }
             return ran;
         }
         self.drain("BulkLane::end_pass")?;

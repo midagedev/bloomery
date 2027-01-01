@@ -289,9 +289,38 @@ pub fn mix_weights(logits: &[f32], taps: usize) -> Result<Vec<f32>, GpuError> {
     Ok(out)
 }
 
+/// Hold `mix`, the file's tensor `name`, to a mix's weights as a softmax leaves them: each finite and
+/// not negative, their sum 1 within 1e-3. Logits in their place are refused by name.
+pub fn check_mix(name: &str, mix: &[f32]) -> Result<(), GpuError> {
+    let sum: f32 = mix.iter().sum();
+    if mix.iter().all(|w| w.is_finite() && *w >= 0.0) && (sum - 1.0).abs() <= 1e-3 {
+        return Ok(());
+    }
+    Err(GpuError::shape(
+        "dspark::fuse",
+        format!("{name} is {mix:?}, sum {sum}: a mix's weights, none negative, sum to 1"),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A softmax's row is a mix; its logits, a negative weight and a row that is no number are not.
+    #[test]
+    fn a_mix_is_a_softmaxs_row() {
+        let logits = [0.5f32, -1.0, 2.0, 0.25];
+        let mix = mix_weights(&logits, 4).expect("finite logits");
+        assert!(check_mix("m", &mix).is_ok());
+        for bad in [
+            &logits[..],
+            &[1.5, -0.5, 0.0, 0.0],
+            &[f32::NAN, 1.0, 0.0, 0.0],
+            &[0.25, 0.25, 0.25, 0.2],
+        ] {
+            assert!(check_mix("m", bad).is_err(), "{bad:?}");
+        }
+    }
     use crate::Gpu;
 
     fn seeded(n: usize, seed: u32) -> Vec<f32> {

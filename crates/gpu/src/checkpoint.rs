@@ -71,6 +71,7 @@ pub mod pointed;
 pub mod restore;
 pub mod saved;
 pub mod sheet;
+pub mod stage;
 pub mod staging;
 
 use std::ffi::c_void;
@@ -439,10 +440,22 @@ impl Checkpoints {
             .map(|_| {
                 let bufs = lens
                     .iter()
-                    .map(|&n| PinnedHostBuffer::<f32>::zeroed(ctx, n))
+                    .map(|&n| {
+                        crate::tensor::pinned_zeroed::<f32>(
+                            ctx,
+                            n,
+                            "cuMemAllocHost (a checkpoint's rows)",
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let wins = (0..planes.0)
-                    .map(|_| PinnedHostBuffer::<u16>::zeroed(ctx, planes.1))
+                    .map(|_| {
+                        crate::tensor::pinned_zeroed::<u16>(
+                            ctx,
+                            planes.1,
+                            "cuMemAllocHost (a checkpoint's window)",
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Slot {
                     bufs,

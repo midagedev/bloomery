@@ -603,7 +603,11 @@ impl Best {
             cand_i: DeviceBuffer::zeroed(stream, PART_ROWS * parts * BEST)?,
             nan: DeviceBuffer::zeroed(stream, PART_ROWS * parts)?,
             out: DeviceBuffer::zeroed(stream, MAX_ROWS * ROW_WORDS)?,
-            host: PinnedHostBuffer::zeroed(stream.context(), MAX_ROWS * ROW_WORDS)?,
+            host: crate::tensor::pinned_zeroed(
+                stream.context(),
+                MAX_ROWS * ROW_WORDS,
+                "cuMemAllocHost (the best logits)",
+            )?,
             done: stream.context().new_event_with_flags(None)?,
         })
     }

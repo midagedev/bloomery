@@ -1,5 +1,6 @@
 //! Clause (bk) of the qwen4exp end-to-end gate: a long prompt that reads whole layers
-//! (`Body38::arm_bulk`, `BLOOMERY_BULK_PROMPT`), on three loads of the fixture.
+//! (`Body38::arm_bulk`, `BLOOMERY_BULK_PROMPT`), on four loads of the fixture; behind them
+//! [`whole_draft38`]'s clause on two more, which draft by the MTP layer.
 //!
 //! - A load whose card holds every expert says what its ubatches leave of the prompt ([`Stood`]): the id, the
 //!   last logits row, every store with the PLE ring, the tapped rows of the last [`WINDOW`] positions as the
@@ -12,23 +13,35 @@
 //!   within [`ARMS_MAX_DLOGIT`] of theirs, the distance of two splits of a token's experts.
 //! - A load with a few experts a layer on the host and every K/V plane there, which lends its own experts'
 //!   slots for the segment, the carried rows and the K/V planes' card copy.
+//! - A load with as few there whose experts make way for the K/V planes (`BLOOMERY_KV_HOST=experts`), its card
+//!   at its margin: the call's planes take the top slots of every layer ahead of the loan, which takes those
+//!   under them ([`makes_way`]).
 //!
-//! Each of the two walks the prompt as one walk and as two, its experts routed in one run over a walk's rows,
-//! in runs that cross its units' ends and a unit at a time, and every part of [`Stood`] is the first load's
-//! bit for bit, from the load's seats and again behind the pick the call makes. On the load that lends, the
-//! bytes of every expert in the card's slots are the same before and after; a loan refused for the widest
-//! walk runs as two and says so once; a loan that stops at a lender, a copy that fails under the walk and
-//! copies that fail behind the walk's last launch each end the call with their own error, a fault of the
-//! bytes that never came cleared with it, and lose nothing behind a reset, which the next call needs where a
-//! launch ran and not where none did, and no checkpoint of a call that failed is there to cut back to; and
-//! with too few experts left on the card the prompt runs as ubatches, names why once, and as walks again when
-//! they are back. There too the prompt walks on a second slot, whose neighbour's stores stand still, and
-//! last, the card with no room for a copy of the K/V and the least number of ids the load's own, as two
-//! calls, each of them under that number and sent on a walk by what its ubatches would read of the host in
-//! place.
+//! Each of the second and the third walks the prompt as one walk and as two, its experts routed in one run over
+//! a walk's rows, in runs that cross its units' ends and a unit at a time, and every part of [`Stood`] is the
+//! first load's bit for bit, from the load's seats and again behind the pick the call makes. On the load that
+//! lends, the bytes of every expert in the card's slots are the same before and after; a loan refused for the
+//! widest walk runs as two and says so once; a loan that stops at a lender, a copy that fails under the walk and
+//! copies that fail once every unit ahead of the checkpoint's has ended each end the call with their own error,
+//! a fault of the bytes that never came cleared with it, and lose nothing behind a reset, which the next call
+//! needs where a launch ran and not where none did, and no checkpoint of a call that failed is there to cut back
+//! to; and with too few experts left on the card the prompt runs as ubatches, names why once, and as walks again
+//! when they are back. There too the prompt walks on a second slot, whose neighbour's stores stand still, and
+//! the card with no room for a copy of the K/V and the least number of ids the load's own, as two calls,
+//! each of them under that number and sent on a walk by what its ubatches would read of the host in place.
 //!
-//! A loan of two segments takes a file of more layers: the fixture's four lend at most 256 slots each, and
-//! two segments of 512 leave nothing of them for the rows [derived].
+//! A call's id comes ahead of the lent slots' way back and of the pick behind the call: the pick is not made
+//! when the call returns, and is when the next call has come, the call's own second one, another slot's or a
+//! step. The step right behind the id says what it says once the slots are whole again, within
+//! [`ARMS_MAX_DLOGIT`]: the seats the picks leave may differ, and a slot's bytes that are not back yet may not.
+//!
+//! The tapped rows are an attention input's, the point Qwen4-35B's DFlash 2 drafts read; the first load and the
+//! one that lends say them once more at the other point, the mean of the streams entering a layer, which
+//! Flash-Next's drafts read ([`stream_mean`]).
+//!
+//! A loan of two segments, the one a load arms by itself, takes a file of more layers: a layer lends the upper
+//! half of its slots, so four layers lend two layers' experts at the most and leave nothing for the rows.
+//! [`two_segments`] is its clause, on a generated file of eight.
 //!
 //! A card that shares the host's memory arms no walk, by name, and nothing else runs there.
 
@@ -42,13 +55,16 @@ use bloomery_gpu::arch::qwen3moe::{
 use bloomery_gpu::draft_taps::CardTaps;
 use bloomery_gpu::host::bulk::{HeldFailure, LoanStep};
 use bloomery_gpu::host::bulk_layers::Seats;
+use bloomery_gpu::host::served::TierBody as _;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::kv_format::KvQ8;
+use bloomery_gpu::qsa;
 use bloomery_gpu::{ElasticBody as _, GpuError, KvRoomBody as _};
 use bloomery_gpu_gates::tier::{self, Tag, Tier};
 use bloomery_gpu_gates::{ARMS_MAX_DLOGIT, GateError, prose_ids, verdict};
 use bloomery_levers::{HostCfg, KvHost};
 use cuda_core::DeviceBuffer;
+use gguf::Split;
 use gguf::quant::half_to_f32;
 use model::arch::dflash2::FeatureTap;
 use model::arch::qwen35moe::place::Experts;
@@ -57,8 +73,12 @@ use model::placement::PlanLevers;
 use crate::e2e::{rel, same_bits};
 use crate::qwen38_open::{Open38, PlanFacts, open_split};
 
+#[path = "whole_draft38.rs"]
+mod whole_draft38;
+
 const CLAUSE: &str =
     "(bk) a long prompt reads whole layers: a whole card's bits, the lent slots whole again";
+const TWO_CLAUSE: &str = "(bk2) a long prompt reads whole layers two segments ahead, both lent: a whole card's bits, the slots whole again";
 const WHAT: &str = "(bk)";
 
 /// The prompt: four ubatches up to the checkpoint, one behind it and a short one.
@@ -112,10 +132,17 @@ const PAST: usize = 2;
 const FEW: u64 = 64;
 /// What staging an expert waits, so the copies come slower than a walk reads them.
 const PACE: Duration = Duration::from_micros(200);
-/// How long after the first of a layer's held copies is queued they fail, past the last launch of the call,
-/// and how long that first one is waited for.
+/// How long behind the end of the last unit ahead of the checkpoint's a layer's held copies fail, past the
+/// launches of the checkpoint's own, and how long that end is waited for.
 const LATE: Duration = Duration::from_millis(200);
 const LATE_BOUND: Duration = Duration::from_secs(10);
+
+/// Where the model stands behind held copies that failed: at the first position of the unit the checkpoint
+/// ends. Every unit's end asks for a failure and that one's alone, of those up to there, reads the fault word
+/// first, which waits for the unit's launches and they for the copies. So the failure is found there however
+/// late it comes, and no earlier, [`release_late`] holding it until the units ahead have ended: four units of
+/// 1,024 rows up to 4,096, the last of them from 3,072 [derived].
+const FOUND_AT: usize = CHECKPOINT - UB;
 
 /// What a prompt leaves ([`stood`]).
 struct Stood {
@@ -268,10 +295,12 @@ impl Stood {
     }
 }
 
-/// A reset model, every selecting store's planes at [`PLANE_FILL`].
+/// A reset model, every selecting store's planes at [`PLANE_FILL`]. The reset makes the pick a prompt before
+/// it owed, whose record is no later call's.
 fn fresh(m: &mut Qwen38Model) -> Result<(), GateError> {
     m.reset()?;
     let (gpu, _, body) = m.body_parts(WHAT)?;
+    body.take_bulk_reseat();
     body.fill_planes(gpu, PLANE_FILL)?;
     Ok(())
 }
@@ -360,22 +389,57 @@ struct Load<'a> {
     host: HostCfg,
     levers: PlanLevers,
     kv_host: KvHost,
+    slots: usize,
+    /// The MTP draft the load drafts by; its target is tapped for no other.
+    mtp: Option<&'a Split>,
 }
 
-impl Load<'_> {
+impl<'a> Load<'a> {
+    /// The load of the file at `path` that leaves the plan its own budget, its K/V on the card.
+    fn whole(path: &'a Path, host: HostCfg) -> Load<'a> {
+        Load {
+            path,
+            host,
+            levers: PlanLevers::default(),
+            kv_host: KvHost::Off,
+            slots: SLOTS,
+            mtp: None,
+        }
+    }
+
+    /// This load with `off` experts or more on the host, of `whole`'s on the card, its K/V where `kv_host` says;
+    /// and its residency.
+    fn leaving(
+        &self,
+        whole: &PlanFacts,
+        (off, kv_host): (u64, KvHost),
+    ) -> Result<(Load<'a>, PlanFacts), GateError> {
+        let load = Load {
+            levers: PlanLevers {
+                kv_host,
+                ..PlanLevers::default()
+            },
+            kv_host,
+            ..*self
+        };
+        let (levers, facts) = budget_for(&load, whole, off)?;
+        Ok((Load { levers, ..load }, facts))
+    }
+
     fn args(&self, experts: Experts, residency: Residency) -> Result<Open38<'_>, GateError> {
         Ok(Open38 {
             card: tier::card(crate::gate_card::card)?,
             ctx: CTX,
             ub: UB,
             experts,
-            slots: SLOTS,
+            slots: self.slots,
             plan_levers: &self.levers,
             host: self.host,
             room: None,
             residency,
             kv: KvQ8::F16,
             kv_host: self.kv_host,
+            mtp: self.mtp,
         })
     }
 
@@ -386,8 +450,8 @@ impl Load<'_> {
         Ok(planned.facts().clone())
     }
 
-    /// The model, one unit a walk of ubatches, with checkpoints, and taps at the second layer's and the last
-    /// layer's attention input.
+    /// The model, one unit a walk of ubatches, with checkpoints, and where no MTP draft reads it taps at the
+    /// second layer's and the last layer's attention input.
     fn open(&self, residency: Residency) -> Result<Qwen38Model, GateError> {
         let t = Instant::now();
         let planned = self
@@ -395,14 +459,17 @@ impl Load<'_> {
             .plan(open_split(self.path)?)?;
         let plan = planned.facts().clone();
         let mut m = planned.open()?.model;
-        m.add_slots(SLOTS)?;
+        m.add_slots(self.slots)?;
         let body = m.body_parts(WHAT)?.2;
         body.set_split_walk(SplitWalk::Off)?;
         body.set_checkpoints(true);
-        m.set_draft_tap_point(Some(FeatureTap::AttnInput))?;
-        m.set_draft_taps(&[1, plan.n_l.len() - 1])?;
+        if self.mtp.is_none() {
+            tap_at(&mut m, FeatureTap::AttnInput, plan.n_l.len())?;
+        }
         println!(
-            "{WHAT} load card_experts={} host_experts={} kv_host={:?} {residency:?} in {:.1} s (runtime value)",
+            "{WHAT} load drafts={} card_experts={} host_experts={} kv_host={:?} {residency:?} in {:.1} s (runtime \
+             value)",
+            self.mtp.is_some(),
             plan.card_experts,
             plan.host_experts,
             self.kv_host,
@@ -421,6 +488,13 @@ impl Load<'_> {
         }
         Ok(Residency::mid(pinned, 1))
     }
+}
+
+/// The rows entering the second and the last of `layers` layers tapped at `point`.
+fn tap_at(m: &mut Qwen38Model, point: FeatureTap, layers: usize) -> Result<(), GateError> {
+    m.set_draft_tap_point(Some(point))?;
+    m.set_draft_taps(&[1, layers - 1])?;
+    Ok(())
 }
 
 /// The most experts on the card under a budget that leaves `off` of them or more to the host, as `load` is
@@ -512,16 +586,20 @@ impl Case {
         let parts = got.parted(want);
         let body = m.body_parts(WHAT)?.2;
         let (took, went) = (body.take_bulk().unwrap_or_default(), body.bulk_went());
-        let picked = body.take_bulk_reseat().is_some();
+        // The first call's pick is the second one's to make; a lone call's is still owed.
+        let made = body.take_bulk_reseat().is_some();
+        body.residency_ready()?;
+        let picked = made || body.take_bulk_reseat().is_some();
         let ok = parts.is_empty()
             && (took.ids, took.walks) == (IDS, walks)
             && took.lane.experts >= off_card * walks as u64
             && picked
+            && made == (from > 0)
             && went.is_none();
         println!(
             "{WHAT} {what}: {} ids in {} walks of whole layers (want {IDS} in {walks}), {} experts copied (at \
-             least {off_card} a walk), a pick behind them: {picked}, said {went:?}; apart from the whole \
-             card's ubatches: {parts:?} {}",
+             least {off_card} a walk), a pick behind them: {picked}, made by the call's end: {made}, said \
+             {went:?}; apart from the whole card's ubatches: {parts:?} {}",
             took.ids,
             took.walks,
             took.lane.experts,
@@ -642,10 +720,11 @@ fn returned(
     Ok(ok)
 }
 
-/// Let `held`'s copies fail [`LATE`] after the first of them is queued; after [`LATE_BOUND`] where none is.
+/// Let `held`'s copies fail [`LATE`] after the units ahead of [`FOUND_AT`] have ended; after [`LATE_BOUND`]
+/// where they do not.
 fn release_late(held: &HeldFailure) {
     let t0 = Instant::now();
-    while held.layer().is_none() && t0.elapsed() < LATE_BOUND {
+    while held.ended() < FOUND_AT / UB && t0.elapsed() < LATE_BOUND {
         std::thread::sleep(Duration::from_millis(1));
     }
     std::thread::sleep(LATE);
@@ -659,7 +738,7 @@ enum Fails {
     Lender,
     /// The first copy the walk waits for.
     First,
-    /// Every copy of the walk's last layer, behind its last launch.
+    /// Every copy of the walk's last layer, behind the units ahead of the checkpoint's ([`FOUND_AT`]).
     Last,
 }
 
@@ -672,13 +751,15 @@ impl Fails {
         }
     }
 
-    /// What the cut back to the checkpoint inside the failed call says: where the call ran to it, that the
-    /// stores stand nowhere.
-    fn back(self) -> &'static str {
-        match self {
-            Fails::Lender | Fails::First => "from 0",
-            Fails::Last => "the stores stand nowhere",
-        }
+    /// What the cut back to the checkpoint inside the failed call says: that the model stands ahead of it.
+    /// PIN(2027-01-01): [`Fails::Last`] said "the stores stand nowhere", the words for a model past the
+    /// checkpoint, while the failure was first asked for at the call's end; a unit's end asks now.
+    fn back(self) -> String {
+        let at = match self {
+            Fails::Lender | Fails::First => 0,
+            Fails::Last => FOUND_AT,
+        };
+        format!("back to position {CHECKPOINT} from {at}")
     }
 
     /// The prompt failing so: its error, and whether the failure was planted.
@@ -702,11 +783,9 @@ impl Fails {
     }
 }
 
-/// The load that lends its slots: the walks, the slots' bytes behind them, and what a loan or a copy that
-/// fails, and a card with too few experts left, come to.
-fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<bool, GateError> {
-    let (ids, want) = held;
-    let lent = |name, most, walks| Case {
+/// The walks of one segment in the card's own slots, `most` rows at the most each.
+fn lent(name: &'static str, most: usize, walks: usize) -> Case {
+    Case {
         name,
         seats: Seats::Lent,
         segments: 1,
@@ -714,7 +793,13 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
         most,
         walks,
         route: CROSS_RUN,
-    };
+    }
+}
+
+/// The load that lends its slots: the walks, the slots' bytes behind them, and what a loan or a copy that
+/// fails, and a card with too few experts left, come to.
+fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<bool, GateError> {
+    let (ids, want) = held;
     let two = lent("lent room, two walks", NARROW, 2);
     let one = lent("lent room, one walk", WIDE, 1);
     one.arm(m)?;
@@ -748,7 +833,7 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
         let (error, planted) = fails.prompt(m, ids)?;
         let back = said(m.rollback(u32::try_from(CHECKPOINT)?).map(|()| 0));
         let points = m.body(WHAT)?.checkpoints().positions();
-        let gone = back.contains(fails.back()) && points.is_empty();
+        let gone = back.ends_with(&fails.back()) && points.is_empty();
         println!(
             "{WHAT} {fails:?} fails: a cut back to {CHECKPOINT}: {back}; checkpoints left {points:?} {}",
             verdict(gone)
@@ -850,7 +935,123 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
     let what = format!("two calls, the second from {START}");
     ok &= Case::holds_from(m, &what, held, (own.walks, off_card), START)?;
     ok &= returned(m, &before, "behind the two calls")?;
+    ok &= next_step(m, ids)?;
     Ok(ok)
+}
+
+/// Key/value heads of a selecting store. An f16 plane holds one head's [`CTX`] rows behind the other's.
+const KV_HEADS: usize = 2;
+
+/// Whether two stores hold the same bits: a selecting store's K/V those of the prompt's rows alone, in each
+/// head's part of the plane, its pooled keys those of the prompt's pools, one behind the other, and its key
+/// ring whole. What lies past the rows and the pools is what the pages held.
+fn same_rows(ours: &Store38Host, want: &Store38Host) -> bool {
+    let Store38Host::Qsa { k, v, ring, pooled } = ours else {
+        return ours.same_bits(want);
+    };
+    let Store38Host::Qsa {
+        k: wk,
+        v: wv,
+        ring: wring,
+        pooled: wpooled,
+    } = want
+    else {
+        return false;
+    };
+    let pools = pooled.len() / (CTX / qsa::POOL) * (IDS / qsa::POOL);
+    if pools == 0
+        || pooled.len() != wpooled.len()
+        || pooled[..pools] != wpooled[..pools]
+        || ring != wring
+    {
+        return false;
+    }
+    [(k, wk), (v, wv)].into_iter().all(|(a, b)| {
+        let head = a.len() / KV_HEADS;
+        let rows = head / CTX * IDS;
+        rows > 0
+            && a.len() == b.len()
+            && (a.chunks_exact(head).zip(b.chunks_exact(head))).all(|(a, b)| a[..rows] == b[..rows])
+    })
+}
+
+/// The load whose experts make way for the planes, its card left nothing past its margin: a call as one walk,
+/// whose planes ask the experts for their pages before the loan asks for its slots, then the call again in the
+/// room they lent. Each leaves the first load's id, last logits and rows ([`same_rows`]); the first puts no
+/// plane on the host, the second takes no slot more; and behind them each layer lacks the slots given up and
+/// no other, every expert on the card its own bytes. The planes are not filled ahead of the call
+/// ([`fresh`]): that backs every page, on the host where the card is at its margin.
+///
+/// Mutants: `SwapMachine::standing_slots` counting the slots withdrawn, whose pages the loan then asks of
+/// stacks that gave them back; `take_yield_first` asking nothing, which puts the planes on the host.
+fn makes_way(
+    m: &mut Qwen38Model,
+    (ids, want): (&[u32], &Stood),
+    off_card: u64,
+) -> Result<bool, GateError> {
+    let one = lent("the experts make way, one walk", WIDE, 1);
+    one.arm(m)?;
+    let before = slots(m)?;
+    // A reset keeps the pages its sequence reached; the one behind it, of none, gives them back.
+    m.reset()?;
+    let (gpu, _, body) = m.body_parts(WHAT)?;
+    let gives = (body.fit_yield()?).ok_or_else(|| format!("{WHAT} no expert makes way"))?;
+    let spare = body
+        .card_free(gives.keep)?
+        .saturating_sub(gives.keep.margin);
+    let pages = usize::try_from(spare / gives.page * gives.page)?;
+    let _held = DeviceBuffer::<u32>::zeroed(gpu.stream(), pages / 4)?;
+    let (mut ok, mut lent) = (true, 0);
+    for call in ["the planes' pages asked", "in the room lent"] {
+        m.reset()?;
+        let id = m.prompt38(ids, Prompt38::Gemm)?;
+        let logits = m.logits()?;
+        let body = m.body_parts(WHAT)?.2;
+        let (took, went) = (body.take_bulk().unwrap_or_default(), body.bulk_went());
+        let (hosted, now) = (body.kv_planes_room().1, body.kv_lent().bytes());
+        let room = if lent == 0 {
+            now > 0 && hosted == 0
+        } else {
+            now == lent
+        };
+        lent = now;
+        let (ours, _) = stores(m)?;
+        let said = (id == want.id, same_bits(&logits, &want.logits));
+        let rows = ours.len() == want.stores.len()
+            && ours.iter().zip(&want.stores).all(|(a, b)| same_rows(a, b));
+        let same = said.0 && said.1 && rows;
+        let walked = (took.ids, took.walks) == (IDS, one.walks)
+            && took.lane.experts >= off_card
+            && went.is_none();
+        println!(
+            "{WHAT} {}, {call}: {} ids in {} walks (want {IDS} in {}), {lent} B lent the planes, {hosted} B \
+             of them on the host {room}, said {went:?}; the whole card's id {}, logits {}, rows {rows} {}",
+            one.name,
+            took.ids,
+            took.walks,
+            one.walks,
+            said.0,
+            said.1,
+            verdict(walked && room && same)
+        );
+        ok &= walked && room && same;
+    }
+    let now = slots(m)?;
+    let body = m.body_parts(WHAT)?.2;
+    let layers = body.expert_quantum().map_or(0, |(layers, _)| layers) as usize;
+    let gone = body.withdrawn_slots() * layers;
+    let own = now
+        .iter()
+        .all(|(at, digest)| before.get(at) == Some(digest));
+    let left = gone > 0 && own && now.len() + gone == before.len();
+    println!(
+        "{WHAT} {}: {gone} slots given up, {} of {} experts left on the card, each its own bytes: {own} {}",
+        one.name,
+        now.len(),
+        before.len(),
+        verdict(left)
+    );
+    Ok(ok && left)
 }
 
 /// The walk of the prompt on a second slot while the first holds another: the first load's bits there, and
@@ -866,8 +1067,10 @@ fn neighbour(
     m.prompt38(&other, Prompt38::Gemm)?;
     let (stood, ring) = stores(m)?;
     let body = m.body_parts(WHAT)?.2;
-    let walked = body.take_bulk().is_some() && body.take_bulk_reseat().is_some();
+    let walked = body.take_bulk().is_some() && body.take_bulk_reseat().is_none();
     m.select_slot(1)?;
+    m.reset()?;
+    let picked = m.body_parts(WHAT)?.2.take_bulk_reseat().is_some();
     let mut ok = Case::holds(m, "a second slot", held, (1, off_card))?;
     m.reset()?;
     m.select_slot(0)?;
@@ -876,11 +1079,172 @@ fn neighbour(
         && (now.iter().zip(&stood)).all(|(a, b)| a.same_bits(b))
         && same_bits(&now_ring, &ring);
     println!(
-        "{WHAT} the first slot behind the second's walk: its own walked: {walked}, its stores stand still: \
-         {still} {}",
-        verdict(walked && still)
+        "{WHAT} the first slot behind the second's walk: its own walked and left its pick: {walked}, which the \
+         second slot's first call made: {picked}, its stores stand still: {still} {}",
+        verdict(walked && picked && still)
     );
-    ok &= walked && still;
+    ok &= walked && picked && still;
+    Ok(ok)
+}
+
+/// The step behind the prompt's id, once the lent slots are whole again and then at once.
+fn next_step(m: &mut Qwen38Model, ids: &[u32]) -> Result<bool, GateError> {
+    let mut said = Vec::new();
+    for whole in [true, false] {
+        fresh(m)?;
+        m.residency_reset()?;
+        let id = m.prompt38(ids, Prompt38::Gemm)?;
+        let body = m.body_parts(WHAT)?.2;
+        let owed = body.take_bulk().is_some() && body.take_bulk_reseat().is_none();
+        if whole {
+            body.residency_ready()?;
+        }
+        m.step(&[id])?;
+        let picked = m.body_parts(WHAT)?.2.take_bulk_reseat().is_some();
+        said.push((id, owed && picked, m.logits()?));
+    }
+    let [(id, a, settled), (again, b, at_once)] = said.as_slice() else {
+        return Err(format!("{WHAT} {} steps of two", said.len()).into());
+    };
+    let far = (settled.iter().zip(at_once))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let ok = id == again && *a && *b && far.is_finite() && far <= ARMS_MAX_DLOGIT;
+    println!(
+        "{WHAT} the step behind the id {id} and {again}: the pick left to it: {a}, {b}; its logits at once and \
+         behind the lent slots' way back {far:.3e} apart (at most {ARMS_MAX_DLOGIT}) {}",
+        verdict(ok)
+    );
+    Ok(ok)
+}
+
+/// The tapped rows at the other point a DFlash 2 draft reads, the mean of the streams entering a layer, behind
+/// one walk on the load that lends: `mean` is the first load's prompt so tapped. The second layer has the PLE
+/// site and the last has none, and each kind leaves its streams in another format. The taps are back at the
+/// attention input behind it.
+///
+/// Mutant: the last layer's mean written from the taps' first row whatever the unit's place in the window,
+/// which a walk of one unit, the ubatches', does not show.
+fn stream_mean(
+    m: &mut Qwen38Model,
+    (ids, mean): (&[u32], &Stood),
+    off_card: u64,
+) -> Result<bool, GateError> {
+    let layers = mean.stores.len();
+    lent("lent room, one walk", WIDE, 1).arm(m)?;
+    tap_at(m, FeatureTap::LayerInput, layers)?;
+    let what = "taps at the mean of the streams entering a layer";
+    let ok = Case::holds(m, what, (ids, mean), (1, off_card))?;
+    tap_at(m, FeatureTap::AttnInput, layers)?;
+    Ok(ok)
+}
+
+/// The bytes the line `words` of a load's walks says its segments borrow.
+fn lent_bytes(words: &str) -> Option<u64> {
+    let (_, rest) = words.split_once("lent_bytes=")?;
+    rest.split(' ').next()?.parse().ok()
+}
+
+/// Clause (bk2) on the file at `path`, eight layers of the same experts a layer (`tools/ref/synth-qwen4.py
+/// --deep`), loaded under `host`: the walks a load arms by itself, whose two segments both lie in the experts'
+/// own slots, one layer's experts on their way while another's are read. The load's line says so with every
+/// lever unset. The prompt leaves what it leaves on a whole card, as walks of the load's own segments and as one
+/// walk and two of set sizes, and behind them every expert is back in its slot.
+///
+/// The load's own least is two ubatches of 4,096 rows whatever its link, past [`IDS`], so the walks that run set
+/// the least and the route's run and leave the segments to the load.
+///
+/// The room: an expert is 1,900,544 B and a segment 256 of them, so two are 973 MB. A plan that leaves any expert
+/// to the host leaves 454 there, its own buffers on the card in their place, and the 1,594 slots lend 1,485 MB
+/// [measured on an RTX 5090]. Two walks ask 1,479 MB with runs of [`CROSS_RUN`]; one walk 1,240 MB where each unit
+/// routes its own rows, and 1,557 MB, more than the slots lend, in runs of [`CROSS_RUN`].
+///
+/// Mutants: a way back that stops behind the fourth lender, which no file of four layers shows; a load that
+/// arms one segment by itself.
+pub fn two_segments(path: &Path, host: HostCfg) -> Result<bool, GateError> {
+    if !tier::run_clause(TWO_CLAUSE, Tag::SelfConsistency)? {
+        return Ok(true);
+    }
+    let all = Load::whole(path, host);
+    if tier::card(crate::gate_card::card)?.integrated {
+        return refused(&all);
+    }
+    let ids = prompt_ids()?;
+    let whole = all.facts(Experts::Card)?;
+    if whole.host_experts > 0 {
+        return Err(format!(
+            "{WHAT} the plan leaves {} experts to the host",
+            whole.host_experts
+        )
+        .into());
+    }
+    let want = {
+        let mut m = all.open(Residency::Off)?;
+        routed(&mut m, &ids, WINDOW)?
+    };
+    let held = (&ids[..], &want);
+    let (load, facts) = all.leaving(&whole, (FEW, KvHost::All))?;
+    let mut m = load.open(Load::residency(&facts.n_l)?)?;
+    let (gpu, w, body) = m.body_parts(WHAT)?;
+    let one = body.arm_bulk_at(
+        gpu,
+        w,
+        BulkArm38 {
+            segments: 1,
+            ..BulkArm38::lent()
+        },
+    )?;
+    let own = body.arm_bulk(gpu, w, (None, None))?;
+    let pair = (lent_bytes(&one), lent_bytes(&own));
+    let mut ok = own.starts_with("bulk_prompt=on (default) ")
+        && matches!(pair, (Some(one), Some(two)) if one > 0 && two == 2 * one);
+    println!(
+        "{WHAT} the walks a load arms by itself: {own:?}; the segments borrow {pair:?} B, one and the load's own \
+         {}",
+        verdict(ok)
+    );
+    let set = BulkArm38 {
+        least: Some(LEAST),
+        route: CROSS_RUN,
+        ..BulkArm38::lent()
+    };
+    let (gpu, w, body) = m.body_parts(WHAT)?;
+    body.arm_bulk_at(gpu, w, set)?;
+    // Read through the armed walks' owner, so behind the line that says whether one is armed.
+    let before = slots(&mut m)?;
+    let got = stood(&mut m, &ids, WINDOW)?;
+    let body = m.body_parts(WHAT)?.2;
+    let (took, went) = (body.take_bulk().unwrap_or_default(), body.bulk_went());
+    let parts = got.parted(&want);
+    // Both widths such an arm tries hold the whole prompt, so it is one walk: in runs of the route, and where the
+    // slots lend too little for those, with each unit's experts on their own, which it says.
+    let narrower = went
+        .as_ref()
+        .is_none_or(|why| why.contains("each unit's experts on their own"));
+    let walked = took.ids == IDS && took.walks == 1 && narrower && parts.is_empty();
+    println!(
+        "{WHAT} walks of the load's own segments: {} ids in {} walks of whole layers (want {IDS} in one), {} experts \
+         copied, said {went:?}; apart from the whole card's ubatches: {parts:?} {}",
+        took.ids,
+        took.walks,
+        took.lane.experts,
+        verdict(walked)
+    );
+    ok &= walked;
+    ok &= returned(&mut m, &before, "behind walks of the load's own segments")?;
+    for (name, (most, route), walks) in [
+        ("two segments lent, one walk", (WIDE, UNIT_RUN), 1),
+        ("two segments lent, two walks", (NARROW, CROSS_RUN), 2),
+    ] {
+        let case = Case {
+            segments: 2,
+            route,
+            ..lent(name, most, walks)
+        };
+        ok &= case.run(&mut m, held, facts.host_experts)?;
+        ok &= returned(&mut m, &before, &format!("behind {name}"))?;
+    }
+    println!("{TWO_CLAUSE} {}", verdict(ok));
     Ok(ok)
 }
 
@@ -904,6 +1268,12 @@ fn refused(all: &Load<'_>) -> Result<bool, GateError> {
     Ok(ok)
 }
 
+/// The prompt's ids.
+fn prompt_ids() -> Result<Vec<u32>, GateError> {
+    let prose = prose_ids("qwen4exp", PROSE)?;
+    Ok((0..IDS).map(|i| prose[i % PROSE]).collect())
+}
+
 /// Clause (bk) (the module header) on the file at `path`, loaded under `host`.
 pub fn clause(path: &Path, host: HostCfg) -> Result<bool, GateError> {
     // The first load holds every expert on the card, which the real file does not fit.
@@ -915,14 +1285,8 @@ pub fn clause(path: &Path, host: HostCfg) -> Result<bool, GateError> {
         return Ok(true);
     }
     let integrated = tier::card(crate::gate_card::card)?.integrated;
-    let prose = prose_ids("qwen4exp", PROSE)?;
-    let ids: Vec<u32> = (0..IDS).map(|i| prose[i % PROSE]).collect();
-    let all = Load {
-        path,
-        host,
-        levers: PlanLevers::default(),
-        kv_host: KvHost::Off,
-    };
+    let ids = prompt_ids()?;
+    let all = Load::whole(path, host);
     if integrated {
         return refused(&all);
     }
@@ -953,13 +1317,16 @@ pub fn clause(path: &Path, host: HostCfg) -> Result<bool, GateError> {
         .into());
     }
 
-    let (want, width, mut ok) = {
+    let (want, mean, width, mut ok) = {
         let mut m = all.open(Residency::Off)?;
         let (gpu, w, body) = m.body_parts(WHAT)?;
         let unset = body.arm_bulk(gpu, w, (None, None))?;
         let ok = unset.starts_with("bulk_prompt=off (no residency machine");
         println!("{WHAT} every expert on the card: {unset:?} {}", verdict(ok));
-        (routed(&mut m, &ids, WINDOW)?, m.draft_tap_width(), ok)
+        let want = routed(&mut m, &ids, WINDOW)?;
+        tap_at(&mut m, FeatureTap::LayerInput, whole.n_l.len())?;
+        let mean = stood(&mut m, &ids, WINDOW)?;
+        (want, mean, m.draft_tap_width(), ok)
     };
     let reads = width > 0 && want.taps.len() == WINDOW * width && want.calls.len() == 2;
     let moves = (want.stores.iter().zip(&want.cut)).any(|(a, b)| !a.same_bits(b));
@@ -972,30 +1339,32 @@ pub fn clause(path: &Path, host: HostCfg) -> Result<bool, GateError> {
         verdict(reads && moves)
     );
     ok &= reads && moves;
+    // The point of the taps moves the tapped rows and nothing else.
+    let other = mean.parted(&want);
+    let apart = other.len() == 1 && other[0].starts_with("tapped rows: ");
+    println!(
+        "{WHAT} tapped at the mean of the streams entering a layer, the rows are others and the rest the same: \
+         {} parts differ {}",
+        other.len(),
+        verdict(apart)
+    );
+    ok &= apart;
 
     let held = (&ids[..], &want);
+    let lends = |m: &mut Qwen38Model, held: (&[u32], &Stood), off| -> Result<bool, GateError> {
+        Ok(stream_mean(m, (held.0, &mean), off)? & lends(m, held, off)?)
+    };
+    type Run<'a> = &'a dyn Fn(&mut Qwen38Model, (&[u32], &Stood), u64) -> Result<bool, GateError>;
     for (off, kv_host, run) in [
-        (
-            half,
-            KvHost::Off,
-            halves as fn(&mut Qwen38Model, (&[u32], &Stood), u64) -> _,
-        ),
-        (few, KvHost::All, lends),
+        (half, KvHost::Off, &halves as Run<'_>),
+        (few, KvHost::All, &lends),
+        (few, KvHost::Experts, &makes_way),
     ] {
-        let load = Load {
-            path,
-            host,
-            levers: PlanLevers {
-                kv_host,
-                ..PlanLevers::default()
-            },
-            kv_host,
-        };
-        let (levers, facts) = budget_for(&load, &whole, off)?;
-        let load = Load { levers, ..load };
+        let (load, facts) = all.leaving(&whole, (off, kv_host))?;
         let mut m = load.open(Load::residency(&facts.n_l)?)?;
         ok &= run(&mut m, held, facts.host_experts)?;
     }
+    ok &= whole_draft38::clause(&all, &ids)?;
     println!("{CLAUSE} {}", verdict(ok));
     Ok(ok)
 }

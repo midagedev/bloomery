@@ -788,6 +788,8 @@ mod gate {
     /// down-projection, the copy and the hand-off with its go, the experts' two quantizers and two gemvs, the host's wait; on the branch the
     /// GDP mixer's four launches or the attention's eleven, then the boundary, the shared expert's two gemvs and its clamp.
     const ROUTED_NODES: usize = 10;
+    /// The go and the wait of those: beside the experts' four where the load runs them so ([`HostTier::goes_beside`]).
+    const GO_NODES: usize = 2;
     const GDP_NODES: usize = 8;
     const ATTENTION_NODES: usize = 15;
 
@@ -796,14 +798,24 @@ mod gate {
     /// one joined before its last launch, by name (904, both shown 2026-12-23).
     fn split_graph(ck: &mut Checks, model: &GpuModel<Body>, hp: &Hparams) -> Result<(), GateError> {
         let (nodes, span) = (model.step_graph_nodes()?.len(), model.step_graph_span()?);
+        // PIN(2027-01-01): was each block's shorter side alone; a go beside the experts leaves the routed side's own path
+        // two nodes shorter, and the two are beside the longest path whichever side that is.
+        let tier = model.body(NAME)?.host_tier();
+        let go = match tier.is_some_and(|t| t.goes_beside()) {
+            true => GO_NODES,
+            false => 0,
+        };
         let beside: usize = hp
             .layout
             .blocks()
             .iter()
             .filter(|b| b.ffn == Ffn::Moe)
-            .map(|b| match b.mixer {
-                Mixer::Gdp => GDP_NODES.min(ROUTED_NODES),
-                Mixer::Dsa => ATTENTION_NODES.min(ROUTED_NODES),
+            .map(|b| {
+                let mixer = match b.mixer {
+                    Mixer::Gdp => GDP_NODES,
+                    Mixer::Dsa => ATTENTION_NODES,
+                };
+                go + mixer.min(ROUTED_NODES - go)
             })
             .sum();
         ck.line(
@@ -901,6 +913,13 @@ mod gate {
         Ok((opened.header, Some(opened.source)))
     }
 
+    /// The card's room for a load, behind the frees of the model dropped before it: a drop gives its card bytes back on
+    /// another thread, and a load that does not wait meets them still held.
+    fn settled_room() -> Result<workstation::CardSpec, GateError> {
+        bloomery_gpu::Gpu::new()?.settle_frees()?;
+        gate_card::room()
+    }
+
     /// The placed load of `file` at the workstation's plan, its experts capped at `cap` a load, ordered by the shipped
     /// rank when `ranked` (refused by name when the rank does not fit the file); the plan's card experts a block.
     fn open(
@@ -917,7 +936,7 @@ mod gate {
     ) -> Result<(GpuModel<Body>, Vec<u64>), GateError> {
         let mut inputs = model::arch::mistral5::place::plan_inputs(&header, PASS_ROWS)?;
         inputs.room = workstation::host_available_read()?;
-        let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
+        let machine = workstation::plan_on(settled_room()?, inputs.model.layers);
         let mut place = PlanLevers {
             card_experts_cap: cap,
             ..PlanLevers::default()
@@ -1021,7 +1040,7 @@ mod gate {
         let (header, source) = header_at(file)?;
         let mut inputs = model::arch::mistral5::place::plan_inputs(&header, PASS_ROWS)?;
         inputs.room = workstation::host_available_read()?;
-        let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
+        let machine = workstation::plan_on(settled_room()?, inputs.model.layers);
         let plan = inputs.plan(&machine, CTX as u64, &PlanLevers::default())?;
         let picked = mistral5_levers::pick((None, None), &plan, PASS_ROWS, false)?;
         ck.line(
@@ -1367,7 +1386,7 @@ mod gate {
         let mut inputs =
             model::arch::mistral5::place::plan_inputs_drafted(&header, PASS_ROWS, MTP_K + 1)?;
         inputs.room = workstation::host_available_read()?;
-        let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
+        let machine = workstation::plan_on(settled_room()?, inputs.model.layers);
         let plan = inputs.plan(&machine, CTX as u64, &PlanLevers::default())?;
         let host = bloomery_levers::at_main(&[])?.host();
         let load: Model = match source {
@@ -1675,7 +1694,7 @@ mod gate {
         let mut inputs =
             model::arch::mistral5::place::plan_inputs_drafted(&header, rows, MTP_K + 1)?;
         inputs.room = workstation::host_available_read()?;
-        let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
+        let machine = workstation::plan_on(settled_room()?, inputs.model.layers);
         let plan = inputs.plan(&machine, ctx as u64, &PlanLevers::default())?;
         let picked = mistral5_levers::pick((None, None), &plan, rows, false)?;
         let host = bloomery_levers::at_main(&[])?.host();
@@ -2366,6 +2385,7 @@ mod gate {
 
     pub fn run() -> Result<(), GateError> {
         let t0 = Instant::now();
+        bloomery_gpu_gates::pin_step_thread(NAME)?;
         if let (Some(path), Some("gguf")) =
             (std::env::args().nth(1), std::env::args().nth(2).as_deref())
         {
@@ -2589,6 +2609,11 @@ mod gate {
             "failfirst_host_returns_zeros",
             moe > FORCED.update_moe_l2,
             &format!("the host tier's slots unrun: E update l2 {moe:.3e} red"),
+        );
+        ck.line(
+            "launches_as_served",
+            bloomery_gpu_gates::launches_as_served(model.gpu()),
+            "the counts are on the line above",
         );
         drop(model);
         // Split invariance: smaller card shares, and the plan's share ordered by the shipped rank, give the plan's ids and

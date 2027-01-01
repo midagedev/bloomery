@@ -361,21 +361,16 @@ impl BatchPort {
                 format!("{sets} exchange sets; a port holds {BATCH_SETS} or more"),
             ));
         }
-        let pinned = |what: &'static str, n: usize| {
-            PinnedHostBuffer::<f32>::zeroed(ctx, n).map_err(|source| GpuError::Driver {
-                op: Some(what),
-                source,
-            })
-        };
+        let pinned =
+            |what: &'static str, n: usize| crate::tensor::pinned_zeroed::<f32>(ctx, n, what);
         let set = || -> Result<Set, GpuError> {
             Ok(Set {
                 x: pinned("cuMemAllocHost (the batch's activations)", cap * n_embd)?,
-                ids: PinnedHostBuffer::<u32>::zeroed(ctx, cap * n_used).map_err(|source| {
-                    GpuError::Driver {
-                        op: Some("cuMemAllocHost (the batch's routing)"),
-                        source,
-                    }
-                })?,
+                ids: crate::tensor::pinned_zeroed(
+                    ctx,
+                    cap * n_used,
+                    "cuMemAllocHost (the batch's routing)",
+                )?,
                 w: pinned("cuMemAllocHost (the batch's routing)", cap * n_used)?,
                 sum: pinned("cuMemAllocHost (the batch's host sums)", cap * n_embd)?,
                 routed: ctx.new_event_with_flags(None)?,
@@ -474,10 +469,7 @@ impl BatchPort {
         #[cfg(test)]
         crate::tensor::allocation_failure("BatchPort::tsel")?;
         let tsel =
-            PinnedHostBuffer::<u32>::zeroed(stage, slots).map_err(|source| GpuError::Driver {
-                op: Some("cuMemAllocHost (the batch's tier places)"),
-                source,
-            })?;
+            crate::tensor::pinned_zeroed(stage, slots, "cuMemAllocHost (the batch's tier places)")?;
         Ok(TierLeg {
             rows_stage,
             rows,

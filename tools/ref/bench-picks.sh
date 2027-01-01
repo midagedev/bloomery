@@ -31,6 +31,12 @@ if ! timing_cards_arm ''; then
   echo "bench-picks: invalid witness: $TWOCARD_WHY" >&2
   rc=1
 fi
-witness post
+# Another process on the timed card at the end shared it with some of the rows, and no row says which: the run is refused.
+post=$(witness post)
+printf '%s\n' "$post"
+if grep -qF '[timing-card-busy]' <<< "$post"; then
+  echo "bench-picks: refused: another compute process was on the timed card when the run ended; its rows are not admissible" >&2
+  [ "$rc" != 0 ] || rc=75
+fi
 echo "bench_picks ${ARGS[*]} rc=$rc"
 exit $rc

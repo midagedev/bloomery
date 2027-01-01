@@ -39,9 +39,11 @@ fn holds_the_card(k: &KernelNode, held: u64) -> bool {
     k.name.ends_with(PRODUCT) && of(k.grid).saturating_mul(of(k.block)) > held
 }
 
-/// Whether each of `n` nodes has a node beside it, one that `edges` (`(before, after)`) order neither before it nor
-/// after it; `None` for edges that make a cycle.
-fn beside(n: usize, edges: &[(usize, usize)]) -> Option<Vec<bool>> {
+/// Whether each node has a kernel beside it, one of the nodes `kernels` marks that `edges` (`(before, after)`) order
+/// neither before it nor after it; `None` for edges that make a cycle. A node that is no kernel, a host tier's wait on a
+/// path of its own, takes none of the card's slots.
+fn beside(kernels: &[bool], edges: &[(usize, usize)]) -> Option<Vec<bool>> {
+    let n = kernels.len();
     let words = n.div_ceil(64);
     let mut after: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut waits = vec![0usize; n];
@@ -69,21 +71,22 @@ fn beside(n: usize, edges: &[(usize, usize)]) -> Option<Vec<bool>> {
     if done != n {
         return None;
     }
-    // The nodes ordered against each: those before it, and those it is before.
-    let mut ordered = vec![0usize; n];
+    // The kernels ordered against each node, itself among them: those before it, and those it is before.
+    let mut ordered: Vec<usize> = kernels.iter().map(|&k| usize::from(k)).collect();
     for v in 0..n {
         for u in 0..n {
             if before[v * words + u / 64] >> (u % 64) & 1 == 1 {
-                ordered[v] += 1;
-                ordered[u] += 1;
+                ordered[v] += usize::from(kernels[u]);
+                ordered[u] += usize::from(kernels[v]);
             }
         }
     }
-    Some(ordered.into_iter().map(|o| o + 1 < n).collect())
+    let all = kernels.iter().filter(|&&k| k).count();
+    Some(ordered.into_iter().map(|o| o < all).collect())
 }
 
 /// Give the least priority to every kernel of the live, not yet instantiated template `graph` that is an experts'
-/// product larger than the card and has a node beside it. Returns the kernels whose priority that changed: with any, the
+/// product larger than the card and has a kernel beside it. Returns the kernels whose priority that changed: with any, the
 /// graph must be instantiated to keep its nodes' priorities. A device without stream priorities keeps the launch order.
 pub(crate) fn behind(ctx: &CudaContext, graph: sys::CUgraph) -> Result<usize, GpuError> {
     if !asked()? {
@@ -102,10 +105,11 @@ pub(crate) fn behind(ctx: &CudaContext, graph: sys::CUgraph) -> Result<usize, Gp
         .map_err(|_| GpuError::shape(WHAT, format!("a card of {sms} SMs")))?
         * SM_THREADS;
     let nodes = template_nodes(graph)?;
-    let mut large = Vec::new();
+    let (mut large, mut kernels) = (Vec::new(), Vec::with_capacity(nodes.len()));
     for (i, &node) in nodes.iter().enumerate() {
         // SAFETY: a node of the live template, just listed.
         let info = unsafe { node_info(node)? };
+        kernels.push(info.kernel.is_some());
         if info.kernel.is_some_and(|k| holds_the_card(&k, held)) {
             large.push(i);
         }
@@ -120,7 +124,7 @@ pub(crate) fn behind(ctx: &CudaContext, graph: sys::CUgraph) -> Result<usize, Gp
         .map(|e| Some((*at.get(&e.from)?, *at.get(&e.to)?)))
         .collect();
     let forked = edges
-        .and_then(|e| beside(nodes.len(), &e))
+        .and_then(|e| beside(&kernels, &e))
         .ok_or(GpuError::state(
             WHAT,
             "an acyclic template of its own nodes",
@@ -183,20 +187,26 @@ fn set_priority(node: sys::CUgraphNode, to: i32) -> Result<(), GpuError> {
 mod tests {
     use super::beside;
 
-    /// A chain with one fork: the nodes of both its paths have one beside them, the chain's own none.
+    /// A chain with one fork: the nodes of both its paths have a kernel beside them, the chain's own none. Where one path
+    /// holds no kernel, the other's nodes have none beside them.
     ///
-    /// Mutants: only the nodes before a node counted; a node's own bit counted.
+    /// Mutants: only the nodes before a node counted; a node's own bit left out; every node counted for a kernel.
     #[test]
     fn only_a_forks_paths_have_a_node_beside_them() {
         // 0 -> 1 -> { 2 -> 3, 4 } -> 5 -> 6.
         let fork = [(0, 1), (1, 2), (2, 3), (1, 4), (3, 5), (4, 5), (5, 6)];
         assert_eq!(
-            beside(7, &fork),
+            beside(&[true; 7], &fork),
             Some(vec![false, false, true, true, true, false, false])
+        );
+        let waits = [true, true, true, true, false, true, true];
+        assert_eq!(
+            beside(&waits, &fork),
+            Some(vec![false, false, false, false, true, false, false])
         );
         // Past one word of bits, handed over backwards.
         let chain: Vec<(usize, usize)> = (0..150).rev().map(|i| (i, i + 1)).collect();
-        assert_eq!(beside(151, &chain), Some(vec![false; 151]));
-        assert_eq!(beside(2, &[(0, 1), (1, 0)]), None, "a cycle");
+        assert_eq!(beside(&[true; 151], &chain), Some(vec![false; 151]));
+        assert_eq!(beside(&[true; 2], &[(0, 1), (1, 0)]), None, "a cycle");
     }
 }

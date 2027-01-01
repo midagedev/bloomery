@@ -7,6 +7,7 @@
     python3 tools/ref/synth-qwen4.py --shapes OUT_DIR # two headers over holes, for a server's `--plan` (see `shapes`)
     python3 tools/ref/synth-qwen4.py --routed [OUT_DIR]             # the same layers with the routed types of ROUTED, under NAME_ROUTED
     python3 tools/ref/synth-qwen4.py --routed --print-sha [OUT_DIR] # its SHA-256, nothing kept (to re-pin)
+    python3 tools/ref/synth-qwen4.py --deep [--print-sha] [OUT_DIR] # eight layers, the four's pattern twice, under NAME_DEEP
 
 Writes OUT_DIR/qwen4exp-synth4.gguf (about 2.9 GB) from nothing: the Qwen4-35B-A3B hyperparameters at four layers
 (three gated-delta layers and the one selecting-attention layer, the PLE site on layer 1, the PLE table cut to
@@ -77,6 +78,16 @@ ROUTED_DOWN_SCALE = 16.0
 # 0.35 to 1.2 from the step's (the narrow gate's clause (g), band 0.136, read 0.543), and a swapped gate and up in layer 3
 # left the middle row at 0.11. [derived: a numpy forward of both files] With the signs drawn, rounding reads 0.060 to 0.066.
 EXPECTED_SHA256_ROUTED = "36a700d03f46644c4e93516e594b8d6695495966aa8008cbe9497cdb87edd494"
+
+# `--deep`: eight layers, the four's pattern twice (the PLE site on layer 1 alone), at the same types. A long prompt that
+# reads whole layers two ahead borrows two layers' experts of the card's own slots, and a layer lends the upper half of
+# its slots, so four layers hold no such loan and the rows beside it: the e2e gate's clause (bk2) runs on this file.
+NAME_DEEP = "qwen4exp-synth8.gguf"
+DEEP_LAYERS = 8
+# PIN(2027-01-01): measured by this generator's `build` on a Mac, its bytes hashed and not written; the same run gave the
+# two files above their own pins. `--self-test` holds the header.
+EXPECTED_SHA256_DEEP = "cb1b783328d78450ef8b7f84bfa794d726db00718822cf25863f8127fa7d39d2"
+HEADER_SHA256_DEEP = "e2a32de93e37379f5f1865ce59e8efefc7275b838b0389f727a888a29c9d2a27"
 
 # ggml tensor types used below -> (elements per block, bytes per block).
 F32, F16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16, Q2_0 = 0, 1, 8, 10, 11, 12, 13, 14, 20, 30, 42
@@ -457,9 +468,41 @@ def routed_table():
     return out
 
 
-def build(path, tensors=None):
+def layered_kv(per_key):
+    """KV with the values of `per_key` in the place of its own."""
+    return [(e[0], e[1], per_key[e[0]]) if len(e) == 3 and e[0] in per_key else
+            (e[0], per_key.get(e[0], e[1])) if len(e) == 2 else e for e in KV]
+
+
+def layered(trunk):
+    """The names of each of the four layers' tensors, and the tensors of `trunk` layers of their pattern (the PLE site on
+    layer 1 alone)."""
+    names = [t.strip() for t in TENSORS]
+    layers = {i: [t.split(".", 2)[2] for t in names if t.startswith(f"blk.{i}.")] for i in range(4)}
+    tensors = [t for t in names if not t.startswith("blk.")]
+    for i in range(trunk):
+        src = i if i < 4 else (0 if i % 4 == 1 else i % 4)
+        tensors += [f"blk.{i}.{t}" for t in layers[src]]
+    return layers, tensors
+
+
+def deep_shape():
+    """The key-values and tensors of the `--deep` file."""
+    n = DEEP_LAYERS
+    kv = layered_kv({
+        "general.name": NAME_DEEP.removesuffix(".gguf"),
+        "qwen4exp.block_count": n,
+        "qwen4exp.attention.recurrent_layers": (BOOL, [i % 4 != 3 for i in range(n)]),
+        "qwen4exp.attention.compress_ratios": (I32, [4 * (i % 4 == 3) for i in range(n)]),
+    })
+    return kv + tokenizer_kv(), layered(n)[1]
+
+
+def build(path, tensors=None, kvs=None, down=1.0):
+    """The file at `path`: `tensors` and `kvs`, the four layers' where none is given, a routed down's weights `down` times
+    the others'. Its SHA-256 and its bytes."""
     rows, end = tensor_table(tensors)
-    head = header(rows)
+    head = header(rows, kvs)
     sha = hashlib.sha256()
     with open(path, "wb") as f:
         f.write(head)
@@ -471,7 +514,7 @@ def build(path, tensors=None):
                 f.write(b"\0" * pad)
                 sha.update(b"\0" * pad)
             wrote = 0
-            wide = ROUTED_DOWN_SCALE if tensors and name.endswith("ffn_down_exps.weight") else 1.0
+            wide = down if name.endswith("ffn_down_exps.weight") else 1.0
             for data in fill(name, ty, dims, wide):
                 f.write(data)
                 sha.update(data)
@@ -522,17 +565,21 @@ def self_test(print_only):
     head, probe_sha, end = probe()
     got = {"HEADER_SHA256": hashlib.sha256(head).hexdigest(), "PROBE_SHA256": probe_sha}
     got["FILE_BYTES"] = str(len(head) + end)
+    kvs, tensors = deep_shape()
+    got["HEADER_SHA256_DEEP"] = hashlib.sha256(header(tensor_table(tensors)[0], kvs)).hexdigest()
     if print_only:
         for k, v in got.items():
             print(f"{k} = {v}")
         return 0
     bad = [k for k, want in (("HEADER_SHA256", HEADER_SHA256), ("PROBE_SHA256", PROBE_SHA256),
-                             ("FILE_BYTES", str(FILE_BYTES))) if got[k] != want]
+                             ("FILE_BYTES", str(FILE_BYTES)), ("HEADER_SHA256_DEEP", HEADER_SHA256_DEEP))
+           if got[k] != want]
     for k in bad:
         print(f"synth-qwen4: self-test: {k} is {got[k]}; the generator pins {globals()[k]}", file=sys.stderr)
     if bad:
         return 65
-    print(f"synth-qwen4: self-test ok ({len(TENSORS)} tensors, {FILE_BYTES} bytes, header and one tensor of each type held)")
+    print(f"synth-qwen4: self-test ok ({len(TENSORS)} tensors, {FILE_BYTES} bytes, header and one tensor of each type held; "
+          f"{NAME_DEEP}'s header held)")
     return 0
 
 
@@ -540,20 +587,13 @@ def trunk_shape():
     """The key-values and tensors of a 40-layer Qwen4-35B-A3B file with its own MTP layer (`blk.40`): the four layers'
     pattern ten times (the PLE site on layer 1 alone)."""
     trunk, mtp = 40, 40
-    per_layer = {
+    kv = layered_kv({
         "qwen4exp.block_count": trunk + 1,
         "qwen4exp.nextn_predict_layers": 1,
         "qwen4exp.attention.recurrent_layers": (BOOL, [i % 4 != 3 for i in range(trunk)] + [False]),
         "qwen4exp.attention.compress_ratios": (I32, [4 * (i % 4 == 3) for i in range(trunk)] + [4]),
-    }
-    kv = [(e[0], e[1], per_layer[e[0]]) if len(e) == 3 and e[0] in per_layer else
-          (e[0], per_layer.get(e[0], e[1])) if len(e) == 2 else e for e in KV]
-    names = [t.strip() for t in TENSORS]
-    layers = {i: [t.split(".", 2)[2] for t in names if t.startswith(f"blk.{i}.")] for i in range(4)}
-    tensors = [t for t in names if not t.startswith("blk.")]
-    for i in range(trunk):
-        src = i if i < 4 else (0 if i % 4 == 1 else i % 4)
-        tensors += [f"blk.{i}.{t}" for t in layers[src]]
+    })
+    layers, tensors = layered(trunk)
     tensors += [f"blk.{mtp}.{t}" for t in layers[3] if not t.startswith("indexer.")]
     tensors += [f"blk.{mtp}.nextn.{t}" for t in (
         "eh_proj.weight 4096x2048 8", "enorm.weight 2048 0", "hnorm.weight 8192 0", "hc_head_norm.weight 8192 0",
@@ -610,18 +650,32 @@ def shapes(root):
     return 0
 
 
+def routed_file():
+    return NAME_ROUTED, EXPECTED_SHA256_ROUTED, routed_table(), None, ROUTED_DOWN_SCALE
+
+
+def deep_file():
+    kvs, tensors = deep_shape()
+    return NAME_DEEP, EXPECTED_SHA256_DEEP, tensors, kvs, 1.0
+
+
+# The files beside the four layers' own: each flag's name, pin, tensors, key-values and the scale of its routed downs.
+VARIANTS = {"--routed": routed_file, "--deep": deep_file}
+
+
 def main(argv):
     args = [a for a in argv if not a.startswith("--")]
     flags = [a for a in argv if a.startswith("--")]
     if flags == ["--shapes"] and len(args) == 1:
         return shapes(args[0])
-    routed = "--routed" in flags
-    flags = [f for f in flags if f != "--routed"]
+    variant = [f for f in flags if f in VARIANTS]
+    flags = [f for f in flags if f not in VARIANTS]
     if any(f not in ("--print-sha", "--self-test", "--print-probe") for f in flags) or len(args) > 1:
-        die(64, "usage: synth-qwen4.py [--self-test | --print-sha | --print-probe | --shapes | --routed [--print-sha]] [OUT_DIR]")
-    if routed and flags not in ([], ["--print-sha"]):
-        die(64, "--routed takes --print-sha alone beside it")
-    tensors, name, pin = (routed_table(), NAME_ROUTED, EXPECTED_SHA256_ROUTED) if routed else (None, NAME, EXPECTED_SHA256)
+        die(64, "usage: synth-qwen4.py [--self-test | --print-sha | --print-probe | --shapes | "
+                "--routed [--print-sha] | --deep [--print-sha]] [OUT_DIR]")
+    if variant and (len(variant) > 1 or flags not in ([], ["--print-sha"])):
+        die(64, f"{' '.join(variant)}: one variant at a time, with --print-sha alone beside it")
+    name, pin, tensors, kvs, down = VARIANTS[variant[0]]() if variant else (NAME, EXPECTED_SHA256, None, None, 1.0)
     if "--self-test" in flags:
         return self_test(False)
     if "--print-probe" in flags:
@@ -636,14 +690,14 @@ def main(argv):
         print(f"synth-qwen4: {final} is there, sha256 {digest} as pinned")
         return 0
     rows, end = tensor_table(tensors)
-    size = len(header(rows)) + end
+    size = len(header(rows, kvs)) + end
     os.makedirs(root, exist_ok=True)
     free = shutil.disk_usage(root).free
     if free < size + (512 << 20):
         die(70, f"{root} has {free} bytes free; the file needs {size} and 512 MiB beside it")
     tmp = f"{final}.tmp.{os.getpid()}"
     try:
-        digest, n = build(tmp, tensors)
+        digest, n = build(tmp, tensors, kvs, down)
         print(f"synth-qwen4: wrote {n} bytes, sha256 {digest}")
         if "--print-sha" in flags:
             return 0

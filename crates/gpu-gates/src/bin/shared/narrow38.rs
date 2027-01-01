@@ -291,9 +291,7 @@ fn launch(file: &Split, s: &NarrowSite, h: Option<Vec<f64>>) -> Result<Launch, G
         (None, None) => return Err(format!("{}: pairs no f32 row stands beside", s.name).into()),
     };
     let bound = gamma(k / 8 + 64);
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(16);
+    let threads = bloomery_gpu_gates::host_lanes().min(16);
     let chunk = rows.len().div_ceil(threads);
     let parts: Vec<(f64, f64, f64)> = std::thread::scope(|scope| {
         let jobs: Vec<_> = rows
@@ -301,6 +299,7 @@ fn launch(file: &Split, s: &NarrowSite, h: Option<Vec<f64>>) -> Result<Launch, G
             .zip(s.y.chunks(chunk))
             .map(|(rows, y)| {
                 scope.spawn(move || {
+                    bloomery_gpu_gates::float_lane();
                     let (mut worst, mut err2, mut sum2) = (0.0f64, 0.0f64, 0.0f64);
                     for (row, &y) in rows.iter().zip(y) {
                         let (sum, mag) = exact(row, &s.xb);

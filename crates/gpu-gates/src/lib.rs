@@ -149,6 +149,56 @@ pub fn die_with_parent(cmd: &mut std::process::Command) {
     }
 }
 
+/// Pin the calling thread, a gate's, to the pool's dispatcher slot, as a server pins the thread its steps run on
+/// (`BLOOMERY_PIN_MAIN`, on unset): the launch thread of a hybrid load is made beside a pinned step thread alone, so
+/// a gate that floats runs a path no server takes. Ahead of the gate's first load. Refused by name where the system
+/// refuses the mask. The gate's own comparisons keep the process's cpus ([`host_lanes`], [`float_lane`]).
+#[cfg(feature = "gpu")]
+pub fn pin_step_thread(gate: &str) -> Result<(), GateError> {
+    let lanes = host_lanes();
+    match threads::pool().pin_caller() {
+        true => {
+            println!("{gate}: the step's thread is pinned, its comparisons run over {lanes} cpus");
+            Ok(())
+        }
+        false => Err(format!("{gate}: the system refused the step's thread its cpu").into()),
+    }
+}
+
+/// Whether every replay of the hybrid load on `gpu` since it was opened was launched as a server's is: from the launch
+/// thread, or from the step's where `BLOOMERY_LAUNCH_THREAD=0` asks that or the machine leaves the thread no place, which
+/// the launcher says and the line prints ([`bloomery_gpu::OnStep::is_the_machines`]). A load with no replay, or with none
+/// the host serves, fails. Behind the load's replays, before it is dropped; printed with its verdict.
+#[cfg(feature = "gpu")]
+#[must_use]
+pub fn launches_as_served(gpu: &bloomery_gpu::Gpu) -> bool {
+    let asked = std::env::var("BLOOMERY_LAUNCH_THREAD").map_or(true, |v| v != "0");
+    let left = gpu.host_launches();
+    let ok = left_as_served(asked, left);
+    let why = left
+        .on_step
+        .map_or(String::new(), |why| format!(" ({why})"));
+    println!(
+        "graph launches since the load: {} from a thread of their own, {} from the step's{why}, asked {asked}: {}",
+        left.beside,
+        left.own,
+        verdict(ok)
+    );
+    ok
+}
+
+/// [`launches_as_served`]'s verdict on the replays that `left`, with the launch thread `asked` for or not.
+#[cfg(feature = "gpu")]
+fn left_as_served(asked: bool, left: bloomery_gpu::HostLaunches) -> bool {
+    use bloomery_gpu::OnStep;
+    let steps_back = match left.on_step {
+        None => return asked && left.beside > 0 && left.own == 0,
+        Some(why) if asked => why.is_the_machines(),
+        Some(why) => why == OnStep::Lever,
+    };
+    steps_back && left.beside == 0 && left.own > 0
+}
+
 /// The exit of every gate binary's `main`: `Ok` is success; an `Err` prints
 /// `<name>: <error>` (the Display, not the Debug a `Result` main prints) and
 /// each `source()` beneath it as `  caused by: ...` to stderr, then fails.
@@ -380,7 +430,8 @@ fn first_ids(path: &std::path::Path, text: &str, n: usize) -> Result<Vec<u32>, G
 /// bloomery's own value types sized ([`Gguf::open_split_shard`]), so a file that carries one (the
 /// F8 engram table of a Hy4-flash file) opens here as it loads.
 pub fn open_model() -> Result<Gguf, GateError> {
-    Ok(Gguf::open_split_shard(ref_model_path()?)?)
+    let path = ref_model_path()?;
+    Ok(Gguf::open_split_shard(&path).map_err(|e| format!("open {}: {e}", path.display()))?)
 }
 
 /// The model file ([`ref_model_path`]) as a split, proven to be of
@@ -739,17 +790,43 @@ impl GateRng {
     }
 }
 
+/// The cpus a gate's own comparison splits its work over: the process's, as the first call finds them, which
+/// [`pin_step_thread`] makes ahead of its pin (the pinned thread's own count is 1).
+#[must_use]
+pub fn host_lanes() -> usize {
+    static LANES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LANES.get_or_init(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
+/// What a scoped thread of such a comparison runs first: it inherits its spawner's mask, and behind
+/// [`pin_step_thread`] that is one cpu for all of them.
+///
+/// # Panics
+///
+/// Panics by name where the system refuses to widen the mask.
+pub fn float_lane() {
+    #[cfg(feature = "gpu")]
+    if let Err(e) = threads::helper::float_caller() {
+        panic!("a gate's comparison thread: {e}");
+    }
+}
+
 /// `f(i)` for every `i < n`, in order, the units shared among worker
 /// threads; a unit that panics panics the caller.
 #[must_use]
 pub fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let workers = std::thread::available_parallelism().map_or(8, |n| n.get().min(16));
+    let workers = host_lanes().min(16);
     let chunk = n.div_ceil(workers).max(1);
     let f = &f;
     std::thread::scope(|sc| {
         let hs: Vec<_> = (0..n)
             .step_by(chunk)
-            .map(|i0| sc.spawn(move || (i0..n.min(i0 + chunk)).map(f).collect::<Vec<T>>()))
+            .map(|i0| {
+                sc.spawn(move || {
+                    float_lane();
+                    (i0..n.min(i0 + chunk)).map(f).collect::<Vec<T>>()
+                })
+            })
             .collect();
         hs.into_iter()
             .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
@@ -1168,6 +1245,40 @@ mod tests {
         GateError, GgmlType, NAN_F16, bench_arm, bits_equal, dequant_row, exit_status,
         failure_status, first_ids, kquant_d_at, max_rel_err, quantile,
     };
+
+    /// Every replay from the thread, or every one from the step's for the reason asked or the machine's: one that left
+    /// the other way, a load with none, a step thread that floats and a chain the host never served are each refused.
+    /// Mutant: `own == 0` dropped passes the load whose second replay left from the step's thread.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn a_load_is_launched_as_served_by_every_replay() {
+        use super::left_as_served;
+        use bloomery_gpu::{HostLaunches, OnStep};
+        use threads::helper::NoCpu;
+        let left = |beside, own, on_step| HostLaunches {
+            beside,
+            own,
+            on_step,
+        };
+        let held = Some(OnStep::NoCpu(NoCpu::AllHeld));
+        let floats = Some(OnStep::NoCpu(NoCpu::CallerFloats));
+        for (asked, l, want) in [
+            (true, left(9, 0, None), true),
+            (true, left(8, 1, None), false),
+            (true, left(0, 0, None), false),
+            (false, left(9, 0, None), false),
+            (true, left(0, 9, held), true),
+            (true, left(0, 0, held), false),
+            (true, left(0, 9, Some(OnStep::Refused)), true),
+            (true, left(0, 9, floats), false),
+            (true, left(0, 9, Some(OnStep::NoService)), false),
+            (true, left(0, 9, Some(OnStep::Lever)), false),
+            (false, left(0, 9, Some(OnStep::Lever)), true),
+            (false, left(0, 9, held), false),
+        ] {
+            assert_eq!(left_as_served(asked, l), want, "asked {asked}: {l:?}");
+        }
+    }
 
     /// A failed run ends 1, and 75 when the need hook refused its load,
     /// whatever error carried the refusal up (a message that lost the hook's

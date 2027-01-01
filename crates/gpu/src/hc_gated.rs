@@ -67,8 +67,9 @@
 //! `hc_gated_norm_4w16_bf16`), and the
 //! down, its inject rows and the mix read those values. The down and an
 //! inject site's inject rows are one product (`hc_gated_down_mma_4`,
-//! [`HcDownRows`]): the inject rows below the down's, rounded to BF16 as
-//! they are staged, so `xn` is read once;
+//! [`HcDownRows`]; `gemm/f32tile/fine.rs` says why in small blocks): the
+//! inject rows below the down's, rounded to BF16 as they are staged, so `xn`
+//! is read once;
 //! two glue entries finish the rule —
 //! `hc_gated_lo_4x320` (`silu(·/4)` of each down row, `2·σ(·/4)` of each
 //! inject row) and `hc_gated_mix_4` (`(xn_0·σ(g_0), fma for the rest)·¼`,
@@ -86,8 +87,8 @@ use crate::gemm::{
     Bf16Cols, Bf16Out, Bf16Rows, Bf16WordCols, F32Cols, F32Rows, Gemm32Args, Gemm32Kernels,
     Gemm32Weight, GemmAct32, GemmInput, GemmRoute, HcUpMixArgs, MMA_COLS, MMA_ROWS, MMA_THREADS,
     MMA_WARP_COLS, MMA_WARP_ROWS, MMA_WARP_SCRATCH, MmaCols, MmaForm, MmaRows, MmaTile, OutForm,
-    STAGE_FLOATS, STAGES, TileRows, bf16_mma_body, bf16_mma_launch, bf16_mma_tile, form_col,
-    land_values, mma_launch_words, mma_tile_origin, store_refused,
+    STAGE_FLOATS, STAGES, TileRows, bf16_mma_fine_body, bf16_mma_launch, bf16_mma_tile,
+    fine_launch_words, form_col, land_values, mma_tile_origin, store_refused,
 };
 use crate::host::bulk::Cells;
 use crate::linear::{sigmoid, silu};
@@ -3238,7 +3239,7 @@ mod hc_wide_kernels {
     }
 
     /// The down over the normed streams' BF16 words as one BF16 tensor-core
-    /// product ([`HcDownRows`], `bf16_mma_body`), with an inject site's
+    /// product ([`HcDownRows`], `bf16_mma_fine_body`), with an inject site's
     /// (`inject` 1) inject rows below the down's: `y[c·(rank + 4·inject) +
     /// r]`, row `r < rank` the down's dot of column `c` and row `rank + s` the
     /// inject's, each cell of an out-of-range operand replayed on the exact
@@ -3284,17 +3285,15 @@ mod hc_wide_kernels {
             split: r * wide,
         };
         let n_rows = r + STREAMS * inject as usize;
-        // SAFETY: the checked launch supplies 256 converged threads, the MMA
+        // SAFETY: the checked launch supplies 256 converged threads, the fine
         // grid, the aligned normed streams' words and weights and the output
         // spans of the contract: `rank` BF16 rows, with an inject 4 F32 rows
         // below them, of 4·hidden values.
         unsafe {
-            bf16_mma_body(
+            bf16_mma_fine_body(
                 rows,
                 Bf16WordCols(xn),
-                n_rows as u32,
-                wide as u32,
-                m,
+                (n_rows as u32, wide as u32, m),
                 &mut y,
                 sh,
             )
@@ -3511,7 +3510,7 @@ impl HcWideKernels {
         let words = match a.w.down {
             HcMatrix::Bf16(down) if a.q8f32.dense_mma => {
                 let rows = r + geo.s() * inject as usize;
-                let t = mma_launch_words(what, rows, wide, &a.scratch.xn, m, &a.scratch.down)?;
+                let t = fine_launch_words(what, rows, wide, &a.scratch.xn, m, &a.scratch.down)?;
                 check_alignment::<U32x4, _>(what, "down", down.buf())?;
                 if let Some(inj) = a.w.inject {
                     check_alignment::<F32x4, _>(what, "inject", inj.buf())?;
@@ -3838,6 +3837,120 @@ impl HcWideKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wide down with its inject rows holds the values of the whole tile (`bf16_mma_gemm`, over one weight of the
+    /// same rows), bit for bit: at column counts around both tiles' edges, with and without the inject rows, over noise
+    /// and with operands the tensor cores do not take (a subnormal, one past 2^47 and an infinity, in a weight row, an
+    /// inject row and a column), whose cells are the exact owner's. Mutants: the flags of `bf16_mma_fine_body`'s second
+    /// column line left zero; its second column line staged as the first.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_wide_down_is_the_whole_tiles() {
+        const MOST: usize = 129;
+        let gpu = crate::Gpu::with_device(0).expect("a Gpu on device 0");
+        if !crate::dense_mma(gpu.context()).expect("the card's compute capability") {
+            println!("skipped: no dense MMA tile on this card");
+            return;
+        }
+        let stream = gpu.stream();
+        let k = HcWideKernels::load(gpu.context())
+            .expect("the kernels")
+            .module;
+        let noise = |i: usize, seed: u32| {
+            let h = (i as u32 ^ seed.wrapping_mul(0x27d4_eb2f)).wrapping_mul(0x9e37_79b9);
+            (h ^ h >> 15).wrapping_mul(0x85eb_ca6b) ^ h >> 13
+        };
+        // BF16 values of both signs over five binades, and the same as f32.
+        let half = |v: u32, e: u32| (v & 1) << 15 | (e + (v >> 1) % 5) << 7 | v >> 8 & 0x7f;
+        let words = |n: usize, seed: u32, e: u32| -> Vec<u32> {
+            (0..n)
+                .map(|i| half(noise(i, seed), e) | half(noise(i, seed ^ 0x55), e) << 16)
+                .collect()
+        };
+        let widened = |w: &[u32]| -> Vec<f32> {
+            w.iter()
+                .flat_map(|w| [w << 16, w & 0xffff_0000])
+                .map(f32::from_bits)
+                .collect()
+        };
+        for (rank, hidden) in [(320usize, 2560usize), (256, 2048), (70, 48)] {
+            // Words of a row or a column of 4·hidden values.
+            let (all, line) = (rank + STREAMS, STREAMS * hidden / 2);
+            let noise_x = words(MOST * line, 23, 124);
+            for odd in [false, true] {
+                // The down's rows, then the inject's.
+                let mut w = words(all * line, 5, 119);
+                if odd {
+                    w[(rank - 3) * line + 7] = 0x0001_3c00; // a subnormal
+                    w[33 * line + line - 1] = 0x3c00_5780; // past 2^47
+                    w[(rank + 2) * line + 2] = 0x7f80_3c00; // an infinity
+                }
+                let (down, inj) = w.split_at(rank * line);
+                let down = DeviceBuffer::from_host(stream, down).expect("the down");
+                let inj = DeviceBuffer::from_host(stream, &widened(inj)).expect("the inject");
+                let w = DeviceTensor::upload(stream, &w, all, line).expect("the joined weight");
+                for m in [1usize, 9, 32, 33, 41, 64, 65, MOST] {
+                    let mut x = noise_x[..m * line].to_vec();
+                    if odd {
+                        x[(m - 1) * line + 3] = 0x8001_3f80;
+                        if m > 40 {
+                            x[40 * line + 11] = 0x7f80_3f80;
+                        }
+                    }
+                    let wide_x = DeviceBuffer::from_host(stream, &widened(&x)).expect("as f32");
+                    let bits: Vec<f32> = x.iter().map(|&w| f32::from_bits(w)).collect();
+                    let x = DeviceBuffer::from_host(stream, &bits).expect("the streams");
+                    let xw = Window::<u32>::of(&x, 0, m * line).expect("their words");
+                    let mut whole =
+                        DeviceBuffer::from_host(stream, &vec![7.0f32; all * m]).expect("a product");
+                    gpu.q8f32()
+                        .enqueue_bf16_mma(stream, &w, &wide_x, m, &mut whole)
+                        .expect("the whole tile");
+                    let whole = whole.to_host_vec(stream).expect("a readback");
+                    for inject in [0u32, 1] {
+                        let rows = rank + STREAMS * inject as usize;
+                        let mut y = DeviceBuffer::from_host(stream, &vec![9.0f32; rows * m])
+                            .expect("a product");
+                        let t = fine_launch_words("the wide down", rows, 2 * line, &x, m, &y)
+                            .expect("its spans");
+                        let prep = k
+                            .prepare_hc_gated_down_mma_4(LaunchConfig1D::new(
+                                t.grid,
+                                MMA_THREADS,
+                                0,
+                            ))
+                            .expect("the down");
+                        k.hc_gated_down_mma_4(
+                            stream,
+                            &prep,
+                            &down,
+                            &inj,
+                            &xw,
+                            hidden as u32,
+                            rank as u32,
+                            t.n,
+                            inject,
+                            &mut y,
+                        )
+                        .expect("its launch");
+                        let y = y.to_host_vec(stream).expect("a readback");
+                        let case = format!("{rank}x{hidden} odd={odd} m={m} inject={inject}");
+                        if !odd {
+                            assert!(y.iter().all(|v| v.is_finite()), "{case}");
+                        }
+                        let parts = (0..rows * m).find_map(|i| {
+                            let (c, r) = (i / rows, i % rows);
+                            let (want, got) = (whole[c * all + r], y[i]);
+                            let same =
+                                want.to_bits() == got.to_bits() || want.is_nan() && got.is_nan();
+                            (!same).then_some((c, r, want, got))
+                        });
+                        assert_eq!(parts, None, "{case}: column, row, whole tile's, down's");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn hc_mma_interleaved_rows_and_mix_order() {

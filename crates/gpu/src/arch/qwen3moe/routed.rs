@@ -11,10 +11,11 @@
 //! memory, and block 0 alone stores the probabilities, ids and weights. The
 //! logits, the routing and the rows of `h` are the two launches' bit for bit.
 
-use super::router::{RouteOut, fused_row_sums, route_warp_gated};
+use super::router::{RouteForm, Shipped, fused_row_sums};
 use crate::fault::{FaultSink, FaultSite};
 use crate::kquant::sel::{gate_up_id_body, walk_a_planes};
 use crate::kquant::{Act, Q4k, Q5k, SbDecode};
+use crate::route_pick::RouteOut;
 use crate::{DeviceTensor, GpuError, Q8Act, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{
@@ -130,7 +131,7 @@ unsafe fn routed_gate_up_body<D: SbDecode>(
                 ids,
                 weights,
             };
-            route_warp_gated::<PER_LANE>(g, p, USED, &mut out, fault);
+            Shipped.route::<PER_LANE>(g, p, USED, &mut out, fault);
         }
     }
     thread::sync_threads();

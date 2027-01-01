@@ -141,7 +141,7 @@ lab-metal-inkling2v-tower MMPROJ FOLDER="":
 # bloomery-serve has a call of its own: one cargo call unifies the features of every package in it, and serve's
 # serde_json `arbitrary_precision` would change how the embed oracle's float answers print.
 lab-windows:
-    BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-decision -p bloomery-device -p bloomery-embed -p bloomery-engram -p bloomery-gguf -p bloomery-hf -p bloomery-jinja -p bloomery-levers -p bloomery-model -p bloomery-model-hf -p bloomery-models -p bloomery-os -p bloomery-placement -p bloomery-qdot -p bloomery-quantize -p bloomery-record -p bloomery-refset -p bloomery-runtime -p bloomery-safetensors -p bloomery-sampler -p bloomery-threads -p bloomery-tokenizer -p bloomery-verbs -p bloomery-vision && BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-serve
+    BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-decision -p bloomery-device -p bloomery-embed -p bloomery-engram -p bloomery-gguf -p bloomery-hf -p bloomery-jinja -p bloomery-levers -p bloomery-model -p bloomery-model-hf -p bloomery-models -p bloomery-os -p bloomery-placement -p bloomery-qdot -p bloomery-quantize -p bloomery-record -p bloomery-refset -p bloomery-runtime -p bloomery-safetensors -p bloomery-sampler -p bloomery-threads -p bloomery-tokenizer -p bloomery-verbs -p bloomery-vision -p bloomery-warp-sim && BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-serve
 
 # The device tests the Windows port owns, on an x86_64 Windows host under Git Bash with a CUDA card: bloomery-gpu's lib test
 # of the Windows release's PTX (`hw_a_refused_cubin_loads_the_bundles_ptx_on_windows`: a PE keeps its PTX as the bundle
@@ -2327,10 +2327,22 @@ gate-gpu-qwen4exp-e2e:
 # script pins by SHA-256, made under $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4 when absent); it needs no reference, holds
 # every expert on the card, and carries no fixture key, so the recipe names it under the real tier. The second run is the
 # script's `--routed` file (2.1 GB, qwen4exp-synth4-routed.gguf): Q2_0, Q3_K and Q2_K routed gates and ups in one load, so clause
-# (g)'s ubatch walk reads both activation forms of the prompt GEMM against the step's launches.
+# (g)'s ubatch walk reads both activation forms of the prompt GEMM against the step's launches. Both files' ple_key and
+# ple_value are BF16: clause (e) reads off the captured graphs' edges that the two products run ahead of the PLE site's layer
+# and that the site's gate waits for both (the e2e gate's Q8_0 pair stays in the chain).
 [group('solo-real')]
 gate-gpu-qwen4exp-narrow:
     BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py "$S" && python3 tools/ref/synth-qwen4.py --routed "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4-routed.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow'
+
+# The e2e gate's clause (bk2) alone: a long prompt that reads whole layers as a load arms it by itself, the experts of two
+# layers ahead in the card's own expert slots. A layer lends the upper half of its slots, so the fixture's four layers
+# hold no such loan: the file is tools/ref/synth-qwen4.py's `--deep`, eight layers of noise (5.0 GB, its SHA-256 pinned in
+# the script, made under $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4 when absent). A load whose card holds every expert is the
+# reference, and the file carries no fixture key, so the recipe names it under the real tier, without the card budget
+# tools/box.sh exports for the family's own fixture.
+[group('solo-real')]
+gate-gpu-qwen4exp-two-segments:
+    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py --deep "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_e2e && unset BLOOMERY_CARD_BUDGET && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth8.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_e2e --two-segments "$S/qwen4exp-synth8.gguf"'
 
 # Qwen3.8 UD-Q3_K_XL's i-quant routed experts (IQ3_XXS and IQ4_XS gate/up, IQ4_NL down) through the threaded host leg
 # on the 3090's plan (either card, shared/gate_card.rs): the leg's per-expert gate, up, combine and down and its union
@@ -5345,10 +5357,11 @@ gate-gpu-inkling2-draft:
 # official folder (the profile's DSPARK_HF), both on one target load in its shadow. The GGUF's keys state the folder's draft and its
 # tensors are the folder's (F32/BF16 bit for bit, Q8_0 within half a code and the scale's rounding); the first proposed id agrees with the
 # folder draft's at 98 % or more; per corpus its τ is within 15 % of the reference's. Real tier only: the files and the prompts
-# ($BLOOMERY_DATA/inkling2-draft-prompts) are gate-gpu-inkling2-draft's. Wall [derived: the load under a minute, about thirteen thousand
-# one-id target steps, twice as many appends and two proposals a step].
-gate-gpu-inkling2-draft-gguf:
-    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-inkling2-draft-gguf && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,dspark-hf --release --bin gate_inkling2_draft_gguf && . tools/ref/ref-paths.sh && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_draft_gguf --draft "$DSPARK_HF" --prompts "$BLOOMERY_DATA/inkling2-draft-prompts"'
+# ($BLOOMERY_DATA/inkling2-draft-prompts) are gate-gpu-inkling2-draft's. GGUF names another file of the draft to hold in the same clauses, by
+# its full path on the box: the one llama.cpp's converter writes with its tables ready, which a K-quant target takes. Wall [derived: the load
+# under a minute, about thirteen thousand one-id target steps, twice as many appends and two proposals a step].
+gate-gpu-inkling2-draft-gguf GGUF='':
+    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-inkling2-draft-gguf && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,dspark-hf --release --bin gate_inkling2_draft_gguf && . tools/ref/ref-paths.sh && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_draft_gguf --draft "$DSPARK_HF" --prompts "$BLOOMERY_DATA/inkling2-draft-prompts" {{ if GGUF == "" { "" } else { "--gguf " + GGUF } }}'
 
 # The recall draft on the Inkling 2 seat of bloomery-serve over the Mini's real file (crates/gpu-gates/src/bin/gate_inkling2_recall.rs): one server
 # under BLOOMERY_DRAFT=off and one under recall answer three prompts at temperature 0 from an empty cache; the repeating prompt's answer carries

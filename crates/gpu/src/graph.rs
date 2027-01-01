@@ -11,6 +11,7 @@
 //! replay is the common starting line, not an optimization to earn later.
 
 use crate::GpuError;
+use crate::room::elastic::no_pinned;
 use cuda_core::{
     CudaContext, CudaEvent, CudaStream, DeviceBuffer, DeviceCopy, DriverError, PinnedHostBuffer,
     sys,
@@ -18,7 +19,7 @@ use cuda_core::{
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Map a driver result to `GpuError::Driver`, tagged with the driver entry
 /// point we called. `DriverError` carries the code and asks the driver for
@@ -33,8 +34,9 @@ pub(crate) fn cu(result: sys::CUresult, what: &'static str) -> Result<(), GpuErr
     })
 }
 
-/// A driver result as cuda-core's error, for [`CudaContext::record_err`] on a
-/// drop path, where nothing can return it.
+/// A driver result as cuda-core's error: for [`CudaContext::record_err`] on a
+/// drop path, where nothing can return it, and for a refusal of page-locked
+/// memory, which names more than its call ([`no_pinned`]).
 fn driver(result: sys::CUresult) -> Result<(), DriverError> {
     if result == sys::cudaError_enum_CUDA_SUCCESS {
         Ok(())
@@ -215,6 +217,11 @@ impl Graph {
         unsafe { launch_exec(self.exec, stream.cu_stream()) }
     }
 
+    /// The instantiated graph, for a launch issued on another thread ([`crate::model::launcher`]).
+    pub(crate) fn exec(&self) -> sys::CUgraphExec {
+        self.exec
+    }
+
     /// Number of nodes the capture recorded — kernel launches plus any memset
     /// or copy nodes. This is the "launch count" column of the first lease
     /// measurement (docs/gpu-design.md §런치 수).
@@ -246,28 +253,93 @@ impl Graph {
     /// of a capture on one stream, less what each fork's shorter side
     /// ([`Branch`]) runs beside its longer one.
     pub fn span(&self) -> Result<usize, GpuError> {
-        const WHAT: &str = "Graph::span";
+        self.waits()?
+            .longest()
+            .ok_or(GpuError::state("Graph::span", "an acyclic template"))
+    }
+
+    /// Which of [`Graph::nodes`] wait for which: a fork as the capture
+    /// recorded it, read off the template's edges and not off a run.
+    pub fn waits(&self) -> Result<Waits, GpuError> {
         let handles = self.handles()?;
-        let edges = crate::overlap::edges(self.graph)?;
         let index: std::collections::HashMap<sys::CUgraphNode, usize> =
             handles.iter().enumerate().map(|(i, &h)| (h, i)).collect();
         let at = |h: &sys::CUgraphNode| {
             index.get(h).copied().ok_or(GpuError::state(
-                WHAT,
+                "Graph::waits",
                 "an edge between the template's nodes",
             ))
         };
-        let mut after: Vec<Vec<usize>> = vec![Vec::new(); handles.len()];
-        let mut waits = vec![0usize; handles.len()];
-        for e in &edges {
-            let (f, t) = (at(&e.from)?, at(&e.to)?);
-            after[f].push(t);
-            waits[t] += 1;
+        let mut from: Vec<Vec<usize>> = vec![Vec::new(); handles.len()];
+        for e in &crate::overlap::edges(self.graph)? {
+            from[at(&e.to)?].push(at(&e.from)?);
+        }
+        Ok(Waits { from })
+    }
+
+    /// The template's node handles, in the order `cuGraphGetNodes` returns them.
+    fn handles(&self) -> Result<Vec<sys::CUgraphNode>, GpuError> {
+        template_nodes(self.graph)
+    }
+}
+
+/// Which nodes of a template wait for which, each node by its place in
+/// [`Graph::nodes`]. The edge that lets a kernel be set up early
+/// ([`crate::overlap`]) counts as any other: the kernel reads behind it once
+/// the node before has ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waits {
+    /// The nodes each node has an edge from.
+    from: Vec<Vec<usize>>,
+}
+
+impl Waits {
+    /// Whether node `then` runs behind node `first` in every replay: a path of
+    /// edges leads from `first` to it.
+    #[must_use]
+    pub fn orders(&self, first: usize, then: usize) -> bool {
+        first != then && self.before(then).get(first).is_some_and(|&b| b)
+    }
+
+    /// Nodes that neither wait for `node` nor are waited for by it: 0 on a
+    /// chain, and on a fork's side the nodes of the other one.
+    #[must_use]
+    pub fn beside(&self, node: usize) -> usize {
+        let before = self.before(node);
+        (0..self.from.len())
+            .filter(|&n| n != node && !before[n] && !self.orders(node, n))
+            .count()
+    }
+
+    /// Of every node, whether a path of edges leads from it to `node`.
+    fn before(&self, node: usize) -> Vec<bool> {
+        let mut seen = vec![false; self.from.len()];
+        let mut open = vec![node];
+        while let Some(n) = open.pop() {
+            for &f in self.from.get(n).into_iter().flatten() {
+                if !std::mem::replace(&mut seen[f], true) {
+                    open.push(f);
+                }
+            }
+        }
+        seen
+    }
+
+    /// The most nodes on one path of edges; `None` when the edges close a
+    /// ring.
+    fn longest(&self) -> Option<usize> {
+        let n = self.from.len();
+        let mut after: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (t, from) in self.from.iter().enumerate() {
+            for &f in from {
+                after[f].push(t);
+            }
         }
         // Longest path by topological order: a node's depth is one more than
         // its deepest dependency's.
-        let mut depth = vec![1usize; handles.len()];
-        let mut ready: Vec<usize> = (0..handles.len()).filter(|&i| waits[i] == 0).collect();
+        let mut waits: Vec<usize> = self.from.iter().map(Vec::len).collect();
+        let mut depth = vec![1usize; n];
+        let mut ready: Vec<usize> = (0..n).filter(|&i| waits[i] == 0).collect();
         let mut done = 0usize;
         while let Some(v) = ready.pop() {
             done += 1;
@@ -279,15 +351,7 @@ impl Graph {
                 }
             }
         }
-        if done != handles.len() {
-            return Err(GpuError::state(WHAT, "an acyclic template"));
-        }
-        Ok(depth.into_iter().max().unwrap_or(0))
-    }
-
-    /// The template's node handles, in the order `cuGraphGetNodes` returns them.
-    fn handles(&self) -> Result<Vec<sys::CUgraphNode>, GpuError> {
-        template_nodes(self.graph)
+        (done == n).then(|| depth.into_iter().max().unwrap_or(0))
     }
 }
 
@@ -538,6 +602,56 @@ pub(crate) unsafe fn launch_exec(
     cu(unsafe { sys::cuGraphLaunch(exec, stream) }, "cuGraphLaunch")
 }
 
+/// Make `stream`'s next work wait for everything enqueued on `main` so far, by `at`, and inside a capture on `main` for
+/// that alone: what an earlier fork left on `stream` is no longer among its dependencies. That fork's work is waited for
+/// by its own join, which the caller enqueued on `main`, or will.
+fn follow(main: &CudaStream, at: &CudaEvent, stream: &CudaStream) -> Result<(), GpuError> {
+    at.record(main)?;
+    stream.wait(at)?;
+    // The wait adds the fork point to the branch's capture dependencies and keeps the branch's last node from an
+    // earlier fork of the same capture; set to main's, they are the fork point alone.
+    let mut status: sys::CUstreamCaptureStatus = 0;
+    let mut deps: *const sys::CUgraphNode = ptr::null();
+    let mut data: *const sys::CUgraphEdgeData = ptr::null();
+    let mut n = 0usize;
+    // SAFETY: `main` is a live stream and the four outputs are locals the
+    // call writes.
+    let rc = unsafe {
+        sys::cuStreamGetCaptureInfo_v3(
+            main.cu_stream(),
+            &mut status,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut deps,
+            &mut data,
+            &mut n,
+        )
+    };
+    cu(rc, "cuStreamGetCaptureInfo_v3")?;
+    match status {
+        sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_NONE => Ok(()),
+        sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_ACTIVE => {
+            // SAFETY: `deps` and `data` are the driver's arrays of `n`
+            // entries for `main`, valid until the next call on `main`;
+            // this call is on the branch and only reads them.
+            let rc = unsafe {
+                sys::cuStreamUpdateCaptureDependencies_v2(
+                    stream.cu_stream(),
+                    deps.cast_mut(),
+                    data,
+                    n,
+                    flag(sys::CUstreamUpdateCaptureDependencies_flags_enum_CU_STREAM_SET_CAPTURE_DEPENDENCIES),
+                )
+            };
+            cu(rc, "cuStreamUpdateCaptureDependencies_v2")
+        }
+        _ => Err(GpuError::state(
+            "graph::follow",
+            "the main stream's capture is invalidated",
+        )),
+    }
+}
+
 /// A second stream that work can run on beside one main stream, captured or
 /// eager alike: [`Branch::fork`] makes the branch wait for everything
 /// enqueued on the main stream so far, and [`Forked::join`] makes the main
@@ -601,55 +715,7 @@ impl Branch {
                 "an earlier fork is still open: rejoin it first",
             ));
         }
-        self.forked.record(&self.main)?;
-        self.stream.wait(&self.forked)?;
-        // The wait adds the fork point to the branch's capture dependencies
-        // and keeps the branch's last node from an earlier fork of the same
-        // capture. That fork was joined into this main stream before this
-        // fork point (its `Forked` held the branch until its join or drop),
-        // so setting the branch's set to main's drops no ordering.
-        let mut status: sys::CUstreamCaptureStatus = 0;
-        let mut deps: *const sys::CUgraphNode = ptr::null();
-        let mut data: *const sys::CUgraphEdgeData = ptr::null();
-        let mut n = 0usize;
-        // SAFETY: `main` is a live stream and the four outputs are locals the
-        // call writes.
-        let rc = unsafe {
-            sys::cuStreamGetCaptureInfo_v3(
-                self.main.cu_stream(),
-                &mut status,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut deps,
-                &mut data,
-                &mut n,
-            )
-        };
-        cu(rc, "cuStreamGetCaptureInfo_v3")?;
-        match status {
-            sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_NONE => {}
-            sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_ACTIVE => {
-                // SAFETY: `deps` and `data` are the driver's arrays of `n`
-                // entries for `main`, valid until the next call on `main`;
-                // this call is on the branch and only reads them.
-                let rc = unsafe {
-                    sys::cuStreamUpdateCaptureDependencies_v2(
-                        self.stream.cu_stream(),
-                        deps.cast_mut(),
-                        data,
-                        n,
-                        flag(sys::CUstreamUpdateCaptureDependencies_flags_enum_CU_STREAM_SET_CAPTURE_DEPENDENCIES),
-                    )
-                };
-                cu(rc, "cuStreamUpdateCaptureDependencies_v2")?;
-            }
-            _ => {
-                return Err(GpuError::state(
-                    "Branch::fork",
-                    "the main stream's capture is invalidated",
-                ));
-            }
-        }
+        follow(&self.main, &self.forked, &self.stream)?;
         Ok(Forked {
             branch: self,
             open: true,
@@ -677,6 +743,79 @@ impl Branch {
         self.joined.record(&self.stream)?;
         self.main.wait(&self.joined)?;
         Ok(())
+    }
+}
+
+/// A path of its own in a capture, for work between two calls, beside whatever the main stream is given meanwhile:
+/// [`Aside::run`] enqueues it behind everything on the main stream so far, [`Aside::meet`] makes the main stream wait
+/// for it. A [`Branch`]'s events and capture dependencies, of any main stream of the context and by shared reference: one
+/// piece of work at a time, and the two calls may sit in different owners.
+///
+/// Inside a capture alone: a walk that fails between the two calls then leaves nothing on the card, whatever the work
+/// waits for.
+pub(crate) struct Aside {
+    stream: Arc<CudaStream>,
+    from: CudaEvent,
+    done: CudaEvent,
+    /// Work is enqueued that no [`Aside::meet`] has waited for.
+    open: AtomicBool,
+}
+
+impl Aside {
+    /// An aside on a stream of `ctx`. Load-time only.
+    pub(crate) fn new(ctx: &Arc<CudaContext>) -> Result<Aside, GpuError> {
+        Ok(Aside {
+            stream: crate::role_stream(ctx, crate::StreamRole::Engine)?,
+            from: ctx.new_event_with_flags(None)?,
+            done: ctx.new_event_with_flags(None)?,
+            open: AtomicBool::new(false),
+        })
+    }
+
+    /// Enqueue `work` on the aside's stream, behind everything on `main` so far. Refused outside a capture on `main`, and
+    /// while earlier work is not met.
+    pub(crate) fn run(
+        &self,
+        main: &CudaStream,
+        work: impl FnOnce(&CudaStream) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        if self.open.load(Ordering::Relaxed) {
+            return Err(GpuError::state(
+                "Aside::run",
+                "earlier work is not met yet: meet it first",
+            ));
+        }
+        if !capturing(main)? {
+            return Err(GpuError::state(
+                "Aside::run",
+                "a capture on the main stream: eager work has no path of its own",
+            ));
+        }
+        follow(main, &self.from, &self.stream)?;
+        work(&self.stream)?;
+        self.done.record(&self.stream)?;
+        self.open.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Make `main` wait for the work [`Aside::run`] enqueued; `false` when there is none, and nothing is enqueued.
+    pub(crate) fn meet(&self, main: &CudaStream) -> Result<bool, GpuError> {
+        let open = self.open.swap(false, Ordering::Relaxed);
+        if open {
+            main.wait(&self.done)?;
+        }
+        Ok(open)
+    }
+
+    /// Forget work a walk that failed left unmet: its capture is gone, and the work with it.
+    pub(crate) fn clear(&self) {
+        self.open.store(false, Ordering::Relaxed);
+    }
+
+    /// The aside's stream.
+    #[cfg(test)]
+    pub(crate) fn stream(&self) -> &CudaStream {
+        &self.stream
     }
 }
 
@@ -862,7 +1001,7 @@ impl MappedHost {
                 sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP | flags,
             )
         };
-        cu(rc, what)?;
+        driver(rc).map_err(|e| no_pinned(what, bytes, e))?;
         let mut dev: sys::CUdeviceptr = 0;
         // SAFETY: `host` is the mapped allocation just made; the flags must be 0.
         let rc = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, host, 0) };
@@ -952,7 +1091,7 @@ impl MappedHost {
                 sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_DEVICEMAP,
             )
         };
-        cu(rc, what)?;
+        driver(rc).map_err(|e| no_pinned(what, bytes, e))?;
         let mut dev: sys::CUdeviceptr = 0;
         // SAFETY: the context is current (bound above), `dev` is a live local
         // the call writes, and `host` is the mapping registered just above;
@@ -1307,8 +1446,17 @@ impl HostFlags {
 
     /// Enqueue on `stream` a wait until flag `i` is raised: one batch of
     /// [`FLAG_WAIT_OPS`] stream memory operation, one graph node when
-    /// captured. Capturable, allocation-free.
+    /// captured. Capturable, allocation-free. In this crate's tests the caller
+    /// shuts the stream by hand, so it runs alone
+    /// (`checkpoint::hold::require_serial_pass`).
     pub fn enqueue_wait(&self, stream: &CudaStream, i: usize) -> Result<(), GpuError> {
+        #[cfg(test)]
+        crate::checkpoint::hold::require_serial_pass("HostFlags::enqueue_wait");
+        self.wait_for(stream, i)
+    }
+
+    /// [`HostFlags::enqueue_wait`] of a flag a service raises.
+    fn wait_for(&self, stream: &CudaStream, i: usize) -> Result<(), GpuError> {
         self.word(i, "HostFlags::enqueue_wait")?;
         let mut ops = [op_wait_geq(self.page.dev_at(i * FLAG_STRIDE), 1)];
         const _: () = assert!(FLAG_WAIT_OPS == 1);
@@ -1367,10 +1515,7 @@ impl<T: DeviceCopy> StagedRows<T> {
         let len = rows.checked_mul(width).ok_or_else(|| {
             GpuError::shape("StagedRows::new", format!("{rows} rows of {width} values"))
         })?;
-        let staging = PinnedHostBuffer::zeroed(ctx, len).map_err(|source| GpuError::Driver {
-            op: Some(op),
-            source,
-        })?;
+        let staging = crate::tensor::pinned_zeroed(ctx, len, op)?;
         Ok(StagedRows {
             flags: HostFlags::new(ctx, rows)?,
             staging,
@@ -1460,7 +1605,7 @@ impl<T: DeviceCopy> StagedRows<T> {
                 format!("{len} values of a row at {at} of {}", dst.len()),
             ));
         }
-        self.flags.enqueue_wait(stream, row)?;
+        self.flags.wait_for(stream, row)?;
         // SAFETY: the destination is values `at .. at + len` of `dst`
         // (checked above), borrowed mutably for the enqueue; the source is
         // the row in page-locked memory this value owns, whose owner drops
@@ -1705,8 +1850,8 @@ impl Drop for Graph {
 #[cfg(test)]
 mod tests {
     use super::{
-        Branch, FLAG_WAIT_OPS, Graph, HostFlags, KernelNode, NodeInfo, StagedRows, capturing,
-        census_over, cu, histogram, in_place_flags, variant_census,
+        Branch, FLAG_WAIT_OPS, Graph, HostFlags, KernelNode, NodeInfo, StagedRows, Waits,
+        capturing, census_over, cu, histogram, in_place_flags, variant_census,
     };
     use crate::DeviceBufferRaw;
     use crate::{DeviceTensor, Gpu, GpuError, Q8Act, capsync};
@@ -1881,7 +2026,7 @@ mod tests {
     /// launch.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_host_flag_holds_a_copy_until_raised() {
+    fn hw_held_a_host_flag_holds_a_copy_until_raised() {
         const N: usize = 1024;
         let (ctx, stream) = capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
         let flags = HostFlags::new(&ctx, 2).expect("two host flags");
@@ -1946,7 +2091,8 @@ mod tests {
     /// copy reads the staging as it stood at the launch.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_staged_row_arrives_after_the_launch() {
+    fn hw_held_a_staged_row_arrives_after_the_launch() {
+        crate::checkpoint::hold::require_serial_pass("graph::tests (a staged row)");
         const W: usize = 4096;
         const AT: usize = 5;
         let (ctx, stream) = capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
@@ -1990,7 +2136,7 @@ mod tests {
         graph.launch(&stream).expect("a launch");
         let failed = rows.deliver(1, |_| {
             Err(GpuError::state(
-                "hw_staged_row_arrives_after_the_launch",
+                "hw_held_a_staged_row_arrives_after_the_launch",
                 "a failed write",
             ))
         });
@@ -2051,6 +2197,28 @@ mod tests {
         );
     }
 
+    /// The fork of `hw_a_fork_left_open_runs_on_until_its_rejoin`, written out: main 0, 2, 4, 5 and the branch's 1 and
+    /// 3, of which main meets 1 and rejoins 3. Mutants: [`Waits::orders`] over one edge alone; `beside` counting one
+    /// side; the last node without the rejoin's edge.
+    #[test]
+    fn a_node_waits_for_what_a_path_of_edges_leads_from() {
+        let mut waits = Waits {
+            from: vec![vec![], vec![0], vec![0], vec![1], vec![2, 1], vec![4, 3]],
+        };
+        assert!(waits.orders(0, 5) && waits.orders(1, 4) && waits.orders(3, 5));
+        assert!(!waits.orders(3, 4) && !waits.orders(4, 3) && !waits.orders(5, 0));
+        assert!(!waits.orders(2, 2), "a node does not wait for itself");
+        let beside = |w: &Waits| (0..6).map(|n| w.beside(n)).collect::<Vec<_>>();
+        assert_eq!(beside(&waits), [0, 1, 2, 2, 1, 0]);
+        assert_eq!(waits.longest(), Some(4));
+        // Without the rejoin nothing waits for the branch's last node.
+        waits.from[5] = vec![4];
+        assert!(!waits.orders(3, 5));
+        assert_eq!(beside(&waits), [0, 1, 2, 3, 1, 1]);
+        waits.from[0] = vec![5];
+        assert_eq!(waits.longest(), None, "a ring");
+    }
+
     /// A fork met and left open: main's next node waits for what the branch
     /// held at the meet and runs beside what it takes after it, until the
     /// rejoin. A second fork is refused by name while one is left open, so is
@@ -2091,9 +2259,17 @@ mod tests {
         assert_eq!(graph.node_count(), 6, "the captured nodes");
         assert_eq!(graph.span().expect("the span"), 4, "two pairs side by side");
         assert_eq!(edge_count(&graph), 7, "the meet's edge among them");
+        let beside = |graph: &Graph| {
+            let waits = graph.waits().expect("the waits");
+            let mut beside: Vec<usize> = (0..graph.node_count()).map(|n| waits.beside(n)).collect();
+            beside.sort_unstable();
+            beside
+        };
+        assert_eq!(beside(&graph), [0, 0, 1, 1, 2, 2], "the forks' nodes");
         // A walk that ends before its rejoin leaves the capture whole and the branch free.
         let cut = Graph::capture(&stream, |s| walk(s, &mut branch, false)).expect("a capture");
         assert_eq!(cut.node_count(), 5, "the nodes of a walk cut short");
+        assert_eq!(beside(&cut), [0, 1, 1, 2, 2], "no node joins them");
         branch
             .fork()
             .expect("a free branch")

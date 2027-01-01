@@ -474,6 +474,7 @@ mod gate {
                 residency: Residency::Off,
                 kv: KvQ8::F16,
                 kv_host: bloomery_levers::KvHost::Off,
+                mtp: None,
             }
             .plan(file)?;
             let p = planned.facts();

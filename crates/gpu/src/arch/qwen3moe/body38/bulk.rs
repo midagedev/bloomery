@@ -12,8 +12,8 @@
 //! rows ([`Gemm38::whole_layer`]). What a unit's layers leave for the layers after them lies in room lent
 //! beside the segments ([`Carried38`]) and stands in the arena's place while the unit runs. A recurrent store
 //! passes the units in order within its layer, so its state at a unit's end is there only until the next
-//! unit's launch: a checkpoint inside the call copies each store on the engine stream between the two
-//! ([`Body38::copy_layer`]). A walk's first unit brings every unit's layers but the last, and each unit its
+//! unit's launch: a checkpoint inside the call copies each store on the engine stream between the two, card to
+//! card, and from there to the host under the launches behind it ([`CopyStage`]). A walk's first unit brings every unit's layers but the last, and each unit its
 //! own last layer, so that a tap, a checkpoint and the head find the arena as a ubatch leaves it.
 //!
 //! The experts run behind a layer's last unit, over the rows of all of them at once ([`Routed38`]), in runs
@@ -33,7 +33,9 @@
 //!
 //! The copies choose no expert for the card, as the ubatches' walk does while it streams. A call that
 //! begins a sequence therefore has the card's experts chosen behind it, by what its last rows routed to
-//! ([`crate::host::reseat`]).
+//! ([`crate::host::reseat`]). Neither that pick nor the lent slots' way back holds the call's own token: both
+//! are made ahead of the next thing that reads or moves the card's experts, whatever sequence it is of
+//! ([`Body38::settle_bulk`]).
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -50,13 +52,12 @@ use model::arch::qwen35moe::bulk::{
 use runtime::bulk::{beside, even_walks};
 use runtime::reseat::{Policy, TOKENS};
 
-use super::{
-    Body38, EndMark, LOST, Plant, TargetRows, Unit38, WHAT, WalkRows38, dense_rows, geo, planted,
-};
+use super::{Body38, Plant, TargetRows, Unit38, WHAT, WalkRows38, dense_rows, geo, planted};
 use crate::arch::qwen3moe::card38::Walk38;
 use crate::arch::qwen3moe::scratch38::final_res;
 use crate::arch::qwen3moe::wide38::{Carried38, KeepIds, RouteBy};
 use crate::checkpoint::Pending;
+use crate::checkpoint::stage::CopyStage;
 use crate::head::Head;
 use crate::host::bulk::{BulkCfg, HeldFailure, LoanLayer, LoanStep, Rooms};
 use crate::host::bulk_layers::{BulkCall, BulkLayers, LayersCfg, Seats};
@@ -173,6 +174,8 @@ struct Beside {
     stage: usize,
     /// The buffers of the route's runs; 0 where each unit routes its own rows.
     route: usize,
+    /// What a checkpoint copies of one layer ([`CopyStage`]).
+    marks: usize,
 }
 
 impl Beside {
@@ -180,6 +183,7 @@ impl Beside {
     fn bytes(self) -> usize {
         Rooms::taken::<u32>(self.carry.div_ceil(4))
             + Rooms::taken::<u32>(self.stage.div_ceil(4))
+            + Rooms::taken::<u32>(self.marks.div_ceil(4))
             + self.route
     }
 }
@@ -191,6 +195,8 @@ struct Open38 {
     walks: Vec<Range<usize>>,
     /// The room of the carried buffers, cut again for each walk.
     carry: DeviceBuffer<u32>,
+    /// Where a layer's stores wait for the link; `None` on a load whose checkpoints copy none.
+    leaving: Option<CopyStage>,
     walk: Option<Walk>,
     /// The PLE history behind the last unit named.
     named: History,
@@ -347,10 +353,11 @@ impl Body38 {
             did: None,
         }));
         Ok(Ok(format!(
-            "lent_bytes={need} wide_bytes={} kv_bytes={} route_bytes={} walk_rows={} route_rows={} {said}",
+            "lent_bytes={need} wide_bytes={} kv_bytes={} route_bytes={} mark_bytes={} walk_rows={} route_rows={} {said}",
             beside.carry,
             beside.stage,
             beside.route,
+            beside.marks,
             arm.most,
             route.map_or_else(|| "own".to_owned(), |run| run.to_string())
         )))
@@ -398,8 +405,26 @@ impl Body38 {
             carry: Carried38::bytes(self.geo, rows, run.is_some()),
             stage,
             route,
+            marks: self.layer_mark_bytes()?,
         };
         Ok((run, beside))
+    }
+
+    /// The bytes of the stores a checkpoint copies of a layer, the most of any.
+    fn layer_mark_bytes(&self) -> Result<usize, GpuError> {
+        let lens = self.ckpt.lens();
+        if lens.is_empty() {
+            return Ok(0);
+        }
+        let owners = self.mark_owners()?;
+        let of = |l: usize| {
+            let own = lens
+                .iter()
+                .zip(&owners)
+                .filter(move |&(_, &owner)| owner == l);
+            CopyStage::bytes(own.map(|(&len, _)| len))
+        };
+        Ok((0..self.plans.len()).map(of).max().unwrap_or(0))
     }
 
     /// The fewest ids a walk of a call that streams whole layers, its K/V on the card; `None` where none is
@@ -419,8 +444,8 @@ impl Body38 {
         })
     }
 
-    /// What the pick behind the last call that began a sequence did; `None` where none ran since the last
-    /// reading.
+    /// What the pick behind the last call that began a sequence did, once something after the call made it
+    /// ([`Body38::settle_bulk`]); `None` where none ran since the last reading.
     pub fn take_bulk_reseat(&mut self) -> Option<Reseated> {
         self.bulk.as_deref_mut()?.did.take()
     }
@@ -459,23 +484,30 @@ impl Body38 {
     /// A gate's read of the card's experts ([`BulkLayers::card_digests`]). Refused by name: a load with no
     /// long prompt armed.
     pub fn card_digests(&mut self, gpu: &Gpu) -> Result<BTreeMap<(usize, u32), u64>, GpuError> {
+        self.settle_bulk()?;
         let bulk = self.bulk.as_deref_mut().ok_or(NONE)?;
         let machine = self.hybrid.swap().ok_or(NONE)?;
         bulk.layers.card_digests(machine, gpu.stream())
     }
 
-    /// Wait until the slots the last long prompt lent hold their experts again ([`BulkLayers::settle`]):
-    /// before anything reads or moves the card's experts. Refused by name while a call holds them, and for
-    /// good behind one that unwound.
+    /// Wait until the slots the last long prompt lent hold their experts again ([`BulkLayers::settle`]), and
+    /// make the pick it still owes ([`Body38::pick_behind`]): before anything reads or moves the card's
+    /// experts. Refused by name while a call holds them, and for good behind one that unwound.
     pub(super) fn settle_bulk(&mut self) -> Result<(), GpuError> {
-        match self.bulk.as_deref_mut() {
-            Some(b) if b.open.is_some() => Err(GpuError::state(
+        let Some(bulk) = self.bulk.as_deref_mut() else {
+            return Ok(());
+        };
+        if bulk.open.is_some() {
+            return Err(GpuError::state(
                 WHAT,
                 "the end of the prompt call that borrows the card's experts",
-            )),
-            Some(b) => b.layers.settle(),
-            None => Ok(()),
+            ));
         }
+        bulk.layers.settle()?;
+        if std::mem::take(&mut bulk.picks) {
+            self.pick_behind()?;
+        }
+        Ok(())
     }
 
     /// Whether a ubatch call of `n` ids asks for walks of whole layers wherever its K/V lies.
@@ -503,11 +535,12 @@ impl Body38 {
         (begins, tapped): (bool, bool),
     ) -> Result<bool, GpuError> {
         let end = start + launch_u32(WHAT, "positions", n)?;
+        self.settle_bulk()?;
         let reads = self.reads_in_place(end as usize);
         let Some(bulk) = self.bulk.as_deref_mut() else {
             return Ok(false);
         };
-        (bulk.asked, bulk.picks) = (None, false);
+        bulk.asked = None;
         let (least, widths) = (bulk.least.of(reads), [bulk.most, bulk.most / 2]);
         let route = bulk.route;
         if !bulk_asks(n, least, bulk.most) {
@@ -683,6 +716,15 @@ impl Body38 {
         )?;
         let cut = (|| {
             let carry = room.take::<u32>(beside.carry.div_ceil(4))?;
+            let leaving = match beside.marks {
+                0 => None,
+                bytes => {
+                    let span = room.take::<u32>(bytes.div_ceil(4))?;
+                    // SAFETY: the span is the call's until `give_back`, which ends the stage on the engine
+                    // stream ahead of the experts' way back.
+                    Some(unsafe { CopyStage::over(span, self.copy_stream(gpu.stream())?) }?)
+                }
+            };
             if let (Some(stage), 1..) = (self.kv_stage.as_mut(), beside.stage) {
                 let span = room.take::<u32>(beside.stage.div_ceil(4))?;
                 // SAFETY: the span is the call's until `give_back`, which takes the stage's views before the
@@ -694,13 +736,14 @@ impl Body38 {
                 // Each row is written by its run before it is read; `give_back` takes the views.
                 card.open_runs(gpu.stream(), &mut room, &self.card, run)?;
             }
-            Ok(carry)
+            Ok((carry, leaving))
         })();
         match cut {
-            Ok(carry) => Ok(Open38 {
+            Ok((carry, leaving)) => Ok(Open38 {
                 call,
                 walks,
                 carry,
+                leaving,
                 walk: None,
                 named: self.ple.hist.clone(),
             }),
@@ -781,8 +824,7 @@ impl Body38 {
         self.whole_layer((gpu, w), bulk, open, &here, &ring, Some(head))?;
         planted(&mut self.plant, Plant::AfterLaunch)?;
         let walk = open.walk.as_mut().ok_or(NONE)?;
-        let mark = walk.marks.get_mut(k).and_then(Option::take);
-        self.end_mark = mark.map(|open| EndMark { open, inline: true });
+        self.end_mark = walk.marks.get_mut(k).and_then(Option::take);
         if i + 1 < at.end {
             walk.last = Some(ring);
             return Ok(());
@@ -915,7 +957,10 @@ impl Body38 {
             walk.filled = None;
         }
         match walk.marks.get_mut(k) {
-            Some(Some(mark)) => self.copy_layer(stream, mark, l),
+            Some(Some(mark)) => {
+                let leaving = open.leaving.as_mut().ok_or(NONE)?;
+                self.copy_layer(stream, leaving, mark, l)
+            }
             _ => Ok(()),
         }
     }
@@ -959,11 +1004,12 @@ impl Body38 {
         prog.whole_route((l, rows), routed, ring, keep)
     }
 
-    /// The copies `mark` takes of the stores layer `l` writes, on `stream` behind the layer's launches of the
-    /// unit the checkpoint ends, and ahead of the next unit's.
+    /// The copies `mark` takes of the stores layer `l` writes: into `leaving` on `stream`, behind the layer's
+    /// launches of the unit the checkpoint ends and ahead of the next unit's, and from there to the host.
     fn copy_layer(
         &mut self,
         stream: &CudaStream,
+        leaving: &mut CopyStage,
         mark: &mut Pending,
         l: usize,
     ) -> Result<(), GpuError> {
@@ -977,12 +1023,14 @@ impl Body38 {
             None,
             None,
         )?;
-        for (i, store) in c.list().into_iter().enumerate() {
-            if owners.get(i) == Some(&l) {
-                self.ckpt.copy(stream, mark, i, store)?;
-            }
-        }
-        Ok(())
+        let own = |&(i, _): &(usize, _)| owners.get(i) == Some(&l);
+        let (at, stores): (Vec<usize>, Vec<&DeviceBuffer<f32>>) =
+            (c.list().into_iter().enumerate().filter(own))
+                .map(|(i, store)| (i, &*store))
+                .unzip();
+        leaving.take(stream, stores, |on, i, copied| {
+            self.ckpt.copy(on, mark, at[i], copied)
+        })
     }
 
     /// End the open call that came to `ran`, its launches enqueued: no view of the borrowed room outlives it,
@@ -996,7 +1044,11 @@ impl Body38 {
         ran: Result<(), GpuError>,
     ) -> Result<(), GpuError> {
         let Some(Open38 {
-            call, carry, walk, ..
+            call,
+            carry,
+            leaving,
+            walk,
+            ..
         }) = bulk.open.take()
         else {
             return ran;
@@ -1005,9 +1057,11 @@ impl Body38 {
         let from = bulk.asked.take().map_or(0, |a| a.from);
         self.close_views();
         let marks = walk.map_or_else(Vec::new, |walk| walk.marks);
-        let mut dropped = Ok(());
+        // Ahead of the way back, which fills the room the copies to the host read.
+        let mut dropped = leaving.map_or(Ok(()), |stage| stage.end(gpu.stream()));
         for mark in marks.into_iter().flatten() {
-            dropped = dropped.and(self.ckpt.abandon(gpu.stream(), mark));
+            let copy = self.copy_stream(gpu.stream());
+            dropped = dropped.and(copy.and_then(|copy| self.ckpt.abandon(&copy, mark)));
         }
         drop(carry);
         let ran = bulk.layers.close(gpu, call, ran).and(dropped);
@@ -1020,10 +1074,11 @@ impl Body38 {
         Ok(())
     }
 
-    /// The prompt call's end, whatever it came to: a loan its units left open is one of a call that failed
-    /// ([`Body38::give_back`]). Nothing of it is the next call's.
-    pub(super) fn end_whole(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+    /// The prompt call's end, `ok` when its units all ran: a loan they left open is one of a call that failed
+    /// ([`Body38::give_back`]), which owes no pick either. Nothing of it is the next call's.
+    pub(super) fn end_whole(&mut self, gpu: &Gpu, ok: bool) -> Result<(), GpuError> {
         let end = |body: &mut Body38, bulk: &mut Box<Bulk38>| {
+            bulk.picks &= ok;
             if bulk.open.is_none() {
                 bulk.asked = None;
                 return Ok(());
@@ -1034,42 +1089,25 @@ impl Body38 {
         beside(self, |body| &mut body.bulk, end).unwrap_or(Ok(()))
     }
 
-    /// Behind a call that began a sequence as walks of whole layers: the card's experts by the rows it just
-    /// routed ([`crate::host::reseat`]). The lent slots hold theirs again first, and a move is made that pays
-    /// back within [`TOKENS`] tokens. The last layer keeps its experts: it ran the rows something read
-    /// alone. Nothing behind any other call.
+    /// The pick a call that began a sequence as walks of whole layers owes: the card's experts by the rows it
+    /// routed ([`crate::host::reseat`]), the lent slots holding theirs again. A move is made that pays back
+    /// within [`TOKENS`] tokens. The last layer keeps its experts: it ran the rows something read alone.
     ///
     /// # Errors
-    /// The model then refuses every call until its reset: the caller gets no token for the rows the stores
-    /// took.
-    pub(super) fn reseat_behind(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
-        let Some(bulk) = self.bulk.as_deref_mut() else {
-            return Ok(());
-        };
-        if !std::mem::take(&mut bulk.picks) {
-            return Ok(());
-        }
+    /// The machine's, behind which every layer keeps the set it had: the error is the call's that came for
+    /// the experts, which has launched nothing, and the stores stand where the prompt left them.
+    fn pick_behind(&mut self) -> Result<(), GpuError> {
         let layers = 0..self.plans.len().saturating_sub(1);
-        let picked = (bulk.layers.settle())
-            .and_then(|()| bulk.tail.close())
-            .and_then(|()| {
-                let tail = &bulk.tail;
-                self.hybrid.reseat(
-                    stream,
-                    (layers, self.geo.experts),
-                    Policy::Pays { tokens: TOKENS },
-                    |l, counts| tail.count(&[l], counts),
-                )
-            });
-        match picked {
-            Ok(did) => {
-                bulk.did = did;
-                self.residency_moved()
-            }
-            Err(e) => {
-                self.held = LOST;
-                Err(e)
-            }
-        }
+        let stream = Arc::clone(&self.engine);
+        let bulk = self.bulk.as_deref_mut().ok_or(NONE)?;
+        bulk.tail.close()?;
+        let tail = &bulk.tail;
+        bulk.did = self.hybrid.reseat(
+            &stream,
+            (layers, self.geo.experts),
+            Policy::Pays { tokens: TOKENS },
+            |l, counts| tail.count(&[l], counts),
+        )?;
+        self.residency_moved()
     }
 }

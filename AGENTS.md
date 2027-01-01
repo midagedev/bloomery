@@ -86,6 +86,7 @@ speed claim adds its row there, in the same pull request as its card.
     crates/refset/      frozen reference-set readers (pure)
     crates/gpu*/        CUDA engine and per-family crates; gpu-gates holds GPU bins and gates
     crates/device/      device contract: buffers, windows, streams, events, fault word, census (pure)
+    crates/warp-sim/    a warp of 32 lanes on the host; its tests run kernel source files without a card (pure)
     crates/metal/       Metal backend (macOS only)
     crates/oxide-ice-unroll/  compiler-bug reproducer excluded from workspace
     docs/guarantees.md  what is proved, model checked or held by a gate, and how to run it: keep its rows true
