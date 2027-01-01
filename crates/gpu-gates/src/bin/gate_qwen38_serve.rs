@@ -3768,7 +3768,14 @@ mod gate {
                 .into_iter()
                 .find(|f| matches!(f.word("site"), Ok("warm"))))
         };
-        let mut e = fill_run(dir, "elastic-fill", elastic_cmd(levers, true)?)?;
+        // `split` picks the experts it streams by the lane's rate as each load measures or keeps it, so
+        // two loads may send different picks to the card; `admit` goes by the prompt's counts alone.
+        let cmd = |elastic: bool| -> Result<Command, GateError> {
+            let mut cmd = elastic_cmd(levers, elastic)?;
+            cmd.env(bloomery_levers::XSTREAM, "admit");
+            Ok(cmd)
+        };
+        let mut e = fill_run(dir, "elastic-fill", cmd(true)?)?;
         let mut fill_dir = "elastic-fill";
         let mut fill = warm_fill(&e.log)?;
         let mut room_cap = None::<u64>;
@@ -3806,12 +3813,9 @@ mod gate {
             );
             room_cap = Some(cap);
             fill_dir = "elastic-fill-room";
-            // The stream's ring grows last into what the experts leave, so a capped split plan
-            // hands the freed bytes to the ring and its staging: the room arms admit instead.
-            let mut cmd = elastic_cmd(levers, true)?;
-            cmd.env(bloomery_levers::CARD_EXPERTS_CAP, cap.to_string())
-                .env(bloomery_levers::XSTREAM, "admit");
-            e = fill_run(dir, fill_dir, cmd)?;
+            let mut capped = cmd(true)?;
+            capped.env(bloomery_levers::CARD_EXPERTS_CAP, cap.to_string());
+            e = fill_run(dir, fill_dir, capped)?;
             fill = warm_fill(&e.log)?;
         }
         let static_name = if room_cap.is_some() {
@@ -3819,11 +3823,9 @@ mod gate {
         } else {
             "elastic-fill-static"
         };
-        let mut static_cmd = elastic_cmd(levers, false)?;
+        let mut static_cmd = cmd(false)?;
         if let Some(cap) = room_cap {
-            static_cmd
-                .env(bloomery_levers::CARD_EXPERTS_CAP, cap.to_string())
-                .env(bloomery_levers::XSTREAM, "admit");
+            static_cmd.env(bloomery_levers::CARD_EXPERTS_CAP, cap.to_string());
         }
         let st = fill_run(dir, static_name, static_cmd)?;
         let Some(fill) = fill else {
@@ -3861,13 +3863,10 @@ mod gate {
                 return Ok(ok);
             }
         };
-        let mut wide = elastic_cmd(levers, false)?;
+        let mut wide = cmd(false)?;
         let widened = card_budget_of(&wide, levers)?.saturating_add(fill.u64("bytes")?);
         wide.env(bloomery_levers::CARD_BUDGET, widened.to_string())
             .env(bloomery_levers::CARD_EXPERTS_CAP, want.to_string());
-        if room_cap.is_some() {
-            wide.env(bloomery_levers::XSTREAM, "admit");
-        }
         let t = fill_run(dir, "elastic-fill-wide", wide)?;
         let have = plan_card_experts(&t.log)?;
         println!(
