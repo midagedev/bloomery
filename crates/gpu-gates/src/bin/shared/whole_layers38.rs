@@ -1181,8 +1181,6 @@ pub fn two_segments(path: &Path, host: HostCfg) -> Result<bool, GateError> {
     let held = (&ids[..], &want);
     let (load, facts) = all.leaving(&whole, (FEW, KvHost::All))?;
     let mut m = load.open(Load::residency(&facts.n_l)?)?;
-    let before = slots(&mut m)?;
-
     let (gpu, w, body) = m.body_parts(WHAT)?;
     let one = body.arm_bulk_at(
         gpu,
@@ -1201,6 +1199,8 @@ pub fn two_segments(path: &Path, host: HostCfg) -> Result<bool, GateError> {
          {}",
         verdict(ok)
     );
+    // Read through the armed walks' owner, so behind the line that says whether one is armed.
+    let before = slots(&mut m)?;
     let got = stood(&mut m, &ids, WINDOW)?;
     let body = m.body_parts(WHAT)?.2;
     let (took, went) = (body.take_bulk().unwrap_or_default(), body.bulk_went());
