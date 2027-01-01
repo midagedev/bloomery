@@ -50,7 +50,10 @@
 //! - `hcwide_fnext_m<m>`: one wide mix, norm to up, of Qwen3.8-Flash-Next (BF16, 2,560, rank 320) over a prompt's units:
 //!   4,096 columns, a 39k prompt's 2,107 and its tail of 17. `whole` is the down's rows in one product, `parts` cut as the
 //!   engine cuts them (`bloomery_gpu::hc_gated::down_parts`): the difference is the down's and its glue's, the three other
-//!   launches are the same. The two sum the down in another order, so the second is held to [`HCWIDE_BAND`] of the first.
+//!   launches are the same. The two sum the down in another order, and the up's 320 terms cancel, so their mixes may lie a
+//!   thousandth apart while the sums agree: they are compared where the order acts, before the bottleneck is rounded to
+//!   BF16. Each arm's dots are held one by one to the tensor cores' own bound (`mma_sums` rows, [`hcwide_sums`]), and the
+//!   second arm's F32 bottleneck to what the two bounds leave of the first's.
 //!
 //! - `qsascore_n<n>`: the selection of a prompt chunk of 152 rows behind `n` cache rows over a cache of 131,072, four heads
 //!   and 512 pools kept (Qwen3.8-Flash-Next's): the score pass over every pool of the cache (`grid`,
@@ -97,11 +100,12 @@ mod picks {
         GemmRoute, Q8_0pEntry,
     };
     use bloomery_gpu::hc_gated::{
-        Before, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels, HcWideScratch, MixArgs,
-        STREAMS, SiteWeights, Streams, WideMixArgs, down_parts,
+        Before, DownArgs, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels, HcWideScratch,
+        MixArgs, STREAMS, SiteWeights, Streams, WideMixArgs, down_parts,
     };
     use bloomery_gpu::hc_narrow::{HcNarrowKernels, HcPairs};
     use bloomery_gpu::kquant::{Act, GateUpAct, SelDown};
+    use bloomery_gpu::linear::silu;
     use bloomery_gpu::mxfp4_sel::Mxfp4SelKernels;
     use bloomery_gpu::q6k_sel::Q6kSelKernels;
     use bloomery_gpu::q8f32::{
@@ -111,6 +115,7 @@ mod picks {
     use bloomery_gpu::quant_sel::QuantSelKernels;
     use bloomery_gpu::raw_a16::{A16Order, RawA16Kernels};
     use bloomery_gpu::{DeviceTensor, Gpu, GpuError, MappedHost, Q8Act, Window, WindowMut, window};
+    use bloomery_gpu_gates::rounding::{bf16_round, check_mma_sums, mma_dot_parts};
     use bloomery_gpu_gates::{GateError, GateRng};
     use cuda_core::{CudaStream, DeviceBuffer};
     use gguf::quant::GgmlType;
@@ -2341,11 +2346,65 @@ mod picks {
 
     /// Columns of a 39k prompt's units.
     const WIDE_MIX_COLS: [usize; 3] = [4096, 2107, 17];
-    /// How far `hcwide`'s two orders may lie apart, the rms of the distance over the rms of the values. Two sums of the same
-    /// products differ by a few of f32's ulps, far under one of BF16's, so a bottleneck value rounds to the other of two
-    /// BF16 neighbours, 2^-8 apart, in under one case of a hundred: 2^-8 · sqrt(1/100) bounds its rms, and the gate's slope
-    /// (at most 1) passes it on.
-    const HCWIDE_BAND: f64 = 4e-4;
+    /// The largest slope of `silu`.
+    const SILU_SLOPE: f64 = 1.1;
+
+    /// Holds the down's dots over the BF16 words a mix left in `scratch`, whole and in the engine's parts, to the bound of
+    /// each (`rounding::check_mma_sums`) on the first and the last nine of `m` columns, `rows` the host's BF16 values of the
+    /// down and the inject. Returns how far the two arms' F32 bottlenecks may then lie apart, the rms of the distance over
+    /// the rms of the values: `lo = silu(dot / 4)`, so a distance of two dots, at most the sum of their bounds, passes on
+    /// [`SILU_SLOPE`]` / 4` of itself, beside which the silu's own f32 rounding is nothing.
+    fn hcwide_sums(
+        stream: &CudaStream,
+        hcw: &HcWideKernels,
+        scratch: &mut HcWideScratch,
+        site: &MixSite,
+        rows: &[Vec<f32>],
+        (geo, label, m): (Geometry, &str, usize),
+    ) -> Result<f64, GateError> {
+        let (wide, n_rows) = (geo.wide(), rows.len());
+        let cols: Vec<usize> = (0..m).filter(|&c| c < 9 || c + 9 >= m).collect();
+        let words = Window::<u32>::of(&scratch.xn, 0, m * wide / 2)?.to_host_vec(stream)?;
+        let xn: Vec<f32> = (cols.iter())
+            .flat_map(|&c| &words[c * wide / 2..(c + 1) * wide / 2])
+            .flat_map(|&w| [f32::from_bits(w << 16), f32::from_bits(w & 0xffff_0000)])
+            .collect();
+        let MixMatrix::Bf16(down) = &site.down else {
+            return Err("bench_picks: hcwide: the down is no BF16 matrix".into());
+        };
+        let arms = [1, down_parts(geo)];
+        for parts in arms {
+            let d = DownArgs {
+                down,
+                inject: Some(&site.inject),
+                m,
+                parts,
+            };
+            hcw.enqueue_down(stream, d, scratch)?;
+            let cells = m * n_rows;
+            let got = Window::<f32>::of(&scratch.g, 0, parts * cells)?.to_host_vec(stream)?;
+            // The glue's sum: the parts in their order.
+            let dot = |at: usize| (1..parts).fold(got[at], |sum, p| sum + got[p * cells + at]);
+            let dots: Vec<f32> = (cols.iter())
+                .flat_map(|&c| (c * n_rows..(c + 1) * n_rows).map(dot))
+                .collect();
+            if !check_mma_sums(label, (&dots, &xn, wide), rows, parts) {
+                return Err(format!(
+                    "bench_picks: {label}: a dot of the down in {parts} part(s) lies past its own bound"
+                )
+                .into());
+            }
+        }
+        let (mut off2, mut lo2) = (0.0f64, 0.0f64);
+        for x in xn.chunks_exact(wide) {
+            for w in &rows[..geo.r()] {
+                let [(dot, a), (_, b)] = arms.map(|parts| mma_dot_parts(w, x, parts));
+                off2 += (a + b).powi(2);
+                lo2 += f64::from(silu(dot as f32 / STREAMS as f32)).powi(2);
+            }
+        }
+        Ok(SILU_SLOPE / STREAMS as f64 * (off2 / lo2).sqrt())
+    }
 
     fn hcwide(gpu: &Gpu, o: &Opts, g32: &Gemm32Kernels) -> Result<(), GateError> {
         let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
@@ -2389,6 +2448,19 @@ mod picks {
             .collect::<Result<Vec<_>, GpuError>>()?;
         let gains: Vec<f32> = mix_noise(wide, 3).iter().map(|v| 1.0 + 0.1 * v).collect();
         let gamma = DeviceBuffer::from_host(stream, &gains)?;
+        let MixWords::Bf16(words) = &down else {
+            return Err("bench_picks: hcwide: the down is no BF16 matrix".into());
+        };
+        let rows: Vec<Vec<f32>> = (words.chunks_exact(wide / 2))
+            .map(|row| {
+                (row.iter())
+                    .flat_map(|&w| [f32::from_bits(w << 16), f32::from_bits(w & 0xffff_0000)])
+                    .collect()
+            })
+            .chain(
+                (inject.chunks_exact(wide)).map(|row| row.iter().map(|&v| bf16_round(v)).collect()),
+            )
+            .collect();
         // One scratch for both arms: a mix writes every word it reads there.
         let scratch = RefCell::new(HcWideScratch::new(stream, geo, most, true)?);
         let starts: Vec<u16> = (mix_noise(most * wide, 23).iter())
@@ -2431,10 +2503,20 @@ mod picks {
                         },
                     )
                 });
-                Cand::new(name, Layout::Col, enq)
+                let mut cand = Cand::new(name, Layout::Col, enq);
+                // The F32 bottleneck, before anything rounds it to BF16.
+                cand.readback = Some(Box::new(move |s, _| {
+                    let lo = scratch.borrow().lo.to_host_vec(s)?;
+                    Ok(lo[..m * rank].to_vec())
+                }));
+                cand
             };
             let mut cands = [arm("whole", 1), arm("parts", down_parts(geo))];
-            cands[1].within = Some(HCWIDE_BAND);
+            let mut mixed = DeviceBuffer::<f32>::zeroed(stream, m * hidden)?;
+            (cands[1].enq)(stream, 0, &mut mixed)?;
+            let at = (geo, label.as_str(), m);
+            let band = hcwide_sums(stream, hcw, &mut scratch.borrow_mut(), &sites[0], &rows, at)?;
+            cands[1].within = Some(band);
             let cfg = Cfg {
                 label,
                 family: "hcwide",

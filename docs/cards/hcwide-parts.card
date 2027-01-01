@@ -8,6 +8,7 @@
 # = 148 us, and up to half a block's 37 us of tail: 148..185. The glue reads 8 x 5.3 MB in place of 5.3: 5 us out of L2, 21 out of
 # memory. Saved: 347.7 - 148..185 - 5..21 = 142..195. 2,107 columns: 357 blocks' work, 78..112 us, 220..260 saved. 17
 # columns: 24 blocks on 24 SMs, 40 us and the launch's 3: 295..305 saved.
+# The arms are compared before the bottleneck rounds to BF16: each dot of 18 columns within its own bound, then the F32 bottleneck.
 # The run: 3 shapes x 2 arms; 32 launches a graph at 0.9 ms, under 30 s a shape with the uploads, under 2 minutes in all.
 # The up's own change (two blocks an SM in place of one) is in both arms: read `hc_gated_up_mma_mix_4` in a server trace, 323.4 us
 # before, 141 (its MMAs) .. 190 after [derived].
@@ -17,7 +18,7 @@ term: parts_saved_us in `kcal hcwide model=fnext m=4096`, RTX 5090 (just bench-p
 unit: us
 predict: 135..200
 condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and the two arms
-  lie within HCWIDE_BAND of each other (a mismatch ends the run)
+  hold their sums within the bounds the `mma_sums` rows print (a mismatch ends the run)
 decide-in: the cut stays, and a server trace of the 39k prompt prices the up's second resident block
 decide-below: between 60 and 135 an nsys of the same run splits the down from the glue, and four parts are tried if the glue
   costs more than 25 us; under 60 the down is not bound by its blocks and the cut is dropped (down_parts gives 1)
