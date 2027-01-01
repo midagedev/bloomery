@@ -179,8 +179,9 @@
 //!     for bit its clean output, in both entries, each raising the same word;
 //!     a group that is not eight or twelve heads a key head refused by name by
 //!     both entries.
-//! 14. The selector's five entries, the two selected flashes and their q8
-//!     entries (clause 21) compile with no local depot.
+//! 14. The selector's five entries, the two selected flashes, their q8
+//!     entries (clause 21) and the gated f16 prompt entry's two forms (clause
+//!     22) compile with no local depot.
 //! 15. Deep: the selector and the selected flash at a cache of 262,144 rows
 //!     (Qwen3.8's `context_length`, the most a load serves), synthetic keys,
 //!     no model: one pool launch over every count bit for bit the
@@ -272,8 +273,34 @@
 //!     same way by `flash_gqa_prefill`'s
 //!     `hw_q8_gated_entries_are_the_f16_entries_on_the_dequantized_cache`.
 //!     The four q8 entries compile with no local depot (clause 14's list).
+//! 22. The gated listed prefill flash over an f16 cache, which every
+//!     selecting layer of a long prompt runs
+//!     (`flash_gqa_prefill::enqueue_256_p12_sel_gated`, the small block of
+//!     `flash_gqa_ring`), and its form by whole tiles
+//!     (`enqueue_256_p12_sel_gated_tiles`): the `[q | gate]` rows in, the
+//!     query norm, the walk over each row's list and the output gate in one
+//!     launch. The host rule is clause 12's with the query heads of clause
+//!     1's transcription (`rounding::neox_head`): under gates whose sigmoid
+//!     is exactly 1 every value is within the prefill band of the exact
+//!     attention in f64 over the row's listed keys, clause 12's bound as it
+//!     stands; under seeded gates every value is that value times the f64
+//!     sigmoid of its own gate within `γ(7)` (`gate_holds`). The two forms
+//!     bit for bit under both gates, NaN in every cache row no list names
+//!     changing no bit, a row bit for bit its one-row launch, and nothing
+//!     raised. The launches: the selector's lists at 2,051, 2,052, 4,097 and
+//!     8,193 and on a verify's eight rows; lists out of order at lengths on
+//!     and beside the edges of a sixteen-key part, of a tile (past it a
+//!     part's place is filled again) and of a last tile of one and three
+//!     keys; and short lists in more blocks than twice what the card holds
+//!     at once, the last row's list a full one. An entry past a row's length
+//!     lies past every cache and is never read. A list may name its rows in
+//!     any order: the walk takes them as they come and raises nothing. Its
+//!     refusals: an entry at the cache's height in a whole tile and one past
+//!     it in a last tile of one key raise `pool_select`, a length of zero
+//!     and one past the width `key_count`, each beside the gate's
+//!     `f32_product` on the NaN, that row NaN and the others their clean bits.
 //!
-//! Tiers (`BLOOMERY_TIER`): the gate reads a model file and a set of ik's in clause 6 alone. Clauses 1–5 and 7–21 run
+//! Tiers (`BLOOMERY_TIER`): the gate reads a model file and a set of ik's in clause 6 alone. Clauses 1–5 and 7–22 run
 //! on synthetic inputs and are self-consistency clauses (`tier::sc`), run on either tier. Clause 6 is `Tag::Oracle` on
 //! the real batch set and the Q4_K_M file in the real tier, which the fixture tier leaves to the real tier by name, and
 //! `Tag::FixtureOracle` in the fixture tier, on the batch set of ik's dumped on the fixture file (refset's
@@ -307,7 +334,7 @@ mod gate {
         partials_v_len, partials_v_len_256, seg_span,
     };
     use bloomery_gpu::flash_gqa_prefill::{
-        FlashGqaPrefill, GqaPrefillArgs, GqaPrefillQ8Args, KEY_TILE as PREF_TILE,
+        FlashGqaPrefill, GqaPrefillArgs, GqaPrefillQ8Args, KEY_TILE as PREF_TILE, QueryNorm,
     };
     use bloomery_gpu::gated_quant::{GateLayout, GatedQuantKernels};
     use bloomery_gpu::gemm::GemmAct;
@@ -4004,6 +4031,25 @@ mod gate {
         })
     }
 
+    /// `bits`, a plane of [`SEL_CTX`] rows a key head, with every row that no
+    /// list of `lists` names NaN.
+    fn nan_unlisted(bits: &[u16], lists: &[Vec<u32>]) -> Vec<u16> {
+        let mut named = vec![false; SEL_CTX];
+        for &r in lists.iter().flatten() {
+            named[r as usize] = true;
+        }
+        bits.iter()
+            .enumerate()
+            .map(|(i, &h)| {
+                if named[(i / HEAD) % SEL_CTX] {
+                    h
+                } else {
+                    NAN16
+                }
+            })
+            .collect()
+    }
+
     /// The selected flash's clauses (module doc, 11–13).
     fn sel_flash_check(
         gpu: &Gpu,
@@ -4114,26 +4160,8 @@ mod gate {
                     .map(|v| v * SEED_Q_SCALE)
                     .collect();
                 // The planes with every row outside the lists' union NaN.
-                let mut named = vec![false; SEL_CTX];
-                for l in &lists {
-                    for &r in l {
-                        named[r as usize] = true;
-                    }
-                }
-                let nanify = |b: &[u16]| -> Vec<u16> {
-                    b.iter()
-                        .enumerate()
-                        .map(|(i, &h)| {
-                            if named[(i / HEAD) % SEL_CTX] {
-                                h
-                            } else {
-                                NAN16
-                            }
-                        })
-                        .collect()
-                };
-                let kn = DeviceBuffer::from_host(stream, &nanify(&c.kb))?;
-                let vn = DeviceBuffer::from_host(stream, &nanify(&c.vb))?;
+                let kn = DeviceBuffer::from_host(stream, &nan_unlisted(&c.kb, &lists))?;
+                let vn = DeviceBuffer::from_host(stream, &nan_unlisted(&c.vb, &lists))?;
                 let exacts = exact_listed(&q, &lists, &c.host);
                 let lsel = (&scratch.list, &scratch.n_sel);
                 let y = run_sel(
@@ -4774,6 +4802,375 @@ mod gate {
                 verdict(named)
             );
             ok &= named;
+        }
+        Ok(ok)
+    }
+
+    // ------------------------- the gated listed prefill flash (clause 22)
+
+    /// A gate whose sigmoid is exactly 1 on the card and on the host: `e^-64`
+    /// is far under half an ulp of 1.
+    const GATE_OPEN: f32 = 64.0;
+    /// List lengths on and beside the edges of the gated walk: of the sixteen
+    /// keys a part holds, of a tile, and of the list's width, whose last tile
+    /// holds three keys.
+    const EDGE_LENS: [usize; 14] = [
+        1, 5, 16, 17, 48, 63, 64, 65, 128, 129, 2000, 2048, 2049, WIDTH,
+    ];
+    /// The short lengths a launch of many blocks cycles through, so blocks
+    /// that start together end apart.
+    const WAVE_LENS: [usize; 8] = [1, 64, 65, 3, 130, 17, 200, 63];
+    /// The most rows of a launch run again alone.
+    const ALONE_ROWS: usize = 16;
+    /// What an output holds before its launch: finite and far past every band.
+    const UNWRITTEN: f32 = 1.0e30;
+    // The gated launches read the selector's rope table as the main
+    // attention's, and the lengths above stand around the prefill walk's tile.
+    const _: () = assert!(IDX_ROT == ROT && PREF_TILE == 64);
+
+    /// The gated listed entry's two forms over an f16 cache: the engine's, in
+    /// `flash_gqa_ring`'s block, and the one by whole tiles.
+    #[derive(Clone, Copy, Debug)]
+    enum GatedForm {
+        Ring,
+        Tiles,
+    }
+
+    /// The rows of a gated launch on the host: the raw query heads and the
+    /// seeded gates (a head's 256 values each, row by row), the heads the host
+    /// rule makes of the raw ones, and the rows' positions.
+    struct GatedRows {
+        raw: Vec<f32>,
+        gates: Vec<f32>,
+        q: Vec<f32>,
+        pos: Vec<u32>,
+    }
+
+    impl GatedRows {
+        /// Seeded rows at `pos`. The gates are [`activations`] times four, so
+        /// they span [-4, 4) with one in 61 up to ±32.
+        fn new(pos: Vec<u32>, gain: &[f32], table: &[f32], seed: u32) -> GatedRows {
+            let n = pos.len() * N_HEAD_Q38;
+            let raw = activations(HEAD, n, seed);
+            let q = par_map(n, |r| {
+                let at = pos[r / N_HEAD_Q38] as usize * ROT;
+                let x = &raw[r * HEAD..(r + 1) * HEAD];
+                neox_head::<HEAD, ROT>(x, gain, &table[at..at + ROT], EPS)
+            })
+            .concat();
+            GatedRows {
+                gates: activations(HEAD, n, seed + 1)
+                    .iter()
+                    .map(|v| 4.0 * v)
+                    .collect(),
+                raw,
+                q,
+                pos,
+            }
+        }
+
+        /// The `[q | gate]` rows under the seeded gates, or with every gate
+        /// [`GATE_OPEN`].
+        fn qg(&self, open: bool) -> Vec<f32> {
+            let mut qg = vec![GATE_OPEN; 2 * self.raw.len()];
+            for (r, row) in qg.chunks_mut(QG_HEAD).enumerate() {
+                row[..HEAD].copy_from_slice(&self.raw[r * HEAD..(r + 1) * HEAD]);
+                if !open {
+                    row[HEAD..].copy_from_slice(&self.gates[r * HEAD..(r + 1) * HEAD]);
+                }
+            }
+            qg
+        }
+    }
+
+    /// What every launch of the gated clause shares: the kernels, the stream
+    /// and the query norm's gain and rope table.
+    struct GatedSel<'a> {
+        kp: &'a FlashGqaPrefill,
+        stream: &'a CudaStream,
+        gain: &'a DeviceBuffer<f32>,
+        table: &'a DeviceBuffer<f32>,
+    }
+
+    impl GatedSel<'_> {
+        /// One launch of `form` for the rows `qg` at `pos` over their lists
+        /// ([`list_table`]) and lengths, read back.
+        fn run(
+            &self,
+            form: GatedForm,
+            fault: FaultSink,
+            (qg, pos): (&[f32], &[u32]),
+            (list, n_sel): (&[u32], &[u32]),
+            (kc, vc): (&DeviceBuffer<u16>, &DeviceBuffer<u16>),
+        ) -> Result<Vec<f32>, GateError> {
+            let s = self.stream;
+            let m = pos.len();
+            let qg = DeviceBuffer::from_host(s, qg)?;
+            let pos = DeviceBuffer::from_host(s, pos)?;
+            let list = DeviceBuffer::from_host(s, list)?;
+            let n_sel = DeviceBuffer::from_host(s, n_sel)?;
+            let mut y = DeviceBuffer::from_host(s, &vec![UNWRITTEN; m * Q38.width()])?;
+            let args = GqaListArgs {
+                q: &qg,
+                kv: CachePlanes::F16 { kc, vc },
+                list: &list,
+                n_sel: &n_sel,
+                width: WIDTH,
+                scale: scale(),
+                n_kv: N_KV,
+                ctx: SEL_CTX,
+                m,
+                fault,
+                y: &mut y,
+            };
+            let query = QueryNorm {
+                gain: self.gain,
+                table: self.table,
+                pos: &pos,
+                eps: EPS,
+            };
+            match form {
+                GatedForm::Ring => {
+                    self.kp
+                        .enqueue_256_p12_sel_gated(s, args, N_HEAD_Q38, query)?;
+                }
+                GatedForm::Tiles => {
+                    self.kp
+                        .enqueue_256_p12_sel_gated_tiles(s, args, N_HEAD_Q38, query)?;
+                }
+            }
+            s.synchronize()?;
+            Ok(y.to_host_vec(s)?)
+        }
+    }
+
+    /// `lists` as a launch takes them, [`WIDTH`] entries a row; the entries
+    /// past a row's length lie past every cache.
+    fn list_table(lists: &[Vec<u32>]) -> Vec<u32> {
+        let mut table = vec![u32::MAX; lists.len() * WIDTH];
+        for (row, list) in table.chunks_mut(WIDTH).zip(lists) {
+            row[..list.len()].copy_from_slice(list);
+        }
+        table
+    }
+
+    /// The lengths of `lists`.
+    fn list_lens(lists: &[Vec<u32>]) -> Result<Vec<u32>, GateError> {
+        Ok(lists
+            .iter()
+            .map(|l| u32::try_from(l.len()))
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// One list a length of `lens`, each of distinct rows scattered over the
+    /// cache out of order, and the rows' positions. The lists draw from four
+    /// rows of every five, so however many there are the fifth is in none (37
+    /// shares no factor with the rows drawn from).
+    fn scattered(lens: &[usize]) -> Result<(Vec<Vec<u32>>, Vec<u32>), GateError> {
+        const DRAWN: usize = SEL_CTX / 5 * 4;
+        const { assert!(DRAWN >= WIDTH && !DRAWN.is_multiple_of(37)) };
+        let at = |v: usize| {
+            let v = v % DRAWN;
+            u32::try_from(v / 4 * 5 + v % 4)
+        };
+        let lists = lens
+            .iter()
+            .enumerate()
+            .map(|(t, &n)| (0..n).map(|j| at(37 * j + 101 * t)).collect())
+            .collect::<Result<_, _>>()?;
+        let pos = (0..lens.len())
+            .map(|t| u32::try_from((911 * t + 5) % SEL_CTX))
+            .collect::<Result<_, _>>()?;
+        Ok((lists, pos))
+    }
+
+    /// Every value of `y` against `open`, the same launch's under open gates,
+    /// times the f64 sigmoid of its own gate. The card's `1 / (1 + e^-g)`
+    /// takes an exponential within two ulps (`4u`), which the sum passes on at
+    /// most whole, and the sum, the quotient and the product round once each:
+    /// `γ(7)` of the product. Whether every value is within it, and the largest
+    /// measured over bound.
+    fn gate_holds(y: &[f32], open: &[f32], gates: &[f32]) -> (bool, f64) {
+        let (mut ok, mut worst) = (y.len() == open.len() && y.len() == gates.len(), 0.0f64);
+        for ((&y, &o), &g) in y.iter().zip(open).zip(gates) {
+            let want = f64::from(o) / (1.0 + (-f64::from(g)).exp());
+            let (e, bound) = ((f64::from(y) - want).abs(), gamma(7) * want.abs());
+            ok &= e <= bound;
+            worst = worst.max(e / bound);
+        }
+        (ok, worst)
+    }
+
+    /// The gated listed prefill flash's clause (module doc, 22).
+    fn sel_flash_gated_check(
+        gpu: &Gpu,
+        kp: &FlashGqaPrefill,
+        qk: &QsaKernels,
+    ) -> Result<bool, GateError> {
+        let stream = gpu.stream();
+        let unl = gpu.unlabelled_sink();
+        let idx = idx_inputs(stream, SEL_CTX, 681, false)?;
+        let (pooled, _) = pool_plane(qk, stream, &idx, SEL_N, SEL_N, unl)?;
+        let mut scratch = QsaScratch::new(stream, ROWS, SEL_CTX, KEPT)?;
+        let c = cache(stream, HEAD, N_KV, SEL_CTX, SEL_N, 685)?;
+        // A normalized head times a gain about SEED_Q_SCALE: clause 12's
+        // spread of scores.
+        let gain: Vec<f32> = activations(HEAD, 1, 687)
+            .iter()
+            .map(|v| SEED_Q_SCALE + 0.25 * v)
+            .collect();
+        let gain_d = DeviceBuffer::from_host(stream, &gain)?;
+        let sel = GatedSel {
+            kp,
+            stream,
+            gain: &gain_d,
+            table: &idx.table_d,
+        };
+        let live = (&c.kc, &c.vc);
+        let w = Q38.width();
+        let mut ok = true;
+
+        // The selector's own lists, each row at its last key's position; the
+        // edges; and more blocks than the card holds twice over.
+        let mut launches = Vec::new();
+        let mut counts: Vec<Vec<usize>> = SEL_COUNTS.iter().map(|&n| vec![n]).collect();
+        counts.push((SEL_ROWS0..=SEL_N).collect());
+        for (i, cs) in counts.iter().enumerate() {
+            let cu: Vec<u32> = cs
+                .iter()
+                .map(|&v| u32::try_from(v))
+                .collect::<Result<_, _>>()?;
+            let qi = idx_queries(cs.len(), 690 + u32::try_from(i)?);
+            let s = run_select(qk, stream, unl, &idx, &pooled, &qi, &cu, &mut scratch)?;
+            let lists: Vec<Vec<u32>> = (0..cs.len()).map(|t| row_list(&s, t).to_vec()).collect();
+            let pos = cu.iter().map(|&n| n - 1).collect();
+            launches.push(("selected", (lists, pos)));
+        }
+        launches.push(("edges", scattered(&EDGE_LENS)?));
+        let sms = usize::try_from(gpu.context().multiprocessor_count()?)?;
+        let held = FlashGqaPrefill::listed_blocks(true) * sms;
+        let m = (2 * held).div_ceil(N_KV) + 3;
+        let mut lens: Vec<usize> = (0..m).map(|t| WAVE_LENS[t % WAVE_LENS.len()]).collect();
+        lens[m - 1] = WIDTH;
+        launches.push(("waves", scattered(&lens)?));
+
+        for (i, (name, (lists, pos))) in launches.into_iter().enumerate() {
+            let m = lists.len();
+            let rows = GatedRows::new(pos, &gain, &idx.table, 700 + 2 * u32::try_from(i)?);
+            let (open, gated) = (rows.qg(true), rows.qg(false));
+            let (list, n_sel) = (list_table(&lists), list_lens(&lists)?);
+            let kn = DeviceBuffer::from_host(stream, &nan_unlisted(&c.kb, &lists))?;
+            let vn = DeviceBuffer::from_host(stream, &nan_unlisted(&c.vb, &lists))?;
+            let run =
+                |form, qg: &[f32], kv| sel.run(form, unl, (qg, &rows.pos[..]), (&list, &n_sel), kv);
+            let y = run(GatedForm::Ring, &open, live)?;
+            let yn = run(GatedForm::Ring, &open, (&kn, &vn))?;
+            let g = run(GatedForm::Ring, &gated, live)?;
+            let forms = bits_equal(&run(GatedForm::Tiles, &open, live)?, &y)
+                && bits_equal(&run(GatedForm::Tiles, &gated, live)?, &g);
+            let exacts = exact_listed(&rows.q, &lists, &c.host);
+            let (band, worst) = judge(&exacts, &y, Pass::Prefill);
+            let (gate, g_worst) = gate_holds(&g, &y, &rows.gates);
+            let nan_same = bits_equal(&y, &yn);
+            let mut alone = true;
+            if m > 1 {
+                for t in (0..m).step_by(m.div_ceil(ALONE_ROWS)).chain([m - 1]) {
+                    let one = sel.run(
+                        GatedForm::Ring,
+                        unl,
+                        (&gated[2 * t * w..2 * (t + 1) * w], &rows.pos[t..=t]),
+                        (&list[t * WIDTH..(t + 1) * WIDTH], &n_sel[t..=t]),
+                        live,
+                    )?;
+                    alone &= bits_equal(&one, &g[t * w..(t + 1) * w]);
+                }
+            }
+            let raised = gpu.take_fault()?;
+            let mut named = lists.concat();
+            named.sort_unstable();
+            named.dedup();
+            let unlisted = SEL_CTX - named.len();
+            let pass =
+                band && gate && forms && nan_same && unlisted > 0 && alone && raised.is_none();
+            let (shortest, longest) = (n_sel.iter().min(), n_sel.iter().max());
+            println!(
+                "qsa gated listed {name} rows={m} blocks={} held={held} lengths={shortest:?}..\
+                 {longest:?} in_order={}: open gates measured/bound {worst:.3e} band={band}; seeded \
+                 gates measured/bound {g_worst:.3e} gate={gate}; ring = tiles bit for bit {forms} \
+                 nan_in_{unlisted}_unlisted_rows_same={nan_same} rows = one-row launches={alone} raised \
+                 {raised:?} {}",
+                m * N_KV,
+                lists.iter().all(|l| l.is_sorted()),
+                verdict(pass)
+            );
+            ok &= pass;
+        }
+
+        // The refusals, each in one row of three.
+        let (lists, pos) = scattered(&[WIDTH, PREF_TILE + 1, 2 * PREF_TILE + 2])?;
+        let rows = GatedRows::new(pos, &gain, &idx.table, 720);
+        let qg = rows.qg(false);
+        let (list, n_sel) = (list_table(&lists), list_lens(&lists)?);
+        let entry = |t: usize, j: usize, v: u32| {
+            let mut l = list.clone();
+            l[t * WIDTH + j] = v;
+            (l, n_sel.clone())
+        };
+        let length = |t: usize, v: u32| {
+            let mut n = n_sel.clone();
+            n[t] = v;
+            (list.clone(), n)
+        };
+        let cases = [
+            (
+                "an entry at the cache's height in a whole tile",
+                entry(0, 7, u32::try_from(SEL_CTX)?),
+                0,
+                FaultSite::PoolSelect,
+            ),
+            (
+                "an entry past every cache, the last tile's one key",
+                entry(1, PREF_TILE, u32::MAX),
+                1,
+                FaultSite::PoolSelect,
+            ),
+            ("length 0", length(2, 0), 2, FaultSite::KeyCount),
+            (
+                "length past the width",
+                length(1, u32::try_from(WIDTH + 1)?),
+                1,
+                FaultSite::KeyCount,
+            ),
+        ];
+        let layer = u32::try_from(LAYER)?;
+        for form in [GatedForm::Ring, GatedForm::Tiles] {
+            let run = |fault, (l, n): (&[u32], &[u32])| {
+                sel.run(form, fault, (&qg, &rows.pos[..]), (l, n), live)
+            };
+            let clean = run(unl, (&list, &n_sel))?;
+            for (what, (l, n), bad, site) in &cases {
+                let before = gpu.take_fault()?;
+                let y = run(gpu.layer_sink(LAYER)?, (l, n))?;
+                let raised = gpu.take_fault()?;
+                // The gate raises its own site on the row's NaN.
+                let want = Some(Fault::of_sites(layer, &[*site, FaultSite::F32Product]));
+                let (mut nan, mut others) = (true, true);
+                for (t, (row, clean)) in y.chunks(w).zip(clean.chunks(w)).enumerate() {
+                    if t == *bad {
+                        nan = row.iter().all(|v| v.is_nan());
+                    } else {
+                        others &= bits_equal(row, clean);
+                    }
+                }
+                let pass = before.is_none() && raised == want && nan && others;
+                println!(
+                    "qsa gated listed fault form={form:?}: {what} at row {bad}, layer {LAYER}: word \
+                     {raised:?} (want {want:?}), that row NaN {nan}, the other rows bit-identical \
+                     {others} {}",
+                    verdict(pass)
+                );
+                ok &= pass;
+            }
         }
         Ok(ok)
     }
@@ -6083,6 +6480,8 @@ mod gate {
             "gqa_prefill_flash_256_p12_sel_q8",
             "gqa_prefill_flash_256_p12_sel_gated_q8",
             "gqa_prefill_flash_256_p4_gated_q8",
+            "gqa_prefill_flash_256_p12_sel_gated",
+            "gqa_prefill_flash_256_p12_sel_gated_tiles",
         ])
     }
 
@@ -6206,6 +6605,10 @@ mod gate {
         tier::sc("21 qsa selected flash q8: the q8_0 entries against their f16 twins")?;
         let s = sel_flash_q8_check(&gpu, (&k, &kp), &qk)?;
         println!("qsa selected flash q8 {}", verdict(s));
+        ok &= s;
+        tier::sc("22 qsa gated listed flash: the long prompt's two forms against the host rule")?;
+        let s = sel_flash_gated_check(&gpu, &kp, &qk)?;
+        println!("qsa gated listed flash {}", verdict(s));
         ok &= s;
         tier::sc("15 qsa deep: the selector and the flashes at a cache of 262,144 rows")?;
         let s = deep_check(&gpu, (&k, &kp), &qk)?;

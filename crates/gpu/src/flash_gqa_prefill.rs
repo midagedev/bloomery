@@ -6355,7 +6355,7 @@ impl FlashGqaPrefill {
     /// The blocks of a gated listed launch an SM holds at once, over f16 planes
     /// or over quantized ones, whose blocks take an SM's shared memory each.
     #[must_use]
-    pub(crate) const fn listed_blocks(f16: bool) -> usize {
+    pub const fn listed_blocks(f16: bool) -> usize {
         if f16 { BLOCKS_A_SM } else { 1 }
     }
 
