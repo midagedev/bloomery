@@ -509,7 +509,7 @@ fn hw_qwen4exp_mtp_plan() {
             MtpSource::File { borrows, .. } => {
                 (!borrows.embedding && !borrows.head, format!("{borrows:?}"))
             }
-            s => (false, format!("{s:?}")),
+            s @ MtpSource::InFile { .. } => (false, format!("{s:?}")),
         },
         Err(e) => (false, e.to_string()),
     };
