@@ -1638,23 +1638,26 @@ impl GemmRoute {
 }
 
 /// A launch's checked shape, as the entries take it.
-struct Gemm32Launch {
-    grid: u32,
-    n_experts: u32,
-    rows: u32,
-    kb: u32,
-    steps: u32,
-    act_cols: u32,
-    n_slots: u32,
-    max_tiles: u32,
-    slot_div: u32,
+pub(super) struct Gemm32Launch {
+    pub(super) grid: u32,
+    pub(super) n_experts: u32,
+    pub(super) rows: u32,
+    pub(super) kb: u32,
+    pub(super) steps: u32,
+    pub(super) act_cols: u32,
+    pub(super) n_slots: u32,
+    pub(super) max_tiles: u32,
+    pub(super) slot_div: u32,
     row_tiles: u32,
 }
 
 impl Gemm32Launch {
     /// Check the route, weight, activation and launch arguments, then room
     /// in `y` for every slot's rows.
-    fn check<Y>(what: &'static str, a: &Gemm32Args<'_, Y>) -> Result<Gemm32Launch, GpuError> {
+    pub(super) fn check<Y>(
+        what: &'static str,
+        a: &Gemm32Args<'_, Y>,
+    ) -> Result<Gemm32Launch, GpuError> {
         let l = Self::operands(what, a.w, a.rows_per_expert, a.act, a.route, a.input)?;
         let n_slots = l.n_slots as usize;
         let rows = a.rows_per_expert;

@@ -16,7 +16,9 @@ use super::grouped::{
     iq1m_lane, iq1s_lane, iq2s_lane, iq2xs_lane, iq2xxs_lane, iq3s_lane, iq3xxs_lane, iq4xs_scale,
     q1_0_lane, q2k_mins, q2k_scaled, q3k_code, q3k_scale_word, q5k_code, sbyte, ubyte, win,
 };
-use super::pair::{PairKernels, RoutedForm};
+use super::pair::PairKernels;
+use super::pair_down::DownPairKernels;
+use super::pair_walk::RoutedForm;
 use super::route::{
     GEMM_MAX_EXPERTS, NO_EXPERT, ROUTE_HIST, ROUTE_THREADS, ROUTE_WARPS, route_id, scan_parts,
     scan_word, tile_parts, tile_word,
@@ -1829,7 +1831,9 @@ pub struct GemmKernels {
     pub(super) dense: DenseForm,
     /// The fused entries of a routed gate and up (`pair.rs`).
     pub(super) pair: PairKernels,
-    /// The entries a routed gate and up take ([`GemmKernels::with_routed_form`]).
+    /// A routed down's entries over pairs of tiles (`pair_down.rs`).
+    pub(super) down_pair: DownPairKernels,
+    /// The entries a routed gate, up and down take ([`GemmKernels::with_routed_form`]).
     pub(super) routed: RoutedForm,
 }
 
@@ -1845,6 +1849,7 @@ impl GemmKernels {
             groups: false,
             dense: DenseForm::Rule,
             pair: PairKernels::load(ctx)?,
+            down_pair: DownPairKernels::load(ctx)?,
             routed: RoutedForm::Rule,
         })
     }
