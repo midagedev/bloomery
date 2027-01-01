@@ -149,6 +149,32 @@ pub fn die_with_parent(cmd: &mut std::process::Command) {
     }
 }
 
+/// Pin the calling thread, a gate's, to the pool's dispatcher slot, as a server pins the thread its steps run on
+/// (`BLOOMERY_PIN_MAIN`, on unset): the launch thread of a hybrid load is made beside a pinned step thread alone, so
+/// a gate that floats runs a path no server takes. Ahead of the gate's first load. Refused by name where the system
+/// refuses the mask.
+#[cfg(feature = "gpu")]
+pub fn pin_step_thread(gate: &str) -> Result<(), GateError> {
+    match threads::pool().pin_caller() {
+        true => Ok(()),
+        false => Err(format!("{gate}: the system refused the step's thread its cpu").into()),
+    }
+}
+
+/// Whether the hybrid load on `gpu` launches as a server's does, on a thread of its own, or as
+/// `BLOOMERY_LAUNCH_THREAD=0` asks. Behind the load's first captured step; printed with its verdict.
+#[cfg(feature = "gpu")]
+#[must_use]
+pub fn launches_as_served(gpu: &bloomery_gpu::Gpu) -> bool {
+    let asked = std::env::var("BLOOMERY_LAUNCH_THREAD").map_or(true, |v| v != "0");
+    let ran = gpu.launches_beside();
+    println!(
+        "graph launches on a thread of their own {ran}, asked {asked}: {}",
+        verdict(ran == asked)
+    );
+    ran == asked
+}
+
 /// The exit of every gate binary's `main`: `Ok` is success; an `Err` prints
 /// `<name>: <error>` (the Display, not the Debug a `Result` main prints) and
 /// each `source()` beneath it as `  caused by: ...` to stderr, then fails.

@@ -2378,6 +2378,7 @@ mod gate {
 
     pub fn run() -> Result<(), GateError> {
         let t0 = Instant::now();
+        bloomery_gpu_gates::pin_step_thread(NAME)?;
         if let (Some(path), Some("gguf")) =
             (std::env::args().nth(1), std::env::args().nth(2).as_deref())
         {

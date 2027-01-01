@@ -8076,9 +8076,11 @@ mod gate {
 
     pub fn run() -> Result<(), GateError> {
         let mut ok = init()?;
+        bloomery_gpu_gates::pin_step_thread("gate_qwen4exp_e2e")?;
         let mut m = open(Experts::Host)?;
         tier::sc("(s) structure: the header's layer kinds, store bytes and node counts")?;
         ok &= structure(&mut m, nodes_decode())?;
+        ok &= bloomery_gpu_gates::launches_as_served(m.gpu());
         let (man, _) = input_manifest(BATCH)?;
         let (_, toks, _) = man.step()?;
         let toks = toks.to_vec();

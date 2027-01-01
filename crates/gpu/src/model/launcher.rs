@@ -158,6 +158,13 @@ impl Gpu {
         Ok(self.launcher())
     }
 
+    /// Whether this card's served replays are launched on a thread of their own, for a gate to hold that the path a
+    /// server takes is the one it ran.
+    #[must_use]
+    pub fn launches_beside(&self) -> bool {
+        self.launcher().is_some()
+    }
+
     /// The thread [`Gpu::start_launcher`] made.
     pub(crate) fn launcher(&self) -> Option<&Launcher> {
         self.launcher.get()?.as_ref()

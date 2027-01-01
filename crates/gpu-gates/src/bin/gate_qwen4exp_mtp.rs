@@ -8026,6 +8026,7 @@ mod gate {
 
     pub(super) fn run() -> Result<(), GateError> {
         let witnessed = init()?;
+        bloomery_gpu_gates::pin_step_thread("gate_qwen4exp_mtp")?;
         let input = tier::input_set(
             "the MTP draft set's feed",
             (MTP_SET, &MTP),

@@ -447,6 +447,7 @@ mod gate {
             R8,
         ])?;
         crate::gate_card::init()?;
+        bloomery_gpu_gates::pin_step_thread("gate_deepseek41_step")?;
         let args = parse_args()?;
         let mut cfg = body::OpenCfg::from_levers(&levers)?;
         // The route trace's clauses feed their prompts through the session's
