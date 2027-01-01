@@ -53,7 +53,10 @@
 //!   wait) and the rest kernels, and the program's own count
 //!   (`Body38::step_launches`) is the same; the selecting layers are every
 //!   fourth ([`qsa_layers`]); the stores' bytes equal their derivation from
-//!   the header ([`store_bytes`]).
+//!   the header ([`store_bytes`]). The step and the verifies run the PLE site's
+//!   key and value products at the site, in the one chain, as the header's Q8_0
+//!   weights say ([`PleSite::holds`]; `gate_qwen4exp_narrow`'s are BF16 and run
+//!   ahead of it).
 //! - (p) one program: the batch set's five tokens as five graph steps, as
 //!   five eager steps (the taps armed) and as one eager pass of five rows
 //!   through the batch port (`Prompt38::Pass`), each from a reset with every
@@ -457,6 +460,10 @@ mod gate_card;
 mod narrow38;
 
 #[cfg(feature = "gpu")]
+#[path = "shared/ple_site.rs"]
+mod ple_site;
+
+#[cfg(feature = "gpu")]
 #[path = "shared/q38_arch.rs"]
 mod q38_arch;
 
@@ -486,6 +493,7 @@ mod gate {
         print_layers, rel, same_bits, second, set_open, tap, tap_at, tie_numbers, worst_off_path,
     };
     use crate::narrow38::{self, Narrow};
+    use crate::ple_site::PleSite;
     use crate::q38_oracle::{FLIP_ERR_CAP, FREE_BAND, IkRoute, route_flips};
     use crate::qwen38_open::{Open38, Opened38, PlanFacts, Planned38};
 
@@ -706,6 +714,7 @@ mod gate {
         plan_levers: PlanLevers,
         shape: Shape,
         narrow: Narrow,
+        ple: PleSite,
         n_expert: usize,
     }
 
@@ -800,6 +809,7 @@ mod gate {
         let inputs = PlanInputs::describe(&file)?;
         let shape = crate::q38_arch::shape_of(&inputs.spec, &file)?;
         let narrow = Narrow::of(&shape, &file);
+        let ple = PleSite::of(&shape, &file)?;
         // The load reserves its stores' page rounding out of the card budget
         // (`Open38::plan`); the header's budget was planned without it.
         let page = bloomery_gpu_gates::generate::stage_page(card()?)?;
@@ -813,6 +823,7 @@ mod gate {
             plan_levers,
             shape,
             narrow,
+            ple,
             n_expert,
         };
         if CFG.set(cfg).is_err() {
@@ -1121,7 +1132,8 @@ mod gate {
         let kernel = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_KERNEL;
         let memop = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_BATCH_MEM_OP;
         let memcpy = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_MEMCPY;
-        let ([k, b, c], other) = count_kinds(&m.step_graph_nodes()?, [kernel, memop, memcpy]);
+        let list = m.step_graph_nodes()?;
+        let ([k, b, c], other) = count_kinds(&list, [kernel, memop, memcpy]);
         let arrivals = shape().arrivals();
         let want_memops = memops() + arrivals;
         let pass = nodes == want_nodes
@@ -1140,6 +1152,9 @@ mod gate {
             verdict(pass)
         );
         ok &= pass;
+        ok &= cfg()
+            .ple
+            .holds("step", m, (&list, &m.step_graph_waits()?))?;
         Ok(ok)
     }
 
@@ -3326,7 +3341,7 @@ mod gate {
     /// batch mem ops (the layers' `want_memops` and each PLE rows' arrival's
     /// wait), its copies (each arrival's), its argmax and handoff launches: one
     /// of the routed slots' count a layer, but for the `fused` layers whose
-    /// gate·up reads the router's ids.
+    /// gate·up reads the router's ids; and where its PLE products run.
     fn verify_structure<const T: usize>(
         m: &mut Qwen38Model,
         (want, want_memops): (usize, usize),
@@ -3364,7 +3379,11 @@ mod gate {
              {}",
             verdict(ok)
         );
-        Ok(ok)
+        let waits = m.rows_graph_waits::<T>()?;
+        let ple = cfg()
+            .ple
+            .holds(&format!("verify T={T}"), m, (&list, &waits))?;
+        Ok(ok & ple)
     }
 
     /// One verify of `T` rows kept to `k`, against `refs[k − 1]`: the case,

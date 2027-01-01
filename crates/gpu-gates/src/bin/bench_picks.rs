@@ -46,14 +46,19 @@
 //!   the launches that start once their norm has ended, `ahead` the ones with their weights on their way before that
 //!   (`runtime::hc_gated::MixForm`). The `_warm` rows read one weight copy over and over, out of L2: what a mix costs
 //!   without the way from memory. A `kcal hcmix` row gives the µs a mix and a pass that `ahead` saves.
+//! - `router_<model>_<part>_u<used>_m<m>`: what is open about the gated router, its pick's two forms, its weight's rows a
+//!   block and its early start, as the routing launch alone (`route`) and inside the launch that computes the logits
+//!   (`fused`), with inputs of its own a launch. Its instrument, its arms and its rows (`kcal router`, `kcal routed`,
+//!   `kcal spread`) are `shared/route_arms.rs`'s.
 //!
-//! - `hcwide_fnext_m<m>`: one wide mix, norm to up, of Qwen3.8-Flash-Next (BF16, 2,560, rank 320) over a prompt's units:
-//!   4,096 columns, a 39k prompt's 2,107 and its tail of 17. `whole` is the down's rows in one product, `parts` cut as the
-//!   engine cuts them (`bloomery_gpu::hc_gated::down_parts`): the difference is the down's and its glue's, the three other
-//!   launches are the same. The two sum the down in another order, and the up's 320 terms cancel, so their mixes may lie a
-//!   thousandth apart while the sums agree: they are compared where the order acts, before the bottleneck is rounded to
-//!   BF16. Each arm's dots are held one by one to the tensor cores' own bound (`mma_sums` rows, [`hcwide_sums`]), and the
-//!   second arm's F32 bottleneck to what the two bounds leave of the first's.
+//! - `hcwide_fnext_m<m>`: one wide mix, norm to up, of Qwen3.8-Flash-Next (BF16, 2,560, rank 320) from one column to a
+//!   ubatch's 4,096, in the forms of its down (`bloomery_gpu::hc_gated::DownForm`): the rows cut in the engine's parts, in
+//!   blocks of 128 rows by 128 columns (`parts`) and of 32 by 64 (`fine`), and the rows uncut in the smaller blocks
+//!   (`uncut`). The differences are the down's and its glue's, the three other launches are the same. `parts` and `fine`
+//!   hold one set of bits, and `rule` names the one the engine runs at that width. `uncut` sums the down in another order,
+//!   and the up's 320 terms cancel, so its mix may lie a thousandth apart while the sums agree: the arms are compared where
+//!   the order acts, before the bottleneck is rounded to BF16. Each form's dots are held one by one to the tensor cores'
+//!   own bound (`mma_sums` rows, [`hcwide_sums`]), and `uncut`'s F32 bottleneck to what the two bounds leave of the first's.
 //!
 //! - `qsascore_n<n>`: the selection of a prompt run of 168 rows behind `n` cache rows over a cache of 131,072, four heads
 //!   and 512 pools kept (Qwen3.8-Flash-Next's): the score pass over every pool of the cache (`grid`,
@@ -91,6 +96,8 @@
 mod bench_arm;
 #[path = "shared/head_scan.rs"]
 mod head_scan;
+#[path = "shared/route_arms.rs"]
+mod route_arms;
 #[path = "shared/serial_join.rs"]
 mod serial_join;
 
@@ -103,6 +110,7 @@ mod picks {
         GREPS, N, ROUNDS, burst, fill_pattern, fill_pattern_f32, print_arm, replay,
     };
     use crate::head_scan::{self, HeadScan};
+    use crate::route_arms;
     use crate::serial_join::{SLOTS, SerialJoin};
     use bloomery_gpu::arch::qwen3moe::experts::{ExpertKernels, GateUpArgs};
     use bloomery_gpu::autotune::Mcol;
@@ -116,8 +124,8 @@ mod picks {
         GemmRoute, Q8_0pEntry, RouteForm,
     };
     use bloomery_gpu::hc_gated::{
-        Before, DownArgs, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels, HcWideScratch,
-        MixArgs, STREAMS, SiteWeights, Streams, WideMixArgs, down_parts,
+        Before, DownArgs, DownForm, DownTile, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels,
+        HcWideScratch, MixArgs, STREAMS, SiteWeights, Streams, WideMixArgs, down_parts,
     };
     use bloomery_gpu::hc_narrow::{HcNarrowKernels, HcPairs};
     use bloomery_gpu::kquant::{Act, GateUpAct, SelDown};
@@ -2366,14 +2374,29 @@ mod picks {
         Ok(())
     }
 
-    /// Columns of a 39k prompt's units.
-    const WIDE_MIX_COLS: [usize; 3] = [4096, 2107, 17];
+    /// Columns of the wide mix's arms: a ubatch's, a 39k prompt's last unit, and down to one.
+    const WIDE_MIX_COLS: [usize; 10] = [4096, 2107, 1024, 512, 256, 64, 17, 8, 4, 1];
+    /// The `hcwide` arms' names, in [`down_forms`]' order.
+    const DOWN_ARMS: [&str; 3] = ["parts", "fine", "uncut"];
+
+    /// The forms of the wide down the `hcwide` arms run: the engine's parts in each tile, and the uncut row.
+    fn down_forms(geo: Geometry) -> [DownForm; 3] {
+        let parts = down_parts(geo);
+        [
+            (parts, DownTile::Whole),
+            (parts, DownTile::Fine),
+            (1, DownTile::Fine),
+        ]
+        .map(|(parts, tile)| DownForm { parts, tile })
+    }
+
     /// The largest slope of `silu`.
     const SILU_SLOPE: f64 = 1.1;
 
-    /// Holds the down's dots over the BF16 words a mix left in `scratch`, whole and in the engine's parts, to the bound of
-    /// each (`rounding::check_mma_sums`) on the first and the last nine of `m` columns, `rows` the host's BF16 values of the
-    /// down and the inject. Returns how far the two arms' F32 bottlenecks may then lie apart, the rms of the distance over
+    /// Holds the down's dots over the BF16 words a mix left in `scratch`, in each of [`down_forms`], to the bound of its
+    /// parts (`rounding::check_mma_sums`) on the first and the last nine of `m` columns, `rows` the host's BF16 values of
+    /// the down and the inject. Returns how far the F32 bottlenecks of a cut and an uncut row may then lie apart, the rms of
+    /// the distance over
     /// the rms of the values: `lo = silu(dot / 4)`, so a distance of two dots, at most the sum of their bounds, passes on
     /// [`SILU_SLOPE`]` / 4` of itself, beside which the silu's own f32 rounding is nothing.
     fn hcwide_sums(
@@ -2394,13 +2417,13 @@ mod picks {
         let MixMatrix::Bf16(down) = &site.down else {
             return Err("bench_picks: hcwide: the down is no BF16 matrix".into());
         };
-        let arms = [1, down_parts(geo)];
-        for parts in arms {
+        for form in down_forms(geo) {
+            let DownForm { parts, tile } = form;
             let d = DownArgs {
                 down,
                 inject: Some(&site.inject),
                 m,
-                parts,
+                form,
             };
             hcw.enqueue_down(stream, d, scratch)?;
             let cells = m * n_rows;
@@ -2412,7 +2435,7 @@ mod picks {
                 .collect();
             if !check_mma_sums(label, (&dots, &xn, wide), rows, parts) {
                 return Err(format!(
-                    "bench_picks: {label}: a dot of the down in {parts} part(s) lies past its own bound"
+                    "bench_picks: {label}: a dot of the down in {parts} part(s), {tile:?} blocks, lies past its own bound"
                 )
                 .into());
             }
@@ -2420,7 +2443,8 @@ mod picks {
         let (mut off2, mut lo2) = (0.0f64, 0.0f64);
         for x in xn.chunks_exact(wide) {
             for w in &rows[..geo.r()] {
-                let [(dot, a), (_, b)] = arms.map(|parts| mma_dot_parts(w, x, parts));
+                let [(dot, a), (_, b)] =
+                    [1, down_parts(geo)].map(|parts| mma_dot_parts(w, x, parts));
                 off2 += (a + b).powi(2);
                 lo2 += f64::from(silu(dot as f32 / STREAMS as f32)).powi(2);
             }
@@ -2483,7 +2507,7 @@ mod picks {
                 (inject.chunks_exact(wide)).map(|row| row.iter().map(|&v| bf16_round(v)).collect()),
             )
             .collect();
-        // One scratch for both arms: a mix writes every word it reads there.
+        // One scratch for every arm: a mix writes every word it reads there.
         let scratch = RefCell::new(HcWideScratch::new(stream, geo, most, true)?);
         let starts: Vec<u16> = (mix_noise(most * wide, 23).iter())
             .map(|v| (v.to_bits() >> 16) as u16)
@@ -2498,12 +2522,12 @@ mod picks {
             let res = RefCell::new(DeviceBuffer::from_host(stream, &starts[..m * wide])?);
             let (hcw, q8f32, route, res) = (&hcw, &q8f32, &route, &res);
             let (sites, gamma, scratch) = (&sites, &gamma, &scratch);
-            let arm = |name: &'static str, parts: usize| {
+            let arm = |name: &'static str, form: DownForm| {
                 let enq: Enq<'_> = Box::new(move |s, n, y| {
                     let site = &sites[n % sites.len()];
-                    hcw.enqueue_mix_parts(
+                    hcw.enqueue_mix_down(
                         s,
-                        parts,
+                        form,
                         WideMixArgs {
                             res: Streams::Bf16(&mut res.borrow_mut()),
                             before: Before::Plain,
@@ -2533,12 +2557,23 @@ mod picks {
                 }));
                 cand
             };
-            let mut cands = [arm("whole", 1), arm("parts", down_parts(geo))];
+            let [cut, fine, uncut] = down_forms(geo);
+            let mut cands = [
+                arm(DOWN_ARMS[0], cut),
+                arm(DOWN_ARMS[1], fine),
+                arm(DOWN_ARMS[2], uncut),
+            ];
             let mut mixed = DeviceBuffer::<f32>::zeroed(stream, m * hidden)?;
-            (cands[1].enq)(stream, 0, &mut mixed)?;
+            (cands[0].enq)(stream, 0, &mut mixed)?;
             let at = (geo, label.as_str(), m);
             let band = hcwide_sums(stream, hcw, &mut scratch.borrow_mut(), &sites[0], &rows, at)?;
-            cands[1].within = Some(band);
+            cands[2].within = Some(band);
+            let engine = DownForm::of(geo, m);
+            let rule = (DOWN_ARMS.into_iter().zip(down_forms(geo)))
+                .find_map(|(name, form)| (form == engine).then_some(name))
+                .ok_or_else(|| {
+                    format!("bench_picks: {label}: no arm runs the engine's {engine:?}")
+                })?;
             let cfg = Cfg {
                 label,
                 family: "hcwide",
@@ -2547,15 +2582,17 @@ mod picks {
                 m,
                 copies: sites.len(),
                 bytes,
-                rule: "parts",
+                rule,
             };
             let us = run_cfg_with(gpu, o, &cfg, &cands, None)?;
-            let [whole, parts] = us[..] else {
+            let [parts, fine, uncut] = us[..] else {
                 continue;
             };
             println!(
-                "kcal hcwide model=fnext m={m} whole_us={whole:.2} parts_us={parts:.2} parts_saved_us={:.2}",
-                whole - parts
+                "kcal hcwide model=fnext m={m} rule={rule} parts_us={parts:.2} fine_us={fine:.2} uncut_us={uncut:.2} \
+                 fine_saved_us={:.2} cut_saved_us={:.2}",
+                parts - fine,
+                uncut - parts.min(fine)
             );
         }
         Ok(())
@@ -3238,6 +3275,7 @@ mod picks {
         placemap(&gpu, &o, &g32)?;
         cardjoin(&gpu, &o)?;
         longroute(&gpu, &o, &g32)?;
+        route_arms::run(&gpu, o.time, &|label| o.keeps(label))?;
         Ok(())
     }
 }

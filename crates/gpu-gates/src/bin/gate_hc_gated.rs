@@ -108,7 +108,8 @@
 //! `XN_BAND` plus BF16's unit roundoff of the rule, the glue's `mixed` the
 //! rule on those values; the down and up within the BF16 operand bands
 //! (`check_mma`), the inject rows in the down's product
-//! (`hc_gated_down_mma_4`, dots `[m][324]` of each part of the rows'
+//! (`hc_gated_down_mma_4`, or the same bits in smaller blocks,
+//! `hc_gated_down_fine_4`; dots `[m][324]` of each part of the rows'
 //! values, `down_parts` of them summed in order) within the same band, the
 //! sums themselves within the tensor cores' own loss over their steps
 //! (`check_mma_sums`), as one whole product's are within its longer one, and
@@ -129,8 +130,8 @@ fn main() -> std::process::ExitCode {
 mod gate {
     use bloomery_gpu::gemm::{Gemm32Kernels, GemmAct32, GemmKernels, GemmRoute, MmaForm};
     use bloomery_gpu::hc_gated::{
-        Before, DownArgs, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels, HcWideScratch,
-        MixArgs, SITE, SiteWeights, Streams, WideMixArgs, check_types, down_parts,
+        Before, DownArgs, DownForm, DownTile, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels,
+        HcWideScratch, MixArgs, SITE, SiteWeights, Streams, WideMixArgs, check_types, down_parts,
     };
     use bloomery_gpu::hc_narrow::{HcNarrowKernels, HcPairs};
     use bloomery_gpu::linear::{sigmoid, silu};
@@ -625,6 +626,7 @@ mod gate {
             "hc_gated_up_mma_mix_4",
             "hc_gated_up_mma_mix_4_bf16",
             "hc_gated_down_mma_4",
+            "hc_gated_down_fine_4",
             "hc_ahead_norm_4",
             "hc_ahead_down_bf16_4",
             "hc_ahead_up_mix_bf16_4",
@@ -1970,8 +1972,8 @@ mod gate {
         // The BF16 words' dots stand in the up's rows, which the launches
         // after them may write: taken again over the same words.
         let parted = if xn_bf16(c, site)? {
-            let parts = down_parts(c.geo);
-            Some(part_sum(&down_dots(c, w, &site.weights(inject), m, parts)?))
+            let form = DownForm::of(c.geo, m);
+            Some(part_sum(&down_dots(c, w, &site.weights(inject), m, form)?))
         } else {
             None
         };
@@ -2036,13 +2038,13 @@ mod gate {
     }
 
     /// The wide down's dots over the scratch's BF16 `xn`, `[m][R + S]` with an
-    /// inject and `[m][R]` without, a product for each of `parts`.
+    /// inject and `[m][R]` without, a product for each of `form`'s parts.
     fn down_dots(
         c: &Ctx,
         w: &mut Wide,
         weights: &SiteWeights<'_>,
         m: usize,
-        parts: usize,
+        form: DownForm,
     ) -> Result<Vec<Vec<f32>>, GateError> {
         let HcMatrix::Bf16(down) = weights.down else {
             return Err("down_dots: the down is no BF16 matrix".into());
@@ -2054,13 +2056,13 @@ mod gate {
             down,
             inject,
             m,
-            parts,
+            form,
         };
         w.hcw.enqueue_down(st, d, &mut w.scratch)?;
         let got = w.scratch.g.to_host_vec(st)?;
         Ok(got
             .chunks_exact(cells)
-            .take(parts)
+            .take(form.parts)
             .map(<[f32]>::to_vec)
             .collect())
     }
@@ -2598,7 +2600,11 @@ mod gate {
             let inject16: Vec<Vec<f32>> = inject.iter().map(|r| bf16_rounded(r)).collect();
             ok &= check_mma_sums("hc_down", (&o.down, &o.xn, WIDE), &down, parts);
             ok &= check_mma_sums("hc_inject", (&o.inj, &o.xn, WIDE), &inject16, parts);
-            let whole = down_dots(c, &mut w, &site.weights(true), m, 1)?;
+            let uncut = DownForm {
+                parts: 1,
+                tile: DownTile::Whole,
+            };
+            let whole = down_dots(c, &mut w, &site.weights(true), m, uncut)?;
             let whole = part_sum(&whole);
             let of_down: Vec<f32> = whole
                 .as_chunks::<{ R + S }>()
@@ -2616,9 +2622,10 @@ mod gate {
             ok &= check_mma_sums("hc_down_whole", (&of_down, &o.xn, WIDE), &down, 1);
 
             // Past one tile of columns: the parts' grids lie one after another, and
-            // a column's dots are its own in whichever tile and part they stand.
+            // a column's dots are its own in whichever tile and part they stand, in
+            // whole blocks and in fine ones.
             let st = c.gpu.stream();
-            let few = down_dots(c, &mut w, &site.weights(true), m, parts)?;
+            let few = down_dots(c, &mut w, &site.weights(true), m, DownForm::of(c.geo, m))?;
             let words = w.scratch.xn.to_host_vec(st)?;
             let again: Vec<f32> = (words[..m * WIDE / 2].iter().cycle())
                 .take(PAST_TILE * WIDE / 2)
@@ -2626,20 +2633,28 @@ mod gate {
                 .collect();
             let mut big = HcWideScratch::new(st, c.geo, PAST_TILE, true)?;
             big.xn.copy_from_host(st, &again)?;
-            std::mem::swap(&mut w.scratch, &mut big);
-            let many = down_dots(c, &mut w, &site.weights(true), PAST_TILE, parts);
-            std::mem::swap(&mut w.scratch, &mut big);
-            let many = many?;
-            let same = many.len() == parts
-                && many.iter().zip(&few).all(|(many, few)| {
-                    (0..PAST_TILE).all(|k| bits_equal(col(many, R + S, k), col(few, R + S, k % m)))
-                });
-            ok &= same;
-            println!(
-                "wide[down_tiles] m={PAST_TILE} each column's dots its own in every part \
-                 bit_equal={same} {}",
-                verdict(same)
-            );
+            for tile in [DownTile::Whole, DownTile::Fine] {
+                let form = DownForm { parts, tile };
+                let at_m = down_dots(c, &mut w, &site.weights(true), m, form)?;
+                std::mem::swap(&mut w.scratch, &mut big);
+                let many = down_dots(c, &mut w, &site.weights(true), PAST_TILE, form);
+                std::mem::swap(&mut w.scratch, &mut big);
+                let many = many?;
+                let same = few.len() == parts
+                    && at_m.len() == parts
+                    && many.len() == parts
+                    && at_m.iter().zip(&few).all(|(a, b)| bits_equal(a, b))
+                    && many.iter().zip(&few).all(|(many, few)| {
+                        (0..PAST_TILE)
+                            .all(|k| bits_equal(col(many, R + S, k), col(few, R + S, k % m)))
+                    });
+                ok &= same;
+                println!(
+                    "wide[down_tiles] tile={tile:?} m={m},{PAST_TILE} each column's dots its own \
+                     in every part bit_equal={same} {}",
+                    verdict(same)
+                );
+            }
 
             // A subnormal inject value is out of the MMA's range: its row's dots
             // replay on the exact owner, the F32 tile's bits over the card's `xn`.
@@ -2655,15 +2670,19 @@ mod gate {
             got?;
             // The value lies in the first part, the only one whose row replays.
             let xn = wide_xn(c, site, &w.scratch, m)?;
-            let dots = down_dots(c, &mut w, &weights(), m, parts)?;
             let want = tile_dots(c, &w, &odd, &xn, parts)?;
-            let replayed =
-                (0..m).all(|k| dots[0][k * (R + S) + R].to_bits() == want[0][k * S].to_bits());
-            ok &= replayed;
-            println!(
-                "wide[inject-range] m={m} the out-of-range row the F32 tile's bit_equal={replayed} {}",
-                verdict(replayed)
-            );
+            for tile in [DownTile::Whole, DownTile::Fine] {
+                let form = DownForm { parts, tile };
+                let dots = down_dots(c, &mut w, &weights(), m, form)?;
+                let replayed =
+                    (0..m).all(|k| dots[0][k * (R + S) + R].to_bits() == want[0][k * S].to_bits());
+                ok &= replayed;
+                println!(
+                    "wide[inject-range] tile={tile:?} m={m} the out-of-range row the F32 tile's \
+                     bit_equal={replayed} {}",
+                    verdict(replayed)
+                );
+            }
 
             // Power-of-two weights, with one bit below BF16 in every activation,
             // make each cell's path exact and visible: a cell in an in-range row

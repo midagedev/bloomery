@@ -141,7 +141,7 @@ lab-metal-inkling2v-tower MMPROJ FOLDER="":
 # bloomery-serve has a call of its own: one cargo call unifies the features of every package in it, and serve's
 # serde_json `arbitrary_precision` would change how the embed oracle's float answers print.
 lab-windows:
-    BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-decision -p bloomery-device -p bloomery-embed -p bloomery-engram -p bloomery-gguf -p bloomery-hf -p bloomery-jinja -p bloomery-levers -p bloomery-model -p bloomery-model-hf -p bloomery-models -p bloomery-os -p bloomery-placement -p bloomery-qdot -p bloomery-quantize -p bloomery-record -p bloomery-refset -p bloomery-runtime -p bloomery-safetensors -p bloomery-sampler -p bloomery-threads -p bloomery-tokenizer -p bloomery-verbs -p bloomery-vision && BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-serve
+    BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-decision -p bloomery-device -p bloomery-embed -p bloomery-engram -p bloomery-gguf -p bloomery-hf -p bloomery-jinja -p bloomery-levers -p bloomery-model -p bloomery-model-hf -p bloomery-models -p bloomery-os -p bloomery-placement -p bloomery-qdot -p bloomery-quantize -p bloomery-record -p bloomery-refset -p bloomery-runtime -p bloomery-safetensors -p bloomery-sampler -p bloomery-threads -p bloomery-tokenizer -p bloomery-verbs -p bloomery-vision -p bloomery-warp-sim && BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-serve
 
 # The device tests the Windows port owns, on an x86_64 Windows host under Git Bash with a CUDA card: bloomery-gpu's lib test
 # of the Windows release's PTX (`hw_a_refused_cubin_loads_the_bundles_ptx_on_windows`: a PE keeps its PTX as the bundle
@@ -2327,7 +2327,9 @@ gate-gpu-qwen4exp-e2e:
 # script pins by SHA-256, made under $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4 when absent); it needs no reference, holds
 # every expert on the card, and carries no fixture key, so the recipe names it under the real tier. The second run is the
 # script's `--routed` file (2.1 GB, qwen4exp-synth4-routed.gguf): Q2_0, Q3_K and Q2_K routed gates and ups in one load, so clause
-# (g)'s ubatch walk reads both activation forms of the prompt GEMM against the step's launches.
+# (g)'s ubatch walk reads both activation forms of the prompt GEMM against the step's launches. Both files' ple_key and
+# ple_value are BF16: clause (e) reads off the captured graphs' edges that the two products run ahead of the PLE site's layer
+# and that the site's gate waits for both (the e2e gate's Q8_0 pair stays in the chain).
 [group('solo-real')]
 gate-gpu-qwen4exp-narrow:
     BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py "$S" && python3 tools/ref/synth-qwen4.py --routed "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4-routed.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow'

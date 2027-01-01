@@ -139,6 +139,8 @@ const EARLY: &[Early] = &[
     early("q6_k_cols8", &[0], &[1, 3]),
     early("q6_k_cols8_two", &[0], &[1, 3]),
     early("q8_0_w8a16", &[0, 1], &[2]),
+    early("qwen35moe_router_fused_512_bf16_mma", &[0], &[1]),
+    early("qwen35moe_router_fused_bf16_mma", &[0], &[1]),
     early("qwen35moe_router_pairs", &[0], &[1]),
     early("qwen35moe_router_pairs_512", &[0], &[1]),
     early("qwen35moe_router_pairs_512_bf16", &[0], &[1]),
@@ -671,8 +673,9 @@ pub(crate) mod tests {
         )
     }
 
-    /// The narrow Q8_0 product and the four pairs routers behind a slow launch ([`behind_a_slow_launch`]). Mutants: the
-    /// wait of `w8a16_walk`, and of `gated_pairs_body`, moved behind its first products.
+    /// The narrow Q8_0 product, the four pairs routers and, on a card with the dense MMA tile, the two fused ones over F32
+    /// activations behind a slow launch ([`behind_a_slow_launch`]). Mutants: the wait of `w8a16_walk`, and of
+    /// `gated_pairs_body`, moved behind its first products.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_the_narrow_product_and_the_routers_wait_for_the_launch_before_them() {
@@ -695,6 +698,7 @@ pub(crate) mod tests {
             );
         }
         let kernels = RouterKernels::load(gpu.context()).expect("the routers");
+        let tiles = crate::dense_mma(gpu.context()).expect("the card's compute capability");
         for (experts, used, k) in [(256usize, 8u32, 2048usize), (512, 10, 2560)] {
             let (rows, m) = (experts + 1, 8);
             let w: Vec<f32> = (0..rows * k)
@@ -708,10 +712,15 @@ pub(crate) mod tests {
                 .map(|p| (p[0].to_bits() >> 16) | (p[1].to_bits() & 0xffff_0000))
                 .collect();
             let wb = DeviceTensor::upload(stream, &words, rows, k / 2).expect("the bf16 weight");
-            for (form, weight) in [
-                ("f32", RouterWeight::F32(&wf)),
-                ("bf16", RouterWeight::Bf16 { w: &wb }),
+            let wb = RouterWeight::Bf16 { w: &wb };
+            for (form, weight, fused) in [
+                ("f32", RouterWeight::F32(&wf), false),
+                ("bf16", wb, false),
+                ("bf16 and f32 activations", wb, true),
             ] {
+                if fused && !tiles {
+                    continue;
+                }
                 let dims = RouterDims::of(MoeShape {
                     rule: rules::SOFTMAX_NORM_GATED,
                     experts: experts as u32,
@@ -722,9 +731,13 @@ pub(crate) mod tests {
                 behind_a_slow_launch(
                     &gpu,
                     &format!("the router of {experts} over {form}"),
-                    &|s, xb| {
-                        let out = &mut out.borrow_mut();
-                        kernels.enqueue_pairs(s, weight, xb, m, gpu.unlabelled_sink(), out)
+                    &|s, x| {
+                        let (out, sink) = (&mut out.borrow_mut(), gpu.unlabelled_sink());
+                        if fused {
+                            kernels.enqueue_fused(s, weight, x, m, sink, out)
+                        } else {
+                            kernels.enqueue_pairs(s, weight, x, m, sink, out)
+                        }
                     },
                     &|| bits(stream, &out.borrow().logits),
                 );
@@ -1395,8 +1408,9 @@ pub(crate) mod tests {
             };
             wrong.push(format!("{}: load {i} is one {what}: {l:?}", e.entry));
         }
-        // What it writes, the launch before may still read; and what a function it calls does is not in this text. After
-        // a walk of no pass, which no launch asks for, an entry stores its zeros and reads them back without a wait.
+        // What it writes, the launch before may still read; what a function it calls does is not in this text; and
+        // [`traced`] follows no copy into the block's memory, which reads the card's as a load does. After a walk of no
+        // pass, which no launch asks for, an entry stores its zeros and reads them back without a wait.
         let (_, body) = text.split_once("\n{").expect("an entry's body");
         let lines: Vec<&str> = body.lines().collect();
         for (i, waits) in ahead_of_wait(body) {
@@ -1409,8 +1423,12 @@ pub(crate) mod tests {
                 ));
             }
         }
-        for l in lines.iter().filter(|l| parted(l).0.starts_with("call")) {
-            wrong.push(format!("{}: a call: {l}", e.entry));
+        for l in &lines {
+            for (op, what) in [("call", "a call"), ("cp.async.", "a copy")] {
+                if parted(l).0.starts_with(op) {
+                    wrong.push(format!("{}: {what}: {l}", e.entry));
+                }
+            }
         }
         for i in e.written {
             if !loads.iter().any(|l| l.of & !TABLE == 1 << i) {
@@ -1425,7 +1443,7 @@ pub(crate) mod tests {
     /// to nothing); `nc` false; `waited` true from the start; a first pass's branch taken for one on any counter, on either
     /// side, or for no wait; a sum taken for 0 by one of the two; a load in `ld.global` alone; [`READ`] taken as 0; the
     /// stores left unread, an atomic among them, or read on a way with no pass; a register followed over every assignment
-    /// of it, or over the last one past a block's start or a predicate.
+    /// of it, or over the last one past a block's start or a predicate; a copy not named.
     #[test]
     fn a_load_is_followed_to_its_slice() {
         const TEXT: &str = "tiny(
@@ -1564,6 +1582,8 @@ $L__BB0_2:
         }
         let called = with("\tret;", "\tcall.uni (), helper, (param0);\n\tret;");
         assert!(called.contains("a call"));
+        let copy = "\tcp.async.cg.shared.global \t[%rd1], [%rd2], 16;\n\tret;";
+        assert!(with("\tret;", copy).contains("a copy"));
         // A walk of no pass.
         let none = TEXT
             .replace("$L__BB0_1:", "\t@%p4 bra \t$L__BB0_3;\n$L__BB0_1:")

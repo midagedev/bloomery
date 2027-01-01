@@ -1,0 +1,27 @@
+# The BF16 hyper-connection mix whose down and up both wait with their rows in registers (`MixForm::Held`) against the engine's form
+# (`MixForm::Ahead`), whose up asks for its rows only once the down's blocks have left.
+# [measured, hcmix-bench] the engine's form, us a mix at 2/3/4/8 rows from memory with its combine (0.9): 15.11/15.32/17.51/23.95; out of
+# L2 9.62 at 2 rows, 12.07 at 4. Holding the down's rows alone: 14.19/16.20/17.95/24.79.
+# [derived] a mix's 13.27 MB are 7.9 us of the card's memory at 1.67 TB/s. The up of the engine's form is 512 threads of about 110
+# registers, 56 K of a multiprocessor's 65.5 K, so its 6.5 MB (3.9 us) start behind the down. Held, a down block is about 18.5 K
+# registers and an up block 28 K: both stand on the card under the norm and the whole read runs from there. 10.5 to 12.5 us a mix at 2
+# and 3 rows: 96 mixes a pass, 190 to 460 us. The registers are estimates, no compiler ran here: a down and an up that do not fit side by
+# side give back the up's 3.9 us and the term falls under the band.
+# The run: 16 shapes, 3 to 4 graphs of 64 launches each: under 60 s with the uploads, the build in front.
+# RESULT (2027-01-01, bench-picks on the round's tree, rc 0, no other process on the card, every form the one-column mixes' bits)
+# [measured], Flash-Next, us a mix from memory at 1/2/3/4/6/8 rows, the engine's form 14.32/15.14/15.34/17.42/20.81/23.84, held
+# 14.27/14.69/16.62/17.02/20.01/22.11: it saves 0.05/0.45/-1.28/0.40/0.81/1.73. Out of L2 at 2/4 rows 0.61/-0.15.
+# OUTCOME: the term is -1.28 us, under 0.5: decide-below. The two entries, the form and its bench arm did not land, and
+# docs/perf-tried.md has the row. Eight rows alone pay, 1.73 us a mix, 166 us a pass [derived, 96 mixes].
+kind: profile
+question: does a mix read both its matrices under its norm once the two blocks fit one multiprocessor side by side?
+term: held_saved_us in `kcal hcmix model=fnext m=3 weights=memory`, RTX 5090 (just bench-picks --arm hcmix_)
+unit: us
+predict: 2.0..4.8
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and every form holds the
+  bits of the one-column mixes in the form behind its norm (a mismatch ends the run)
+decide-in: `runtime::hc_gated::mix_form` names the held form for BF16 sites at every width whose held_saved_us is past the A/A arm's
+  spread, and the A/B of the whole server runs next
+decide-below: between 0.5 and 2.0 ptx-scan's register columns of the two entries and a trace of the same run say whether the up's blocks
+  start under the norm; under 0.5 the two entries go and docs/perf-tried.md gets the row
+decide-above: the warm rows are read first, since the memory alone cannot give more; then as inside the band

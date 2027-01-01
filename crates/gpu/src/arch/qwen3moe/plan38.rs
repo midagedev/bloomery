@@ -288,8 +288,8 @@ impl NarrowIo {
     }
 }
 
-/// The PLE site's weights: the key and value projections (Q8_0), the three
-/// gains and the conv.
+/// The PLE site's weights: the key and value projections, the three gains and
+/// the conv.
 pub(super) struct PlePlan {
     pub(super) key: String,
     pub(super) value: String,

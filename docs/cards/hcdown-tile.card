@@ -1,0 +1,30 @@
+# The prompt's BF16 down in eight parts of its row (`hc_gated::down_parts`), each part in blocks of 128 rows by 128 columns (`parts`) or
+# of 32 by 64 (`fine`), and the uncut row in the small blocks (`uncut`). The parts fix the bits and are the same at every width; the
+# tile does not touch them, and `hc_gated::DownForm::of` picks it by the columns: the small blocks to FINE_MOST = 448, the whole tile past it.
+# What is known, RTX 5090, 324 rows of 10,240 values, us a launch of the down:
+# [measured, server trace] whole in parts 181.7 at 4,096 columns, where the uncut row's whole tile took 347.3.
+# [measured, hcwide-parts.card] the cut saves 203.8/269.4/341.7 of the whole tile's mix at 4,096/2,107/17 columns.
+# [measured, servers, hcdown-fine.card] uncut, the fine tile is level with the whole one at 4,096 columns: 347 or so.
+# [derived] whole, in parts: 24 blocks of 40 stages for every 128 columns, 0.93 to 1.09 a stage: 37 to 44 while each has a multiprocessor
+# of its own, to 896 columns; 75 to 84 at 1,024, whose 192 blocks double up on 22 of the 170.
+# [derived] fine, in parts: 88 blocks of 20 stages for every 64 columns. One block is 5 to 8, and the weight's 6.6 MB are 4 us of the
+# card's memory. Past two blocks a multiprocessor the launch costs its reads out of L2, 21 MB for every 64 columns in parts as uncut:
+# 347 / 64 column tiles = 5.4 each.
+# fine_saved_us [derived], `parts` less `fine`, by columns (the glue and the three other launches are the same in both):
+#   1, 4, 8, 17, 64: 27..41    256: 13..25    512: -11..3    1,024: -21..-2    2,107: -128..-65    4,096: -235..-162
+# cut_saved_us [derived], uncut less the better of the two: 35..50 to 64 columns, 24..30 at 256, 2..21 at 512 and 1,024,
+# 65..130 at 2,107, 162..235 at 4,096. The uncut row is one chain of 160 stages in every block, 45 to 56 us however few the columns.
+# The run: 10 shapes x 3 arms. The three shapes of two arms took 12 s under the lease, so under 90 s, the build in front.
+kind: profile
+question: up to how many columns does a part of the down's row run faster in the small blocks than in the whole tile's?
+term: fine_saved_us in `kcal hcwide model=fnext m=256`, RTX 5090 (just bench-picks --arm hcwide_)
+unit: us
+predict: 13..25
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, `parts` and `fine` leave
+  one set of bits at every width, and each form's `mma_sums` rows pass (a mismatch ends the run)
+decide-in: FINE_MOST becomes the last multiple of 64 at which the line through the fine arm's 256 and 512 rows stays under the whole
+  arm's row at 512, and every row whose `rule` is not its faster arm is looked at before the number is set
+decide-below: the fine tile costs more than its reads; with the sign at 64 columns still positive FINE_MOST goes to 64, and with it
+  negative the fine entry of the down goes and the whole tile runs every width of a cut row
+decide-above: the reads are cheaper than the 4,096-column server runs say; the 1,024 row decides, and if it is positive too a shape
+  between 1,024 and 2,107 columns is added and run before FINE_MOST moves

@@ -1,0 +1,35 @@
+# The prompt's BF16 down product in blocks of 32 rows by 64 columns (`bf16_mma_fine_body`) against the engine's 128 by 128.
+# [measured, a Flash-Next first turn of 41 rows] `hc_gated_down_mma_4` takes 348 us at 3 blocks, 97 launches a call: 33.65 of the call's
+# 83.6 ms of kernels. A stage of 32 values costs 1.0 to 1.09 us whatever the grid (64 and 80 stages of `bf16_mma_gemm` 64 and 80 us).
+# [derived] that is a block's own arithmetic: 64 m16n8k16 a tensor core a stage at 32 cycles, 2,048 of 3,300 cycles, on 3 of 170
+# multiprocessors. In the fine tile 41 columns are 11 blocks; a tensor core does 16 a stage of 64 values: 160 stages of 512 cycles are
+# 27 us, 45 with the copies' waits showing; the weights' 6.6 MB are 4 us. So 303 to 321 us a mix, 29 to 31 ms a call.
+# At 12 columns as much; at 128, 22 blocks of both warps a core, 27 to 50 us; at 512, 88 blocks, 30 to 60 us.
+# The run: 4 shapes, 3 graphs of 64 launches each: under 20 s with the uploads, the build in front.
+# RESULT (2027-01-01, bench-picks of both tiles on the round's tree, rc 0, equal bits) [measured, condition broken]: whole and fine, us
+# of the whole mix, at 12/41/128/512 columns: 814.6/316.8, 694.5/287.7, 822.2/314.7, 858.3/387.1. The term reads 406.8, over the
+# band, and is not used: a server held 30.7 GB of the card through the run (the closing witness block: gpu-apps, timing-card-busy),
+# so both arms hold its time slices.
+# RESULT (2027-01-01) [measured] the server instead, Qwen3.8-Flash-Next IQ3_XXS, RTX 5090, K/V on the card, two servers an arm in
+# turns (whole fine fine whole), the two servers' medians of 6 first tokens, ms, whole -> fine: 67 ids 208/216 -> 160/172, 84
+# 218/227 -> 170/175, 134 to 169 250/254 -> 186/190, 364 to 514 358/362 -> 290/295, 964 to 1,415 499/512 -> 438/461. Long
+# prompts, whole -> fine, the bulk walk in ms: 9,534 ids 1,050/1,051 -> 1,043/1,043; 38,986 4,371/4,381 -> 4,377/4,377; 129,735
+# 15,410/15,451 -> 15,439/15,452.
+# OUTCOME: the fine tile is the engine's one tile for this product, at every width. The short prompts gain 44 to 68 ms, more than
+# the 33.6 ms a call the trace gives the whole down. Not explained: no trace of the fine tile was taken, and the card's clock was
+# not recorded (a card that has clocked down between single prompts would run both arms slower, and their difference with them).
+# At 4,096 columns, the widest walk, the two are level: [derived] 704 fine blocks read 1.38 GB out of L2, 96 whole ones 0.50.
+# `hc_gated_down_mma_4` is the fine tile now; this card's bench arm (`hcdown_`) and the switch between the two did not land.
+# SINCE (2027-01-02): the row is cut in eight parts (hcwide-parts.card) and each part runs in the fine tile or the whole one by its
+# columns (`hc_gated::DownForm::of`). `hc_gated_down_mma_4` is the whole tile again and `hc_gated_down_fine_4` the fine one; the
+# `hcwide_` arms of bench-picks time both and this card's uncut form (hcdown-tile.card).
+kind: profile
+question: is the prompt's down product bound by the three blocks it runs in?
+term: fine_saved_us in `kcal hcdown model=fnext m=41`, RTX 5090 (just bench-picks --arm hcdown_)
+unit: us
+predict: 295..325
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and both tiles leave one set
+  of bits (a mismatch ends the run)
+decide-in: the engine's wide mix takes the fine tile at every width where it saves, and the first token of short chats is timed on the server
+decide-below: over 150 the same, with the stage's wait read from a trace for the next step; under 150 a trace comes first and nothing is flipped
+decide-above: the whole tile's own time in the row is checked against the trace's 348 us before anything else
