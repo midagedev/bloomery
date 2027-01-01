@@ -114,6 +114,8 @@ const MCOL: usize = 8;
 
 /// The router's picks a token and its experts.
 const N_USED: usize = <Router as RouterEntry>::N_USED;
+/// The most rows a feed-forward unit takes: its experts' slots fill [`GEMM_SLOT_CAP`].
+pub const FFN_MAX: usize = GEMM_SLOT_CAP / N_USED;
 const N_EXPERT: usize = <Router as RouterEntry>::N_EXPERT;
 
 fn shape(detail: impl Into<String>) -> GpuError {
@@ -159,7 +161,7 @@ impl Cfg {
                 "{self:?}: an attention chunk holds at most {Q_MAX} rows (the index ring's)"
             )));
         }
-        if ffn_rows * N_USED > GEMM_SLOT_CAP {
+        if ffn_rows > FFN_MAX {
             return Err(shape(format!(
                 "{self:?}: {ffn_rows} rows of {N_USED} slots pass the GEMM's {GEMM_SLOT_CAP}"
             )));

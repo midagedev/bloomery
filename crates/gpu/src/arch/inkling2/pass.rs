@@ -75,7 +75,7 @@ use super::{
     MSG_K, MSG_Q, MSG_V, Placed, WHAT, conv_scale, head_logits, layer_card_stacks, q8_site,
     tap_widths,
 };
-use crate::arch::hybrid::{Site, WideCx, WideGroup, project_wide_groups, project_wide_on};
+use crate::arch::hybrid::{WideCx, WideGroup, project_wide_groups, project_wide_on};
 use crate::arch::inkling2::seat::MediaStage;
 use crate::attn_res::{AttnResKernels, AttnResNormedArgs};
 use crate::attn_res_step::{AttnResStepKernels, MixStepScratch};
@@ -106,7 +106,7 @@ use crate::rel_bias::{REL, RelBiasArgs};
 use crate::rel_bias_prefill::{RelBiasPrefillKernels, RelPrefillArgs};
 use crate::ring_gemm::Rows;
 use crate::routed_block::{RouteIn, RoutedRows};
-use crate::site::{self, SiteTy, WideActs, WideKernels};
+use crate::site::{SiteTy, WideActs, WideKernels};
 use crate::tensor::{Window, WindowMut, copy_row};
 use crate::weights::Weights;
 use crate::{DeviceBufferRaw, Gpu, GpuError};
@@ -1673,6 +1673,7 @@ impl<'a> RowWalk<'a> {
         let normed: &[DeviceBuffer<f32>; 3] = if ctrl.is_some() { mix } else { xn };
         let tw = d.n_kv * d.taps;
         let dense = &*dense;
+        let by_name = (Some(&k.by), Some(&k.g32));
         if fused {
             // The step's launch over the rows: the inputs before their norms (a controller's
             // outputs, else the attention mix's rows or the stream), inputs past the visit's
@@ -1721,22 +1722,6 @@ impl<'a> RowWalk<'a> {
                 },
                 m,
             )?;
-        } else if self.verify.is_some() {
-            // The step's sites (`norm_proj`'s outputs are these gemvs' bits) over the rows.
-            let (ik, iv) = if n_in == 1 { (0, 0) } else { (1, 2) };
-            let gemv = |site: &Site, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>| {
-                site::gemv(gpu, &k.g32, (site.ty, w, &site.name), x, m, y)
-            };
-            gemv(&layer.q, &normed[0], q)?;
-            gemv(&layer.k, &normed[ik], k_raw)?;
-            gemv(&layer.v, &normed[iv], v_raw)?;
-            gemv(&layer.rel, &normed[0], r)?;
-            gemv(&layer.sink, &normed[0], sinks)?;
-            gemv(&layer.gate, &normed[0], gate)?;
-            if let Some([tk, tv]) = &layer.taps {
-                gemv(tk, &normed[ik], k_taps)?;
-                gemv(tv, &normed[iv], v_taps)?;
-            }
         } else {
             let mut qs = vec![
                 (&layer.q, qw, &mut *q),
@@ -1751,8 +1736,16 @@ impl<'a> RowWalk<'a> {
                 vs.push((tv, tw, &mut *v_taps));
             }
             if n_in == 1 {
-                qs.extend(ks);
-                qs.extend(vs);
+                qs.append(&mut ks);
+                qs.append(&mut vs);
+            }
+            if let Some(v) = self.verify.as_deref_mut() {
+                // The step's sites (`norm_proj`'s outputs are these gemvs' bits) over the rows.
+                for (x, sites) in normed.iter().zip([&mut qs, &mut ks, &mut vs]) {
+                    let outs = sites.iter_mut().map(|(t, _, y)| (t.name(), &mut **y));
+                    v.by.gemv_each_on(gpu, stream, by_name, w, fault, x, m, outs)?;
+                }
+            } else if n_in == 1 {
                 project_wide_on(
                     &wc,
                     (wide_n, dense),
@@ -1938,8 +1931,9 @@ impl<'a> RowWalk<'a> {
                 y: gated,
             },
         )?;
-        if self.verify.is_some() {
-            site::gemv(gpu, &k.g32, (layer.o.ty, w, &layer.o.name), gated, m, o)?;
+        if let Some(v) = self.verify.as_deref_mut() {
+            let out = [(layer.o.name(), &mut *o)];
+            v.by.gemv_each_on(gpu, stream, by_name, w, fault, gated, m, out)?;
         } else {
             project_wide_on(
                 &wc,

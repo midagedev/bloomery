@@ -36,7 +36,12 @@ const _: () = assert!(PAIR_THREADS == 512 && GEMM_NT == 8);
 /// The mean columns an expert of the layer from which [`RoutedForm::Rule`] takes the pairs: half a tile of the
 /// table. A tile of fewer leaves half a block's warps without an n-tile as often as not, and then the block
 /// decodes as many rows a column as a tile entry does.
-const PAIR_MEAN_COLS: usize = GEMM_BN / 2;
+pub(super) const PAIR_MEAN_COLS: usize = GEMM_BN / 2;
+
+/// [`PAIR_MEAN_COLS`] for a down, whose tile launch has less to save: on an RTX 5090 the pairs take 1.20 to 1.35
+/// times the tiles' time at 32 columns an expert, the same or a little less at 160 and 0.81 to 0.85 of it at 400
+/// and 640 (`gate_gemm --bench-arm down_pair_<type>_<columns>`).
+pub(super) const DOWN_PAIR_MEAN_COLS: usize = 160;
 
 /// The cells a lane holds: four an n-tile.
 pub(super) type Cells = [f32; 4 * GEMM_NT];
@@ -278,7 +283,7 @@ pub(super) unsafe fn walks<S: PairSteps>(s: &S, votes: *mut u32, acc: &mut Cells
 pub enum RoutedForm {
     /// The launches over pairs of tiles where they can run ([`RoutedForm::Pairs`]), the card's tensor cores are a
     /// native FP4 build's ([`crate::NATIVE_FP4`]) and the slots make [`PAIR_MEAN_COLS`] columns an expert of the
-    /// layer; the tiles otherwise.
+    /// layer, [`DOWN_PAIR_MEAN_COLS`] for a down; the tiles otherwise.
     Rule,
     /// The launches over pairs of tiles, refused by name where there is no entry. A gate and up: two types, a
     /// stack a 32-bit offset does not address, every slot's SwiGLU, or a down that reads the native FP4 form. A
@@ -289,9 +294,10 @@ pub enum RoutedForm {
     Tiles,
 }
 
-/// Whether [`RoutedForm::Rule`] takes the pairs for `n_slots` slots routed over `picks` experts.
-fn fills_pairs(native_fp4: bool, n_slots: usize, picks: usize) -> bool {
-    native_fp4 && n_slots >= PAIR_MEAN_COLS * picks
+/// Whether [`RoutedForm::Rule`] takes the pairs for `n_slots` slots routed over `picks` experts, `mean` columns an
+/// expert or more.
+fn fills_pairs(native_fp4: bool, mean: usize, n_slots: usize, picks: usize) -> bool {
+    native_fp4 && n_slots >= mean * picks
 }
 
 /// Whether a 32-bit byte offset addresses all of a stack of `words` words.
@@ -307,18 +313,19 @@ impl GemmKernels {
         GemmKernels { routed, ..self }
     }
 
-    /// Whether launch `what` over `n_slots` slots routed over `picks` experts goes over pairs of tiles, `none` why
-    /// it has no such entry; a handle held to the pairs refuses that by name, `form` the entry's.
+    /// Whether launch `what` over `n_slots` slots routed over `picks` experts goes over pairs of tiles, which the rule
+    /// takes from `mean` columns an expert, `none` why it has no such entry; a handle held to the pairs refuses that by
+    /// name, `form` the entry's.
     pub(super) fn takes_pairs(
         &self,
         what: &'static str,
         (form, none): (&str, Option<&str>),
-        (n_slots, picks): (usize, usize),
+        (mean, n_slots, picks): (usize, usize, usize),
     ) -> Result<bool, GpuError> {
         match (self.routed, none) {
             (RoutedForm::Tiles, _) => Ok(false),
             (RoutedForm::Rule, none) => {
-                Ok(none.is_none() && fills_pairs(crate::NATIVE_FP4, n_slots, picks))
+                Ok(none.is_none() && fills_pairs(crate::NATIVE_FP4, mean, n_slots, picks))
             }
             (RoutedForm::Pairs, None) => Ok(true),
             (RoutedForm::Pairs, Some(why)) => {
@@ -337,11 +344,16 @@ mod tests {
     #[test]
     fn the_rule_takes_pairs_where_half_a_tile_an_expert_is_routed() {
         // Ten slots a row over 512 experts: 1,639 rows make 32 columns an expert.
-        assert!(!fills_pairs(true, 1_638 * 10, 512));
-        assert!(fills_pairs(true, 1_639 * 10, 512));
-        assert!(fills_pairs(true, 20_480 * 10, 512));
-        // A card of any other build keeps its entries.
-        assert!(!fills_pairs(false, 20_480 * 10, 512));
+        assert!(!fills_pairs(true, PAIR_MEAN_COLS, 1_638 * 10, 512));
+        assert!(fills_pairs(true, PAIR_MEAN_COLS, 1_639 * 10, 512));
+        // The down's rule waits for 160 columns: 8,192 rows.
+        assert!(!fills_pairs(true, DOWN_PAIR_MEAN_COLS, 8_191 * 10, 512));
+        assert!(fills_pairs(true, DOWN_PAIR_MEAN_COLS, 8_192 * 10, 512));
+        for mean in [PAIR_MEAN_COLS, DOWN_PAIR_MEAN_COLS] {
+            assert!(fills_pairs(true, mean, 20_480 * 10, 512));
+            // A card of any other build keeps its entries.
+            assert!(!fills_pairs(false, mean, 20_480 * 10, 512));
+        }
     }
 
     /// Every n-tile of a pair is one warp's in each group of rows, every column of them one thread quarter's, and

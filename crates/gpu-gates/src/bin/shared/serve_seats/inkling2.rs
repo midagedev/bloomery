@@ -178,10 +178,11 @@ use bloomery_levers::{
     DraftWord, HostCfg, Ink2PassAct, KvFloor, KvHost, Levers, RECALL_WIDE_MAX, RecallWide,
     ResidencyPick, UnhostedPool,
 };
-use gguf::Split;
+use gguf::{GgmlType, Split};
 use model::arch::Arch;
 use model::arch::inkling2::hparams::{Hparams, PASSES_OVERRIDE, trained_passes};
 use model::arch::inkling2::place::{self, Inputs};
+use model::arch::names::output;
 use model::arch::place_hybrid::PlaceError;
 use model::placement::accepts::fused_w13_runs;
 use model::placement::ctx_ask::{Chosen, DEFAULT_SLOTS, Probe, card_experts_floor, probe_of};
@@ -1535,19 +1536,20 @@ fn images_refuse_draft(word: Option<DraftWord>, images: bool) -> Result<(), Gate
     }
 }
 
-/// The draft the seat serves, as `BLOOMERY_DRAFT`, the width chooser's mode and the files
-/// decide before any plan. `lookup` and `recall` need no file; `dspark` reads its folder or GGUF file
-/// ([`dspark_source_of`]) and holds the draft's taps against the target's visits
-/// ([`visits_of`]); a draft word asks for a whole-card load, each miss refused by name. Unset
-/// takes the DSpark draft as `dspark` would ([`UNSET_SERVES_DSPARK`]), and each miss — no
-/// folder or file, two candidates, a GGUF draft of another model, a build without the draft's
-/// reader, taps past the visits — is the recall draft with its why instead of a refusal; a load
-/// the verify does not run on is the plain path with its why. With an image input (`images`) a
+/// The draft the seat serves, as `BLOOMERY_DRAFT`, the width chooser's mode and the files decide
+/// before any plan. `lookup` and `recall` need no file; `dspark` reads its folder or GGUF file
+/// ([`dspark_source_of`]) and holds the draft's taps against the target's visits ([`visits_of`])
+/// and its head against the type of a file's output matrix (`head`; `None` for a folder's); a draft
+/// word asks for a whole-card load, each miss refused by name. Unset takes the DSpark draft as
+/// `dspark` would ([`UNSET_SERVES_DSPARK`]), and each miss — no folder or file, two candidates, a
+/// GGUF draft of another model, a build without the draft's reader, taps past the visits, an output
+/// matrix the draft's head does not read — is the recall draft with its why instead of a refusal; a
+/// load the verify does not run on is the plain path with its why. With an image input (`images`) a
 /// set draft word is refused by name ([`images_refuse_draft`]), and the unset word serves the
 /// recall draft: a DSpark draft is never opened beside an encoder.
 fn draft_of(
     levers: &Levers,
-    (path, hp): (&Path, &Hparams),
+    (path, hp, head): (&Path, &Hparams, Option<GgmlType>),
     (shape, dense): (Shape, (bool, Option<usize>)),
     images: bool,
     multi_slot: bool,
@@ -1685,6 +1687,9 @@ fn draft_of(
             );
             return missed(why, "");
         }
+        if let Some(Err(e)) = head.map(|ty| draft.takes_head(ty)) {
+            return missed(format!("{}: {e}", path.display()), "");
+        }
         Ok(DraftRule {
             why: format!(
                 "{named}, {} ({from}, {})",
@@ -1705,7 +1710,7 @@ fn draft_of(
     }
     #[cfg(not(feature = "dspark-hf"))]
     {
-        let _ = hp;
+        let _ = (hp, head);
         if unset {
             return Ok(DraftRule::unset_recall(
                 width,
@@ -2066,9 +2071,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // the whole-card one), and a DSpark draft's bytes are set aside on the card at every context
     // the choice probes.
     let multi_slot = a.parallel.is_some_and(|n| n > 1) || a.auto.is_some();
+    let head = match &weights {
+        Weights::File(split, _) => split.find(&output()).map(|(_, t)| t.ty),
+        Weights::Folder(_) => None,
+    };
     let mut rule = draft_of(
         &levers,
-        (&path, &hp),
+        (&path, &hp, head),
         (shape, (levers.ink2_dense_q8(), levers.ink2_passes())),
         vision.is_some(),
         multi_slot,

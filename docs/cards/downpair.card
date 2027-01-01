@@ -19,3 +19,6 @@ condition: the timing lease, no other compute process on the card, 7 bursts of 6
 decide-in: keep RoutedForm::Rule for the down and run the 38,972-id prompt once for the whole of it; where down_pair_q2_0_32 is under 1.0, give the down a mean-columns floor of its own first
 decide-below: over 1.05, keep the rule and count the step's stalls (ncu, gemm_q2_0_bf16_pair); at 1.05 or under, let the down keep the tiles under the rule and drop its two entries
 decide-above: as in the band, and take the conversion by an addition and the one test of a scale to the tile launches of the other 32-value types
+# RESULT 2027-01-02 (RTX 5090, tree dc8321711, the same bits by gate_gemm --case down_pairs): x_tiles of the pairs row, Q2_0 / IQ4_NL:
+#   walk 1.183 / 1.209, 640 columns an expert 1.214 / 1.239, 160 1.007 / 1.061, 32 0.738 / 0.834; the tiles read again within 1.6 % on the walk, 640 and 32,
+#   7 % and 6 % on 160. Under the band and over 1.05: the rule stays, and the down takes the pairs from 160 columns an expert (DOWN_PAIR_MEAN_COLS).

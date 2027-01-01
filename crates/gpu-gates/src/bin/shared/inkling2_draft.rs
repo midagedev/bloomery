@@ -3,13 +3,16 @@
 //! (through the serve seats' one owner of a served draft, `serve_seats::served::ServedSpark`).
 //! [`Draft`] is the draft's statement and its weights, in either form: a checkpoint folder (the
 //! target's `config.json`, which states the draft under `mtp_config` (`hf::dspark::inkling2`), and
-//! `mtp.safetensors`, every tensor BF16) or a GGUF file of llama.cpp's DSpark convention (its keys
-//! state the draft, held against the target's header). [`load`] is the one opener of both: the
-//! common owner ([`AnchorDraft`]) over Inkling 2's layers ([`CtxDenseLayers`]: the fused context and
-//! the anchor form of the recurrent head, its correction folded through the target's resident
-//! output matrix, read in place), each form through its own weight source. [`Draft::reserve`] is
-//! what a plan sets aside for the draft before any load. The anchor's embedding rows come from a GGUF file's header
-//! ([`anchor_of_file`]) or from a checkpoint folder's part source ([`anchor_of_folder`]).
+//! `mtp.safetensors`, every tensor BF16) or a GGUF file of llama.cpp's DSpark convention, its
+//! tables as trained or ready ([`Tables`]; its keys state the draft, held against the target's
+//! header). [`load`] is the one opener of both: the common owner ([`AnchorDraft`]) over Inkling 2's
+//! layers ([`CtxDenseLayers`]: the fused context and the anchor form of the recurrent head over the
+//! target's resident output matrix, read in place, its correction folded through that matrix or by
+//! the file's writer), each form through its own weight source. Trained tables need an output
+//! matrix the fold reads ([`Draft::takes_head`]); ready ones go beside any a head reads.
+//! [`Draft::reserve`] is what a plan sets aside for the draft before any load. The anchor's
+//! embedding rows come from a GGUF file's header ([`anchor_of_file`]) or from a checkpoint folder's
+//! part source ([`anchor_of_folder`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,20 +23,21 @@ use bloomery_gpu::dspark::ctx_dense::{
     AnchorEmbed, AnchorTable, CtxDenseLayers, CtxSpec, HostRows,
 };
 use bloomery_gpu::dspark::dense::{Bf16Source, GgufSource, gguf_f32};
-use bloomery_gpu::dspark::{DsparkBody, InPlace, TargetHead};
+use bloomery_gpu::dspark::{DsparkBody, Q8Rows, TargetHead};
 use bloomery_gpu::model::FIT_RESERVE;
-use bloomery_gpu::weights::DevWeight;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
 use bloomery_gpu_gates::GateError;
 use cuda_core::CudaContext;
 use gguf::{GgmlType, Split};
 use hf::dspark::inkling2 as config;
+use model::arch::dspark::head_matrix;
 use model::arch::inkling2::hparams::Hparams;
 use model::arch::inkling2::names;
 use model::arch::models::LoopSpec;
 use model::arch::names::{output, token_embd};
 use model::embed::EmbedTable;
 use refset::arch::draft::DsparkForm;
+use runtime::dspark::Tables;
 use safetensors::Safetensors;
 
 const WHAT: &str = "inkling2 draft";
@@ -75,6 +79,79 @@ impl Bf16Source for Mtp<'_> {
             what: WHAT,
             detail: e.to_string(),
         })
+    }
+}
+
+/// A GGUF draft that holds its one mask row once for each masked row of the block
+/// ([`Tables::Ready`]), read as the statement names it: `mask_embed` is that row, every other tensor
+/// the file's own.
+struct OneMask<'a> {
+    file: GgufSource<'a>,
+    mask: Vec<f32>,
+}
+
+impl<'a> OneMask<'a> {
+    /// `file` over `split`, the file of the draft `d`. Rows that are not one row's copies are refused
+    /// by name: the layers embed one.
+    fn read(
+        file: GgufSource<'a>,
+        split: &Split,
+        d: &config::Draft,
+    ) -> Result<OneMask<'a>, GpuError> {
+        let refuse = |detail: String| GpuError::shape(WHAT, detail);
+        let name = config::gguf_name(d.tables, "mask_embed")
+            .ok_or_else(|| refuse("the draft names no mask_embed".into()))?;
+        let (_, info) = split
+            .find(&name)
+            .ok_or_else(|| GpuError::tensor(WHAT, &name, "in the draft file"))?;
+        let h = d.backbone.hidden;
+        let mut rows = vec![0.0f32; d.shape.block.saturating_sub(1) * h];
+        gguf::quant::dequant_row(info.ty, split.data(&name)?, &mut rows)
+            .map_err(|e| refuse(format!("{name}: {e}")))?;
+        let mask = rows
+            .get(..h)
+            .ok_or_else(|| {
+                refuse(format!(
+                    "{name}: a block of {} rows masks none",
+                    d.shape.block
+                ))
+            })?
+            .to_vec();
+        let same = |r: &[f32]| r.iter().zip(&mask).all(|(a, b)| a.to_bits() == b.to_bits());
+        match rows.chunks(h).position(|r| !same(r)) {
+            Some(r) => Err(refuse(format!(
+                "{name}: row {r} is not row 0: the draft embeds one mask row"
+            ))),
+            None => Ok(OneMask { file, mask }),
+        }
+    }
+}
+
+impl Bf16Source for OneMask<'_> {
+    fn bf16(&self, name: &str) -> Result<(&[u16], &[usize]), GpuError> {
+        self.file.bf16(name)
+    }
+
+    fn shape(&self, name: &str) -> Result<Vec<usize>, GpuError> {
+        self.file.shape(name)
+    }
+
+    fn q8_rows(
+        &self,
+        gpu: &Gpu,
+        name: &str,
+        rows: usize,
+        k: usize,
+        pick: &(dyn Fn(usize) -> usize + Sync),
+    ) -> Result<Q8Rows, GpuError> {
+        self.file.q8_rows(gpu, name, rows, k, pick)
+    }
+
+    fn f32s(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, GpuError> {
+        if name == "mask_embed" && shape == [self.mask.len()] {
+            return Ok(self.mask.clone());
+        }
+        self.file.f32s(name, shape)
     }
 }
 
@@ -122,6 +199,17 @@ impl Draft {
         }
     }
 
+    /// Whether the draft's head reads a target's output matrix held in `ty`, so a plan knows before
+    /// any load: a type no head reads in place, and one the load cannot fold trained tables through
+    /// (`hf::dspark::inkling2::plan`), are refused by name.
+    pub fn takes_head(&self, ty: GgmlType) -> Result<(), GateError> {
+        let matrix = head_matrix(ty)
+            .ok_or_else(|| format!("{WHAT}: no draft head reads a target's {ty} output matrix"))?;
+        config::plan(&self.d, matrix)
+            .map_err(|e| format!("{WHAT}: {}: {e}", self.file.display()))?;
+        Ok(())
+    }
+
     /// The target's visits the draft taps, as its config names them.
     #[must_use]
     pub fn taps(&self) -> &[usize] {
@@ -136,15 +224,19 @@ impl Draft {
         self.reserve_fixed((pass_rows, hidden)) + self.reserve_per_pos() * ctx as u64
     }
 
-    /// The part of [`Draft::reserve`] no context moves: the weights' file whole (the card holds
-    /// a folder's in less, since no header states the Q8_0 the load makes of the BF16), the fold's
-    /// matrix and bias over the target's ids, the draft's taps (a prompt pass's rows of every
-    /// tap) and the working buffers, with the load's own free margin ([`FIT_RESERVE`]) beside.
+    /// The part of [`Draft::reserve`] no context moves: the weights' file whole (the card holds a
+    /// folder's in less, since no header states the Q8_0 the load makes of the BF16), the fold's
+    /// matrix and bias over the target's ids where the load makes them, the draft's taps (a prompt
+    /// pass's rows of every tap) and the working buffers, with the load's own free margin
+    /// ([`FIT_RESERVE`]) beside.
     #[must_use]
     pub fn reserve_fixed(&self, (pass_rows, hidden): (usize, usize)) -> u64 {
         let file = self.bytes;
         let ids = self.d.shape.vocab.n_target() as u64;
-        let fold = ids * self.d.rank as u64 * 2 + ids * 4;
+        let fold = match self.d.tables {
+            Tables::Trained => ids * self.d.rank as u64 * 2 + ids * 4,
+            Tables::Ready => 0,
+        };
         let taps = (self.taps().len() * pass_rows.max(8) * hidden) as u64 * 4;
         file + fold + taps + WORKING + FIT_RESERVE as u64
     }
@@ -278,10 +370,10 @@ pub fn anchor_of_folder<S: model::part::Source>(
 }
 
 /// The draft beside the target `m`, running on `gpu`: its layers, the fused context and the
-/// head, which reads `m`'s resident output matrix in place over the target's ids and folds the
-/// correction through it (`m` outlives the draft; `gpu` is on `m`'s card, whose primary context
-/// the two share). `anchor` is the block's anchor row from the target, `ctx` the context the
-/// draft's planes hold.
+/// head, which reads `m`'s resident output matrix in place over the target's ids and folds trained
+/// tables through it (`m` outlives the draft; `gpu` is on `m`'s card, whose primary context the two
+/// share). `anchor` is the block's anchor row from the target, its gain the draft file's own copy
+/// where it holds one; `ctx` the context the draft's planes hold.
 pub fn load(
     m: &GpuModel<Body>,
     gpu: &Gpu,
@@ -305,46 +397,41 @@ pub fn load(
         },
         hidden: b.hidden,
         rank: d.d.rank,
-        padded_vocab: d.d.target.padded_vocab,
+        tables: d.d.tables,
+        w1_rows: d.d.w1_rows(),
         softcap: d.d.target.softcap,
     };
-    let output = target_head(m, d.d.shape.vocab.n_target(), gpu)?;
+    let output = target_head(m, &d.d, gpu)?;
     match &d.weights {
         Weights::Folder(st) => draft.load(gpu, &Mtp { st }, anchor, output),
         Weights::Gguf(split) => {
-            let names = config::gguf_name;
-            draft.load(gpu, &GgufSource::new(split, &names), anchor, output)
+            let names = |name: &str| config::gguf_name(d.d.tables, name);
+            let file = GgufSource::new(split, &names);
+            match d.d.tables {
+                Tables::Trained => draft.load(gpu, &file, anchor, output),
+                Tables::Ready => {
+                    let gain = file.f32s("embed_norm.weight", &[b.hidden])?;
+                    let src = OneMask::read(file, split, &d.d)?;
+                    draft.load(gpu, &src, AnchorEmbed { gain, ..anchor }, output)
+                }
+            }
         }
     }
 }
 
-/// The target's resident output matrix as the draft's head borrows it: in place, over the first
-/// `rows` rows (the target's ids).
-fn target_head(m: &GpuModel<Body>, rows: usize, gpu: &Gpu) -> Result<TargetHead, GpuError> {
+/// The target's resident output matrix as the head of the draft `d` borrows it: in place, over the
+/// first rows, the target's ids. A matrix the draft cannot go beside is refused by name before any
+/// tensor of the draft is read ([`config::plan`]).
+fn target_head(m: &GpuModel<Body>, d: &config::Draft, gpu: &Gpu) -> Result<TargetHead, GpuError> {
     let ctx: &Arc<CudaContext> = gpu.context();
+    let (name, ids) = (output(), d.shape.vocab.n_target());
     // SAFETY: `m` owns the output matrix and outlives the draft (the caller drops the draft
     // first), and the draft runs on the target's card, whose primary context the two share, so
     // the windows' addresses stay allocated and in place for every launch and captured graph.
-    unsafe {
-        match m.weights().get(&output()) {
-            Some(DevWeight::Q8_0 { qs, d, .. }) => Ok(TargetHead::Q8_0InPlace {
-                qs: InPlace::rows(qs, rows, ctx)?,
-                d: InPlace::rows(d, rows, ctx)?,
-            }),
-            Some(DevWeight::Bf16 { w, .. }) => {
-                Ok(TargetHead::Bf16InPlace(InPlace::rows(w, rows, ctx)?))
-            }
-            Some(_) => Err(GpuError::shape(
-                WHAT,
-                "the target's output.weight is neither a resident Q8_0 nor a BF16 matrix, the \
-                 two forms the draft's head reads in place",
-            )),
-            None => Err(GpuError::shape(
-                WHAT,
-                "the target holds no resident output.weight",
-            )),
-        }
-    }
+    let head =
+        unsafe { TargetHead::in_place_rows(m.weights(), (&name, d.backbone.hidden), ids, ctx) }?;
+    config::plan(d, head.base().matrix).map_err(|e| GpuError::shape(WHAT, e.to_string()))?;
+    Ok(head)
 }
 
 /// The served draft over the target `m`: [`load`] on `gpu`, behind the serve seats' adapter

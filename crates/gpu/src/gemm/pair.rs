@@ -22,8 +22,8 @@
 use super::act32::{quant32_lane, quant32_store};
 use super::grouped::{B_COL_W, GEMM_NT, GemmLaunch, GemmStack, scale_off};
 use super::pair_walk::{
-    Cells, Cut, PAIR_COLS, PAIR_ROWS, PAIR_THREADS, PAIR_THREADS_U32, PairSteps, VOTE_WORDS,
-    offsets_fit, table_counts, walks,
+    Cells, Cut, PAIR_COLS, PAIR_MEAN_COLS, PAIR_ROWS, PAIR_THREADS, PAIR_THREADS_U32, PairSteps,
+    VOTE_WORDS, offsets_fit, table_counts, walks,
 };
 use super::route::tile_pair;
 use super::wide::{Rows, land_row, ntile, read_rows};
@@ -732,7 +732,11 @@ impl GemmKernels {
         };
         let words = [a.w[0].buf().len(), a.w[1].buf().len()];
         let none = no_pairs(a.ty, words, card.is_none(), native);
-        let pairs = self.takes_pairs(WHAT, ("fused launch", none), (n_slots, a.picks))?;
+        let pairs = self.takes_pairs(
+            WHAT,
+            ("fused launch", none),
+            (PAIR_MEAN_COLS, n_slots, a.picks),
+        )?;
         if let (true, Some((sel, n_card))) = (pairs, card) {
             let (blocks, steps) =
                 out.swiglu_launch(WHAT, n_slots, a.rows_per_expert, &*a.rows[0])?;

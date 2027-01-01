@@ -21,8 +21,8 @@ use super::gemm32::{
 };
 use super::grouped::{GEMM_BM, GEMM_NT, scale_off, scaled_sum, sum32_one};
 use super::pair_walk::{
-    Cells, Cut, PAIR_COLS, PAIR_ROWS, PAIR_THREADS, PAIR_THREADS_U32, PairSteps, VOTE_WORDS,
-    offsets_fit, table_counts, walks,
+    Cells, Cut, DOWN_PAIR_MEAN_COLS, PAIR_COLS, PAIR_ROWS, PAIR_THREADS, PAIR_THREADS_U32,
+    PairSteps, VOTE_WORDS, offsets_fit, table_counts, walks,
 };
 use super::route::tile_pair;
 use super::wide::{Tile, quad};
@@ -628,7 +628,7 @@ impl GemmKernels {
         // A table that was never filled has no slots, and either launch's check refuses it by name.
         let n_slots = a.route.filled().unwrap_or(0);
         let form = ("pair launch", no_pairs(&a.w));
-        if !self.takes_pairs(WHAT, form, (n_slots, picks))? {
+        if !self.takes_pairs(WHAT, form, (DOWN_PAIR_MEAN_COLS, n_slots, picks))? {
             return g32.enqueue_gemm32_bf16(stream, a);
         }
         let g = Gemm32Launch::check(WHAT, &a)?;
