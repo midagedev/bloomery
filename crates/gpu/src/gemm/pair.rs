@@ -75,7 +75,7 @@ const _: () = assert!(B_AT.is_multiple_of(4) && D_AT.is_multiple_of(4) && C_AT.i
 /// Where a thread reads and writes the stages: words of stage 0, the codes' from the block's first word on and the
 /// scales' a column. They are held from step to step in 32 bits because a lane of a 512-thread block has 128
 /// registers, for its 32 cells, a step's rows and factors and the next step's raw words. What does not fit goes to
-/// local memory, and a raw word that does is waited for before the step's barrier, not behind its products.
+/// local memory, and a raw word that does is waited for ahead of the step's products, not behind them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Words {
     /// The staged row it decodes into.
@@ -114,7 +114,7 @@ struct Place<'a, R> {
     sh: *mut u32,
     tid: u32,
     n_sb: usize,
-    /// The first byte of the thread's row, and whether the matrix has the row.
+    /// The first byte of the thread's row, of the expert's first where the matrix has not the row, and whether it has.
     x0: u32,
     row_live: bool,
     /// The codes of the thread's column from its quarter of them on, the column's code sums and its scales.
@@ -178,18 +178,18 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
     }
 
     #[inline(always)]
-    fn steps(&self) -> usize {
-        2 * self.n_sb
+    fn steps(&self) -> u32 {
+        2 * self.n_sb as u32
     }
 
     #[inline(always)]
-    fn whole(&self, _h: usize) -> bool {
+    fn whole(&self, _h: u32) -> bool {
         true
     }
 
     /// A quarter of the block's codes, and on quarter 0 its scale.
     #[inline(always)]
-    unsafe fn copy(&self, h: usize, st: usize) {
+    unsafe fn copy(&self, h: u32, st: usize) {
         if !self.cut.col_live {
             return;
         }
@@ -198,31 +198,30 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
         // is side q % 2 of the q6 permutation's runs q / 2 and q / 2 + 2.
         unsafe {
             let to = self.staged(self.at.copy, st);
-            let from = self.codes.add(32 * (h & !3) + 8 * (h & 3));
+            let from = self.codes.add((32 * (h & !3) + 8 * (h & 3)) as usize);
             cp_async_cg_16(to, from);
             cp_async_cg_16(to.add(16), from.add(64));
             if self.tid & 3 == 0 {
                 cp_async_ca_4(
                     self.of_column(D_AT, self.tid / 4, st),
-                    self.scales.add(h).cast::<u32>(),
+                    self.scales.add(h as usize).cast::<u32>(),
                 );
             }
         }
     }
 
     #[inline(always)]
-    unsafe fn ask(&self, h: usize, live: bool) -> Asked {
-        let (x, hh) = (self.x0 + (h / 2) as u32 * R::BB as u32, h as u32 & 1);
+    unsafe fn ask(&self, h: u32) -> Asked {
+        let (x, hh) = (self.x0 + h / 2 * R::BB as u32, h & 1);
         let u = self.unit();
-        let raw = if live && self.row_live {
-            [R::load(self.w, x, hh, u), R::load(self.w, x, hh, u + 1)]
-        } else {
-            [[0; 8]; 2]
-        };
+        // Read whatever the thread's row and column, so that the raw words have one value a step: a branch round the
+        // loads gives each of their registers a second, the zeros of a thread that reads nothing, and a lane short of
+        // registers keeps both in local memory and waits for the loads ahead of the barrier to do it.
+        let raw = [R::load(self.w, x, hh, u), R::load(self.w, x, hh, u + 1)];
         let odd = matches!(R::SUM, Sum::Odd);
-        let sums = if odd && live && self.cut.col_live && self.tid & 3 == 1 {
+        let sums = if odd && self.cut.col_live && self.tid & 3 == 1 {
             // SAFETY: groups 4h .. 4h + 3 of the column, 16 bytes at a multiple of four words.
-            unsafe { *(self.sums.add(4 * h) as *const U32x4) }.0
+            unsafe { *(self.sums.add(4 * h as usize) as *const U32x4) }.0
         } else {
             [0; 4]
         };
@@ -230,8 +229,8 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
     }
 
     #[inline(always)]
-    unsafe fn land(&self, asked: Asked, _h: usize, live: bool, st: usize) {
-        if live && self.row_live {
+    unsafe fn land(&self, asked: Asked, _h: u32, st: usize) {
+        if self.row_live {
             // SAFETY: row tid / 4 < PAIR_ROWS of stage `st`, its units `unit()` and the next this thread's.
             unsafe {
                 let row = self.staged(self.at.land, st);
@@ -240,7 +239,7 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
                 land_row::<R>(row, &asked.raw[1], asked.x, asked.hh, u + 1);
             }
         }
-        if matches!(R::SUM, Sum::Odd) && live && self.cut.col_live && self.tid & 3 == 1 {
+        if matches!(R::SUM, Sum::Odd) && self.cut.col_live && self.tid & 3 == 1 {
             let s = asked.sums;
             // SAFETY: col < PAIR_COLS of stage `st`, this thread's alone on quarter 1. The sum of the sums is
             // the same modulo 2^32 signed or not.
@@ -254,7 +253,7 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
     }
 
     #[inline(always)]
-    unsafe fn marks(&self, _h: usize, st: usize) -> bool {
+    unsafe fn marks(&self, _h: u32, st: usize) -> bool {
         if self.cut.col_live && self.tid & 3 == 0 {
             // SAFETY: col < PAIR_COLS of stage `st`, published by this fn's contract.
             let d = unsafe { *self.of_column(D_AT, self.tid / 4, st) };
@@ -274,7 +273,7 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
     unsafe fn fold<const EXACT: bool, const WHOLE: bool>(
         &self,
         rows: Rows,
-        (_h, st, _part): (usize, usize, usize),
+        (_h, st, _part): (u32, usize, usize),
         nt: usize,
         acc: &mut Cells,
         j0: usize,
@@ -297,6 +296,13 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
         acc[j0 + 2] = cells[2];
         acc[j0 + 3] = cells[3];
     }
+}
+
+/// The row of its expert a thread reads for staged row `f` of a matrix of `rows`: a thread whose row is past the
+/// matrix reads the first and decodes nothing of it, so that no thread's read is a branch.
+#[inline(always)]
+fn row_read(f: usize, rows: usize) -> usize {
+    if f < rows { f } else { 0 }
 }
 
 /// A launch's operands beside the two stacks and the output.
@@ -431,7 +437,7 @@ unsafe fn pair_body<R: WideRow>(
         tid: tid as u32,
         n_sb: o.n_sb,
         // The host holds a stack's bytes below 2^32.
-        x0: (expert * o.rows + f) as u32 * (R::BB as u32 * o.n_sb as u32),
+        x0: (expert * o.rows + row_read(f, o.rows)) as u32 * (R::BB as u32 * o.n_sb as u32),
         row_live: f < o.rows,
         codes,
         sums,
@@ -882,6 +888,15 @@ mod tests {
             let whole = u32::from(i % B_COL_W < 32);
             assert_eq!((s, r), (whole, 8 * whole), "word {i}");
         }
+    }
+
+    /// A thread's reads stay in its expert's rows, its own where the matrix has it: 96 rows leave the second slab of
+    /// 64 half empty.
+    #[test]
+    fn a_row_past_the_matrix_is_read_as_the_first() {
+        let at: Vec<usize> = (64..64 + PAIR_FEATURES).map(|f| row_read(f, 96)).collect();
+        assert!(at[..32].iter().copied().eq(64..96));
+        assert!(at[32..].iter().all(|&f| f == 0));
     }
 
     /// What the fused launch has no entry for, each alone.
