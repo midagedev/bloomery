@@ -1165,7 +1165,7 @@ generate_ds41 sigmoid_grouped_512_8_router 0 0
 generate_ds41 sigmoid_grouped_512_8_router_pick 0 0
 generate_ds41 sigmoid_grouped_64_8_router 0 0
 generate_ds41 sigmoid_grouped_64_8_router_pick 0 0
-# PIN(2027-01-01): the wide form of the grouped GEMM (crates/gpu/src/gemm/wide.rs), a block of 512 threads alone on its SM, its first reading, by gate-ptx-spill of 2027-01-01 on tree 3b3a2a30e (ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09): all nineteen entries spill, 8 B (IQ1_S) to 488 B (Q5_K as BF16). The 0/0 before it was [derived] from about 100 to 116 live values of the 128 registers launch_bounds(512, 1) leaves a thread, a count the scan shows short.
+# PIN(2027-01-01): the wide form of the grouped GEMM (crates/gpu/src/gemm/wide.rs), a block of 512 threads alone on its SM, its first reading, by gate-ptx-spill of 2027-01-01 on tree 3b3a2a30e (ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09): all nineteen entries spill, 8 B (IQ1_S) to 488 B (Q5_K as BF16). The 0/0 before it was [derived] from about 100 to 116 live values of the 128 registers launch_bounds(512, 1) leaves a thread, a count the scan shows short. The slots, 2 to 26 words a thread, are fewer than the 33 to 39 words an entry holds across the K loop without a use in it, so they need not cost a step [derived: live ranges of the entries' PTX from the stock NVPTX back end; the SASS has not been read].
 generate_ds41 gemm_iq1m_wide 24 16
 generate_ds41 gemm_iq1s_wide 8 8
 generate_ds41 gemm_iq2s_wide 152 72
