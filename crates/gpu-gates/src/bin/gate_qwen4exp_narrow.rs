@@ -16,6 +16,9 @@
 //!   header counts ([`Narrow::ran`]): every dense site, three a mix, a router over the pairs behind
 //!   each feed-forward mix, and as many nodes as the header's shape says of either arm
 //!   (`Shape::folds`).
+//! - (e) the steps of both arms and those verifies run the PLE site's key and value products where
+//!   the header says, off the graph's edges ([`PleSite::holds`]): in this file, whose two weights
+//!   are BF16, ahead of the site's layer, and the site's gate waits for both.
 //! - (l) every dense launch of the steps is the f64 product of its own BF16 operands
 //!   ([`narrow38::launches_hold`]).
 //! - (v) a verify of 2, 4 and 8 rows, kept whole, gives every row's token and logits and the two
@@ -44,6 +47,10 @@ mod gate_card;
 mod narrow38;
 
 #[cfg(feature = "gpu")]
+#[path = "shared/ple_site.rs"]
+mod ple_site;
+
+#[cfg(feature = "gpu")]
 #[path = "shared/q38_arch.rs"]
 mod q38_arch;
 
@@ -58,6 +65,7 @@ mod qwen38_open;
 #[cfg(feature = "gpu")]
 mod gate {
     use crate::narrow38::{self, Narrow};
+    use crate::ple_site::PleSite;
     use crate::qwen38_open::{Open38, open_split};
     use bloomery_gpu::arch::qwen3moe::{Prompt38, Qwen38Model, RouteTap, TargetRows};
     use bloomery_gpu::host::PassKind;
@@ -122,16 +130,18 @@ mod gate {
         served - shape.memops() - shape.n_layer - shape.folds.downs.len()
     }
 
-    /// (v)'s verify of `T` rows after [`PREFIX`] steps, against the steps, and (s)'s of its graph,
-    /// which holds `want_nodes`.
+    /// (v)'s verify of `T` rows after [`PREFIX`] steps, against the steps, and (s)'s and (e)'s of
+    /// its graph, which holds `want_nodes`.
     fn verify<const T: usize>(
         m: &mut Qwen38Model,
-        (n, want_nodes): (Narrow, usize),
+        (n, ple, want_nodes): (Narrow, PleSite, usize),
     ) -> Result<bool, GateError> {
         let want = want(m, PREFIX, T)?;
         let nodes = m.capture_rows::<T>()?;
         let counted = m.body("verify")?.verify_launches(T);
-        let mut ok = n.ran(&format!("verify T={T}"), &m.rows_graph_nodes::<T>()?);
+        let (label, list) = (format!("verify T={T}"), m.rows_graph_nodes::<T>()?);
+        let mut ok = n.ran(&label, &list);
+        ok &= ple.holds(&label, m, (&list, &m.rows_graph_waits::<T>()?))?;
         m.reset()?;
         steps(m, 0..PREFIX)?;
         let tokens = m.step_rows::<T>(std::array::from_fn(|i| id(PREFIX + i)))?;
@@ -394,7 +404,8 @@ mod gate {
         let inputs = PlanInputs::describe(&file)?;
         let shape = crate::q38_arch::shape_of(&inputs.spec, &file)?;
         let n = Narrow::of(&shape, &file);
-        println!("narrow arm, from the header: {n:?}");
+        let ple = PleSite::of(&shape, &file)?;
+        println!("narrow arm, from the header: {n:?}; {ple:?}");
         if n.mixes == 0 || n.routers == 0 {
             return Err(format!(
                 "{}: no mix the narrow arm runs (Q8_0 of rank 256), which this gate is for",
@@ -432,6 +443,11 @@ mod gate {
             "f32 step: graph_nodes={wide_nodes} (want {want_wide}: {folds:?}) {}",
             verdict(wide_nodes == want_wide)
         );
+        let mut ok = ple.holds(
+            "f32 step",
+            &m,
+            (&m.step_graph_nodes()?, &m.step_graph_waits()?),
+        )?;
         let streams = headless(&mut m)? & walk(&mut m, shape.n_layer, &file)?;
         // The f32 arm's step folds a mix's norm into its down, runs a selecting layer's input sites
         // as one launch and routes in its gate·up; the narrow arm's does none of the three.
@@ -439,9 +455,9 @@ mod gate {
         m.set_narrow(true)?;
         let narrow = want(&mut m, PREFIX, ROWS)?;
         let nodes = m.capture_step()?;
-        let mut ok = n.ran("step", &m.step_graph_nodes()?)
-            && nodes == n.nodes(own)
-            && wide_nodes == want_wide;
+        let list = m.step_graph_nodes()?;
+        ok &= n.ran("step", &list) && nodes == n.nodes(own) && wide_nodes == want_wide;
+        ok &= ple.holds("narrow step", &m, (&list, &m.step_graph_waits()?))?;
         println!(
             "narrow step: graph_nodes={nodes} (want the f32 arm's {wide_nodes}, {} launches it \
              folds alone and {} packings) {}",
@@ -458,9 +474,9 @@ mod gate {
             let card = shape.nodes_verify_card(shape.n_layer) + shape.by_name_copies(rows, beside);
             n.nodes(own_launches(&shape, card) - 2 * fused)
         };
-        ok &= verify::<2>(&mut m, (n, want_verify(2)))?;
-        ok &= verify::<4>(&mut m, (n, want_verify(4)))?;
-        ok &= verify::<ROWS>(&mut m, (n, want_verify(ROWS)))?;
+        ok &= verify::<2>(&mut m, (n, ple, want_verify(2)))?;
+        ok &= verify::<4>(&mut m, (n, ple, want_verify(4)))?;
+        ok &= verify::<ROWS>(&mut m, (n, ple, want_verify(ROWS)))?;
         ok &= two_slots(&mut m)?;
         let ran = narrow
             .iter()

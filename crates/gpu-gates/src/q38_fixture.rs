@@ -41,7 +41,7 @@ const PLE_SITE_LAUNCHES: usize = 5;
 /// its input rows to q8_1 first, and a Q5_K one copies its token-major logits past one row
 /// ([`Shape::head`]), one more each.
 const HEAD_LAUNCHES: usize = 5;
-/// Nodes a step's or a verify's PLE rows' arrival adds at the PLE site: the wait on the host's
+/// Nodes a step's or a verify's PLE rows' arrival adds: the wait on the host's
 /// flag (a batch memory operation) and the copy of the rows from the host's staging
 /// ([`Shape::arrivals`]).
 const ARRIVAL_NODES: usize = 2;

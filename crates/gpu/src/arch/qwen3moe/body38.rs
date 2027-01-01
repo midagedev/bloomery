@@ -130,8 +130,8 @@ use super::narrow_tap::{NarrowSite, NarrowTaps38};
 use super::plan::beta_alpha;
 use super::plan38::{self, GDN, Geo38, Kind38, Layer38, Shape38, geo, router};
 use super::program38::{
-    Ctx38, HeadSide, Kernels38, PLE_ARRIVAL_NODES, Parts38, Pass38, RowsCopy, STEP_MEMOPS, Seqs38,
-    SlotSeq38, Step38, Verify38, seq_launches, step_launches, verify_launches,
+    Arrival38, Ctx38, HeadSide, Kernels38, PLE_ARRIVAL_NODES, Parts38, Pass38, RowsCopy,
+    STEP_MEMOPS, Seqs38, SlotSeq38, Step38, Verify38, seq_launches, step_launches, verify_launches,
 };
 use super::scratch::{Io, KvPlanes, LANE, LaneWord, PassRecord, RecStore, RopeRows, StepParams};
 use super::scratch38::{
@@ -1567,6 +1567,8 @@ pub struct Body38 {
     k: Kernels38,
     /// The stream every walk's shared expert runs on beside its card leg.
     branch: Branch,
+    /// The stream a step's or a verify's PLE rows arrive on, and their products run on, ahead of the PLE layer.
+    ple_branch: Branch,
     /// The slot map's card copy, and the card leg over its card experts. The
     /// host tier holds the host copy, and its residency machine, when it runs
     /// one, this `Arc`: the buffer lives until both let go.
@@ -2789,6 +2791,7 @@ impl Body38 {
             pass_hsum,
             k: Kernels38::load(gpu, by_any)?,
             branch: Branch::new(gpu.stream_handle())?,
+            ple_branch: Branch::new(gpu.stream_handle())?,
             slots,
             card,
             tier,
@@ -2907,7 +2910,7 @@ impl Body38 {
     }
 
     /// The captured step's nodes ([`super::program38`]'s launches and the PLE
-    /// rows' arrival at each PLE site, [`StagedRows`]), how many of them are
+    /// rows' arrival for each PLE site, [`StagedRows`]), how many of them are
     /// stream memory-operation batches (the go and the wait of each layer
     /// with a host leg, [`Card38::hostless`], and each arrival's wait), and
     /// how many are copies (each arrival's row, and a draft tap's that copies:
@@ -3829,7 +3832,7 @@ impl Body38 {
 
     /// The captured verify's nodes at `m` rows: its walk's launches
     /// ([`super::program38`]'s count) and its PLE rows' arrival
-    /// ([`PLE_ARRIVAL_NODES`]) at each PLE site.
+    /// ([`PLE_ARRIVAL_NODES`]) for each PLE site.
     #[must_use]
     pub fn verify_launches(&self, m: usize) -> usize {
         let sites = self.plans.iter().filter(|p| p.ple.is_some()).count();
@@ -5532,6 +5535,7 @@ impl Body38 {
                 card,
                 tier: None,
                 each: false,
+                arrival: None,
             },
         };
         let mut leg = BatchLeg::new(gpu.stream(), hybrid, pass_hsum, PASS_ROWS);
@@ -8261,7 +8265,8 @@ impl ChainBody for Body38 {
     /// stands drained by the readback of the step before; a run of several
     /// tokens waits here for each step's walk). Once it is sent the step is
     /// launched ([`Body38::launch`]) and its PLE rows are due: they arrive at
-    /// its PLE site, delivered once the walk is enqueued
+    /// its PLE site or, where the site's products run ahead of it, beside the
+    /// layer before ([`super::program38`]), delivered once the walk is enqueued
     /// ([`Body38::deliver_ple`]), so their read runs under the walk's launch
     /// and the layers before the site. What follows enqueues or replays its
     /// chain.
@@ -8375,6 +8380,7 @@ impl ChainBody for Body38 {
             ctx,
             plant,
             ple_arrival,
+            ple_branch,
             ..
         } = self;
         let prog = Step38 {
@@ -8405,9 +8411,12 @@ impl ChainBody for Body38 {
                 card,
                 tier: tier.as_mut(),
                 each: false,
+                arrival: Some(Arrival38 {
+                    rows: ple_arrival,
+                    branch: ple_branch.walk(),
+                }),
             },
             head,
-            arrival: &*ple_arrival,
         };
         let mut leg = StepLeg::new(gpu.stream(), hybrid);
         prog.walk(&mut leg)?;
@@ -8989,8 +8998,9 @@ impl TierBody for Body38 {
     }
 
     /// A launched step's or verify's PLE rows delivered first
-    /// ([`Body38::deliver_ple`]): the host legs its walk serves come after
-    /// its PLE site.
+    /// ([`Body38::deliver_ple`]), then the host legs its walk serves: every leg
+    /// from the PLE site's layer on waits for the rows, in either place the
+    /// walk takes them.
     fn serve_chain(&mut self, chain: Chain) -> Result<(), GpuError> {
         let delivered = self.deliver_ple();
         let served = self.hybrid.serve_captured_of(chain);
@@ -9004,11 +9014,12 @@ impl Body38 {
     /// stores stand: the ids checked as a prompt's are, the PLE rows named,
     /// the arrival's flag lowered, the record copied to the pass arena, then
     /// the verify launched ([`Body38::launch`]) and left waiting for its
-    /// commit and for its PLE rows, which arrive at its PLE site
-    /// ([`StagedRows`]): the host reads and delivers them once the walk is
-    /// enqueued ([`Body38::deliver_ple`]), so their read runs under the
-    /// layers before the site. Its graph's launch follows this plan with no
-    /// body call between. Refused by name
+    /// commit and for its PLE rows, which arrive at its PLE site or, where the
+    /// site's products run ahead of it, beside the layer before
+    /// ([`super::program38`], [`StagedRows`]): the host reads and delivers them
+    /// once the walk is enqueued ([`Body38::deliver_ple`]), so their read runs
+    /// under the layers before the site. Its graph's launch follows this plan
+    /// with no body call between. Refused by name
     /// before anything moves: a slot map with a routed expert on a tier card
     /// ([`MapCheck::refuse`]), another row count, the taps armed, a verify
     /// already waiting, a position other than the stores' or past them, an
@@ -9084,6 +9095,7 @@ impl Body38 {
             stores,
             ple_ring,
             ple_arrival,
+            ple_branch,
             rope,
             seq_rope,
             a,
@@ -9127,10 +9139,13 @@ impl Body38 {
                 card,
                 tier: tier.as_mut(),
                 each: true,
+                arrival: Some(Arrival38 {
+                    rows: ple_arrival,
+                    branch: ple_branch.walk(),
+                }),
             },
             head,
             copies: Vec::new(),
-            arrival: Some(&*ple_arrival),
         };
         let mut leg = StepLeg::new(gpu.stream(), hybrid);
         prog.walk(&mut leg)?;
@@ -9706,10 +9721,10 @@ impl Body38 {
                 card,
                 tier: tier.as_mut(),
                 each: !kept_whole(rows),
+                arrival: None,
             },
             head,
             copies,
-            arrival: None,
         };
         let mut leg = StepLeg::new(gpu.stream(), hybrid);
         prog.walk(&mut leg)?;
