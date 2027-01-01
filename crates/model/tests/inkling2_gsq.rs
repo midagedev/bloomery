@@ -330,3 +330,43 @@ fn an_attention_type_the_body_has_no_site_for_is_refused_by_name() {
         "{missing:?}"
     );
 }
+
+/// A matrix in a type the body reads and a shape its launches do not is refused at the header too, by
+/// its name and type: the sink projection's 24 rows in a type the prompt's matmul reads in tiles of 16,
+/// and a Q6_K head over 2,304 values, nine super-blocks a row. The published BF16 sink and Q5_K head
+/// are neither (the test above). Mutants: the shape item left out of `check_for` (both files read as
+/// covered); `wide_takes_rows` asked with the values a row holds (the Q8_0 sink passes).
+#[test]
+fn a_shape_no_launch_takes_is_refused_by_name() {
+    let (_, _, types) = &FILES[1];
+    for (tensor, ty, head, layer, what) in [
+        (
+            "blk.3.attn_sink_proj.weight",
+            "Q8_0",
+            "Q5_K",
+            Some(3),
+            "attention",
+        ),
+        (
+            "blk.3.attn_sink_proj.weight",
+            "Q4_K",
+            "Q5_K",
+            Some(3),
+            "attention",
+        ),
+        ("output.weight", "Q6_K", "Q6_K", None, "head"),
+    ] {
+        let split = header("ink-gsq-shape", head, types, |name| {
+            (name == tensor).then_some(ty)
+        });
+        let read = model::arch::inkling2::spec::read(&split).expect("the header reads");
+        let missing = coverage::check(&read.spec, &read.tensors);
+        assert!(
+            missing.len() == 1
+                && missing[0].feature.contains(what)
+                && missing[0].feature.to_uppercase().contains(ty)
+                && missing[0].layer == layer,
+            "{tensor} in {ty}: {missing:?}"
+        );
+    }
+}

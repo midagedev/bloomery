@@ -1007,6 +1007,7 @@ impl Names<'_> {
 /// kernels: the card, the resident weights, the site and flash kernels and
 /// the widths. Nemotron-H's `Cx` lends one (`Cx::gqa`); a family with no
 /// Mamba-2 layer (Solar-Open2) makes its own.
+#[derive(Clone, Copy)]
 pub struct GqaCx<'a> {
     pub what: &'static str,
     pub gpu: &'a Gpu,

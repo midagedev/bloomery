@@ -268,6 +268,19 @@ pub struct Fold {
     pub rank: usize,
 }
 
+/// How the file of a fused draft ([`Context::Fuse`]) whose correction runs through the target's
+/// output matrix ([`RnnOut::Hidden`]) writes the two tables a block reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tables {
+    /// As they are trained: a row of tap logits a mix, whose softmax the load takes, and the
+    /// correction's `hidden_out`, which the load folds through the target's output matrix ([`Fold`]).
+    Trained,
+    /// As a block reads them: each mix's weights, the softmax already taken, and the fold itself,
+    /// made from the target's trained output matrix when the file was written. The load reads no
+    /// value of the target's matrix, whatever its type.
+    Ready,
+}
+
 impl Fold {
     /// W2's bytes: Q8_0, 34 bytes a 32 values.
     #[must_use]
