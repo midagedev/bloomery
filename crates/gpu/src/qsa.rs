@@ -85,6 +85,12 @@
 //! written as computed, never replaced by a plausible one, and the list is
 //! still a defined list of tokens below the row's count.
 //!
+//! A launch whose rows see a small part of the cache's pools takes the live
+//! form ([`QsaKernels::enqueue_select_live`]): the query heads in a launch of
+//! their own, one block a row, and a score pass over the pools the caller
+//! says are live, which reads each key once for the eight rows of a group.
+//! Heads, scores and lists are the other form's bits.
+//!
 //! The pool, key append and score passes each have a `_seqs` entry over the
 //! rows of several sequences in one launch (`crate::seq_rows`), each
 //! sequence's rows over its own ring, pooled plane and rope table; the top-k
@@ -99,6 +105,7 @@ use crate::seq_rows::{SEQ_WORDS, SeqRows};
 use crate::{GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::atomic::{AtomicOrdering, BlockAtomicU32};
+use cuda_device::vector::{F32x4, U32x4, as_vectors};
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
 };
@@ -162,6 +169,17 @@ const _: () = assert!(WARPS == HEADS);
 /// u64 words of the key tile one score thread stages.
 const STAGE_PER: usize = POOL_TILE * ROW_QWORDS / THREADS as usize;
 const _: () = assert!(STAGE_PER * THREADS as usize == POOL_TILE * ROW_QWORDS);
+
+/// Pools one block of [`qsa_kernels::qsa_score_live`] takes, two a lane.
+const LIVE_TILE: usize = 2 * POOL_TILE;
+/// 16-byte quads of a key row, and those of the key tile one thread stages.
+const KEY_QUADS: usize = DIM / 8;
+const LIVE_STAGE: usize = LIVE_TILE * KEY_QUADS / THREADS as usize;
+/// Words of the block's head dots: a slot a head, lane, half tile and row.
+const LIVE_DOTS: usize = MAX_ROWS * LIVE_TILE * HEADS;
+const _: () = assert!(LIVE_STAGE * THREADS as usize == LIVE_TILE * KEY_QUADS);
+// One thread stages one quad of each row's heads, and each warp sums two rows.
+const _: () = assert!(HEADS * DIM / 4 == THREADS as usize && 2 * WARPS == MAX_ROWS);
 
 /// Threads of a key append block, one a value.
 const APPEND_THREADS: u32 = 256;
@@ -831,6 +849,188 @@ unsafe fn score_block(
     }
 }
 
+/// Complete pools row `t` scores: its count's where the row is [`scored`], else none.
+///
+/// # Safety
+/// `t < n_keys.len()`.
+#[inline(always)]
+unsafe fn pools_seen(n_keys: &[u32], t: usize, ctx: u32, kept: u32) -> usize {
+    // SAFETY: this fn's contract.
+    let c = unsafe { *n_keys.get_unchecked(t) };
+    if scored(c, ctx, kept) {
+        c as usize / POOL
+    } else {
+        0
+    }
+}
+
+/// Block `(group, tile)` of [`qsa_kernels::qsa_score_live`]'s launch of `m`
+/// rows over `tiles` tiles (that entry's doc), its scores written through
+/// `scores`, over the block's shared `qs`, `ks` and `ws`. Each accumulator
+/// takes its products in [`score_block`]'s order, so a score is that one's
+/// bits.
+///
+/// # Safety
+///
+/// `qsa_score_live`'s launch contract over these inputs and the rows `scores`
+/// addresses, `heads` and `pooled` from 16-byte aligned bases, a block of
+/// [`THREADS`], and `qs`, `ks`, `ws` the block's own shared tiles of that
+/// entry's sizes.
+#[inline(always)]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+)]
+unsafe fn live_block(
+    (group, tile, tiles): (usize, usize, usize),
+    (heads, n_keys, pooled): (&[F32x4], &[u32], *const U32x4),
+    (ctx, pools, kept, m): (u32, u32, u32, u32),
+    fault: FaultSink,
+    scores: *mut f32,
+    (qs, ks, ws): (*mut F32x4, *mut u32, *mut f32),
+) {
+    let r0 = group * MAX_ROWS;
+    if r0 >= m as usize {
+        return; // block-uniform: past the launch's groups
+    }
+    let tid = thread::threadIdx_x() as usize;
+    let w = tid / 32;
+    let lane = warp::lane_id() as usize;
+    let rows = (m as usize - r0).min(MAX_ROWS);
+    let p0 = tile * LIVE_TILE;
+    // The most pools a row of the group scores; the same in every thread.
+    let mut live_max = 0usize;
+    let mut t = 0usize;
+    while t < rows {
+        // SAFETY: r0 + t < m <= n_keys.len() by the launch contract.
+        live_max = live_max.max(unsafe { pools_seen(n_keys, r0 + t, ctx, kept) });
+        t += 1;
+    }
+    if tile == 0 && live_max > tiles * LIVE_TILE {
+        // A row sees pools no block of the launch takes.
+        fault.raise(FaultSite::PoolSelect);
+    }
+    if p0 >= live_max {
+        return; // block-uniform
+    }
+
+    // ---- the group's heads, a quad of each row a thread; zeros past the rows.
+    for t in 0..MAX_ROWS {
+        thread::__unroll_config::<0>();
+        let quad = if t < rows {
+            // SAFETY: r0 + t < m, tid < 128 = HEADS·DIM/4 quads a row: inside heads' m·128.
+            unsafe { *heads.get_unchecked((r0 + t) * (HEADS * DIM / 4) + tid) }
+        } else {
+            F32x4::new([0.0; 4])
+        };
+        // SAFETY: below MAX_ROWS·HEADS·DIM/4, this thread's own slot.
+        unsafe { *qs.add(t * (HEADS * DIM / 4) + tid) = quad };
+    }
+    // ---- the tile: pools p0 .. p0 + 64 below live_max, zeros past it.
+    for i in 0..LIVE_STAGE {
+        thread::__unroll_config::<0>();
+        let e = tid + THREADS as usize * i;
+        let (key, quad) = (e / KEY_QUADS, e % KEY_QUADS);
+        let [k0, k1, k2, k3] = if p0 + key < live_max {
+            // SAFETY: p0 + key < live_max <= ctx/4 <= pools, so the quad is inside the plane's
+            // pools·16; its base is 16-byte aligned by this fn's contract.
+            unsafe { *pooled.add((p0 + key) * KEY_QUADS + quad) }.0
+        } else {
+            [0; 4]
+        };
+        let at = key * K_STRIDE + 4 * quad;
+        // SAFETY: key < LIVE_TILE and 4·quad + 3 < ROW_WORDS: inside the tile, this thread's own.
+        unsafe {
+            *ks.add(at) = k0;
+            *ks.add(at + 1) = k1;
+            *ks.add(at + 2) = k2;
+            *ks.add(at + 3) = k3;
+        }
+    }
+    thread::sync_threads();
+
+    // ---- head w's dots of every row with pools p0 + lane and p0 + 32 + lane: partial p of row t and half h
+    // is a[8t + 4h + p].
+    let (near, far) = (lane * K_STRIDE, (lane + POOL_TILE) * K_STRIDE);
+    let mut a = [0.0f32; 2 * ILP * MAX_ROWS];
+    let mut wd = 0usize;
+    while wd < ROW_WORDS {
+        // The step's eight values of both pools.
+        let mut k = [0.0f32; 4 * ILP];
+        for p in 0..ILP {
+            thread::__unroll_config::<0>();
+            // SAFETY: lane + 32 < LIVE_TILE and wd + p < ROW_WORDS: inside the tile.
+            let (n, f) = unsafe { (*ks.add(near + wd + p), *ks.add(far + wd + p)) };
+            k[2 * p] = half_bits_to_f32(n as u16);
+            k[2 * p + 1] = half_bits_to_f32((n >> 16) as u16);
+            k[2 * ILP + 2 * p] = half_bits_to_f32(f as u16);
+            k[2 * ILP + 2 * p + 1] = half_bits_to_f32((f >> 16) as u16);
+        }
+        for t in 0..MAX_ROWS {
+            thread::__unroll_config::<0>();
+            let at = t * (HEADS * DIM / 4) + w * (DIM / 4) + wd / 2;
+            // SAFETY: values 2·wd .. 2·wd + 8 of head w < HEADS, 2·wd + 8 <= DIM, of row t < MAX_ROWS:
+            // two quads of QS.
+            let (x, y) = unsafe { ((*qs.add(at)).0, (*qs.add(at + 1)).0) };
+            for h in 0..2 {
+                thread::__unroll_config::<0>();
+                let (i, j) = (8 * t + 4 * h, 2 * ILP * h);
+                a[i] = f32::mul_add(x[0], k[j], a[i]);
+                a[i] = f32::mul_add(x[1], k[j + 1], a[i]);
+                a[i + 1] = f32::mul_add(x[2], k[j + 2], a[i + 1]);
+                a[i + 1] = f32::mul_add(x[3], k[j + 3], a[i + 1]);
+                a[i + 2] = f32::mul_add(y[0], k[j + 4], a[i + 2]);
+                a[i + 2] = f32::mul_add(y[1], k[j + 5], a[i + 2]);
+                a[i + 3] = f32::mul_add(y[2], k[j + 6], a[i + 3]);
+                a[i + 3] = f32::mul_add(y[3], k[j + 7], a[i + 3]);
+            }
+        }
+        wd += ILP;
+    }
+    for t in 0..MAX_ROWS {
+        thread::__unroll_config::<0>();
+        let seen = if t < rows {
+            // SAFETY: r0 + t < m <= n_keys.len().
+            unsafe { pools_seen(n_keys, r0 + t, ctx, kept) }
+        } else {
+            0
+        };
+        for h in 0..2 {
+            thread::__unroll_config::<0>();
+            let i = 8 * t + 4 * h;
+            let dot = (a[i] + a[i + 1]) + (a[i + 2] + a[i + 3]);
+            if p0 + POOL_TILE * h + lane < seen && !dot.is_finite() {
+                fault.raise(FaultSite::PoolSelect);
+            }
+            // SAFETY: t < MAX_ROWS, h < 2, w < HEADS, lane < 32: below LIVE_DOTS, this lane's own slot.
+            unsafe { *ws.add(((2 * t + h) * HEADS + w) * POOL_TILE + lane) = relu(dot) };
+        }
+    }
+    thread::sync_threads();
+
+    // ---- the heads' sums: warp w's two rows.
+    for i in 0..4 {
+        thread::__unroll_config::<0>();
+        let (t, h) = (2 * w + i / 2, i % 2);
+        let pool = p0 + POOL_TILE * h + lane;
+        // SAFETY: t < rows gives r0 + t < m <= n_keys.len().
+        if t < rows && pool < unsafe { pools_seen(n_keys, r0 + t, ctx, kept) } {
+            let at = (2 * t + h) * HEADS * POOL_TILE + lane;
+            // SAFETY: the slot's four heads, below LIVE_DOTS, written before the barrier above.
+            let s = unsafe {
+                ((*ws.add(at) + *ws.add(at + POOL_TILE)) + *ws.add(at + 2 * POOL_TILE))
+                    + *ws.add(at + 3 * POOL_TILE)
+            };
+            if !s.is_finite() {
+                fault.raise(FaultSite::PoolSelect);
+            }
+            // SAFETY: pool < count/4 <= pools and r0 + t < m: below m·pools, inside the rows `scores`
+            // addresses; one lane writes each score.
+            unsafe { *scores.add((r0 + t) * pools as usize + pool) = s };
+        }
+    }
+}
+
 /// Value `i` of [`qsa_kernels::qsa_key_append`]'s launch of `m` rows (that
 /// entry's doc), the ring written through `ring`.
 ///
@@ -1154,6 +1354,144 @@ mod qsa_kernels {
                 (q_out.as_mut_ptr(), scores.as_mut_ptr()),
                 (
                     SharedArray::as_raw_mut_ptr(&raw mut QS),
+                    SharedArray::as_raw_mut_ptr(&raw mut KS),
+                    SharedArray::as_raw_mut_ptr(&raw mut WS),
+                ),
+            );
+        }
+    }
+
+    /// The query heads of a live selection: block `t` norms row `t`'s heads by
+    /// `gain` and turns them by the table's row `c − 1`, warp `w` head `w`,
+    /// into `q_out` (`[m][HEADS][DIM]`), the bits [`qsa_score`]'s first tile
+    /// writes there; a refused count's heads are NaN.
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            n_keys.len() >= m,
+            q.len() >= m * 512,
+            gain.len() >= 128,
+            table.len() >= ctx * 64,
+            q_out.len() >= m * 512
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    pub fn qsa_heads(
+        q: &[f32],
+        gain: &[f32],
+        table: &[f32],
+        n_keys: &[u32],
+        eps: f32,
+        ctx: u32,
+        m: u32,
+        mut q_out: DisjointSlice<f32>,
+    ) {
+        let t = thread::blockIdx_x() as usize;
+        if t >= m as usize {
+            return; // block-uniform
+        }
+        let lane = warp::lane_id() as usize;
+        let at = (t * HEADS + thread::threadIdx_x() as usize / 32) * DIM;
+        let d = lane_dims(lane);
+        // SAFETY: t < m <= n_keys.len() by the launch contract.
+        let c = unsafe { *n_keys.get_unchecked(t) };
+        let y = if c >= 1 && c <= ctx {
+            let (mut x, mut g) = ([0.0f32; 4], [0.0f32; 4]);
+            for i in 0..4 {
+                thread::__unroll_config::<0>();
+                // SAFETY: d[i] < DIM <= gain.len(), and at + d[i] < m·HEADS·DIM <= q.len().
+                (x[i], g[i]) = unsafe { (*q.get_unchecked(at + d[i]), *gain.get_unchecked(d[i])) };
+            }
+            let p = c as usize - 1;
+            // SAFETY: p < ctx and 2·lane + 1 < ROT: inside the table.
+            let (cs, sn) = unsafe {
+                (
+                    *table.get_unchecked(p * ROT + 2 * lane),
+                    *table.get_unchecked(p * ROT + 2 * lane + 1),
+                )
+            };
+            norm_turn(x, g, cs, sn, eps)
+        } else {
+            [f32::NAN; 4]
+        };
+        for i in 0..4 {
+            thread::__unroll_config::<0>();
+            // SAFETY: at + d[i] < m·HEADS·DIM <= q_out.len(); each value is one lane's.
+            unsafe { *q_out.get_unchecked_mut(at + d[i]) = y[i] };
+        }
+    }
+
+    /// The score pass over the `tiles` tiles of 64 pools a launch's rows see:
+    /// block `b = g·tiles + i` takes pools `[64i, 64i + 64)` for group `g`'s
+    /// rows, [`qsa_score`]'s otherwise, over the heads [`qsa_heads`] wrote. Lane
+    /// `j` of warp `w` dots head `w` of the group's rows with pools `64i + j`
+    /// and `64i + 32 + j`, each key read once for the eight rows; then warp `w`
+    /// adds the four heads of rows `2w` and `2w + 1`. A row that sees pools past
+    /// the tiles, and heads or a pooled plane off a 16-byte boundary, raise
+    /// [`FaultSite::PoolSelect`].
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            pools >= 1,
+            tiles >= 1,
+            n_keys.len() >= m,
+            heads.len() >= m * 512,
+            pools * 4 >= ctx,
+            pooled.len() >= pools * 128,
+            scores.len() >= m * pools
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    pub fn qsa_score_live(
+        heads: &[f32],
+        n_keys: &[u32],
+        pooled: &[u16],
+        ctx: u32,
+        pools: u32,
+        kept: u32,
+        m: u32,
+        tiles: u32,
+        fault: FaultSink,
+        mut scores: DisjointSlice<f32>,
+    ) {
+        static mut QS: SharedArray<f32, { MAX_ROWS * HEADS * DIM }, 16> = SharedArray::UNINIT;
+        static mut KS: SharedArray<u32, { LIVE_TILE * K_STRIDE }> = SharedArray::UNINIT;
+        static mut WS: SharedArray<f32, LIVE_DOTS> = SharedArray::UNINIT;
+
+        // SAFETY: m rows of 512 values, inside heads by the launch contract.
+        let rows = unsafe { heads.get_unchecked(..m as usize * HEADS * DIM) };
+        let keys = pooled.as_ptr().cast::<U32x4>();
+        let Some(rows) = as_vectors::<F32x4>(rows).filter(|_| keys.is_aligned()) else {
+            fault.raise(FaultSite::PoolSelect);
+            return; // launch-uniform
+        };
+        let tiles = tiles as usize;
+        let b = thread::blockIdx_x() as usize;
+        // SAFETY: each `static mut` above is this block's own shared
+        // allocation, QS aligned to its quads; the raw form reaches it without
+        // a reference. The launch contract's lengths and output, the two bases
+        // aligned (checked above), and block b of its grid.
+        unsafe {
+            live_block(
+                (b / tiles, b % tiles, tiles),
+                (rows, n_keys, keys),
+                (ctx, pools, kept, m),
+                fault,
+                scores.as_mut_ptr(),
+                (
+                    SharedArray::as_raw_mut_ptr(&raw mut QS).cast::<F32x4>(),
                     SharedArray::as_raw_mut_ptr(&raw mut KS),
                     SharedArray::as_raw_mut_ptr(&raw mut WS),
                 ),
@@ -2048,6 +2386,71 @@ pub struct SelectArgs<'a> {
     pub scratch: &'a mut QsaScratch,
 }
 
+/// A selection's sizes as its launches take them.
+#[derive(Clone, Copy)]
+struct SelectSizes {
+    ctx: u32,
+    pools: u32,
+    kept: u32,
+    width: u32,
+    m: u32,
+}
+
+impl SelectArgs<'_> {
+    /// The sizes of the selection `what` enqueues. Refused by name: no row, more
+    /// rows than the scratch's, another cache or `kept` than the scratch's, and
+    /// inputs shorter than `m` rows need.
+    fn sizes(&self, what: &'static str) -> Result<SelectSizes, GpuError> {
+        let (s, pools) = (&*self.scratch, pools_for(self.ctx));
+        if self.m == 0 || self.m > s.rows || self.kept == 0 || s.pools != pools {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "need 1..={} rows, kept >= 1 and the scratch's {} pools; got m={} kept={} \
+                     pools={pools}",
+                    s.rows, s.pools, self.m, self.kept
+                ),
+            ));
+        }
+        if s.width != list_width(self.kept) {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "the scratch's lists are {} wide, kept {} needs {}",
+                    s.width,
+                    self.kept,
+                    list_width(self.kept)
+                ),
+            ));
+        }
+        crate::short(
+            what,
+            &[
+                ("q", self.q.len(), self.m * HEADS * DIM),
+                ("gain", self.gain.len(), DIM),
+                ("table", self.table.len(), self.ctx * ROT),
+                ("n_keys", self.n_keys.len(), self.m),
+                ("pooled", self.pooled.len(), pools * DIM),
+            ],
+        )?;
+        Ok(SelectSizes {
+            ctx: launch_u32(what, "ctx", self.ctx)?,
+            pools: launch_u32(what, "pools", pools)?,
+            kept: launch_u32(what, "kept", self.kept)?,
+            width: launch_u32(what, "width", s.width)?,
+            m: launch_u32(what, "m", self.m)?,
+        })
+    }
+}
+
+/// The blocks of a score pass of `m` rows over `tiles` tiles.
+fn score_grid(what: &'static str, m: usize, tiles: usize) -> Result<u32, GpuError> {
+    let grid = (m.div_ceil(MAX_ROWS))
+        .checked_mul(tiles)
+        .ok_or_else(|| GpuError::shape(what, format!("{m} rows of {tiles} tiles")))?;
+    launch_u32(what, "score grid", grid)
+}
+
 /// [`QsaKernels::enqueue_pool_seqs`]'s arguments: [`PoolArgs`] over every
 /// sequence's rows, each sequence's ring, pooled plane and rope table its
 /// [`QsaSeq`]'s.
@@ -2358,56 +2761,13 @@ impl QsaKernels {
     /// allocation-free, capturable.
     pub fn enqueue_select(&self, stream: &CudaStream, a: SelectArgs<'_>) -> Result<(), GpuError> {
         let what = "qsa::enqueue_select";
-        let s = a.scratch;
-        let pools = pools_for(a.ctx);
-        if a.m == 0 || a.m > s.rows || a.kept == 0 || s.pools != pools {
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "need 1..={} rows, kept >= 1 and the scratch's {} pools; got m={} kept={} \
-                     pools={pools}",
-                    s.rows, s.pools, a.m, a.kept
-                ),
-            ));
-        }
-        if s.width != list_width(a.kept) {
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "the scratch's lists are {} wide, kept {} needs {}",
-                    s.width,
-                    a.kept,
-                    list_width(a.kept)
-                ),
-            ));
-        }
-        let lens = [
-            ("q", a.q.len(), a.m * HEADS * DIM),
-            ("gain", a.gain.len(), DIM),
-            ("table", a.table.len(), a.ctx * ROT),
-            ("n_keys", a.n_keys.len(), a.m),
-            ("pooled", a.pooled.len(), pools * DIM),
-        ];
-        if let Some((name, got, need)) = lens.iter().find(|(_, got, need)| got < need) {
-            return Err(GpuError::shape(
-                what,
-                format!("{name}.len() {got} < {need}"),
-            ));
-        }
-        let ctx = launch_u32(what, "ctx", a.ctx)?;
-        let pools_u = launch_u32(what, "pools", pools)?;
-        let kept = launch_u32(what, "kept", a.kept)?;
-        let width = launch_u32(what, "width", s.width)?;
-        let m = launch_u32(what, "m", a.m)?;
-        let tiles = pools.div_ceil(POOL_TILE);
-        let grid =
-            a.m.div_ceil(MAX_ROWS)
-                .checked_mul(tiles)
-                .ok_or_else(|| GpuError::shape(what, format!("{} rows of {tiles} tiles", a.m)))?;
-        let grid = launch_u32(what, "score grid", grid)?;
-        let prep = self
-            .module
-            .prepare_qsa_score(LaunchConfig1D::new(grid, THREADS, 0))?;
+        let z = a.sizes(what)?;
+        let tiles = pools_for(a.ctx).div_ceil(POOL_TILE);
+        let prep = self.module.prepare_qsa_score(LaunchConfig1D::new(
+            score_grid(what, a.m, tiles)?,
+            THREADS,
+            0,
+        ))?;
         self.module.qsa_score(
             stream,
             &prep,
@@ -2417,27 +2777,96 @@ impl QsaKernels {
             a.n_keys,
             a.pooled,
             a.eps,
-            ctx,
-            pools_u,
-            kept,
-            m,
+            z.ctx,
+            z.pools,
+            z.kept,
+            z.m,
             a.fault,
-            &mut s.q_out,
-            &mut s.scores,
+            &mut a.scratch.q_out,
+            &mut a.scratch.scores,
         )?;
+        self.enqueue_lists(stream, (a.n_keys, z), a.scratch)
+    }
+
+    /// [`QsaKernels::enqueue_select`]'s selection where no row sees more than
+    /// `live` cache rows, bit for bit: the query heads (`m` blocks of 128), the
+    /// score pass over the live pools alone (`⌈live/256⌉` blocks of 128 for each
+    /// group of [`MAX_ROWS`] rows) and the top-k pass. A row that sees more than
+    /// those blocks take raises [`FaultSite::PoolSelect`]. Refused by name: what
+    /// `enqueue_select` refuses, and `live` not in `1..=ctx`. Three launches, in
+    /// order, on one stream. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_select_live(
+        &self,
+        stream: &CudaStream,
+        a: SelectArgs<'_>,
+        live: usize,
+    ) -> Result<(), GpuError> {
+        let what = "qsa::enqueue_select_live";
+        let z = a.sizes(what)?;
+        if live == 0 || live > a.ctx {
+            return Err(GpuError::shape(
+                what,
+                format!("{live} live rows of a cache of {}", a.ctx),
+            ));
+        }
         let prep = self
             .module
-            .prepare_qsa_topk(LaunchConfig1D::new(m, TOPK_THREADS, 0))?;
+            .prepare_qsa_heads(LaunchConfig1D::new(z.m, THREADS, 0))?;
+        self.module.qsa_heads(
+            stream,
+            &prep,
+            a.q,
+            a.gain,
+            a.table,
+            a.n_keys,
+            a.eps,
+            z.ctx,
+            z.m,
+            &mut a.scratch.q_out,
+        )?;
+        let tiles = pools_for(live).div_ceil(LIVE_TILE);
+        let prep = self.module.prepare_qsa_score_live(LaunchConfig1D::new(
+            score_grid(what, a.m, tiles)?,
+            THREADS,
+            0,
+        ))?;
+        self.module.qsa_score_live(
+            stream,
+            &prep,
+            &a.scratch.q_out,
+            a.n_keys,
+            a.pooled,
+            z.ctx,
+            z.pools,
+            z.kept,
+            z.m,
+            launch_u32(what, "tiles", tiles)?,
+            a.fault,
+            &mut a.scratch.scores,
+        )?;
+        self.enqueue_lists(stream, (a.n_keys, z), a.scratch)
+    }
+
+    /// The top-k pass over the scores a selection of `z` left in `s`.
+    fn enqueue_lists(
+        &self,
+        stream: &CudaStream,
+        (n_keys, z): (&DeviceBuffer<u32>, SelectSizes),
+        s: &mut QsaScratch,
+    ) -> Result<(), GpuError> {
+        let prep = self
+            .module
+            .prepare_qsa_topk(LaunchConfig1D::new(z.m, TOPK_THREADS, 0))?;
         self.module.qsa_topk(
             stream,
             &prep,
-            a.n_keys,
+            n_keys,
             &s.scores,
-            ctx,
-            pools_u,
-            kept,
-            width,
-            m,
+            z.ctx,
+            z.pools,
+            z.kept,
+            z.width,
+            z.m,
             &mut s.list,
             &mut s.n_sel,
         )?;
