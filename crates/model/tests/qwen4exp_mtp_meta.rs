@@ -216,7 +216,14 @@ const LIST_ROWS: u32 = 40_960;
 // PIN(2027-01-01): the target's dense part is one allocation (qwen4exp_meta's CARD_ROUNDING),
 // 398,458,880 B less, 14,411.8 positions at 27,648 B: the room before the passes' heads holds
 // 1,384,860 and 458,860; the pin is one fewer.
-const CARD_MAX_CTX_MTP: [(&str, u64); 2] = [("A6000", 1_384_859), ("3090", 458_859)];
+// PIN(2027-01-01): a plan whose card the token embedding does not fit reads it on the host,
+// CARD_TABLE_GRANULES, 24,424.3 positions at 27,648 B: the room before the passes' heads holds
+// 1,409,284 and 483,284; the pin is one fewer.
+const CARD_MAX_CTX_MTP: [(&str, u64); 2] = [("A6000", 1_409_283), ("3090", 483_283)];
+// PIN(2027-01-01): what the card gives up by reading the target's token embedding on the host, in
+// granules [derived: qwen4exp_meta's CARD_DENSE + CARD_ROUNDING less the same without the table,
+// 5,507,121,152 − 4,831,838,208 B].
+const CARD_TABLE_GRANULES: u64 = 675_282_944;
 
 /// The plan with the shared draft (`place::PlanInputs::plan_mtp`): on each
 /// card at 4,096 and 32,768 positions the target's plan is `plan`'s field
@@ -441,8 +448,10 @@ fn hw_qwen4exp_mtp_plan() {
         // grows them with the context), by the card's own sum (`CardTotals::bytes`), and the
         // draft's card bytes beside them: the passes' prompt term (`placement::heads`) is in it.
         // `pinned` leaves that term out: the room CARD_MAX_CTX_MTP was derived from.
+        // The token embedding is on the card at this context and read on the host at the boundary.
         let fixed = c.bytes() - c.kv_bytes - c.stage_rows_bytes + at.draft_card_bytes()
-            - at.draft.cards[0].kv_bytes;
+            - at.draft.cards[0].kv_bytes
+            - CARD_TABLE_GRANULES;
         let pinned = fixed - c.prompt_bytes;
         let limit = at.plan.usable_bytes(spec) - spec.margin_bytes;
         let kv = |ctx: u64| -> u64 {
@@ -611,8 +620,12 @@ fn hw_qwen4exp_mtp_plan() {
 // 31), both cards 400 on the first 30 and 399 on the rest (was 397 on the first 17). The stage's
 // dense part is one allocation (qwen4exp_meta's CARD_ROUNDING), 398,458,880 B less of its budget;
 // the tier keeps its 7,234 experts, its bytes and rounding, on other layers [derived: as BP_PLAIN].
+// PIN(2027-01-01): the A6000 253 on the first 38 layers and 252 on the rest, both cards
+// 404 on the first 24 layers and 403 on the rest: the stage reads the target's token embedding on the
+// host (qwen4exp_meta's CARD_TABLE); the tier keeps its 7,234 experts on other layers [derived: as
+// BP_PLAIN].
 const BP_DRAFTED: (u64, usize, u64, u64, usize, u64, u64, u64) =
-    (249, 44, 248, 400, 30, 7_234, 22_670_745_600, 139_976_704);
+    (253, 38, 252, 404, 24, 7_234, 22_670_745_600, 139_976_704);
 
 /// Plan (b′) of the Qwen3.8 file with the shared draft (`place::machine_bp`
 /// with `MtpInputs::card_bytes` as the A6000's reserve, `plan_mtp_with`

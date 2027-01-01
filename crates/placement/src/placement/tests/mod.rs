@@ -10,6 +10,7 @@ use super::rule::{Footprint, Held, card_buffers, card_heaps, routed_row_on_as, r
 use super::*;
 
 mod bounds;
+mod card_table;
 mod early;
 mod floor;
 mod host_grow;

@@ -65,6 +65,15 @@ impl Segment {
         }
     }
 
+    /// Whether the card whose stage uses the tensor reads this segment where the host holds it:
+    /// a copy in a card format in the host's pinned memory, mapped into the card's addresses. It
+    /// takes no byte of the card. The host's own reads take the file's bytes
+    /// ([`Format::HostFile`]).
+    #[must_use]
+    pub fn read_in_place(&self) -> bool {
+        self.device == Device::Host && matches!(self.format, Format::Card(_))
+    }
+
     /// The rows of `t` this segment holds: the sum of its [`Segment::spans`].
     pub fn rows(&self, t: &ModelTensor, experts: u64) -> Result<u64, PlacementError> {
         Ok(self
@@ -99,6 +108,16 @@ pub struct Row {
     pub read_bytes: u64,
     /// The card whose stage uses it.
     pub stage: usize,
+}
+
+impl Row {
+    /// The segments card `card`'s load uploads: those on the card, and the ones its stage reads
+    /// on the host ([`Segment::read_in_place`]).
+    pub fn uploads(&self, card: usize) -> impl Iterator<Item = &Segment> {
+        self.segments.iter().filter(move |s| {
+            s.device == Device::Card(card) || (s.read_in_place() && self.stage == card)
+        })
+    }
 }
 
 /// A card's side of the plan.

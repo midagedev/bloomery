@@ -196,6 +196,14 @@ const CARD_DENSE: u64 = 5_505_584_640;
 // [derived: 5,505,584,640 B and the gaps to the next 512 end in the 2,626th granule,
 // 5,507,121,152 B, 190 granules (398,458,880 B) fewer than dense + rounding was.]
 const CARD_ROUNDING: u64 = 1_536_512;
+// PIN(2027-01-01): the token embedding in its card form [derived: 248,320 rows of 2,560 Q8_0
+// values, 80 blocks of 34 B each]. A plan that leaves routed experts on the host reads it there
+// (`SlabPlace::Yields`, `Segment::read_in_place`), in pinned pages the plan counts as the host's.
+const CARD_TABLE: u64 = 675_430_400;
+// PIN(2027-01-01): the card's dense part without that table, and its rounding [derived: 5,505,584,640
+// − 675,430,400 B; the gaps to the next 512 and the rest of the 2,304th granule, 4,831,838,208 B].
+const CARD_DENSE_LESS_TABLE: u64 = CARD_DENSE - CARD_TABLE;
+const CARD_ROUNDING_LESS_TABLE: u64 = 1_683_968;
 const HOST_EXPERTS: u64 = 77_017_907_200;
 // PIN(2026-09-28): the PLE table on the host, in the host set a load reads in, where the NVMe tier
 // held it [derived: 320,001,536 IQ4_NL rows of 160 values, 160 / 32 · 18 = 90 B a row; the bytes the
@@ -259,7 +267,10 @@ const KV_AT: [(u64, u64); 2] = [(4096, 263_718_608), (32_768, 990_381_776)];
 // planner on this tree holds 1,590,820 and 590,741; the pin is one fewer.
 // PIN(2027-01-01): the dense part's granules fall 398,458,880 B (CARD_ROUNDING), 15,564.8 positions
 // at 25,600 B: the planner on this tree holds 1,606,385 and 606,306; the pin is one fewer.
-const CARD_MAX_CTX: [(&str, u64); 2] = [("A6000", 1_606_384), ("3090", 606_305)];
+// PIN(2027-01-01): a plan whose card the token embedding does not fit reads it on the host
+// (CARD_TABLE), 675,282,944 B, 26,378.2 positions at 25,600 B: the planner on this tree holds
+// 1,632,763 and 632,684; the pin is one fewer.
+const CARD_MAX_CTX: [(&str, u64); 2] = [("A6000", 1_632_762), ("3090", 632_683)];
 // PIN(2026-09-28): the card's scratch, the m = 1 scratch and the ubatch walk's at 4,096
 // positions [derived: 64 MiB + place::ubatch_scratch_bytes(4096) = 67,108,864 + 4,096 ·
 // 668,277 + 32 MiB].
@@ -580,8 +591,10 @@ fn hw_qwen4exp_plan() {
             continue;
         };
         let (c, spec) = (&at.cards[0], &machine.cards[0]);
-        let fixed =
-            c.dense_bytes + c.expert_bytes + c.rounding_bytes + c.scratch_bytes + c.context_bytes;
+        // The token embedding is on the card at this context and read on the host at the boundary.
+        let dense_at_max = c.dense_bytes + c.rounding_bytes - (CARD_DENSE + CARD_ROUNDING)
+            + (CARD_DENSE_LESS_TABLE + CARD_ROUNDING_LESS_TABLE);
+        let fixed = dense_at_max + c.expert_bytes + c.scratch_bytes + c.context_bytes;
         let limit = at.usable_bytes(spec) - spec.margin_bytes;
         let kv = |ctx: u64| -> u64 {
             (0..n_layer)
@@ -601,7 +614,7 @@ fn hw_qwen4exp_plan() {
         let max = lo;
         let at_max = inputs
             .plan(&machine, (max, UBATCH_PLANNED.min(max)), &levers)
-            .is_ok();
+            .is_ok_and(|p| p.card_table_bytes() == CARD_TABLE);
         let past = matches!(
             inputs.plan(&machine, (max + 1, UBATCH_PLANNED.min(max + 1)), &levers),
             Err(PlaceError::Broken(v)) if v.iter().any(|x| matches!(x, Violation::CardOver { .. }))
@@ -846,182 +859,187 @@ type CardPlanRow = (&'static str, u64, bool, u64, u64, usize, u64, u64, u64);
 // 12,904 and the 3090's 4,600 -> 4,720. Each row's headroom stays within two granules of what it
 // was [derived: the planner on this tree over the file's tensor table printed the old rows exactly
 // with the dense part unpacked, and these with it packed].
+// PIN(2027-01-01): every row re-pinned for the token embedding read on the host (CARD_TABLE): the
+// card's dense part takes 675,282,944 B less of the same budget, which the spread fills with experts
+// and their granules, 178 to 247 experts more a row: the A6000's 4k U 4,096 row 12,904 -> 13,139 and
+// the 3090's 4,720 -> 4,943 [derived: the planner on this tree over the file's tensor table printed
+// the old rows exactly with the table kept on the card, and these with it on the host].
 const CARD_PLANS: [CardPlanRow; 16] = [
     (
         "A6000",
         4_096,
         false,
         4_096,
-        269,
-        40,
-        268,
-        40_438_886_400,
-        188_678_656,
+        274,
+        35,
+        273,
+        41_175_654_400,
+        127_341_056,
     ),
     (
         "A6000",
         4_096,
         false,
         512,
-        286,
-        19,
-        285,
-        42_931_097_600,
-        139_649_536,
+        291,
+        0,
+        290,
+        43_623_424_000,
+        122_753_536,
     ),
     (
         "A6000",
         4_096,
         true,
         4_096,
-        251,
-        14,
-        250,
-        37_650_841_600,
-        122_499_584,
+        255,
+        24,
+        254,
+        38_283_264_000,
+        167_604_736,
     ),
     (
         "A6000",
         4_096,
+        true,
+        512,
+        271,
+        30,
+        270,
+        40_708_505_600,
+        183_448_064,
+    ),
+    (
+        "A6000",
+        32_768,
+        false,
+        4_096,
+        269,
+        26,
+        268,
+        40_395_366_400,
+        171_528_704,
+    ),
+    (
+        "A6000",
+        32_768,
+        false,
+        512,
+        285,
+        44,
+        284,
+        42_857_984_000,
+        152_093_184,
+    ),
+    (
+        "A6000",
+        32_768,
+        true,
+        4_096,
+        250,
+        33,
+        249,
+        37_559_296_000,
+        98_849_280,
+    ),
+    (
+        "A6000",
+        32_768,
         true,
         512,
         267,
-        26,
+        7,
         266,
-        40_094_515_200,
-        119_910_912,
-    ),
-    (
-        "A6000",
-        32_768,
-        false,
-        4_096,
-        264,
-        36,
-        263,
-        39_674_470_400,
-        216_994_304,
-    ),
-    (
-        "A6000",
-        32_768,
-        false,
-        512,
-        280,
-        37,
-        279,
-        42_084_352_000,
-        248_197_632,
-    ),
-    (
-        "A6000",
-        32_768,
-        true,
-        4_096,
-        246,
-        2,
-        245,
-        36_860_416_000,
-        122_298_880,
-    ),
-    (
-        "A6000",
-        32_768,
-        true,
-        512,
-        262,
-        14,
-        261,
-        39_305_523_200,
-        114_082_304,
+        40_036_147_200,
+        58_888_704,
     ),
     (
         "3090",
         4_096,
         false,
         4_096,
-        99,
-        16,
+        103,
+        47,
+        102,
+        15_490_252_800,
+        210_711_040,
+    ),
+    (
+        "3090",
+        4_096,
+        false,
+        512,
+        120,
+        34,
+        119,
+        18_007_040_000,
+        137_105_920,
+    ),
+    (
+        "3090",
+        4_096,
+        true,
+        4_096,
+        85,
+        28,
+        84,
+        12_723_200_000,
+        125_637_120,
+    ),
+    (
+        "3090",
+        4_096,
+        true,
+        512,
+        101,
+        30,
+        100,
+        15_136_153_600,
+        151_671_296,
+    ),
+    (
+        "3090",
+        32_768,
+        false,
+        4_096,
         98,
-        14_792_294_400,
-        233_239_040,
+        44,
+        97,
+        14_728_396_800,
+        234_369_536,
     ),
     (
         "3090",
-        4_096,
+        32_768,
         false,
         512,
-        117,
-        0,
-        116,
-        17_449_369_600,
-        19_345_920,
+        115,
+        27,
+        114,
+        17_232_896_000,
+        177_246_720,
     ),
     (
         "3090",
-        4_096,
+        32_768,
         true,
         4_096,
         80,
-        38,
+        10,
         79,
-        12_002_304_000,
-        171_102_720,
+        11_915_776_000,
+        138_240_512,
     ),
     (
         "3090",
-        4_096,
+        32_768,
         true,
         512,
         96,
-        38,
+        19,
         95,
-        14_409_113_600,
-        203_280_896,
-    ),
-    (
-        "3090",
-        32_768,
-        false,
-        4_096,
-        94,
-        35,
-        93,
-        14_099_046_400,
-        192_483_840,
-    ),
-    (
-        "3090",
-        32_768,
-        false,
-        512,
-        110,
-        47,
-        109,
-        16_543_232_000,
-        189_383_168,
-    ),
-    (
-        "3090",
-        32_768,
-        true,
-        4_096,
-        76,
-        12,
-        75,
-        11_320_217_600,
-        58_368_512,
-    ),
-    (
-        "3090",
-        32_768,
-        true,
-        512,
-        92,
-        14,
-        91,
-        13_733_171_200,
-        88_596_992,
+        14_350_233_600,
+        142_770_688,
     ),
 ];
 // PIN(2026-09-28): the routed stacks no card expert kernel of the program reads, which keep their
@@ -1199,7 +1217,8 @@ fn hw_qwen4exp_card_plan() {
             0
         };
         let figures = [
-            ("card dense", c.dense_bytes, CARD_DENSE),
+            ("card dense", c.dense_bytes, CARD_DENSE_LESS_TABLE),
+            ("table read in place", plan.card_table_bytes(), CARD_TABLE),
             ("card experts", c.expert_bytes, experts),
             ("card rounding", c.rounding_bytes, rounding),
             ("card kv", c.kv_bytes, kv),
@@ -1210,7 +1229,11 @@ fn hw_qwen4exp_card_plan() {
                 HOST_EXPERTS - experts,
             ),
             ("card scratch", c.scratch_bytes, card_scratch_at(u)),
-            ("host tables", plan.host.table_bytes, HOST_TABLES),
+            (
+                "host tables",
+                plan.host.table_bytes,
+                HOST_TABLES + CARD_TABLE,
+            ),
             ("nvme", plan.nvme_bytes, 0),
         ];
         let bytes_ok = figures.iter().all(|&(_, g, w)| g == w);
@@ -1246,8 +1269,9 @@ fn hw_qwen4exp_card_plan() {
         // PIN(2026-10-15): the floor holds the stage rope table, 64 f32 a position, 256 B at
         // 4,096 positions (1,048,576 B), beside the cache.
         let stage = inputs.kv.stage_position_bytes(KV_AT[0].0);
-        let floor = CARD_DENSE
-            + CARD_ROUNDING
+        // The floor of a card that reads the token embedding on the host, below which no plan fits.
+        let floor = CARD_DENSE_LESS_TABLE
+            + CARD_ROUNDING_LESS_TABLE
             + KV_AT[0].1
             + CONTEXT
             + scratch_at(place::UBATCH_PLANNED)
@@ -1317,19 +1341,17 @@ const Q3: &str = "/data/moved/models/Qwen3.8-Flash-Next-UD-Q3_K_XL/Qwen3.8-Flash
 // in 2-byte words, 39,321,600 B (CARD_DENSE); the file's other tensors are the Q4 file's].
 const CARD_DENSE_Q3: u64 = 5_351_626_240;
 const HOST_EXPERTS_Q3: u64 = 55_823_564_800;
-// PIN(2026-10-06): the dense part's granules at no expert [derived: CARD_ROUNDING's heap walk
-// over the Q3 file's dense uploads, the head's smaller buffer].
-// PIN(2026-10-21): 397,191,680 -> 398,764,544: the dense part's granules fall the same 18 (dense +
-// rounding 5,788,139,520 -> 5,750,390,784 B), the rounding gains 1,572,864 B as CARD_ROUNDING does.
-// PIN(2027-01-01): 398,764,544 -> 305,664: the dense part is one allocation (CARD_ROUNDING), here
-// 2,552 granules, 5,351,931,904 B, again 190 fewer [derived: CARD_DENSE_Q3 to the next granule].
-const CARD_ROUNDING_Q3: u64 = 305_664;
+// PIN(2027-01-01): that dense part without the token embedding, the Q4 file's table (CARD_TABLE),
+// and its rounding, one allocation as CARD_ROUNDING's [derived: 5,351,626,240 − 675,430,400 B to the
+// end of the 2,230th granule, 4,676,648,960 B].
+const CARD_DENSE_Q3_LESS_TABLE: u64 = CARD_DENSE_Q3 - CARD_TABLE;
+const CARD_ROUNDING_Q3_LESS_TABLE: u64 = 453_120;
 
 // PIN(2026-10-06): the card rule's plan of the Q3 file (`hw_qwen4exp_card_plan`'s clauses over
 // it, every stack a card type since `card_routed` reads the i-quants) [derived by a replica that
 // first reproduced all sixteen CARD_PLANS rows of the Q4 file exactly, then replayed the spread
 // over the same 48 layers with the per-layer expert bytes 2,176,000 / 2,995,200 / 3,481,600 B,
-// each stack in whole 2 MiB granules past CARD_DENSE_Q3 + CARD_ROUNDING_Q3, within CARD_PLANS'
+// each stack in whole 2 MiB granules past the dense part's, within CARD_PLANS'
 // own budgets: the machine terms are none of the file's — the same usable, cache, context,
 // scratch and route scratch, margin and draft reserve, the draft's own plan unchanged beside the
 // target (it borrows the target's matrices)]. PIN(2026-10-07): the draft reserve the spread fills
@@ -1388,185 +1410,188 @@ const CARD_ROUNDING_Q3: u64 = 305_664;
 // experts a row (the A6000's 4k U 4,096 row 344 on the first 15 -> 9: layers 9 to 14, 6 · 2,176,000
 // B of experts, the rounding up 473,088 B) [derived: the draft-false rows hold; the planner on this
 // tree over the Q3 file's headers printed the eight draft rows, as the box's log did].
-// PIN(2027-01-01): every row re-pinned for the dense part in one allocation (CARD_ROUNDING_Q3),
+// PIN(2027-01-01): every row re-pinned for the dense part in one allocation (CARD_ROUNDING),
 // 398,458,880 B less of the same budget [derived: as CARD_PLANS, the old rows exactly with the dense
 // part unpacked and these with it packed].
+// PIN(2027-01-01): every row re-pinned for the token embedding read on the host (CARD_TABLE), 231 to
+// 323 experts more a row [derived: as CARD_PLANS, the old rows exactly with the table kept on the
+// card and these with it on the host].
 const CARD_PLANS_Q3: [CardPlanRow; 16] = [
     (
         "A6000",
         4_096,
         false,
         4_096,
-        374,
-        4,
-        373,
-        40_678_348_800,
-        103_174_656,
+        378,
+        43,
+        377,
+        41_200_972_800,
+        251_786_752,
     ),
     (
         "A6000",
         4_096,
+        false,
+        512,
+        402,
+        21,
+        401,
+        43_769_011_200,
+        129_027_584,
+    ),
+    (
+        "A6000",
+        4_096,
+        true,
+        4_096,
+        353,
+        19,
+        352,
+        38_422_169_600,
+        180_560_384,
+    ),
+    (
+        "A6000",
+        4_096,
+        true,
+        512,
+        375,
+        40,
+        374,
+        40_867_353_600,
+        176_461_312,
+    ),
+    (
+        "A6000",
+        32_768,
+        false,
+        4_096,
+        372,
+        40,
+        371,
+        40_540_262_400,
+        180_591_104,
+    ),
+    (
+        "A6000",
+        32_768,
         false,
         512,
         395,
-        35,
+        21,
         394,
-        43_037_081_600,
-        185_526_784,
+        43_005_798_400,
+        158_237_184,
     ),
     (
         "A6000",
-        4_096,
+        32_768,
         true,
         4_096,
-        347,
-        2,
-        346,
-        37_728_870_400,
-        194_234_880,
+        345,
+        46,
+        344,
+        37_609_497_600,
+        200_508_928,
     ),
     (
         "A6000",
-        4_096,
+        32_768,
         true,
         512,
-        369,
-        11,
         368,
-        40_149_248_000,
-        219_136_512,
-    ),
-    (
-        "A6000",
-        32_768,
-        false,
-        4_096,
+        28,
         367,
-        7,
-        366,
-        39_922_483_200,
-        125_037_056,
-    ),
-    (
-        "A6000",
-        32_768,
-        false,
-        512,
-        388,
-        34,
-        387,
-        42_271_692_800,
-        216_912_384,
-    ),
-    (
-        "A6000",
-        32_768,
-        true,
-        4_096,
-        340,
-        18,
-        339,
-        37_002_598_400,
-        131_977_728,
-    ),
-    (
-        "A6000",
-        32_768,
-        true,
-        512,
-        362,
-        27,
-        361,
-        39_420_851_200,
-        152_712_704,
+        40_077_209_600,
+        173_881_856,
     ),
     (
         "3090",
         4_096,
+        false,
+        4_096,
+        144,
+        32,
+        143,
+        15_663_923_200,
+        190_999_040,
+    ),
+    (
+        "3090",
+        4_096,
+        false,
+        512,
+        168,
+        4,
+        167,
+        18_218_086_400,
+        77_920_768,
+    ),
+    (
+        "3090",
+        4_096,
+        true,
+        4_096,
+        118,
+        43,
+        117,
+        12_853_068_800,
+        145_532_416,
+    ),
+    (
+        "3090",
+        4_096,
+        true,
+        512,
+        141,
+        23,
+        140,
+        15_316_428_800,
+        125_354_496,
+    ),
+    (
+        "3090",
+        32_768,
         false,
         4_096,
         138,
-        37,
+        23,
         137,
-        15_020_620_800,
-        158_871_040,
+        14_989_337_600,
+        129_484_288,
     ),
     (
         "3090",
-        4_096,
+        32_768,
         false,
         512,
         161,
-        19,
+        5,
         160,
-        17_488_332_800,
-        132_243_968,
+        17_457_868_800,
+        104_135_168,
     ),
     (
         "3090",
-        4_096,
+        32_768,
         true,
         4_096,
-        112,
-        17,
         111,
-        12_141_491_200,
-        183_776_768,
+        29,
+        110,
+        12_058_572_800,
+        149_402_112,
     ),
     (
         "3090",
-        4_096,
+        32_768,
         true,
         512,
         134,
-        38,
+        10,
         133,
-        14_586_675_200,
-        179_677_696,
-    ),
-    (
-        "3090",
-        32_768,
-        false,
-        4_096,
-        131,
-        38,
-        130,
-        14_259_584_000,
-        183_807_488,
-    ),
-    (
-        "3090",
-        32_768,
-        false,
-        512,
-        154,
-        19,
-        153,
-        16_725_120_000,
-        161_453_568,
-    ),
-    (
-        "3090",
-        32_768,
-        true,
-        4_096,
-        104,
-        44,
-        103,
-        11_328_819_200,
-        203_725_312,
-    ),
-    (
-        "3090",
-        32_768,
-        true,
-        512,
-        128,
-        15,
-        127,
-        13_881_625_600,
-        87_809_536,
+        14_524_928_000,
+        122_034_688,
     ),
 ];
 
@@ -1725,7 +1750,8 @@ fn hw_qwen4exp_q3_card_plan() {
             0
         };
         let figures = [
-            ("card dense", c.dense_bytes, CARD_DENSE_Q3),
+            ("card dense", c.dense_bytes, CARD_DENSE_Q3_LESS_TABLE),
+            ("table read in place", plan.card_table_bytes(), CARD_TABLE),
             ("card experts", c.expert_bytes, experts),
             ("card rounding", c.rounding_bytes, rounding),
             ("card kv", c.kv_bytes, kv),
@@ -1736,7 +1762,11 @@ fn hw_qwen4exp_q3_card_plan() {
                 HOST_EXPERTS_Q3 - experts,
             ),
             ("card scratch", c.scratch_bytes, card_scratch_at(u)),
-            ("host tables", plan.host.table_bytes, HOST_TABLES),
+            (
+                "host tables",
+                plan.host.table_bytes,
+                HOST_TABLES + CARD_TABLE,
+            ),
             ("nvme", plan.nvme_bytes, 0),
         ];
         let bytes_ok = figures.iter().all(|&(_, g, w)| g == w);
@@ -1771,8 +1801,8 @@ fn hw_qwen4exp_q3_card_plan() {
         // PIN(2026-10-15): the floor holds the stage rope table, 64 f32 a position, 256 B at
         // 4,096 positions (1,048,576 B), beside the cache.
         let stage = inputs.kv.stage_position_bytes(KV_AT[0].0);
-        let floor = CARD_DENSE_Q3
-            + CARD_ROUNDING_Q3
+        let floor = CARD_DENSE_Q3_LESS_TABLE
+            + CARD_ROUNDING_Q3_LESS_TABLE
             + KV_AT[0].1
             + CONTEXT
             + scratch_at(place::UBATCH_PLANNED)
@@ -1897,7 +1927,11 @@ type BpRow = (u64, usize, u64, u64, usize, u64, u64, u64);
 // 36), both cards 419 on the first 19 and 418 on the rest (was 416 on the first 24). The stage's dense part is one allocation
 // (CARD_ROUNDING), 398,458,880 B less of its budget; the tier holds no dense tensor and keeps its
 // 7,236 experts, its bytes and rounding, on other layers [derived: as CARD_PLANS].
-const BP_PLAIN: BpRow = (268, 31, 267, 419, 19, 7_236, 22_676_889_600, 146_415_616);
+// PIN(2027-01-01): the A6000 274 on the first layer and 273 on the rest, both cards
+// 424 on the first 37 layers and 423 on the rest: the stage reads the token embedding on the host
+// (CARD_TABLE). The tier holds no dense tensor and keeps its 7,236 experts, on other layers, whose
+// stacks are 512,000 B smaller together [derived: as CARD_PLANS].
+const BP_PLAIN: BpRow = (274, 1, 273, 424, 37, 7_236, 22_676_377_600, 146_927_616);
 
 /// Plan (b′) of the Qwen3.8 file without the draft (`place::machine_bp`,
 /// `plan_with` under `Experts::Card`): the A6000's counts and card bytes

@@ -22,7 +22,7 @@ use model::placement::{CardFormat, Device, ExpertList, Format, ModelTensor, Plan
 
 use crate::GpuError;
 use crate::upload::UploadRing;
-use crate::weights::{CardOf, Slab, StackRooms, TensorPart, Weights, part_format_as};
+use crate::weights::{CardOf, HostTable, Slab, StackRooms, TensorPart, Weights, part_format_as};
 
 /// What the errors name.
 const WHAT: &str = "parts::load";
@@ -71,13 +71,17 @@ fn load_plan<S: Source + Sync>(
         }
     }
     stream.context().bind_to_thread()?;
-    let slab = placed
-        .map(|(plan, card)| Slab::of_card(stream, plan.model, &plan.rows, card))
-        .transpose()?
-        .flatten();
-    let mut weights = Weights::staging(rooms, slab);
+    let (slab, table) = match placed {
+        Some((plan, card)) => (
+            Slab::of_card(stream, plan.model, &plan.rows, card)?,
+            HostTable::of_card(stream, plan.model, &plan.rows, card)?,
+        ),
+        None => (None, None),
+    };
+    let mut weights = Weights::staging(rooms, slab, table);
     // Dropped before the staged device buffers: draining the ring protects refused loads.
     let mut ring = UploadRing::new(stream, plan.upload_bytes)?;
+    ring.writes_on_host(weights.host_page());
     ring.report_load(plan.upload_bytes);
     let live = || host_available_read().map_err(refused);
     let read = read_staged(source, plan, live, release, |_, part| {
@@ -664,7 +668,14 @@ impl OnCard {
             model
                 .tensors
                 .get(row.tensor)
-                .map(|t| (t, row.segments.as_slice(), model.experts_of(t)))
+                .map(|t| {
+                    // A table a stage's card reads on the host is that card's load's alone.
+                    let segments = match row.segments.as_slice() {
+                        [s] if s.read_in_place() && row.stage != card => &[],
+                        segments => segments,
+                    };
+                    (t, segments, model.experts_of(t))
+                })
                 .ok_or_else(|| refused(format!("a placement row names tensor {}", row.tensor)))
         });
         OnCard::of_rows(rows, card, in_place)
@@ -693,7 +704,7 @@ impl OnCard {
                 [] => {
                     skipped.insert(t.name.clone());
                 }
-                [s] if s.device == Device::Card(card) => {
+                [s] if s.device == Device::Card(card) || s.read_in_place() => {
                     let Format::Card(format) = s.format else {
                         return Err(refused(format!(
                             "{} is on the card as {}",

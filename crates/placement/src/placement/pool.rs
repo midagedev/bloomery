@@ -6,7 +6,7 @@ use super::machine::{
 use super::planner::{PlanLevers, capped};
 use super::refusal::{PlacementError, Violation};
 use super::room::{row_cache_reserve, row_read};
-use super::rule::card_heaps;
+use super::rule::{card_heaps, yields};
 use super::table::{CardTotals, HostTotals, Plan, Row, Segment};
 use super::workstation;
 use bloomery_levers::KvHost;
@@ -567,6 +567,15 @@ impl Plan<'_> {
                                 card: cards.get(c).map_or(format!("#{c}"), |k| k.name.clone()),
                             });
                         }
+                    }
+                    Device::Host if s.read_in_place() && !yields(model, t) => {
+                        out.push(Violation::Segments {
+                            tensor: t.name.clone(),
+                            detail: format!(
+                                "on the host as {}, which its program reads on a card alone",
+                                s.format
+                            ),
+                        });
                     }
                     Device::Host | Device::Nvme | Device::Unused => {}
                 }

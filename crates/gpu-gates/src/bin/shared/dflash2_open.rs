@@ -523,7 +523,7 @@ fn host_embed_from_model<B: ChainBody>(
     let name = arch_names::token_embd();
     match m.weights().get(&name) {
         Some(DevWeight::Bf16 { w, k }) if *k == n_embd && w.rows() == n_vocab => {
-            let words = to_host(m.gpu().stream(), w.buf())?;
+            let words = m.weights().to_host(m.gpu().stream(), w.buf())?;
             let mut bf16 = Vec::with_capacity(words.len() * 2);
             for word in words {
                 bf16.push(word as u16);
@@ -536,8 +536,8 @@ fn host_embed_from_model<B: ChainBody>(
             })
         }
         Some(DevWeight::Q8_0 { qs, d, k }) if *k == n_embd && d.rows() == n_vocab => {
-            let q_words = to_host(m.gpu().stream(), qs.buf())?;
-            let d_bits = to_host(m.gpu().stream(), d.buf())?;
+            let q_words = m.weights().to_host(m.gpu().stream(), qs.buf())?;
+            let d_bits = m.weights().to_host(m.gpu().stream(), d.buf())?;
             let mut bf16 = Vec::with_capacity(n_vocab * n_embd);
             for (bi, &scale_bits) in d_bits.iter().enumerate() {
                 let scale = gguf::quant::half_to_f32(scale_bits);
@@ -558,8 +558,8 @@ fn host_embed_from_model<B: ChainBody>(
         Some(DevWeight::Nvfp4 { qs, e, k, scale, .. })
             if *k == n_embd && qs.rows() == n_vocab && n_embd.is_multiple_of(NV_BLOCK_VALUES) =>
         {
-            let q_words = to_host(m.gpu().stream(), qs.buf())?;
-            let e_words = to_host(m.gpu().stream(), e.buf())?;
+            let q_words = m.weights().to_host(m.gpu().stream(), qs.buf())?;
+            let e_words = m.weights().to_host(m.gpu().stream(), e.buf())?;
             Ok(HostEmbed {
                 rows: n_vocab,
                 cols: n_embd,

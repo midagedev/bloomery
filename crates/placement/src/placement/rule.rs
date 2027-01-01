@@ -8,7 +8,7 @@ use super::machine::{
     Card, Device, ExpertList, Format, Heap, Machine, ModelTensor, ModelTensors, allocator_bytes,
 };
 use super::refusal::{PlacementError, Violation};
-use super::slab::{DenseSlab, SlabRule};
+use super::slab::{DenseSlab, SlabPlace, SlabRule};
 use super::table::{Row, Segment};
 use super::{CardFormat, Role};
 use crate::kernels;
@@ -23,6 +23,8 @@ pub(super) struct Stages {
     pub(super) of_layer: Vec<usize>,
     pub(super) head: Option<usize>,
     pub(super) embedding: Option<usize>,
+    /// The stage's card reads the token embedding on the host ([`Segment::read_in_place`]).
+    pub(super) embedding_in_place: bool,
     /// The host runs the stage: no stage card is in the plan.
     pub(super) host: bool,
 }
@@ -39,6 +41,7 @@ impl Stages {
                 of_layer: vec![0; layers],
                 head: None,
                 embedding: None,
+                embedding_in_place: false,
                 host: true,
             });
         }
@@ -94,6 +97,7 @@ impl Stages {
             of_layer,
             head,
             embedding,
+            embedding_in_place: false,
             host: false,
         })
     }
@@ -110,6 +114,15 @@ impl Stages {
             (_, Some(_)) => Ok(self.of_layer[layer_of(t, layers)?]),
         }
     }
+}
+
+/// Whether `t` is a token embedding `model`'s program also reads where the host holds it
+/// ([`SlabPlace::Yields`]).
+pub(super) fn yields(model: &ModelTensors, t: &ModelTensor) -> bool {
+    t.role == Role::TokenEmbedding
+        && model
+            .dense_slab
+            .is_some_and(|rule| rule(t) == SlabPlace::Yields)
 }
 
 /// `t`, which `stages`' stage runs whole, as a segment: on the stage card in
@@ -364,10 +377,18 @@ pub(super) fn place_whole(
             ),
         },
         Role::TokenEmbedding => match stages.embedding {
-            Some(card) => (
-                card_segment(model, t, card, rows_of(t), None)?,
-                gathered(t)?,
-            ),
+            Some(card) => {
+                let on_card = card_segment(model, t, card, rows_of(t), None)?;
+                let segment = Segment {
+                    device: if stages.embedding_in_place && yields(model, t) {
+                        Device::Host
+                    } else {
+                        on_card.device
+                    },
+                    ..on_card
+                };
+                (segment, gathered(t)?)
+            }
             None => (
                 in_place(Device::Host, Format::HostFile, None, t.file_bytes),
                 gathered(t)?,

@@ -2320,6 +2320,122 @@ mod tests {
         }
     }
 
+    /// The embedding a load leaves on the host is the card's table bit for bit to the lookup, in
+    /// each of its forms (one plane of blocks, two planes, two planes and a scale): the card takes
+    /// no byte of it, its planes read back as the card's, and a weight that lies there is not
+    /// moved out of the set. Mutant: the ring copies nothing into the host's page, whose rows are
+    /// then zeros.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_table_read_on_the_host_is_the_cards_bit_for_bit() {
+        use ::model::placement::{
+            Device, ModelTensor, ModelTensors, Role, Row, SlabPlace, whole_on_card,
+        };
+        const NAME: &str = "token_embd.weight";
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let kernels = Q38Kernels::load(gpu.context()).expect("the kernels");
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let one = |ty: gguf::GgmlType, k: usize, rng: &mut Rng| {
+            let bytes = (k as u64 / ty.blck_size().expect("a block"))
+                * ty.type_size().expect("a size")
+                * ROWS as u64;
+            let bytes: Vec<u8> = (0..bytes).map(|_| (rng.next() >> 56) as u8).collect();
+            vec![(NAME.to_string(), vec![k as u64, ROWS as u64], ty, bytes)]
+        };
+        let nvfp4 = nvfp4_random(ROWS, K, &mut rng);
+        // IQ3_S rows are whole words from two super-blocks of 110 bytes.
+        for (tag, k, tensors) in [
+            (
+                "table-iq3s",
+                2 * K,
+                one(gguf::GgmlType::IQ3_S, 2 * K, &mut rng),
+            ),
+            ("table-q8", K, one(gguf::GgmlType::Q8_0, K, &mut rng)),
+            (
+                "table-nvfp4",
+                K,
+                nvfp4_tensors("token_embd", (ROWS, K), nvfp4, SCALE).to_vec(),
+            ),
+        ] {
+            let path = write_file(tag, &tensors);
+            let dir = path.parent().expect("the file's directory").to_path_buf();
+            let split = Split::open(&path).expect("the file opens");
+            let (_, info) = split.find(NAME).expect("the table");
+            let model = ModelTensors {
+                tensors: vec![ModelTensor {
+                    name: NAME.to_string(),
+                    shard: 0,
+                    layer: None,
+                    role: Role::TokenEmbedding,
+                    ty: info.ty,
+                    dims: info.dims.clone(),
+                    file_bytes: info.nbytes,
+                    gathered_rows: Some(1),
+                }],
+                layers: 1,
+                experts: 1,
+                experts_used: 1,
+                bf16_words: |_| false,
+                dense_slab: Some(|_| SlabPlace::Yields),
+            };
+            let mut row = whole_on_card(0, &model.tensors[0], 0, &model).expect("a row");
+            let load = |row: &Row| {
+                Weights::load_rows(stream, &split, &model, std::slice::from_ref(row), 0)
+                    .expect("the load")
+            };
+            let on_card = load(&row);
+            row.segments[0].device = Device::Host;
+            let mut on_host = load(&row);
+            assert!(on_card.resident_bytes() > 0, "{tag}");
+            assert_eq!(on_host.resident_bytes(), 0, "{tag}: no byte on the card");
+
+            let ids: Vec<u32> = (0..ROWS as u32).rev().collect();
+            let ids_dev = DeviceBuffer::from_host(stream, &ids).expect("ids");
+            let pos0 = DeviceBuffer::from_host(stream, &[0u32]).expect("pos0");
+            let rows = |w: &Weights| {
+                let mut y = DeviceBuffer::<f32>::zeroed(stream, ROWS * k).expect("y");
+                let mut pos = DeviceBuffer::<u32>::zeroed(stream, ROWS).expect("pos");
+                let mut n_keys = DeviceBuffer::<u32>::zeroed(stream, ROWS).expect("n_keys");
+                let io = EmbedIo {
+                    ids: &ids_dev,
+                    pos0: &pos0,
+                    first: 0,
+                    width: k,
+                    y: &mut y,
+                    pos: &mut pos,
+                    n_keys: &mut n_keys,
+                };
+                kernels
+                    .enqueue_embed_lookup(&gpu, "hw_table", (w, NAME), io)
+                    .expect("the lookup");
+                let y = y.to_host_vec(stream).expect("y");
+                y.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            let (card, host) = (rows(&on_card), rows(&on_host));
+            assert!(card.iter().any(|&b| b << 1 != 0), "{tag}: rows of values");
+            assert!(card == host, "{tag}: the rows of the host's table differ");
+
+            let plane = |w: &Weights| match w.get(NAME) {
+                Some(DevWeight::KQuant { w: p, .. }) => w.to_host(stream, p.buf()),
+                Some(DevWeight::Q8_0 { qs, .. } | DevWeight::Nvfp4 { qs, .. }) => {
+                    w.to_host(stream, qs.buf())
+                }
+                _ => panic!("{tag}: a resident table"),
+            };
+            assert_eq!(
+                plane(&on_host).expect("the host's plane"),
+                plane(&on_card).expect("the card's plane"),
+                "{tag}"
+            );
+            let taken =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_host.take(NAME)));
+            assert!(taken.is_err(), "{tag}: a view is not taken out of its set");
+            drop((on_card, on_host));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A planes table that is no NVFP4 weight, or whose width is not the unit's, is refused by
     /// name before any launch.
     #[test]

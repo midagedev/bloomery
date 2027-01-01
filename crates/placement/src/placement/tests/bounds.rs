@@ -1266,6 +1266,7 @@ fn a_host_need_is_held_by_page_class() {
             (PageClass::Pinned, PageClass::Pinned),
             (PageClass::Pinned, PageClass::Pinned),
             (PageClass::Pinned, PageClass::Pinned),
+            (PageClass::Pinned, PageClass::Pinned),
             (PageClass::Cache, PageClass::Cache),
             (PageClass::Cache, PageClass::Cache),
             (PageClass::Cache, PageClass::Locked),

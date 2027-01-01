@@ -21,6 +21,10 @@ use super::table::Row;
 pub enum SlabPlace {
     /// Resident as loaded for the life of the load.
     Resident,
+    /// A row-gathered table the program's kernels also read where the host holds it
+    /// ([`super::table::Segment::read_in_place`]): on the card as [`SlabPlace::Resident`] is, unless leaving the
+    /// card puts more routed experts on the cards.
+    Yields,
     /// Rows of a joint weight the program makes of the layer's tensors after the load: the part
     /// `at` (0 first) of its layer's joint `joint`. The parts lie end to end in the slab, so the
     /// joint is those bytes and no copy.
@@ -113,7 +117,7 @@ impl DenseSlab {
         };
         for (i, (t, _, buffers)) in uploads.iter().enumerate() {
             match rule(t) {
-                SlabPlace::Resident => {
+                SlabPlace::Resident | SlabPlace::Yields => {
                     let place = buffers
                         .iter()
                         .map(|&b| slab.cut(SLAB_ALIGN, b))

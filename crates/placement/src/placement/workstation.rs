@@ -1692,6 +1692,9 @@ pub enum NeedTerm {
     /// The row-gathered tables the host holds ([`HostNeed::tables`]): the
     /// same mapping as the experts.
     Tables,
+    /// The token embedding a card reads on the host ([`super::table::Segment::read_in_place`]),
+    /// a part of [`HostNeed::tables`] in an allocation of its own.
+    CardTable,
     /// The cards' pinned ring buffers and load-time upload staging ([`HostNeed::shadows`]).
     Shadows,
     /// The expert tier's prompt batch rows and places
@@ -1728,9 +1731,10 @@ pub enum NeedTerm {
 
 impl NeedTerm {
     /// Every term, in the order [`HostNeed::classes`] adds them.
-    pub const ALL: [NeedTerm; 14] = [
+    pub const ALL: [NeedTerm; 15] = [
         NeedTerm::Experts,
         NeedTerm::Tables,
+        NeedTerm::CardTable,
         NeedTerm::Shadows,
         NeedTerm::TierRows,
         NeedTerm::Checkpoints,
@@ -1756,7 +1760,8 @@ impl NeedTerm {
                     PageClass::Cache
                 }
             }
-            NeedTerm::Shadows
+            NeedTerm::CardTable
+            | NeedTerm::Shadows
             | NeedTerm::TierRows
             | NeedTerm::Checkpoints
             | NeedTerm::PointRows
@@ -1895,7 +1900,19 @@ impl HostNeed {
                 ),
             })?;
         add(NeedTerm::Experts, self.experts);
-        add(NeedTerm::Tables, self.tables);
+        let in_place = plan.card_table_bytes();
+        add(
+            NeedTerm::Tables,
+            self.tables
+                .checked_sub(in_place)
+                .ok_or_else(|| NeedClassError::NotThePlans {
+                    why: format!(
+                        "its tables hold {} B, the ones a card reads in place {in_place} B",
+                        self.tables
+                    ),
+                })?,
+        );
+        add(NeedTerm::CardTable, in_place);
         add(NeedTerm::Shadows, self.shadows);
         add(NeedTerm::RowCache, rows);
         add(NeedTerm::RunAhead, window);
