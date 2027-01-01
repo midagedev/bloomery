@@ -45,8 +45,8 @@
 //! - the selecting layer's rows the prefill flash while `qsa::scored` says a
 //!   row selects nothing (every key below its count), the selection and the
 //!   prefill flash over each row's list in runs of the arena's selection rows
-//!   (`scratch38::select_run`: as many as the plan's selection bytes hold at
-//!   the load's cache) from the first row that selects; the pool pass over every row first, so a pool some row of the
+//!   (`scratch38::select_run`: of the counts the plan's selection bytes hold at
+//!   the load's cache, the one that fills the attention launch's waves best) from the first row that selects; the pool pass over every row first, so a pool some row of the
 //!   unit completes is written before any row selects; both flashes store
 //!   each value under its sigmoid gate (the `_gated` entries, the out gate
 //!   in the flash's store);
@@ -1336,7 +1336,7 @@ impl RouteX {
 }
 
 /// One GEMM batch of a route pass over `map` — the batch's places, a
-/// host-mapped row of a landing batch ([`LandBatch`]) or the card's own map
+/// card row of a landing batch ([`LandBatch`]) or the card's own map
 /// copy for the whole of a pass nothing batched — with the engine stream
 /// `stream` waiting `wait` first (the batch's landed event; `None` for a
 /// batch nothing lands in): the places into `sel`, `geo::N_USED + 1` columns

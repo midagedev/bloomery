@@ -58,6 +58,7 @@ use bloomery_gpu::host::bulk_layers::Seats;
 use bloomery_gpu::host::served::TierBody as _;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::kv_format::KvQ8;
+use bloomery_gpu::qsa;
 use bloomery_gpu::{ElasticBody as _, GpuError, KvRoomBody as _};
 use bloomery_gpu_gates::tier::{self, Tag, Tier};
 use bloomery_gpu_gates::{ARMS_MAX_DLOGIT, GateError, prose_ids, verdict};
@@ -941,16 +942,30 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
 /// Key/value heads of a selecting store. An f16 plane holds one head's [`CTX`] rows behind the other's.
 const KV_HEADS: usize = 2;
 
-/// Whether two stores hold the same bits, a selecting store's K/V those of the prompt's rows alone, in each
-/// head's part of the plane: the rows past them are what the pages held, and its rings are read by the next
-/// rows.
+/// Whether two stores hold the same bits: a selecting store's K/V those of the prompt's rows alone, in each
+/// head's part of the plane, its pooled keys those of the prompt's pools, one behind the other, and its key
+/// ring whole. What lies past the rows and the pools is what the pages held.
 fn same_rows(ours: &Store38Host, want: &Store38Host) -> bool {
-    let Store38Host::Qsa { k, v, .. } = ours else {
+    let Store38Host::Qsa { k, v, ring, pooled } = ours else {
         return ours.same_bits(want);
     };
-    let Store38Host::Qsa { k: wk, v: wv, .. } = want else {
+    let Store38Host::Qsa {
+        k: wk,
+        v: wv,
+        ring: wring,
+        pooled: wpooled,
+    } = want
+    else {
         return false;
     };
+    let pools = pooled.len() / (CTX / qsa::POOL) * (IDS / qsa::POOL);
+    if pools == 0
+        || pooled.len() != wpooled.len()
+        || pooled[..pools] != wpooled[..pools]
+        || ring != wring
+    {
+        return false;
+    }
     [(k, wk), (v, wv)].into_iter().all(|(a, b)| {
         let head = a.len() / KV_HEADS;
         let rows = head / CTX * IDS;
