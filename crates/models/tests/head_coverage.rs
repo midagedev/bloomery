@@ -5,6 +5,9 @@
 //! grows ([`break_even`]); this gate holds the miss rate of every held-out set under it. A set is one file of
 //! token ids under `tests/data/head-holdout/`; the texts it came from were not an input of the build that picked
 //! the list (`build-sources.txt` names every input, and this gate refuses a held-out item the build read).
+//!
+//! The list that leads the shipped one is held to the sets it scores alone: English, code and Korean. What becomes of the
+//! others, which the head leaves it for, is `crates/model/tests/head_switch.rs`'s.
 
 use std::collections::HashSet;
 use std::fs;
@@ -12,10 +15,15 @@ use std::path::{Path, PathBuf};
 
 use models::headpick::break_even;
 
-/// The directory the model crate keeps its built-in row lists in, and the one it ships (`head_list.rs`'s
-/// `SHIPPED.path`). The paths are whole literals so that `just affected` selects this gate for a change to them.
+/// The directory the model crate keeps its built-in row lists in, the one it ships (`head_list.rs`'s
+/// `SHIPPED.path`) and the one that leads it (`LEAD.path`). The paths are whole literals so that `just affected`
+/// selects this gate for a change to them.
 const LIST_DIR: &str = "../../crates/model/data";
 const SHIPPED_LIST: &str = "../../crates/model/data/mtp-head-rows-qwen38-cjk-76000.txt";
+const LEAD_LIST: &str = "../../crates/model/data/mtp-head-rows-qwen38-cd-45829.txt";
+
+/// How the names of the sets the leading list scores begin.
+const LED: [&str; 3] = ["en-", "code-", "ko-"];
 
 /// The held-out sets and the build sources.
 const HOLDOUT_DIR: &str = "../../crates/models/tests/data/head-holdout";
@@ -120,7 +128,7 @@ fn parse_ids(path: &Path, lines: &[&str]) -> Vec<u32> {
         .collect()
 }
 
-/// The list the model crate ships.
+/// A list the model crate ships.
 struct List {
     /// The tokenizer digest its header names.
     sha: String,
@@ -129,9 +137,14 @@ struct List {
     ids: HashSet<u32>,
 }
 
-/// [`SHIPPED_LIST`], refused by name when [`LIST_DIR`] holds another list: the model crate ships one, so a second
-/// file is a list this gate does not read.
+/// [`SHIPPED_LIST`].
 fn shipped_list() -> List {
+    list(SHIPPED_LIST)
+}
+
+/// The list at `path`, one of the two this gate reads, refused by name when [`LIST_DIR`] holds another: the model
+/// crate ships these, so a third file is a list this gate does not read.
+fn list(path: &str) -> List {
     let dir = crate_dir().join(LIST_DIR);
     let mut found: Vec<String> = fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
@@ -143,18 +156,18 @@ fn shipped_list() -> List {
         })
         .collect();
     found.sort();
-    let want = Path::new(SHIPPED_LIST)
-        .file_name()
-        .expect("a file name")
-        .to_string_lossy()
-        .into_owned();
+    let mut want = [SHIPPED_LIST, LEAD_LIST].map(|p| {
+        let name = Path::new(p).file_name().expect("a file name");
+        name.to_string_lossy().into_owned()
+    });
+    want.sort();
     assert_eq!(
         found,
-        [want],
-        "{}: the one list this gate reads is {SHIPPED_LIST}",
+        want,
+        "{}: the lists this gate reads are {SHIPPED_LIST} and {LEAD_LIST}",
         dir.display()
     );
-    let path = crate_dir().join(SHIPPED_LIST);
+    let path = crate_dir().join(path);
     let text = read(&path);
     let lines: Vec<&str> = text.lines().collect();
     let first = lines
@@ -261,11 +274,25 @@ fn break_even_is_the_derived_one() {
 /// it, still gains from the reduced head.
 #[test]
 fn every_set_misses_less_than_the_break_even() {
-    let list = shipped_list();
+    under_break_even(&shipped_list(), |_| true);
+}
+
+/// The leading list is a part of the shipped one, and every set it scores misses less than its own, higher,
+/// break-even.
+#[test]
+fn the_leading_list_covers_its_sets() {
+    let (lead, shipped) = (list(LEAD_LIST), shipped_list());
+    assert_eq!((&lead.sha, lead.vocab), (&shipped.sha, shipped.vocab));
+    assert!(lead.ids.is_subset(&shipped.ids), "a part of the other list");
+    under_break_even(&lead, |set| LED.iter().any(|l| set.starts_with(l)));
+}
+
+/// Every held-out set `of` names misses less of `list` than its break-even.
+fn under_break_even(list: &List, of: impl Fn(&str) -> bool) {
     let q_star = break_even(list.ids.len(), list.vocab);
     println!("rows {}  break-even {q_star:.4}", list.ids.len());
     let mut over = Vec::new();
-    for h in holdouts(&list.sha) {
+    for h in holdouts(&list.sha).iter().filter(|h| of(h.name)) {
         let miss = h.ids.iter().filter(|id| !list.ids.contains(id)).count();
         let q = miss as f64 / h.ids.len() as f64;
         println!("{:<12} q = {q:.4}  ({miss} of {} ids)", h.name, h.ids.len());

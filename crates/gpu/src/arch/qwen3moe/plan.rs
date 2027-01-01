@@ -81,6 +81,14 @@ pub(super) fn beta_alpha_fold(d: &DeltaPlan) -> bool {
     d.qkv_ty == SiteTy::Q4K && input_fused(d)
 }
 
+/// Whether β and α of `d` are one stack of `2 · n_v` rows from the load on ([`beta_alpha`], the
+/// parts leaving the map), which every arm launches as one site: both in BF16, where a row's walk is
+/// longer than its bytes and the second projection's rows run beside the first's. The conv reads
+/// each part at the stack's pitch.
+pub(super) fn beta_alpha_stack(d: &DeltaPlan) -> bool {
+    d.beta_ty == SiteTy::Bf16 && d.alpha_ty == SiteTy::Bf16
+}
+
 /// The gemv arm's gate·up·SwiGLU of `f` at `m` rows in one launch: a routed FFN's always (the card
 /// kernel table's gate·up entry of its type), a dense FFN's Q4_K gate and up at one row. Past one
 /// row a dense FFN's gate and up are the m-column gemvs of `dispatch::site_gemv`, each reading its

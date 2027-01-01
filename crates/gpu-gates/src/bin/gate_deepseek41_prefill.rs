@@ -198,9 +198,9 @@
 //! every position's streams: the first routed experts as plain calls of the same
 //! ids move them, at most an eighth of a batch's positions too far off and no
 //! whole chunk of them ([`FFN_MOVE`]; damage to fewer is not seen), and with no
-//! residency machine the first attention of each kind, batch-wide there alone,
-//! as a bulk call with none batch-wide moves them, no position too far off
-//! ([`ATTN_MOVE`]); where the slots are lent each live one holds its expert's
+//! residency machine the first attention of each kind and every engram past
+//! layer 0, batch-wide there alone, as a bulk call with none batch-wide moves
+//! them, no position too far off ([`ATTN_MOVE`]); where the slots are lent each live one holds its expert's
 //! bytes before a step runs on it. Under a lever of more than 4,096 rows that
 //! call's layers join in two chunks, by the share's count. The decode oracle over the prose
 //! ids, then [`BULK_CASES`] as one call each and [`BULK_SPLIT`] as two, held
@@ -210,8 +210,10 @@
 //! host, by the lane's and the share's own counts, in a pass a lever's rows
 //! (under 2,048 of them two a call, the late layers without a row in the
 //! first); under a set `BLOOMERY_RESIDENCY` word that runs the machine, each
-//! call also borrowed slots of the experts' stacks and its pick moved experts
-//! after it, and every slot the residency ledger calls live then holds its
+//! call also borrowed slots of the experts' stacks and its pick moved experts,
+//! some of them under its last pass wherever it left a slot alone (mutant:
+//! `bulk_ends` keeping no policy, whose picks all wait for the pass's end), and
+//! every slot the residency ledger calls live then holds its
 //! expert's bytes of the file, read back from the card. The model's reset leaves
 //! the machine as it stands, so a call may find flips of earlier steps on their
 //! way into slots it borrows; one case makes that so: steps, a call that
@@ -221,8 +223,10 @@
 //! the next call refused, and after a reset the same call in the band. Then the
 //! split's second call failing in a pass without a fault, by an observer's error
 //! at a middle layer's attention seam and by a copy the lane cannot stage: the
-//! error by name, no poison, the model at the call's start, every live slot its
-//! expert's bytes, and with no reset the same call in the band. A copy's failure
+//! error by name, no poison, the model at the call's start with the experts the
+//! card held there (mutant: `bulk_close` keeping the moves of a call that
+//! failed), every live slot its expert's bytes, and with no reset the same call
+//! in the band. A copy's failure
 //! is planted three ways: the call's first, recorded whenever its thread gets
 //! there; and every copy of a layer, recorded only once the last of them is
 //! queued, where no later copy tells of it — the first layer's, which must end
@@ -245,7 +249,11 @@
 //! `--bulk-grow` (under a set `BLOOMERY_KV_FLOOR` and a residency word that runs
 //! the machine, `BLOOMERY_PREFILL_BULK` unset or naming [`P_MAX`] rows; it runs
 //! nothing else): the pass as a server runs it, whose K/V grows by taking the
-//! experts' slots and gives them back at a reset. One call of [`P_MAX`] ids, or of
+//! experts' slots and gives them back at a reset. The load has made the pass's pinned
+//! memory, but under an unset lever where host experts yield to it (mutant:
+//! `make_bulk_once` without its `ready`). An unset lever's is its largest pass's, and
+//! the first call's pass is a smaller one, which keeps the pass (mutant:
+//! `BulkHostMade::most` as the asked size alone, `the pass went off`). One call of [`P_MAX`] ids, or of
 //! [`unset_from`] under an unset lever, each
 //! time against the same steps and with every live slot read back: on the load's
 //! slots; in a second slot, whose first pages the card has no free byte for, so
@@ -505,7 +513,9 @@ mod gate {
     /// offset of δ of a row adds √(0.8 · s · δ), s = 2.9 / 127 a code's step, so
     /// 1e-7 is 4e-5, 9e-4, 4e-3 and 1e-2 after one to four projections, and
     /// never more than every code rounded afresh: 9.3e-3 a projection, 2.1e-2
-    /// for the five, 4e-2 with the softmax over two of them. The bound is twice
+    /// for the five, 4e-2 with the softmax over two of them. An engram is one
+    /// projection under the same bound: a gemv that reads its rows in f32 is
+    /// one rounding of the codes away, 6.6e-3. The bound is twice
     /// that most, as [`FFN_MOVE`]'s is; another token's row is √2 of the move.
     /// The clean tree reads medians of 1e-3 and at the farthest 1.5e-2. So no
     /// position may pass it: rounding is all that is left between the two calls
@@ -679,7 +689,7 @@ mod gate {
         let floor = levers.kv_floor();
         let bulk = cfg.body.bulk;
         let named = bulk.named() > 0;
-        cfg.body.bulk_from = unset_from()?;
+        cfg.body.bulk_from = Some(unset_from()?);
         let taken = match (args.bulk, args.bulk_grow, args.bulk_yield) {
             (bulk, false, false) => named == bulk,
             (false, true, false) => bulk != PrefillBulk::Off,
@@ -700,9 +710,9 @@ mod gate {
         if !(args.bulk || args.bulk_grow || args.bulk_yield) {
             cfg.body.bulk = PrefillBulk::Off;
         }
-        let (_, dhp) = dspark::draft_hparams()?;
-        let layers = dhp.target_layers.clone();
         let path = crate::ds41_tier::model_path()?;
+        let (_, dhp) = dspark::draft_hparams(std::path::Path::new(&path))?;
+        let layers = dhp.target_layers.clone();
         let head = Split::open(&path).map_err(|e| format!("open {path}: {e}"))?;
         let hp = Hparams::read(&head)?;
         // The draft is read for its header only, so the plan reserves nothing for it.
@@ -3347,6 +3357,9 @@ mod gate {
             let (lane, share) = (st.lane, st.share);
             let loans = st.loans;
             let lent = machine == (loans.lent > 0) && machine == (loans.picked > 0);
+            // A slot no call borrowed takes its part of the pick under the last pass.
+            let seated = seats(m)?.len() as u64 * loans.calls;
+            let under = (loans.under > 0) == (machine && loans.lent < seated);
             // A call the pass takes runs one a lever's rows of its batches.
             let mut at = 0;
             let mut passes = 0;
@@ -3357,12 +3370,13 @@ mod gate {
                 at += n;
             }
             let passed = loans.passes == passes;
-            let ran = st.layers > 0 && lane.experts > 0 && share.hosted > 0 && lent && passed;
+            let ran =
+                st.layers > 0 && lane.experts > 0 && share.hosted > 0 && lent && under && passed;
             println!(
                 "{NAME}: case {what}: {} passes (want {passes}), {} layers in bulk; of their host \
                  experts {} idle, {} summed on the host ({} slots), {} copied ({} B); the pass's \
-                 buffers {} B; {} slots lent, a flip landing in {} of them, {} experts picked \
-                 after: {}",
+                 buffers {} B; {} slots lent of {seated}, a flip landing in {} of them, {} experts \
+                 picked, {} of them under the last pass: {}",
                 loans.passes,
                 st.layers,
                 share.idle,
@@ -3374,6 +3388,7 @@ mod gate {
                 loans.lent,
                 loans.landing,
                 loans.picked,
+                loans.under,
                 verdict(ran)
             );
             if machine {
@@ -3787,9 +3802,18 @@ mod gate {
             maps: 1,
             slots: Equal,
         };
+        let body = s.model_mut().body_parts(NAME)?.2;
+        let (made, _) = body.bulk_host_bytes().unwrap_or_default();
+        let yields = body.host_grow_stats().is_some();
+        let pinned = (made > 0) == (named || !yields);
+        println!(
+            "{NAME}: case bulk grow, the load: {made} B of the pass's pinned memory made, host \
+             experts to yield to it: {yields}: {}",
+            verdict(pinned)
+        );
         s.add_slots(GROW_SLOTS.get())?;
         s.model_mut().reset()?;
-        let mut ok = call(s, "slot 0, on the load's slots", &whole)?;
+        let mut ok = pinned & call(s, "slot 0, on the load's slots", &whole)?;
         // The card's free bytes taken right before the call: slot 1's first call takes the experts' for its positions, inside the call.
         s.select_slot(1)?;
         let ballast = fill_card(s.model_mut())?;
@@ -4021,7 +4045,8 @@ mod gate {
     /// nearest the plain calls'; and the attentions past layer 0, whose streams
     /// before no seam shows, of a layer that attends in one launch in a bulk
     /// pass or chunk by chunk (`LayerKind::one_launch`), over a compressed
-    /// stream or the window alone.
+    /// stream or the window alone. Behind the attentions, every engram past
+    /// layer 0.
     fn bulk_sub_layers(hp: &Hparams) -> Result<(SubLayer, Vec<SubLayer>), GateError> {
         use body::BatchSeamKind::{Attn, Engram, Ffn};
         let routed = hp.layers.iter().position(|k| k.routed);
@@ -4039,7 +4064,7 @@ mod gate {
                 .position(|k| kind(k) == kind(&hp.layers[l]));
             at == Some(l - 1)
         };
-        let attention: Vec<SubLayer> = (1..hp.layers.len())
+        let mut fronts: Vec<SubLayer> = (1..hp.layers.len())
             .filter(|&l| first(l))
             .map(|l| SubLayer {
                 before: match hp.layers[l].engram {
@@ -4052,13 +4077,75 @@ mod gate {
             })
             .collect();
         let by_chunk = |s: &SubLayer| !hp.layers[s.after.1].one_launch();
-        if !(attention.iter().any(by_chunk) && !attention.iter().all(by_chunk)) {
+        if !(fronts.iter().any(by_chunk) && !fronts.iter().all(by_chunk)) {
             return Err(format!(
                 "{NAME}: bulk seams: past layer 0 every layer attends by chunk, or none does"
             )
             .into());
         }
-        Ok((experts, attention))
+        let sites = (1..hp.layers.len()).filter(|&l| hp.layers[l].engram.is_some());
+        fronts.extend(sites.map(|l| SubLayer {
+            before: (Ffn, l - 1),
+            after: (Engram, l),
+            bound: ATTN_MOVE,
+            allowed: |_| 0,
+        }));
+        Ok((experts, fronts))
+    }
+
+    /// The engrams of `subs` in a bulk call that reads their rows beside its
+    /// layers against one whose images carry them: the same rows through the
+    /// same launches, so the same bits. What it does not catch: rows that are
+    /// wrong in the ids both paths hash, which the plain calls' seams hold.
+    fn rows_beside(
+        m: &mut Deepseek41Model,
+        hp: &Hparams,
+        (ids, width): (&[u32], usize),
+        subs: &[SubLayer],
+    ) -> Result<bool, GateError> {
+        let engram = |s: &&SubLayer| s.after.0 == body::BatchSeamKind::Engram;
+        let subs: Vec<SubLayer> = subs
+            .iter()
+            .filter(engram)
+            .map(|s| SubLayer { ..*s })
+            .collect();
+        let table = hp.rows.engram;
+        let can = m.body_parts(NAME)?.2.set_rows_ahead(true);
+        if subs.is_empty() || (!can && table != Some(GgmlType::Q8_0)) {
+            println!(
+                "{NAME}: case bulk seams: {} engrams, tables {table:?}: their rows are read \
+                 before the pass",
+                subs.len()
+            );
+            return Ok(true);
+        }
+        let mut run = |on: bool| -> Result<_, GateError> {
+            m.body_parts(NAME)?.2.set_rows_ahead(on);
+            m.body_parts(NAME)?.2.take_bulk_stats();
+            let moves = stream_moves(m, (ids, width), &[ids.len()], &subs)?;
+            let st = m.body_parts(NAME)?.2.take_bulk_stats();
+            Ok((moves, st.map_or(0, |s| s.row_reads)))
+        };
+        let (images, none) = run(false)?;
+        let (beside, reads) = run(true)?;
+        let mut ok = can && none == 0 && reads > 0;
+        for ((sub, a), b) in subs.iter().zip(&images).zip(&beside) {
+            let apart = a.iter().zip(b).filter(|(a, b)| a.to_bits() != b.to_bits());
+            let apart = apart.count();
+            ok &= apart == 0;
+            println!(
+                "{NAME}: case bulk seams: the engram of layer {}: {apart} of {} values apart from \
+                 the images' (want 0)",
+                sub.after.1,
+                a.len()
+            );
+        }
+        println!(
+            "{NAME}: case bulk seams: the engram rows beside the layers: {reads} reads (want \
+             some), {none} with them in the images (want 0): {}",
+            verdict(ok)
+        );
+        Ok(ok)
     }
 
     /// Calls of `parts` positions over `ids` from a reset: how each of `subs`
@@ -4162,11 +4249,14 @@ mod gate {
     /// The routed experts of a bulk call against plain calls of the same ids;
     /// the call is long enough that a lever of more than [`BULK_WIDE`] rows
     /// joins a layer in two chunks. With `live`, the live slots read back before
-    /// anything runs on them. Without it, the attention of each kind, in a bulk
-    /// call whose batch-wide projections run at that layer alone against one
-    /// that runs them at none: the layers before it are one path's, so the
-    /// streams it reads are the same bits ([`ATTN_MOVE`]). A residency machine
-    /// moves experts between two calls, so a load that runs one is not asked.
+    /// anything runs on them. Without it, the attention of each kind and the
+    /// engrams, in a bulk call whose batch-wide projections run at that layer
+    /// alone against one that runs them at none: the layers before it are one
+    /// path's, so the streams it reads are the same bits ([`ATTN_MOVE`]). And
+    /// the engrams' rows, read beside the layers against read into the images
+    /// before them: one bit of a stream apart is red ([`rows_beside`]). A
+    /// residency machine moves experts between two calls, so a load that runs
+    /// one is not asked.
     ///
     /// What it does not catch: damage to the experts' rows that reaches under an
     /// eighth of every batch and no whole chunk — one copy of a cold expert with
@@ -4186,7 +4276,7 @@ mod gate {
             (P_MAX, false)
         };
         let (ids, width) = (corpus("prose", p)?, HC_STREAMS * hp.n_embd);
-        let (experts, attention) = bulk_sub_layers(hp)?;
+        let (experts, fronts) = bulk_sub_layers(hp)?;
         let experts = [experts];
         let parts: Vec<usize> = (0..p)
             .step_by(PLAIN_PART)
@@ -4237,23 +4327,27 @@ mod gate {
                 let set = m.body_parts(NAME)?.2.set_bulk_wide(layers);
                 Ok((set, stream_moves(m, (&ids, width), &[p], subs)?))
             };
-            let (mut set, by_chunk) = wide_at(0..0, &attention)?;
+            let (mut set, by_chunk) = wide_at(0..0, &fronts)?;
             let mut held = true;
-            for (sub, none) in attention.iter().zip(&by_chunk) {
+            for (sub, none) in fronts.iter().zip(&by_chunk) {
                 let layer = sub.after.1;
                 let (_, alone) = wide_at(layer..layer + 1, std::slice::from_ref(sub))?;
                 // Not one bit apart, the two calls ran one path.
-                set &= alone[0] != *none;
+                if alone[0] == *none {
+                    let kind = sub.after.0;
+                    println!("{NAME}: case bulk seams: {kind:?} layer {layer} ran one path");
+                    set = false;
+                }
                 let what = "batch-wide there alone, against nowhere";
                 held &= moves_within(what, sub, (&alone[0], none), width)?;
             }
             m.body_parts(NAME)?.2.set_bulk_wide(0..usize::MAX);
             println!(
-                "{NAME}: case bulk seams P={p}: the attention: {}; two paths {}",
+                "{NAME}: case bulk seams P={p}: the attention and engram: {}; two paths {}",
                 verdict(set & held),
                 verdict(set)
             );
-            ok &= set & held;
+            ok &= set & held & rows_beside(m, hp, (&ids, width), &fronts)?;
         }
         println!(
             "{NAME}: case bulk seams P={p}: {:.1} s: {}",
@@ -4423,6 +4517,7 @@ mod gate {
             let t = Instant::now();
             m.reset()?;
             prompt_pass(m, |m| body::prefill(m, &ids[..a]))?;
+            let from = seats(m)?;
             let body = m.body_parts(NAME)?.2;
             body.take_bulk_stats();
             let (planted, held) = match fail {
@@ -4480,10 +4575,13 @@ mod gate {
             let poisoned = m.poisoned().is_some();
             let (pos, len) = (m.pos() as usize, m.body(NAME)?.history().len());
             let back = !poisoned && pos == a && len == a;
+            let now = seats(m)?;
+            let gone = from.keys().filter(|e| !now.contains_key(e)).count();
+            let stood = gone == 0 && now.len() == from.len();
             println!(
                 "{NAME}: case bulk error {a}+{b}: {} in the second call: {} {} | in a bulk call, \
                  the picks of {} chunks read (want {}) {} | not poisoned, at {pos} with {len} \
-                 tokens {}",
+                 tokens {} | {gone} of the {} card experts gone, {} there {}",
                 match fail {
                     Fails::Observer(l) => format!("an error at layer {l}'s attention seam"),
                     Fails::FirstCopy => "the pass's first copy fails".to_string(),
@@ -4499,8 +4597,11 @@ mod gate {
                 read.map_or("any".to_string(), |n| n.to_string()),
                 verdict(opened),
                 verdict(back),
+                from.len(),
+                now.len(),
+                verdict(stood),
             );
-            ok &= named & opened & back;
+            ok &= named & opened & back & stood;
             if poisoned {
                 continue;
             }

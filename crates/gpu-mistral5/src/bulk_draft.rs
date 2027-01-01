@@ -11,6 +11,7 @@ use bloomery_gpu::{GpuError, PinnedStage};
 
 use super::{Draft, HostEmbed};
 use crate::block::bulk::{BulkCx, BulkRows, Carry};
+use crate::lin::Lin;
 use crate::mixer::bulk::ChunkWords;
 
 impl Draft {
@@ -56,6 +57,11 @@ impl Draft {
         )?;
         self.prog.bulk_first_read(&cx, &self.eh_proj, rows, c)?;
         self.mixers.bulk_cache(&cx, rows, words)
+    }
+
+    /// The block's dense sites, whose wide side the bulk prompt's rows are cut for.
+    pub(crate) fn lin(&self) -> &Lin {
+        self.prog.lin()
     }
 
     /// Whether the bulk prompt keeps this draft's cache: not under a gate's defect, which only the

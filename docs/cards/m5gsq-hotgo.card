@@ -1,0 +1,21 @@
+# [derived] A two-row verify of Mistral 5 waits for 28 goes, each a job over the whole pool that ends with its
+# slowest pinned worker, and serves 4.45 layers with host experts in two row passes each: 37 arrivals of every
+# worker a verify. The go is now waited for alone, and a row pass ends with the workers inside a block of it, not
+# with one that never came: no arrival of every worker is left, and a worker away costs only what it holds.
+# A cargo build on the box put 1.9 to 2.9 ms on a round of 5.4 to 6.1 ms. If a half to all of that is the workers'
+# late arrival, 0.9 to 2.6 ms of 7.5 to 8.5 ms go.
+kind: ab
+question: Does a busy CPU still slow Mistral 5 Nano's drafted decode (GSQ-RCO IQ3_XXS) when no wait of a pass is
+  for a worker with nothing to do (this tree against e703b3597)?
+term: drafted decode tok/s @ n=256, MTP width 3, the mean of prose, code, Korean and the 8.4k prompt, RTX 5090, with
+  one busy thread per physical core beside the server
+unit: %
+predict: 12..35
+rounds: 3
+condition: two binaries that differ in this change alone, the arms alternate inside one lease, the same busy
+  threads run from before the first request to after the last in both arms, and both arms give the same ids for a
+  text with BLOOMERY_RESIDENCY=off
+decide-in: keep it, and time V4.1 and Flash-Next, whose steps wait for 40 and 48 goes, under the same busy threads
+decide-below: keep it only if a quiet pair is not slower; read how many workers a row pass ended without, then look
+  at the engine thread's own wake-ups (the frees gate, the lane's sends)
+decide-above: keep it, and time the other families with a host tier under the same busy threads

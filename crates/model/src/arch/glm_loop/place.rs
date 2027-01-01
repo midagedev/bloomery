@@ -399,8 +399,7 @@ mod tests {
     ///
     /// - A routed layer whose stacks the common leg runs holds card experts, a loop layer twice one
     ///   outside it to within the rounding of a slot, so the card takes more of a token's picks than
-    ///   an even spread of as many experts would. The leg runs a Q3_K down beside a gate·up it runs
-    ///   and no Q3_K gate·up, so a file of all three holds every expert on the host.
+    ///   an even spread of as many experts would.
     /// - The dense lead holds none, and every expert is on the card, the host or the NVMe tier, which
     ///   pages where the experts pass the host's room.
     /// - f16 rows at 262,144 positions do not fit beside the trunk, and are refused by the card's
@@ -410,18 +409,20 @@ mod tests {
     /// second walk's rows left out of the stores.
     #[test]
     fn the_released_model_is_planned_by_visits() {
-        // The types, whether the common leg runs them and whether their experts pass the host.
+        // The types, and whether their experts pass the host.
+        // PIN(2026-12-31): the common leg runs every row's types; the Q3_K gate·up's experts were all
+        // the host's while the leg had no entry for it (`q3k_gate_up_sel`).
         let mixes = [
-            (Ty::Iq1S, Ty::Iq1S, true, false),
-            (Ty::Iq2Xxs, Ty::Iq2Xxs, true, false),
-            (Ty::Iq2Xxs, Ty::Q3K, true, false),
-            (Ty::Iq2Xxs, Ty::Q4K, true, false),
-            (Ty::Q3K, Ty::Q3K, false, true),
-            (Ty::Q4K, Ty::Q4K, true, true),
+            (Ty::Iq1S, Ty::Iq1S, false),
+            (Ty::Iq2Xxs, Ty::Iq2Xxs, false),
+            (Ty::Iq2Xxs, Ty::Q3K, false),
+            (Ty::Iq2Xxs, Ty::Q4K, false),
+            (Ty::Q3K, Ty::Q3K, true),
+            (Ty::Q4K, Ty::Q4K, true),
         ];
         let part = 6_144 * 2_048u64;
         let gb = |b: u64| b as f64 / 1e9;
-        for (gate_up, down, leg, pages) in mixes {
+        for (gate_up, down, pages) in mixes {
             let expert = 2 * gate_up.bytes(part) + down.bytes(part);
             let base = inputs(&format!("plan-{gate_up:?}-{down:?}"), gate_up, down);
             let machine = workstation::plan_on(CARD, base.model.layers);
@@ -477,20 +478,16 @@ mod tests {
                     "{at}: every expert is in one place"
                 );
                 assert_eq!(host.nvme_expert_bytes > 0, pages, "{at}: the NVMe tier");
-                if leg {
-                    assert!(out.0 > 0, "{at}: every routed layer holds an expert");
-                    assert!(
-                        2 * out.0 <= core.1 + 2 && core.0 <= 2 * out.1,
-                        "{at}: {core:?} in the loop beside {out:?}"
-                    );
-                    assert!(
-                        75 * picks > 103 * card.experts,
-                        "{at}: {picks} picks of {} experts, no more than an even spread's",
-                        card.experts
-                    );
-                } else {
-                    assert_eq!(card.experts, 0, "{at}: the leg runs no Q3_K gate·up");
-                }
+                assert!(out.0 > 0, "{at}: every routed layer holds an expert");
+                assert!(
+                    2 * out.0 <= core.1 + 2 && core.0 <= 2 * out.1,
+                    "{at}: {core:?} in the loop beside {out:?}"
+                );
+                assert!(
+                    75 * picks > 103 * card.experts,
+                    "{at}: {picks} picks of {} experts, no more than an even spread's",
+                    card.experts
+                );
             }
             let refused = base
                 .plan(&machine, 262_144, &PlanLevers::default())

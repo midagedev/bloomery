@@ -172,7 +172,16 @@
 //!   graph steps, eager steps, passes and verifies one program's bits; its steps within
 //!   [`narrow_band`] of the f32 arm's and not its bits; turned off, the f32 arm's bits again.
 //! - (nwk) the narrow arm on the card plan, after (k): a verify of eight rows and one pass
-//!   of two slots' four rows each, bit for bit the steps' ([`narrow_card`]).
+//!   of two slots' four rows each, bit for bit the steps' ([`narrow_card`]); then the same two
+//!   under the resident bonus ([`BONUS`]) on the f32 arm.
+//! - (kb) the resident bonus (`BLOOMERY_ROUTE_RESIDENT_BONUS`) on the card plan, (k)'s load
+//!   last ([`bonus_rows`]): one launch more in each layer with experts on the card and on the
+//!   host, in the captured step and verifies alike; each step's routed set the top ten of its own
+//!   logits with [`BONUS`] added to the experts the plan puts on the card, and at every verified
+//!   position some layer's set not the router's own top ten, so a row that picked without the
+//!   bonus shows; verifies of 2, 3 and 4 rows kept whole, and of 4 kept to 2, every row's token
+//!   and logits, the stores and the step after bit for bit the steps'; and off again, the bits
+//!   of the steps before it.
 //! - (o) one owner of the position: after the prefix, a graph step, an eager
 //!   pass of three rows and a graph verify of two rows (kept whole), each
 //!   with a failure planted before its launch (`Body38::plant_before_launch`)
@@ -265,7 +274,8 @@
 //!   `hc_mixed` rows, by the captured step and by the ubatch walk, and the stream mean, the other
 //!   point (`set_draft_tap_point`), is not: that one is bit for bit the mean of the streams the
 //!   layer below left. A ubatch cut into two units leaves every tapped row of one unit's walk bit
-//!   for bit. The captured step holds the nodes and the copies the program counts at either point.
+//!   for bit, and the rows a second stream copies on the card (`ChainBody::prompt_on_card`) are the host path's.
+//!   The captured step holds the nodes and the copies the program counts at either point.
 //! - (kv) the q8_0 cache (`BLOOMERY_QWEN3_KV=q8_0`, the seat's `--cache-type-k q8_0`): the
 //!   model loaded again with its K/V planes and the MTP-less load's every selecting store in
 //!   q8_0's two-plane layout. Its store bytes equal their derivation (each selecting layer's
@@ -300,6 +310,10 @@
 //!   reset gives back slot 1's host pages too where the card may hold them, and
 //!   none where the lever keeps every plane on the host. A call of two ids with
 //!   host rows takes the copy only where that costs the link less than its reads.
+//!   A load whose card memory is held down runs the calls twice: the driver takes
+//!   pages of its own at a load's first launches, so the first round's planes lie on
+//!   the sides its arm names, and the second's, from slots given back whole, hold
+//!   every page the hold left past the margin, the pooled keys and the copy.
 //! - (kvg) a slot whose caches the card has no page for (`GpuModel::grow`), on two
 //!   slots of a load with its K/V on the card and no machine to free expert bytes,
 //!   the card's memory held to under one page: the growth of slot 1's next row,
@@ -451,6 +465,7 @@ mod gate {
         Body38, KvStage38, LayerKind38, Prompt38, Qwen38Model, RouteTap, Seq38, SplitWalk,
         Store38Host, TargetRows, checkpoint_bytes, seq_positional_bytes, seq38_bytes,
     };
+    use bloomery_gpu::draft_taps::CardTaps;
     use bloomery_gpu::head::Head;
     use bloomery_gpu::host::PassKind;
     use bloomery_gpu::host::batch::HOT_COLS;
@@ -461,6 +476,7 @@ mod gate {
     use bloomery_gpu::kv_format::KvQ8;
     use bloomery_gpu::model::{ChainBody, StepMode};
     use bloomery_gpu::qsa::POOL_TILE;
+    use bloomery_gpu::route_dial::RouteDials;
     use bloomery_gpu::{DeviceTensor, Fault, FaultSite, GpuError, LAYER_HEAD};
     use bloomery_gpu_gates::act_rule::{Arm, site_rel};
     use bloomery_gpu_gates::flip::{self, Flip};
@@ -586,7 +602,11 @@ mod gate {
     /// arrival: 1141.
     /// PIN(2026-12-23): unmoved: the step's joined conv and delta step is its
     /// own, a verify runs the two.
-    const REAL_NODES_VERIFY: usize = 1141;
+    /// PIN(2026-12-31): the indexer's key and query (BF16 over rows of 2,560
+    /// values) are one launch at every row count (`site::join_wide_fits`), one
+    /// less a selecting layer: 1141 − 12. The step's [`REAL_NODES_DECODE`] is
+    /// unmoved: its five joined sites hold the two.
+    const REAL_NODES_VERIFY: usize = 1129;
 
     /// PIN(2026-11-01): the nodes one more busy slot adds to a captured pass
     /// of several slots' rows: the launches bound to one sequence that run
@@ -629,7 +649,8 @@ mod gate {
     /// PIN(2026-12-23): the step's [`REAL_NODES_DECODE`]: 1105 + 5·48.
     /// PIN(2026-12-30): the step's [`REAL_NODES_DECODE`]: 1057 + 5·48.
     const REAL_NODES_DECODE_CARD: usize = 1297;
-    const REAL_NODES_VERIFY_CARD: usize = 1381;
+    /// PIN(2026-12-31): the verify's [`REAL_NODES_VERIFY`]: 1129 + 5·48.
+    const REAL_NODES_VERIFY_CARD: usize = 1369;
 
     // PIN(2026-10-11): the split prompt walk moves none of the counts
     // above: it orders the eager ubatch walk's parts (`GROUP_WALK_ORDER`), and
@@ -719,8 +740,9 @@ mod gate {
         layers.len() + shape().folded_downs(&layers)
     }
 
-    fn nodes_verify() -> usize {
-        shape().nodes_verify()
+    /// [`Shape::nodes_verify`] on `m`'s device, at two to four rows.
+    fn nodes_verify(m: &Qwen38Model) -> usize {
+        shape().nodes_verify() + shape().by_name_copies(2, m.gpu().beside())
     }
 
     /// The PLE site's layer: the band of the PLE ring is the error model's
@@ -850,6 +872,10 @@ mod gate {
     /// select reads it.
     const DEEP: usize = 2052;
     const DEEP_KEPT: usize = 2;
+
+    /// The resident bonus of the clauses that set one, on a router's logits: an expert on the card
+    /// is picked over one off it whose logit leads by less.
+    const BONUS: f32 = 1.0;
 
     /// An f16 NaN: the deep verify's pooled rows past the count after its
     /// commit, so a select that scores one raises `pool_select` by name.
@@ -1222,9 +1248,9 @@ mod gate {
     enum StageArm {
         Card,
         Host,
-        /// The card held down to what slot 0's first call takes of it and a quarter of the copy
-        /// past its margin: the second call finds the room under the copy's bytes and sends the
-        /// first's pages to the host for it, so a key head's rows cross from the host to the card.
+        /// The card held down to what slot 0's first call takes of it and half the copy past its
+        /// margin: the second call finds the room under the copy's bytes and sends the first's
+        /// pages to the host for it, so a key head's rows cross from the host to the card.
         Both,
         /// The planes on the host, the card held down to half the copy past its margin until the
         /// reset.
@@ -1232,8 +1258,8 @@ mod gate {
         /// The card held down to slot 0's planes and half the copy past its margin: slot 0 holds
         /// the room, slot 1's planes lie on the host past that half.
         OtherSlot,
-        /// The card held down to slot 0's planes, the copy and a quarter of it past its margin:
-        /// slot 1's call takes the copy, and slot 0 never reads one.
+        /// The card held down to slot 0's planes, the copy and half of it past its margin: slot 1's
+        /// call takes the copy, and slot 0 never reads one.
         Beside,
     }
 
@@ -1246,16 +1272,37 @@ mod gate {
             }
         }
 
-        /// The bytes past the margin the arm leaves the card, `whole` one layer's planes, which the
-        /// copy takes too. Slot 0's first call takes half of a slot's ([`STAGE_CUT`]).
+        /// The bytes past the margin the arm leaves the card, `whole` one layer's planes, four pages,
+        /// which the copy takes too. Slot 0's first call takes half of a slot's ([`STAGE_CUT`]).
+        ///
+        /// Past its first terms an arm's layout holds over a range of pages. Where the copy is to
+        /// find no room, any number under the copy's four does. Where it is to be taken, the planes
+        /// need one to keep beside it, and with four those of a file of two selecting layers all fit,
+        /// and nothing spills. [`hold_card_to`] leaves up to a page more than it is asked, so each
+        /// arm asks for two: a page the driver takes after the hold leaves the layout as it is.
         fn room(self, whole: usize) -> Option<usize> {
             let slot = n_qsa() * whole;
+            let first = match self {
+                StageArm::Card | StageArm::Host => return None,
+                StageArm::Both => slot / 2,
+                StageArm::HostNoRoom => 0,
+                StageArm::OtherSlot => slot,
+                StageArm::Beside => slot + whole,
+            };
+            Some(first + whole / 2)
+        }
+
+        /// The card bytes of each slot's planes where the card had `have` bytes of whole pages past
+        /// its margin and the pooled keys and nothing but the calls' stores took any: all of them but
+        /// the copy's, which the planes never count as theirs.
+        fn card(self, whole: usize, have: usize) -> [usize; 2] {
+            let slot = n_qsa() * whole;
             match self {
-                StageArm::Card | StageArm::Host => None,
-                StageArm::Both => Some(slot / 2 + whole / 4),
-                StageArm::HostNoRoom => Some(whole / 2),
-                StageArm::OtherSlot => Some(slot + whole / 2),
-                StageArm::Beside => Some(slot + whole + whole / 4),
+                StageArm::Card => [slot; 2],
+                StageArm::Host | StageArm::HostNoRoom => [0; 2],
+                StageArm::Both => [have.saturating_sub(whole), 0],
+                StageArm::OtherSlot => [slot, have.saturating_sub(slot)],
+                StageArm::Beside => [slot, have.saturating_sub(slot + whole)],
             }
         }
 
@@ -1295,8 +1342,9 @@ mod gate {
     /// What one `kvstage` arm read: each call's logits row, as bits, and id; what each read host
     /// K/V from; the two slots' planes' (card, host) bytes, each after its last call before the
     /// cut, and slot 1's after both slots' resets; the copy after slot 0's reset, after the calls
-    /// and after a reset of both slots and a call of one id, whose row reads the planes once; the
-    /// copy's card bytes after a call of two ids, where the arm makes it ([`short_turn`]).
+    /// and after a reset of both slots and a call of one id, whose row reads the planes once, its
+    /// counts the round's own; the copy's card bytes after a call of two ids, where the arm makes it
+    /// ([`short_turn`]).
     struct StageRun {
         calls: Vec<(Vec<u32>, u32)>,
         reads: Vec<Option<&'static str>>,
@@ -1304,6 +1352,14 @@ mod gate {
         rest: (usize, usize),
         stage: [Option<KvStage38>; 3],
         turn: Option<usize>,
+        /// The card's free bytes as the round begins, its memory held as the arm says.
+        free: usize,
+        /// The bytes of whole pages among them past the margin and the pooled keys' promise, in a
+        /// round whose arm holds the card's memory down.
+        have: Option<usize>,
+        /// The card's free bytes as each call asks for its pages, and the bytes the call took of
+        /// them that no store of the model holds: the driver's own, or a leak.
+        card: Vec<(usize, i64)>,
     }
 
     /// Card memory held until about `leave` bytes are free, a page more at most.
@@ -1327,16 +1383,43 @@ mod gate {
     /// The clause's calls on `m`: `ids` to [`STAGE_CUT`], past [`ONSET`] and 400 more on slot 0,
     /// `other` on slot 1, `other` from the cut on slot 0, and `other` on slot 0 after a reset,
     /// before which the card memory in `held` is given back: a copy the card had no room for
-    /// finds it then. Every other call's pages are asked for ahead of it, which changes nothing. After them both slots are reset, and slot 1 runs one id.
+    /// finds it then. Every other call's pages are asked for ahead of it, which changes nothing.
+    /// After them both slots are reset, and slot 1 runs one id. The slots begin with no page.
     fn stage_calls(
         m: &mut Qwen38Model,
         held: Vec<DeviceBuffer<u32>>,
         ids: &[u32],
         other: &[u32],
     ) -> Result<StageRun, GateError> {
+        let free = m.gpu().mem_info()?.0;
+        let base = m.body("kvstage")?.kv_stage();
+        // The round's own counts: the body's run from its load.
+        let stage = |m: &Qwen38Model| -> Result<Option<KvStage38>, GateError> {
+            let now = m.body("kvstage")?.kv_stage();
+            Ok(now.zip(base).map(|(now, b)| KvStage38 {
+                visits: now.visits - b.visits,
+                in_place: now.in_place - b.in_place,
+                calls: now.calls - b.calls,
+                ..now
+            }))
+        };
+        // The card's free bytes once every buffer let go is freed, and a count that stands still
+        // while the live slot's stores and the copy alone take pages: each page is counted here
+        // when it is no longer free, a pooled key's by the promise it leaves.
+        let card_of = |m: &Qwen38Model| -> Result<(usize, i64), GateError> {
+            m.gpu().settle_frees()?;
+            let free = m.gpu().mem_info()?.0;
+            let body = m.body("kvstage")?;
+            let copy = body.kv_stage().map_or(0, |s| s.mapped);
+            let counted = i64::try_from(free + body.kv_planes_room().0 + copy)?;
+            let to_come = i64::try_from(body.held_growth().unwrap_or(0))?;
+            Ok((free, counted - to_come))
+        };
         let mut calls: Vec<(Vec<u32>, u32)> = Vec::new();
         let mut reads = Vec::new();
+        let mut card = Vec::new();
         let mut call = |m: &mut Qwen38Model, ids: &[u32]| -> Result<(usize, usize), GateError> {
+            let (free, counted) = card_of(m)?;
             let before = m.body("kvstage")?.kv_stage();
             if calls.len() % 2 == 1 {
                 // As the server asks, ahead of the call.
@@ -1344,6 +1427,7 @@ mod gate {
             }
             let id = m.prompt38(ids, Prompt38::Gemm)?;
             calls.push((m.logits()?.iter().map(|v| v.to_bits()).collect(), id));
+            card.push((free, counted - card_of(m)?.1));
             let body = m.body("kvstage")?;
             reads.push(body.kv_stage().zip(before).map(|(now, b)| now.since(b)));
             Ok(body.kv_planes_room())
@@ -1360,9 +1444,9 @@ mod gate {
         drop(held);
         m.gpu().settle_frees()?;
         m.reset()?;
-        let reset = m.body("kvstage")?.kv_stage();
+        let reset = stage(m)?;
         call(m, &other[..2_500])?;
-        let after = m.body("kvstage")?.kv_stage();
+        let after = stage(m)?;
         for slot in [0, 1] {
             m.select_slot(slot)?;
             m.reset()?;
@@ -1374,8 +1458,11 @@ mod gate {
             reads,
             planes: [zero, one],
             rest,
-            stage: [reset, after, m.body("kvstage")?.kv_stage()],
+            stage: [reset, after, stage(m)?],
             turn: None,
+            free,
+            have: None,
+            card,
         })
     }
 
@@ -1404,13 +1491,15 @@ mod gate {
 
     /// One arm of the `kvstage` clause: a load of two slots with checkpoints on, planned with no
     /// card budget, which would count the card's room for it, its experts where `experts` says, its
-    /// planes and the card's room as `arm` says, and its calls ([`stage_calls`]).
+    /// planes and the card's room as `arm` says, and its rounds of calls ([`stage_calls`]): one, or
+    /// two where the card's memory is held down. What the driver takes of the card at a load's first
+    /// launches, a page here or none there by what the process ran before, is taken by the second.
     fn stage_arm(
         arm: StageArm,
         experts: Experts,
         ids: &[u32],
         other: &[u32],
-    ) -> Result<StageRun, GateError> {
+    ) -> Result<Vec<StageRun>, GateError> {
         let card = card()?;
         let kv_host = arm.word();
         let levers = PlanLevers {
@@ -1442,15 +1531,35 @@ mod gate {
             body.held_growth().unwrap_or(0),
         );
         let margin = usize::try_from(card.margin())?;
-        let held = match arm.room(whole) {
-            Some(room) => hold_card_to(m.gpu(), margin + keys + room)?,
-            None => Vec::new(),
+        let Some(room) = arm.room(whole) else {
+            return Ok(vec![stage_calls(&mut m, Vec::new(), ids, other)?]);
         };
-        let mut run = stage_calls(&mut m, held, ids, other)?;
-        if arm == StageArm::Both {
-            run.turn = Some(short_turn(&mut m, (margin + whole / 4, keys), other)?);
+        let page = bloomery_gpu::host_page(m.gpu().context().ordinal())?;
+        let round = |m: &mut Qwen38Model| -> Result<StageRun, GateError> {
+            let keep = margin + m.body("kvstage")?.held_growth().unwrap_or(0);
+            let held = hold_card_to(m.gpu(), keep + room)?;
+            let mut run = stage_calls(m, held, ids, other)?;
+            run.have = Some(run.free.saturating_sub(keep) / page * page);
+            Ok(run)
+        };
+        let first = round(&mut m)?;
+        for slot in [0, 1] {
+            emptied(&mut m, slot)?;
+            let body = m.body("kvstage")?;
+            let left = (body.kv_planes_room(), body.held_growth().unwrap_or(0));
+            if left.0 != (0, 0) || left.1 < keys {
+                return Err(format!(
+                    "kvstage {arm:?}: slot {slot} given back whole holds {left:?} (want no page of \
+                     its planes, and the load's {keys} B of pooled keys to come or more)"
+                )
+                .into());
+            }
         }
-        Ok(run)
+        let mut again = round(&mut m)?;
+        if arm == StageArm::Both {
+            again.turn = Some(short_turn(&mut m, (margin + whole / 4, keys), other)?);
+        }
+        Ok(vec![first, again])
     }
 
     /// The `kvgrow` clause's steps a slot, the first over the last row of the planes' first page.
@@ -2072,8 +2181,11 @@ mod gate {
     /// pages taken without reading the card's room, no page sent to the host for it, a copy that
     /// ends where a head's rows change sides, its pages given back while the other slot has rows
     /// on the host, kept when no slot has, taken for a call that reads its rows once, or for one
-    /// whose reads do not pay for the pages it sends to the host, and the planes' host pages kept
-    /// over the reset that leaves no slot rows there.
+    /// whose reads do not pay for the pages it sends to the host, the planes' host pages kept over
+    /// the reset that leaves no slot rows there, a page of the card taken by every prompt from
+    /// position 0 and kept (the second round's planes lack it), and planes that count the copy's
+    /// bytes as free (`CardKeep::floor` less the copy: more of them on the card than the hold left,
+    /// on the sides the arm names all the same).
     fn kv_stage() -> Result<bool, GateError> {
         let ids = prose_ids("qwen4exp", CTX)?;
         let other: Vec<u32> = ids.iter().rev().copied().collect();
@@ -2100,62 +2212,92 @@ mod gate {
         let mut want: Option<Vec<(Vec<u32>, u32)>> = None;
         let mut ok = true;
         for &arm in arms {
-            let run = stage_arm(arm, experts, &ids, &other)?;
-            let want = want.get_or_insert_with(|| run.calls.clone());
-            let parted: Vec<usize> = (0..STAGE_CALLS)
-                .filter(|&i| run.calls.get(i) != want.get(i))
-                .collect();
-            let reads = match integrated {
-                true => [None; STAGE_CALLS],
-                false => arm.reads(),
-            };
-            let copied = Some("copied");
-            let copy = match run.stage {
-                [None, None, None] => integrated || arm == StageArm::Card,
-                [Some(reset), Some(s), Some(end)] => {
-                    let holds = |read: bool| if read { s.whole } else { 0 };
-                    let visited = arm != StageArm::Host || s.visits >= every;
-                    // Slot 1's rows, read from the copy by the fourth call, still stand there.
-                    reset.mapped == holds(reads[3] == copied)
-                        && s.mapped == holds(reads.contains(&copied))
-                        && end.mapped == 0
-                        && visited
-                }
-                _ => false,
-            };
-            // Slot 1's rows are over and the card has room for its pages.
-            let hosted = match arm.word() {
-                KvHost::All => run.planes[1].1,
-                KvHost::Off | KvHost::Spill => 0,
-            };
-            // Two ids read their rows twice, so the copy pays where the host holds over twice the
-            // bytes it takes of the planes' on the card, a quarter of it free.
-            let turn = run.turn.map(|_| {
+            let runs = stage_arm(arm, experts, &ids, &other)?;
+            let last = runs.len() - 1;
+            for (i, run) in runs.iter().enumerate() {
+                let want = want.get_or_insert_with(|| run.calls.clone());
+                let parted: Vec<usize> = (0..STAGE_CALLS)
+                    .filter(|&i| run.calls.get(i) != want.get(i))
+                    .collect();
+                let reads = match integrated {
+                    true => [None; STAGE_CALLS],
+                    false => arm.reads(),
+                };
+                let copied = Some("copied");
+                let copy = match run.stage {
+                    [None, None, None] => integrated || arm == StageArm::Card,
+                    [Some(reset), Some(s), Some(end)] => {
+                        let holds = |read: bool| if read { s.whole } else { 0 };
+                        let visited = arm != StageArm::Host || s.visits >= every;
+                        // Slot 1's rows, read from the copy by the fourth call, still stand there.
+                        reset.mapped == holds(reads[3] == copied)
+                            && s.mapped == holds(reads.contains(&copied))
+                            && end.mapped == 0
+                            && visited
+                    }
+                    _ => false,
+                };
+                // Slot 1's rows are over and the card has room for its pages.
+                let hosted = match arm.word() {
+                    KvHost::All => run.planes[1].1,
+                    KvHost::Off | KvHost::Spill => 0,
+                };
                 let whole = run.stage[1].map_or(0, |s| s.whole);
-                let (host, short) = (n_qsa() * whole / 2 - whole / 4, whole - whole / 4);
-                if host > 2 * short { whole } else { 0 }
-            });
-            let one = parted.is_empty()
-                && run.turn == turn
-                && arm.placed(run.planes)
-                && run.reads[..] == reads
-                && copy
-                && run.rest.1 == hosted;
-            println!(
-                "kvstage {arm:?}: calls apart from the card load's {parted:?} of {STAGE_CALLS}, \
-                 the slots' planes (card, host) {:?}, slot 1's after both resets {:?} (want \
-                 {hosted} B on the host), host K/V read by call {:?} (want {reads:?}), \
-                 the copy after slot 0's reset, after the calls (at least {every} visits on the \
-                 host arm) and after both slots' and a call of one id {:?}, its card bytes after a \
-                 call of two ids {:?} (want {turn:?}) {}",
-                run.planes,
-                run.rest,
-                run.reads,
-                run.stage,
-                run.turn,
-                verdict(one)
-            );
-            ok &= one;
+                // Two ids read their rows twice, so the copy pays where the host holds over twice
+                // the bytes it takes of the planes' on the card, a quarter of it free.
+                let turn = run.turn.map(|_| {
+                    let (host, short) = (n_qsa() * whole / 2 - whole / 4, whole - whole / 4);
+                    if host > 2 * short { whole } else { 0 }
+                });
+                // The planes' card bytes the hold left room for: the first round may find fewer,
+                // the driver's pages taken from under it, and the last finds every one.
+                let most = run.have.map(|have| arm.card(whole, have));
+                let filled = most.is_none_or(|most| {
+                    run.planes.iter().zip(most).all(|(&(card, host), most)| {
+                        let fits = if i == last {
+                            card == most
+                        } else {
+                            card <= most
+                        };
+                        fits && card + host == n_qsa() * whole
+                    })
+                });
+                let one = parted.is_empty()
+                    && run.turn == turn
+                    && arm.placed(run.planes)
+                    && filled
+                    && run.reads[..] == reads
+                    && copy
+                    && run.rest.1 == hosted;
+                if let (Some(have), Some(most)) = (run.have, most) {
+                    println!(
+                        "kvstage {arm:?} card, round {} of {}: {} B free at the hold, {have} B in \
+                         whole pages past the margin and the pooled keys, the slots' planes' card \
+                         bytes of them {most:?} ({}); free as each call asked for its pages, and \
+                         what the call took that no store holds: {:?}",
+                        i + 1,
+                        runs.len(),
+                        run.free,
+                        if i == last { "want" } else { "want at most" },
+                        run.card
+                    );
+                }
+                println!(
+                    "kvstage {arm:?}: calls apart from the card load's {parted:?} of \
+                     {STAGE_CALLS}, the slots' planes (card, host) {:?}, slot 1's after both \
+                     resets {:?} (want {hosted} B on the host), host K/V read by call {:?} (want \
+                     {reads:?}), the copy after slot 0's reset, after the calls (at least {every} \
+                     visits on the host arm) and after both slots' and a call of one id {:?}, its \
+                     card bytes after a call of two ids {:?} (want {turn:?}) {}",
+                    run.planes,
+                    run.rest,
+                    run.reads,
+                    run.stage,
+                    run.turn,
+                    verdict(one)
+                );
+                ok &= one;
+            }
         }
         Ok(ok)
     }
@@ -3149,10 +3291,13 @@ mod gate {
 
     /// The structure of the captured verify of `T` rows: the node count, its
     /// batch mem ops (the layers' `want_memops` and each PLE rows' arrival's
-    /// wait), its copies (each arrival's), its argmax and handoff launches.
+    /// wait), its copies (each arrival's), its argmax and handoff launches: one
+    /// of the routed slots' count a layer, but for the `fused` layers whose
+    /// gate·up reads the router's ids.
     fn verify_structure<const T: usize>(
         m: &mut Qwen38Model,
         (want, want_memops): (usize, usize),
+        fused: usize,
     ) -> Result<bool, GateError> {
         let nodes = m.capture_rows::<T>()?;
         let counted = m.body("verify_structure")?.verify_launches(T);
@@ -3166,9 +3311,9 @@ mod gate {
                 .count()
         };
         let argmax = named(&|n| n.contains("argmax"));
-        let cols = named(&|n| n == "ds41_ffn_handoff_10_cols");
+        let cols = named(&|n| matches!(n, "ds41_ffn_handoff_10_cols" | "ds41_ffn_handoff_8_cols"));
         let one = named(&|n| n == "ds41_ffn_handoff_10");
-        let layers = n_layer();
+        let layers = n_layer() - fused;
         let arrivals = shape().arrivals();
         let want_memops = want_memops + arrivals;
         let ok = nodes == want
@@ -3182,7 +3327,7 @@ mod gate {
             "verify structure T={T}: graph_nodes={nodes} (want {want}; the program counts \
              {counted}) batch_mem_op={b} (want {want_memops}) other={other} (want {arrivals}: \
              the PLE rows' copy); argmax launches {argmax} (want 1: one head of {T} rows); \
-             ds41_ffn_handoff_10_cols {cols} (want {layers}), ds41_ffn_handoff_10 {one} (want 0) \
+             ds41_ffn_handoff_*_cols {cols} (want {layers}), ds41_ffn_handoff_10 {one} (want 0) \
              {}",
             verdict(ok)
         );
@@ -3237,9 +3382,10 @@ mod gate {
     fn verify_clause(m: &mut Qwen38Model, toks: &[u32]) -> Result<bool, GateError> {
         let (rows, next) = verify_rows(toks)?;
         let mut ok = true;
-        ok &= verify_structure::<2>(m, (nodes_verify(), memops()))?;
-        ok &= verify_structure::<3>(m, (nodes_verify(), memops()))?;
-        ok &= verify_structure::<4>(m, (nodes_verify(), memops()))?;
+        let want = (nodes_verify(m), memops());
+        ok &= verify_structure::<2>(m, want, 0)?;
+        ok &= verify_structure::<3>(m, want, 0)?;
+        ok &= verify_structure::<4>(m, want, 0)?;
         let refs = (1..=ROWS)
             .map(|k| ref_run(m, Prefix::Steps(&toks[..PREFIX]), &[&rows[..k]], next))
             .collect::<Result<Vec<_>, _>>()?;
@@ -3389,10 +3535,10 @@ mod gate {
         let mut ok = structure(m, n.nodes(shape().nodes_decode_narrow()))?;
         ok &= n.ran("step", &m.step_graph_nodes()?);
         ok &= narrow_launches(m, toks)?;
-        let verify = (n.nodes(nodes_verify()), memops());
-        ok &= verify_structure::<2>(m, verify)?;
-        ok &= verify_structure::<3>(m, verify)?;
-        ok &= verify_structure::<4>(m, verify)?;
+        let verify = (n.nodes(nodes_verify(m)), memops());
+        ok &= verify_structure::<2>(m, verify, 0)?;
+        ok &= verify_structure::<3>(m, verify, 0)?;
+        ok &= verify_structure::<4>(m, verify, 0)?;
         let (one, eager) = paths(m, toks)?;
         ok &= one;
         let (rows, next) = verify_rows(toks)?;
@@ -3447,28 +3593,70 @@ mod gate {
     /// and the step after it bit for bit the steps' of those rows on the same
     /// arm; one pass of the two slots' verify rows, half as many each after
     /// different prefixes, each row's token and logits and each slot's next
-    /// step bit for bit the slot's own steps'. The steps are not the f32
-    /// arm's bits: the arm ran.
+    /// step bit for bit the slot's own steps' ([`pass_rows`]). The steps are not
+    /// the f32 arm's bits: the arm ran. The same two on the f32 arm under the
+    /// resident bonus ([`BONUS`]), whose steps are not the bits without it.
     fn narrow_card(toks: &[u32]) -> Result<bool, GateError> {
-        const HALF: usize = PASS_ROWS / 2;
-        const WHAT: &str = "narrow_card";
-        let t = |i: usize| toks[i % toks.len()];
         let ub = bloomery_gpu::arch::qwen3moe::ubatch::ubatch_for(CTX)?;
         let kv = (KvQ8::F16, KvHost::Off);
         let load = Planned38::open_dflash2;
-        let mut m = open_ctx(Experts::Card, 2, CTX, ub, None, kv, load)?.model;
+        let Opened38 { model: mut m, plan } = open_ctx(Experts::Card, 2, CTX, ub, None, kv, load)?;
         m.add_slots(2)?;
-        m.set_narrow(true)?;
-        m.select_slot(0)?;
-        let rows: [u32; PASS_ROWS] = std::array::from_fn(|i| t(PREFIX + i));
-        let next = t(PREFIX + PASS_ROWS);
+        let (rows, next) = pass_ids(toks);
         let prefix = Prefix::Steps(&toks[..PREFIX]);
-        let want = ref_run(&mut m, prefix, &[&rows], next)?;
-        prefix.feed(&mut m)?;
-        let lane = m.body(WHAT)?.lane();
+        m.set_narrow(true)?;
+        let (mut ok, narrow) = pass_rows(&mut m, toks, "narrow card")?;
+        m.set_narrow(false)?;
+        m.select_slot(0)?;
+        let wide = ref_run(&mut m, prefix, &[&rows], next)?;
+        let apart = |arm: &VRun| -> Result<bool, GateError> {
+            Ok(!same_bits(
+                arm.logits.last().ok_or("no logits")?,
+                wide.logits.last().ok_or("no logits")?,
+            ))
+        };
+        let ran = apart(&narrow)?;
+        println!(
+            "narrow card: its last logits differ from the f32 arm's={ran} {}",
+            verdict(ran)
+        );
+        ok &= ran;
+
+        let (_, steered) = m.set_route_dials(&RouteDials::of(Some(BONUS), None))?;
+        let want = steered_layers(&plan);
+        let (held, bonus) = pass_rows(&mut m, toks, "bonus card")?;
+        let ran = want == 0 || apart(&bonus)?;
+        println!(
+            "bonus card: {steered} layers steered (want {want}, the plan's with experts on both \
+             sides), its last logits differ from those without the bonus={ran} {}",
+            verdict(ran && steered == want)
+        );
+        Ok(ok && held && ran && steered == want)
+    }
+
+    /// The [`PASS_ROWS`] ids after the prefix, `toks` over again, and the one after them.
+    fn pass_ids(toks: &[u32]) -> ([u32; PASS_ROWS], u32) {
+        let t = |i: usize| toks[i % toks.len()];
+        (
+            std::array::from_fn(|i| t(PREFIX + i)),
+            t(PREFIX + PASS_ROWS),
+        )
+    }
+
+    /// [`narrow_card`]'s verify of [`PASS_ROWS`] rows and pass of two slots, on the arm the model
+    /// stands on, against that arm's steps: whether they hold, and slot 0's steps.
+    fn pass_rows(m: &mut Qwen38Model, toks: &[u32], what: &str) -> Result<(bool, VRun), GateError> {
+        const HALF: usize = PASS_ROWS / 2;
+        let t = |i: usize| toks[i % toks.len()];
+        let (rows, next) = pass_ids(toks);
+        let prefix = Prefix::Steps(&toks[..PREFIX]);
+        m.select_slot(0)?;
+        let want = ref_run(m, prefix, &[&rows], next)?;
+        prefix.feed(m)?;
+        let lane = m.body("pass_rows")?.lane();
         m.capture_rows::<PASS_ROWS>()?;
-        let (got, _) = verify::<PASS_ROWS>(&mut m, rows, PASS_ROWS, StepMode::Graph, Some(next))?;
-        let label = format!("narrow card T={PASS_ROWS}");
+        let (got, _) = verify::<PASS_ROWS>(m, rows, PASS_ROWS, StepMode::Graph, Some(next))?;
+        let label = format!("{what} T={PASS_ROWS}");
         let mut ok = same_vrun(&label, &got, &want, PREFIX + PASS_ROWS, lane);
 
         // The two slots: slot 1 stands one id further, on other rows.
@@ -3477,11 +3665,11 @@ mod gate {
         let mut solo = Vec::new();
         for (s, feed) in feeds.iter().enumerate() {
             m.select_slot(s)?;
-            solo.push(ref_run(&mut m, Prefix::Steps(feed), &[&of(s)], next)?);
+            solo.push(ref_run(m, Prefix::Steps(feed), &[&of(s)], next)?);
         }
         for (s, feed) in feeds.iter().enumerate() {
             m.select_slot(s)?;
-            Prefix::Steps(feed).feed(&mut m)?;
+            Prefix::Steps(feed).feed(m)?;
         }
         let (a, b) = (of(0), of(1));
         let out = m.verify_slots(&[(0, &a), (1, &b)])?;
@@ -3494,30 +3682,18 @@ mod gate {
                 r.len() == HALF && r.iter().zip(&want.logits).all(|(x, y)| same_bits(x, y))
             });
             m.select_slot(s)?;
-            let after = match (next_step(&mut m, next), &want.next) {
+            let after = match (next_step(m, next), &want.next) {
                 (Ok((x, l)), Ok((y, k))) => x == *y && same_bits(&l, k),
                 _ => false,
             };
             println!(
-                "narrow card, one pass of two slots' {HALF} rows, slot {s}: ids={ids} \
+                "{what}, one pass of two slots' {HALF} rows, slot {s}: ids={ids} \
                  logits={bits} next step={after}, bit for bit its own steps' {}",
                 verdict(ids && bits && after)
             );
             ok &= ids && bits && after;
         }
-
-        m.set_narrow(false)?;
-        m.select_slot(0)?;
-        let wide = ref_run(&mut m, prefix, &[&rows], next)?;
-        let ran = !same_bits(
-            want.logits.last().ok_or("no logits")?,
-            wide.logits.last().ok_or("no logits")?,
-        );
-        println!(
-            "narrow card: its last logits differ from the f32 arm's={ran} {}",
-            verdict(ran)
-        );
-        Ok(ok && ran)
+        Ok((ok, want))
     }
 
     /// The deep verify: D3K's first [`DEEP`] prefill ids by one ubatch, then a
@@ -5387,20 +5563,15 @@ mod gate {
     /// steps' — the leg's kernels are independent per slot and column; each
     /// verify's graph holds the header's verify nodes plus the leg's five
     /// launches on each of the plan's card layers, less the go, the wait and [`hostless_saves`]'
-    /// of the layers it runs without the host leg ([`hostless`]), and its
+    /// of the layers it runs without the host leg ([`hostless`]) and the two of
+    /// each of those whose gate·up is fused (`Folds::fused`), and its
     /// replay serves each other layer on the host once.
     fn card_rows(m: &mut Qwen38Model, toks: &[u32], plan: &PlanFacts) -> Result<bool, GateError> {
         let (mut ok, _) = paths(m, toks)?;
-        let want_memops = shape().memops_card(hostless(plan));
-        let want = (
-            shape().nodes_verify_card(plan.card_layers)
-                - (memops() - want_memops)
-                - hostless_saves(plan),
-            want_memops,
-        );
-        ok &= verify_structure::<2>(m, want)?;
-        ok &= verify_structure::<3>(m, want)?;
-        ok &= verify_structure::<4>(m, want)?;
+        let (want, fused) = verify_want(m, plan);
+        ok &= verify_structure::<2>(m, want, fused)?;
+        ok &= verify_structure::<3>(m, want, fused)?;
+        ok &= verify_structure::<4>(m, want, fused)?;
         let (rows, next) = verify_rows(toks)?;
         let refs = (1..=ROWS)
             .map(|k| ref_run(m, Prefix::Steps(&toks[..PREFIX]), &[&rows[..k]], next))
@@ -5409,6 +5580,124 @@ mod gate {
         ok &= verify_case::<2>(m, toks, rows, next, 2, &refs, served)?;
         ok &= verify_case::<3>(m, toks, rows, next, 3, &refs, served)?;
         ok &= verify_case::<4>(m, toks, rows, next, 4, &refs, served)?;
+        Ok(ok)
+    }
+
+    /// The captured verify's nodes under `plan` and the batch mem ops of its layers, and how many of
+    /// its gate·ups are fused.
+    fn verify_want(m: &Qwen38Model, plan: &PlanFacts) -> ((usize, usize), usize) {
+        let want_memops = shape().memops_card(hostless(plan));
+        let integrated = m.gpu().row_prefetch();
+        let fused = shape().fused_gate_ups(&hostless_layers(plan), integrated);
+        let nodes = shape().nodes_verify_card(plan.card_layers)
+            + shape().by_name_copies(2, m.gpu().beside())
+            - (memops() - want_memops)
+            - hostless_saves(plan)
+            - 2 * fused;
+        ((nodes, want_memops), fused)
+    }
+
+    /// The experts of a layer the plan puts on the card, where it puts some and not all: the layers
+    /// the resident bonus steers.
+    fn split_layer(n: u64) -> Option<usize> {
+        (n > 0 && n < cfg().n_expert as u64).then_some(n as usize)
+    }
+
+    /// How many the plan has ([`split_layer`]).
+    fn steered_layers(plan: &PlanFacts) -> usize {
+        plan.n_l.iter().filter_map(|&n| split_layer(n)).count()
+    }
+
+    /// (kb): the resident bonus on the card plan's load, off again behind it.
+    fn bonus_rows(m: &mut Qwen38Model, toks: &[u32], plan: &PlanFacts) -> Result<bool, GateError> {
+        let want = steered_layers(plan);
+        if want == 0 {
+            println!("bonus: no layer of the plan has experts on both sides, no pick to steer");
+            return Ok(true);
+        }
+        let (rows, next) = verify_rows(toks)?;
+        let prefix = Prefix::Steps(&toks[..PREFIX]);
+        let before = ref_run(m, prefix, &[&rows], next)?;
+        let nodes = m.capture_step()?;
+        let (_, steered) = m.set_route_dials(&RouteDials::of(Some(BONUS), None))?;
+        let under = m.capture_step()?;
+        let structure = steered == want && under == nodes + want;
+        println!(
+            "bonus {BONUS}: {steered} layers steered (want {want}, the plan's with experts on both \
+             sides), decode graph_nodes={under} (want {nodes} and one a steered layer) {}",
+            verdict(structure)
+        );
+        let mut ok = structure & bonus_held(m, toks, plan)?;
+        m.set_route_dials(&RouteDials::OFF)?;
+        let after = ref_run(m, prefix, &[&rows], next)?;
+        let lane = before.lane;
+        ok &= same_vrun(
+            "bonus off again vs before it",
+            &after,
+            &before,
+            PREFIX + ROWS,
+            lane,
+        );
+        Ok(ok)
+    }
+
+    /// [`bonus_rows`]' clauses with the bonus set.
+    fn bonus_held(m: &mut Qwen38Model, toks: &[u32], plan: &PlanFacts) -> Result<bool, GateError> {
+        let ((nodes, want_memops), fused) = verify_want(m, plan);
+        let want = (nodes + steered_layers(plan), want_memops);
+        let mut ok = verify_structure::<2>(m, want, fused)?;
+        ok &= verify_structure::<3>(m, want, fused)?;
+        ok &= verify_structure::<4>(m, want, fused)?;
+        let (rows, next) = verify_rows(toks)?;
+        let refs = (1..=ROWS)
+            .map(|k| ref_run(m, Prefix::Steps(&toks[..PREFIX]), &[&rows[..k]], next))
+            .collect::<Result<Vec<_>, _>>()?;
+        ok &= bonus_picks(m, &[&toks[..PREFIX], &rows].concat(), plan, &refs[ROWS - 1])?;
+        let served = n_layer() - hostless(plan);
+        ok &= verify_case::<2>(m, toks, rows, next, 2, &refs, served)?;
+        ok &= verify_case::<3>(m, toks, rows, next, 3, &refs, served)?;
+        ok &= verify_case::<4>(m, toks, rows, next, 4, &refs, served)?;
+        ok &= verify_case::<4>(m, toks, rows, next, 2, &refs, served)?;
+        Ok(ok)
+    }
+
+    /// The routed sets of eager steps of `ids` under the bonus, the steps `want` holds past the
+    /// prefix: each the top of its own logits with [`BONUS`] on the experts the plan puts on the
+    /// card, and at each position past the prefix some layer's not the top without it.
+    fn bonus_picks(
+        m: &mut Qwen38Model,
+        ids: &[u32],
+        plan: &PlanFacts,
+        want: &VRun,
+    ) -> Result<bool, GateError> {
+        let eager = run_steps(m, ids, StepMode::Eager, true)?;
+        let bits = eager.logits.len() == ids.len()
+            && eager.logits[PREFIX..]
+                .iter()
+                .zip(&want.logits)
+                .all(|(a, b)| same_bits(a, b));
+        let mut wrong = Vec::new();
+        let mut moved = vec![0usize; ids.len()];
+        for (t, routes) in eager.routes.iter().enumerate() {
+            for (l, r) in routes.iter().enumerate() {
+                let held = split_layer(plan.n_l[l]).unwrap_or(0);
+                let mut biased = r.logits.clone();
+                biased.iter_mut().take(held).for_each(|v| *v += BONUS);
+                if !flip::picks_its_top(&r.ids, &biased, N_USED) {
+                    wrong.push((l, t));
+                }
+                moved[t] += usize::from(!flip::picks_its_top(&r.ids, &r.logits, N_USED));
+            }
+        }
+        let each = moved[PREFIX..].iter().all(|&n| n > 0);
+        let ok = bits && wrong.is_empty() && each;
+        println!(
+            "bonus picks: eager steps' logits bit for bit the graph steps' {bits}; (layer, position) \
+             whose {N_USED} are not the top of their logits with {BONUS} on the card's experts: \
+             {wrong:?}; layers a position whose picks the bonus moved {moved:?} (want one or more at \
+             each past {PREFIX}) {}",
+            verdict(ok)
+        );
         Ok(ok)
     }
 
@@ -5569,6 +5858,7 @@ mod gate {
         ok &= guarded("vs host", &mut m, |m| card_vs_host(m, toks, host))?;
         ok &= guarded("rows", &mut m, |m| card_rows(m, toks, &plan))?;
         ok &= guarded("gemm", &mut m, |m| card_gemm(m, man, toks))?;
+        ok &= guarded("bonus", &mut m, |m| bonus_rows(m, toks, &plan))?;
         Ok(ok)
     }
 
@@ -7467,6 +7757,7 @@ mod gate {
                 ok &= good;
             }
             ok &= tapped_units(m, toks, point)?;
+            ok &= tapped_on_card(m, toks, point)?;
         }
         // The stream mean (the load's own point) against the streams themselves.
         set_taps(m, true)?;
@@ -7543,6 +7834,60 @@ mod gate {
             one.0.len(),
             verdict(ok)
         );
+        Ok(ok)
+    }
+
+    /// The rows of all the prompt's positions but the first as a second stream copies them on the card
+    /// ([`ChainBody::prompt_on_card`]) against the host path's ([`GpuModel::prefill_tapped`]), by ubatches, by passes and by
+    /// the path the call picks: the same sink calls, rows and argmax. The window opens inside the first unit, so a
+    /// hand-over that ignored the rows before it shows in the calls' first rows.
+    fn tapped_on_card(
+        m: &mut Qwen38Model,
+        toks: &[u32],
+        point: FeatureTap,
+    ) -> Result<bool, GateError> {
+        let window = toks.len() - 1;
+        let width = m.draft_tap_width();
+        let mut ok = true;
+        for path in [Prompt38::Gemm, Prompt38::Pass, Prompt38::Auto] {
+            fresh(m)?;
+            let (mut calls, mut rows) = (Vec::new(), Vec::new());
+            let next = m.prefill_tapped(toks, path, window, &mut |first, got| {
+                calls.push((first, got.len() / width));
+                rows.extend_from_slice(got);
+                Ok(())
+            })?;
+            fresh(m)?;
+            let to = m.body_parts("tapped_on_card")?.0.context().new_stream()?;
+            let mut laid = DeviceBuffer::<u32>::zeroed(&to, toks.len() * width)?;
+            let (mut card_calls, mut card_rows) = (Vec::new(), Vec::new());
+            let mut sink = |first: u32, taps: CardTaps<'_>| {
+                let (n, _) = taps.shape();
+                taps.lay(&to, &mut laid)?;
+                card_calls.push((first, n));
+                let got = laid.to_host_vec(&to)?;
+                card_rows.extend(got[..n * width].iter().map(|&v| f32::from_bits(v)));
+                Ok(())
+            };
+            let card_next = match path {
+                Prompt38::Auto => Body38::prompt_on_card(m, toks, window, &mut sink)?,
+                path => Some(m.prefill_tapped_on_card(toks, path, window, &mut sink)?),
+            };
+            let good = card_next == Some(next)
+                && card_calls == calls
+                && rows.len() == window * width
+                && same_bits(&card_rows, &rows);
+            println!(
+                "(dt) {point:?} of the last {window} rows by {path:?} on the card: {} sink calls (the host path's {}), {} \
+                 values (want {}), bit for bit with the host path's, argmax {card_next:?} (want {next}) {}",
+                card_calls.len(),
+                calls.len(),
+                card_rows.len(),
+                window * width,
+                verdict(good)
+            );
+            ok &= good;
+        }
         Ok(ok)
     }
 
@@ -7810,11 +8155,15 @@ mod gate {
         ok &= slots_plan(Experts::Host)?;
         ok &= slots_two(Experts::Host)?;
         ok &= slots_share(Experts::Host, &prefill_of(D3K)?)?;
-        tier::sc("(k) the card leg: structure, places rule, vs the host plan, rows, ubatch walk")?;
+        tier::sc(
+            "(k) (kb) the card leg: structure, places rule, vs the host plan, rows, ubatch walk, \
+             the resident bonus",
+        )?;
         ok &= card_leg(&toks, &eager, &man)?;
         ok &= card_whole(&toks)?;
         tier::sc(
-            "(nwk) the narrow arm on the card plan: a verify of eight rows, a pass of two slots",
+            "(nwk) the narrow arm on the card plan, then the resident bonus: a verify of eight rows, a \
+             pass of two slots",
         )?;
         ok &= narrow_card(&toks)?;
         println!("{}", tier::tally_line());

@@ -26,9 +26,12 @@
 //! (the scale is NaN) rather than as a zero head.
 
 use super::{BLOCK, GATE_SIGMOID, GATE_SILU, HEAD, sigmoid, silu};
-use crate::GpuError;
+use crate::cols4::{COLS, Q8Cols, quantize_quads, seat};
+use crate::cores::next_may_start;
 use crate::fault::{FaultSink, FaultSite};
+use crate::gemm::{GemmActPlanesMut, q8_planes};
 use crate::launch_u32;
+use crate::{GpuError, Q8Act};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::float::mul_rn_f32;
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread, warp};
@@ -433,6 +436,76 @@ mod norm_gate_kernels {
             fault.raise(FaultSite::QuantColumn);
         }
     }
+
+    /// [`gdn_norm_gate_q32`] writing up to `4 · banks` tokens' rows as the
+    /// next site's interleaved q8_1 columns instead (a `Q8Cols` of K =
+    /// `128·n_v`, `n_sb` its super-blocks, `n_grp` their quarters): head `h`
+    /// is block `h`, the bytes, refusal and fault `quantize_q8_1_cols4` gives
+    /// the stored rows. Its dependents may start while it runs, as that one's.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            o.len() >= m * n_v * 128,
+            z.len() >= m * n_v * 128,
+            w.len() >= 128,
+            y.len() >= m * n_v * 128,
+            n_v == 2 * n_sb,
+            m <= 4 * banks,
+            q.len() >= 4 * 256 * n_grp * banks,
+            s8.len() + 128 * n_grp >= 128 * n_grp * banks + 32 * n_sb,
+            d8.len() + 32 * n_grp >= 32 * n_grp * banks + 8 * n_sb
+        )
+    )]
+    pub fn gdn_norm_gate_cols4(
+        o: &[f32],
+        z: &[f32],
+        w: &[f32],
+        eps: f32,
+        act: u32,
+        n_v: u32,
+        m: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+        n_sb: u32,
+        n_grp: u32,
+        banks: u32,
+        mut q: DisjointSlice<u32>,
+        mut s8: DisjointSlice<i32>,
+        mut d8: DisjointSlice<f32>,
+    ) {
+        next_may_start();
+        // They only bound the lengths in the launch contract.
+        let _ = (n_sb, banks);
+        let tid = thread::threadIdx_x() as usize;
+        let wi = thread::blockIdx_x() as usize * 4 + tid / 32;
+        let n_v = n_v as usize;
+        if wi >= m as usize * n_v {
+            return; // warp-uniform
+        }
+        let lane = tid % 32;
+        // SAFETY: wi < m·n_v by the guard, lane < 32; the launch contract's
+        // lengths cover o, z, w and y; head wi of y is this warp's.
+        let v = unsafe { norm_gate_words(wi, lane, (o, z, w), eps, act, fault, &mut y) };
+        // SAFETY: the warp enters with one (token, head): the token is below
+        // m <= 4·banks, the head below n_v = 2·n_sb blocks, whose seats the
+        // planes hold by the launch contract, n_grp the launcher's ⌈n_sb / 4⌉.
+        unsafe {
+            quantize_quads(
+                v,
+                seat((wi / n_v, wi % n_v), n_grp as usize),
+                lane,
+                (&mut q, &mut s8, &mut d8),
+                fault,
+            )
+        };
+    }
 }
 
 /// [`NormGateKernels::enqueue_norm_gate`]'s arguments: `m` tokens of the
@@ -522,10 +595,13 @@ impl NormGateTail<'_> {
 
 /// The next site's quantized form a gated norm writes beside its rows
 /// ([`NormGateKernels::enqueue_norm_gate_into`]): the q8 blocks of 32 or the
-/// q8_1 blocks of 128 of each token's row, K = `128·n_v`.
+/// q8_1 blocks of 128 of each token's row, K = `128·n_v`, the latter as a
+/// ubatch's form, a by-name gemv's or the interleaved one of up to four rows.
 pub enum NormOut<'a> {
     Q32(&'a mut crate::gemm::GemmAct32),
     Q128(&'a mut crate::gemm::GemmAct),
+    Q8(&'a mut Q8Act),
+    Cols4(&'a mut Q8Cols),
 }
 
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.
@@ -593,7 +669,8 @@ impl NormGateKernels {
 
     /// [`NormGateKernels::enqueue_norm_gate`] writing beside `args.y` the
     /// next site's form `out` of each token's row in the same launch
-    /// (`gdn_norm_gate_q32` or `gdn_norm_gate_q128`), the bytes and faults
+    /// (`gdn_norm_gate_q32`, `gdn_norm_gate_q128` or, for the interleaved
+    /// form, `gdn_norm_gate_cols4`), the bytes and faults
     /// its quantizer gives the stored rows. A form of another K than
     /// `128·n_v`, too few columns, a scratch without the Q8 planes, or one
     /// holding the native FP4 form is refused by name before any write.
@@ -646,30 +723,116 @@ impl NormGateKernels {
                 )?;
             }
             NormOut::Q128(a) => {
-                if a.k() != k || a.cols() < m {
-                    return Err(GpuError::shape(
-                        what,
-                        format!(
-                            "the q8_1 blocks hold {} columns of {} values, not {m} of {k}",
-                            a.cols(),
-                            a.k()
-                        ),
-                    ));
-                }
-                let n_sb = k / 256;
-                let half_it = launch_u32(what, "half_it", n_sb.div_ceil(2))?;
-                let quad_it = launch_u32(what, "quad_it", n_sb.div_ceil(4))?;
-                let n_sb = launch_u32(what, "n_sb", n_sb)?;
-                let p = a.planes_mut();
-                let prep = self.module.prepare_gdn_norm_gate_q128(cfg)?;
-                self.module.gdn_norm_gate_q128(
-                    stream, &prep, o, z, w, eps, act, n_v32, m32, fault, y, n_sb, half_it, quad_it,
-                    p.q3, p.q4, p.q6, p.s8, p.d8,
+                q8_1_shape(what, (a.cols(), a.k()), (m, k))?;
+                self.q128(
+                    stream,
+                    &cfg,
+                    (o, z, w),
+                    (eps, act),
+                    (n_v32, m32),
+                    fault,
+                    y,
+                    a.planes_mut(),
+                )?;
+            }
+            NormOut::Q8(a) => {
+                q8_1_shape(what, (a.m(), a.k()), (m, k))?;
+                self.q128(
+                    stream,
+                    &cfg,
+                    (o, z, w),
+                    (eps, act),
+                    (n_v32, m32),
+                    fault,
+                    y,
+                    q8_planes(a),
+                )?;
+            }
+            NormOut::Cols4(a) => {
+                q8_1_shape(what, (a.room(), a.k()), (m, k))?;
+                let n_sb = launch_u32(what, "n_sb", k / 256)?;
+                let (q, s8, d8) = a.planes_mut(what, m)?;
+                let prep = self.module.prepare_gdn_norm_gate_cols4(cfg)?;
+                self.module.gdn_norm_gate_cols4(
+                    stream,
+                    &prep,
+                    o,
+                    z,
+                    w,
+                    eps,
+                    act,
+                    n_v32,
+                    m32,
+                    fault,
+                    y,
+                    n_sb,
+                    n_sb.div_ceil(4),
+                    launch_u32(what, "banks", m.div_ceil(COLS))?,
+                    q,
+                    s8,
+                    d8,
                 )?;
             }
         }
         Ok(())
     }
+
+    /// `gdn_norm_gate_q128` over `grid` into the five planes of a q8_1 form of K = `128·n_v`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the launch's rows, rule, shape, sink and outputs (rust-quality R8)"
+    )]
+    fn q128(
+        &self,
+        stream: &CudaStream,
+        grid: &LaunchConfig1D,
+        (o, z, w): (&DeviceBuffer<f32>, &DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        (eps, act): (f32, u32),
+        (n_v, m): (u32, u32),
+        fault: FaultSink,
+        y: &mut DeviceBuffer<f32>,
+        p: GemmActPlanesMut<'_>,
+    ) -> Result<(), GpuError> {
+        let n_sb = n_v / 2;
+        let prep = self.module.prepare_gdn_norm_gate_q128(*grid)?;
+        self.module.gdn_norm_gate_q128(
+            stream,
+            &prep,
+            o,
+            z,
+            w,
+            eps,
+            act,
+            n_v,
+            m,
+            fault,
+            y,
+            n_sb,
+            n_sb.div_ceil(2),
+            n_sb.div_ceil(4),
+            p.q3,
+            p.q4,
+            p.q6,
+            p.s8,
+            p.d8,
+        )?;
+        Ok(())
+    }
+}
+
+/// A q8_1 form of `cols` columns of `k` values takes `m` rows of `row` values, or is refused by name.
+fn q8_1_shape(
+    what: &'static str,
+    (cols, k): (usize, usize),
+    (m, row): (usize, usize),
+) -> Result<(), GpuError> {
+    if k != row || cols < m {
+        return Err(GpuError::shape(
+            what,
+            format!("the q8_1 blocks hold {cols} columns of {k} values, not {m} of {row}"),
+        ));
+    }
+    Ok(())
 }
 
 /// The host rule of [`NormGateKernels::enqueue_norm_gate`] (`ACT`

@@ -606,13 +606,15 @@ pub static HOST_LOCK: Kind = Kind {
 pub static LOAD_DRAFT: Kind = Kind {
     name: "load_draft",
     head: "load",
-    doc: "The DSpark draft's load: its card, width, the target's tapped layers, the draft's own device buffers through the allocator model (the weights then the rings in allocation order, plus the working buffers; never the captured graphs) and the working buffers alone, the reserve the placement made for it on the card it sits on (the stage, a tier card, or a card that joins the plan to hold the draft and no expert), the card's free-bytes loss around the load (another process's allocations land in it), and the draft card's free bytes after.",
+    doc: "The DSpark draft's load: its card, width, the target's tapped layers, the draft's own device buffers through the allocator model (the weights then the rings in allocation order, plus the working buffers; never the captured graphs) and the working buffers alone, the reserve the placement made for it on the card it sits on (the stage, a tier card, or a card that joins the plan to hold the draft and no expert), the card's free-bytes loss around the load (another process's allocations land in it), the draft card's free bytes after, and, for a DFlash 2 draft, the path a prompt's rows take into it and the most rows one append of it holds (append=wide, the tensor cores' products over up to append_rows rows, or append=groups, append_rows at a time on the row kernel).",
     parts: &[
         key("draft", Word, ""),
         key("card", Word, ""),
         key("width", U64, "positions"),
         key("target_layers", List, ""),
         key("feature_width", U64, ""),
+        opt("append", Word, ""),
+        opt("append_rows", U64, "rows"),
         key("resident", U64, "B"),
         opt("working", U64, "B"),
         opt("reserve", U64, "B"),
@@ -654,18 +656,23 @@ pub static LANE: Kind = Kind {
     ],
 };
 
-/// A drafted qwen4exp load's MTP head
+/// A drafted qwen4exp, qwen35moe or qwen35 load's MTP head
 /// (`model::arch::qwen35moe::head_list::head_rows_of`).
 pub static MTP_HEAD38: Kind = Kind {
     name: "mtp_head38",
     head: "mtp head",
-    doc: "A drafted qwen4exp load's MTP head, after its load draft=mtp line: list or full, the \
-          rows it scores, what picked it (shipped: BLOOMERY_MTP_HEAD_ROWS unset and the target's \
-          tokenizer the shipped list's; other-tokenizer: unset on a target of another tokenizer, \
-          the full head; set: the lever's value) and why.",
+    doc: "A drafted Qwen3.8 load's MTP head, after its load draft=mtp line: list or full, the \
+          rows it scores, the rows of the list that leads them (0 without one: a head read through \
+          a row map scores it while the text keeps to it), what picked it (shipped: \
+          BLOOMERY_MTP_HEAD_ROWS unset and the target's \
+          tokenizer the shipped list's; shipped-wide: the same, that list and every id below 100,000, \
+          over a Q4_K, Q5_K or IQ4_XS output; other-tokenizer: unset on a target of another tokenizer, \
+          the full head; whole-output: unset on a target whose output no row-list launch reads, the \
+          full head; set: the lever's value) and why.",
     parts: &[
         key("head", Word, ""),
         key("rows", U64, ""),
+        key("lead", U64, ""),
         key("from", Word, ""),
         key("why", Text, ""),
     ],
@@ -1541,8 +1548,10 @@ pub static RESIDENCY_PASS: Kind = Kind {
           flips it picked (its admits over every layer and unit of the call); and the slots \
           withdrawn over the machine's layers at the boundary: the tail releases less the \
           restores, per layer in the slot ledger, and the device bytes the layers' stacks have \
-          given back and not had backed again (withdrawn_bytes). Older records omit the \
-          withdrawn count and the withdrawn bytes.",
+          given back and not had backed again (withdrawn_bytes); and whether it was made ahead \
+          of its pass's launch, 1, under the rest of the pass before it or under a draft, or by \
+          that launch, 0 (ahead). Older records omit the withdrawn count, the withdrawn bytes \
+          and ahead.",
     parts: &[
         key("pass", Word, ""),
         key("boundary", U64, ""),
@@ -1569,6 +1578,7 @@ pub static RESIDENCY_PASS: Kind = Kind {
         opt("picked", U64, ""),
         opt("withdrawn", U64, ""),
         opt("withdrawn_bytes", U64, "B"),
+        opt("ahead", U64, ""),
     ],
 };
 
@@ -1596,9 +1606,8 @@ pub static ROUTE_BONUS: Kind = Kind {
     head: "route bonus",
     doc: "The resident bonus the load's decode runs (BLOOMERY_ROUTE_RESIDENT_BONUS): \
           lambda (0 when none runs) and why: set (a value above 0 was given), default (unset, and the \
-          load keeps some of a layer's experts on the stage card with no draft: the lever's unset \
-          value, which its registry row states), draft (unset \
-          beside a draft, where the family's default was not measured: none), no_default (unset, in a \
+          load keeps some of a layer's experts on the stage card: the lever's unset \
+          value, which its registry row states), no_default (unset, in a \
           family that states no default: none) or no_hot_subset (unset, \
           and no layer keeps some, and not all, of its experts on the stage card: none) or off (set \
           to 0 while the cut, the mask or the census is set; none). Printed after the load line by a \
@@ -1617,7 +1626,8 @@ pub static RESIDENCY_UNSET: Kind = Kind {
     name: "residency_unset",
     head: "residency unset",
     doc: "What BLOOMERY_RESIDENCY unset resolved to in generate_qwen3moe: the word the load runs \
-          by (off, or mid-p<P>-s1 on plan (a), P half the plan's fewest card experts a layer) \
+          by (off, or on plan (a) eager-p<P>-s1, mid-p<P>-s1 where the plan reads experts from the \
+          drive, P 0 or half the plan's fewest card experts a layer) \
           and why, the condition that picked it (the placement, the flags, the file, or the plan: \
           no card expert, no room, or the churn pool past the plan's host headroom or past what \
           the host's room leaves: P raised to the first count whose pool fits, or off where none \
@@ -2525,7 +2535,7 @@ pub static LISTENING_DECIDE: Kind = Kind {
 pub static LOAD_QWEN3: Kind = Kind {
     name: "load_qwen3",
     head: "load",
-    doc: "The Qwen3 seat's model on device 0: its architecture, resident bytes (every resident sequence's), the K/V planes' format and what chose it (`cache_from`: flag, lever or default, as `setup38`'s), the cache rows the model was loaded with (`ctx`; `slot_ctx` the same number, each resident sequence's), the resident sequences it holds (`slots`; 1 when the server's slots take one sequence in turns), layers, the prompt ubatch and the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's pin took (`pinned`), and the load's wall.",
+    doc: "The Qwen3 seat's model on device 0: its architecture, resident bytes (every resident sequence's), the K/V planes' format and what chose it (`cache_from`: flag, lever or default, as `setup38`'s), the cache rows the model was loaded with (`ctx`; `slot_ctx` the same number, each resident sequence's), the resident sequences it holds (`slots`; 1 when the server's slots take one sequence in turns), layers, the prompt ubatch, what the prompt's long units read of a low-bit matrix (`pass_weights`, `BLOOMERY_PASS_WEIGHTS`'s word; `pass_weights_why` why an unset one reads the file's values: `fine-type`, `integrated-card`, `unscored-model`, `no-room` or what the load lacks) and the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's pin took (`pinned`), and the load's wall.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2536,6 +2546,8 @@ pub static LOAD_QWEN3: Kind = Kind {
         key("slot_ctx", U64, "positions"),
         key("layers", U64, ""),
         key("ubatch", U64, "positions"),
+        opt("pass_weights", Word, ""),
+        opt("pass_weights_why", Word, ""),
         key("graph_nodes", U64, ""),
         key("pin_main", Word, ""),
         key("pinned", Bool, ""),
@@ -2624,7 +2636,7 @@ pub static LISTENING_SOLAR2: Kind = Kind {
 pub static LOAD_HYBRID: Kind = Kind {
     name: "load_hybrid",
     head: "load",
-    doc: "A hybrid seat's architecture, resident bytes, per-slot context, resident slots, layers, host and card expert counts, captured step nodes, prompt group, caller pin, the rows of the prompt pass the loaded body holds (pass_rows; absent for a body loaded with none, whose prompt is stepped or batched), the arms of a pass that has a choice of them (proj_act, `BLOOMERY_PROJ_ACT`'s word for its attention projections, pass_attn, `BLOOMERY_PASS_ATTN`'s for its attention, pass_mlp, `BLOOMERY_PASS_MLP`'s for its dense blocks, and pass_join, `BLOOMERY_PASS_JOIN`'s for its joins, each followed by why where the lever is unset and the load does not run the faster word) and load wall.",
+    doc: "A hybrid seat's architecture, resident bytes, per-slot context, resident slots, layers, host and card expert counts, captured step nodes, prompt group, caller pin, the rows of the prompt pass the loaded body holds (pass_rows; absent for a body loaded with none, whose prompt is stepped or batched), the arms of a pass that has a choice of them (proj_act, `BLOOMERY_PROJ_ACT`'s word for its attention projections, pass_attn, `BLOOMERY_PASS_ATTN`'s for its attention, pass_mlp, `BLOOMERY_PASS_MLP`'s for its dense blocks, pass_join, `BLOOMERY_PASS_JOIN`'s for its joins, and pass_weights, `BLOOMERY_PASS_WEIGHTS`'s for its low-bit weights, each followed by why where the lever is unset and the load does not run the faster word) and load wall.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2646,6 +2658,8 @@ pub static LOAD_HYBRID: Kind = Kind {
         opt("pass_mlp_why", Word, ""),
         opt("pass_join", Word, ""),
         opt("pass_join_why", Word, ""),
+        opt("pass_weights", Word, ""),
+        opt("pass_weights_why", Word, ""),
         opt("slot_rows", Word, ""),
         lit(" in "),
         pos("load_s", F64(1), "s"),
@@ -2660,7 +2674,8 @@ pub static DRAFT_UNSET_HYBRID: Kind = Kind {
     doc: "A hybrid seat that drafts by default, with its file's MTP layer or a block draft found \
           beside the model, and runs plain instead, before the plan or after its refusal: the word \
           off and why (the file carries no MTP layer, no draft lies there, the found draft is not the model's, --parallel \
-          above 1 or auto, the draft's reserve refused, or no room for a prompt pass beside it).",
+          above 1 or auto, the draft's reserve refused, or no room for a prompt pass beside it). The Glimmer seat's too, for \
+          the DFlash2 draft beside its model file, and the V4.1 seat's, for the DSpark draft beside its own.",
     parts: &[key("draft", Word, ""), key("why", Text, "")],
 };
 
@@ -3115,7 +3130,7 @@ pub static DRAFT_UNSET_GLM: Kind = Kind {
     parts: &[key("draft", Word, ""), key("why", Text, "")],
 };
 
-/// An unset MTP draft yielding to the context
+/// An unset draft yielding to the context
 /// ([`bloomery_levers::RungCost`]): the card bytes it reserves at the
 /// context it denied, and the positions a slot gets with it and without
 /// it. The seats print it where the
@@ -3124,7 +3139,7 @@ pub static DRAFT_UNSET_GLM: Kind = Kind {
 pub static DRAFT_YIELD: Kind = Kind {
     name: "draft_yield",
     head: "draft yield",
-    doc: "An unset MTP draft yielding to the context, before the ctx line of the plain rule it \
+    doc: "An unset draft yielding to the context, before the ctx line of the plain rule it \
           fell to: the draft's card bytes at the context it denied, the positions a slot gets \
           with the draft and without it.",
     parts: &[
@@ -3170,6 +3185,40 @@ pub static SLOTS_ROUND: Kind = Kind {
         key("rows", U64, ""),
         key("passes", U64, ""),
         key("slots", U64, ""),
+    ],
+};
+
+/// A drafted round's time by part, under `BLOOMERY_STEP_STATS` (`round_clock::Round`).
+pub static STAT_ROUND: Kind = Kind {
+    name: "stat round",
+    head: "stat round",
+    doc: "BLOOMERY_STEP_STATS: one drafted round of one slot, a chain of drafts and one verify of them, by part. `card_*` \
+          are spans between events on the engine's stream: the last verify's end to the first draft's launch (the take-back's \
+          copies are in it), each draft, the last draft's end to the verify's launch, the verify, launch latencies and waits \
+          for the host included. `host_*` are the engine thread's wall: the last round's end to this one's begin (the \
+          reply, the server's turn, this record), the begin to the first draft's launch, the drafts' launches, the wait for \
+          their ids, those ids to the verify's launch call, that call, the rows and legs the host delivers after it, the \
+          wait for the verify's ids, and the kept rows' commit. Either set sums to one round. The spans from the last \
+          round are absent where other work ran between; a block draft (DFlash 2) runs on a stream of its own, so it has no \
+          `card_draft_us` and lies in `card_to_verify_us`, while the host's parts hold it as a chain's. `left_out` counts the rounds since the last record that were no such round \
+          (a plain step, the round that captures a verify's graph).",
+    parts: &[
+        key("proposed", U64, ""),
+        key("accepted", U64, ""),
+        opt("card_to_draft_us", F64(1), "us"),
+        key("card_draft_us", Csv, "us"),
+        opt("card_to_verify_us", F64(1), "us"),
+        key("card_verify_us", F64(1), "us"),
+        opt("host_turn_us", F64(1), "us"),
+        key("host_propose_us", F64(1), "us"),
+        key("host_queue_us", F64(1), "us"),
+        key("host_draft_wait_us", F64(1), "us"),
+        key("host_plan_us", F64(1), "us"),
+        key("host_launch_us", F64(1), "us"),
+        key("host_serve_us", F64(1), "us"),
+        key("host_read_wait_us", F64(1), "us"),
+        key("host_keep_us", F64(1), "us"),
+        key("left_out", U64, ""),
     ],
 };
 
@@ -3289,7 +3338,7 @@ pub static CACHE_SAVE: Kind = Kind {
 pub static CACHE_LANDED: Kind = Kind {
     name: "cache_landed",
     head: "cache landed",
-    doc: "The copy of a saved state landed on the host: its positions and bytes, the copy calls it took, its time on the copy stream, the pinned staging it allocated for itself, and the time the request path waited for it (0 when it had landed before a request needed it).",
+    doc: "The copy of a saved state landed on the host: its positions and bytes, the copy calls it took, its time on the copy stream, the pinned staging it allocated for itself, the time the request path waited for it (0 when it had landed before a request needed it), and how much of its time it read the slot, which is what a request that starts another conversation waits for.",
     parts: &[
         key("positions", U64, "positions"),
         key("bytes", U64, "B"),
@@ -3297,6 +3346,7 @@ pub static CACHE_LANDED: Kind = Kind {
         key("copy_ms", F64(3), "ms"),
         key("alloc_ms", F64(3), "ms"),
         key("waited_ms", F64(3), "ms"),
+        key("slot_ms", F64(3), "ms"),
     ],
 };
 
@@ -3796,7 +3846,7 @@ pub static BLOOMERY_SERVE_DS41: &[&Kind] = kinds![
     groups::host_tier::ARENA,
     &[&HELPER],
     groups::ds41_draft::LOAD,
-    &[&CAPTURE, &CAPTURE_PAIR],
+    &[&DRAFT_UNSET_HYBRID, &DRAFT_YIELD, &CAPTURE, &CAPTURE_PAIR],
     groups::vision_seat::RECORDS,
     &[&LISTENING],
     groups::bind::CACHE,
@@ -3860,6 +3910,7 @@ pub static BLOOMERY_SERVE_QWEN38: &[&Kind] = kinds![
         &RESIDENCY_RESET,
     ],
     groups::bind::SLOTS,
+    &[&STAT_ROUND],
     groups::drafted::WIDTH,
     &[&DRAFT_YIELD],
     groups::host_tier::ARENA,
@@ -3885,6 +3936,7 @@ pub static BLOOMERY_SERVE_QWEN3: &[&Kind] = kinds![
         &LOAD_QWEN3,
         &LOAD_PHASES,
         &LOAD_DRAFT_Q3,
+        &MTP_HEAD38,
         &LOAD_DRAFT_OFF_Q3,
         &DRAFT_YIELD
     ],
@@ -5055,6 +5107,43 @@ pub fn slots_round(cmd: &str, rows: usize, passes: usize, slots: usize) -> Recor
         .u("slots", slots)
 }
 
+/// A drafted round's record ([`STAT_ROUND`]): `proposed` ids drafted, `accepted` of them kept.
+#[cfg(feature = "gpu")]
+pub fn stat_round(
+    proposed: usize,
+    accepted: usize,
+    r: &bloomery_gpu::round_clock::Round,
+) -> Record {
+    let us = |ns: u64| ns as f64 / 1e3;
+    let (card, host) = (&r.card, &r.host);
+    let mut line = Record::new(&STAT_ROUND)
+        .u("proposed", proposed)
+        .u("accepted", accepted);
+    if let Some(t) = card.to_draft {
+        line = line.f("card_to_draft_us", t);
+    }
+    line = line.csv(
+        "card_draft_us",
+        card.drafts.iter().map(|d| format!("{d:.1}")),
+    );
+    if let Some(t) = card.to_verify {
+        line = line.f("card_to_verify_us", t);
+    }
+    line = line.f("card_verify_us", card.verify);
+    if let Some(t) = host.turn {
+        line = line.f("host_turn_us", us(t));
+    }
+    line.f("host_propose_us", us(host.propose))
+        .f("host_queue_us", us(host.queue))
+        .f("host_draft_wait_us", us(host.draft_wait))
+        .f("host_plan_us", us(host.plan))
+        .f("host_launch_us", us(host.launch))
+        .f("host_serve_us", us(host.serve))
+        .f("host_read_wait_us", us(host.read_wait))
+        .f("host_keep_us", us(host.keep))
+        .u("left_out", r.left_out)
+}
+
 /// A call of one slot's record ([`SLOT_CALL`]): `cmd` the call (`step`, the
 /// server's `next`; `pass`, its `advance`; or `sampled`, its
 /// `advance_sampled`), `slot` the slot the server selected for it, and
@@ -5092,16 +5181,14 @@ fn with_climb(r: Record, climb: Option<&ClimbRead>) -> Record {
 }
 
 /// The record of what the residency lever unset resolved to in
-/// `generate_qwen3moe`, with the climb's host reading when the plan decided
-/// the pick.
-pub fn residency_unset(
-    pick: &bloomery_levers::Residency38Pick,
-    climb: Option<&ClimbRead>,
-) -> Record {
+/// `generate_qwen3moe`, the word the load runs by and why, with the climb's
+/// host reading when the plan decided the pick
+/// ([`bloomery_levers::Residency38Pick`]).
+pub fn residency_unset(word: &str, why: impl Display, climb: Option<&ClimbRead>) -> Record {
     with_climb(
         Record::new(&RESIDENCY_UNSET)
-            .w("residency", pick.word())
-            .w("why", pick.why),
+            .w("residency", word)
+            .w("why", why),
         climb,
     )
 }
@@ -5217,6 +5304,23 @@ pub fn residency_pass_of(kind: PassKind, r: &PassReport) -> Record {
     };
     rec.u("withdrawn", r.withdrawn)
         .u("withdrawn_bytes", r.withdrawn_bytes)
+        .u("ahead", u64::from(r.ahead))
+}
+
+/// The boundaries a draft had the time to make, over `passes`, one request's or one run's
+/// [`RESIDENCY_PASS`] records in order: how many end a drafted round that another follows at once,
+/// and how many of those were made ahead of the later round's verify. A record ends the pass before
+/// its boundary, so the pass after it is the one the next record ends: two `pair` records in a row
+/// are two rounds in a row. A record with no `ahead` is an older binary's, and an error.
+pub fn drafted_boundaries(passes: &[Fields]) -> Result<(usize, usize), ReadError> {
+    let (mut of, mut ahead) = (0, 0);
+    for w in passes.windows(2) {
+        if w[0].word("pass")? == "pair" && w[1].word("pass")? == "pair" {
+            of += 1;
+            ahead += usize::from(w[0].u64("ahead")? == 1);
+        }
+    }
+    Ok((of, ahead))
 }
 
 /// A helper thread's record: `name`, where it asked to run, the cpu it is
@@ -5508,6 +5612,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         // PIN(2026-10-22): the Q8_0 down and the Q6_K gate and up the layers named
         // here once were refused by the qwen35moe card leg; the common leg runs the
@@ -6429,6 +6534,52 @@ mod tests {
         }
     }
 
+    /// A drafted round's record holds its parts in us, in the kind's order, and leaves out the gaps a round with none
+    /// before it does not have.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn a_stat_round_renders_its_line() {
+        use bloomery_device::round::{CardTimes, HostTimes};
+        use bloomery_gpu::round_clock::Round;
+        let mut r = Round {
+            host: HostTimes {
+                turn: Some(500),
+                propose: 1_000,
+                queue: 2_000,
+                draft_wait: 3_000,
+                plan: 4_000,
+                launch: 5_000,
+                serve: 6_000,
+                read_wait: 7_000,
+                keep: 8_000,
+            },
+            card: CardTimes {
+                to_draft: Some(85.5),
+                drafts: vec![251.5, 249.0],
+                to_verify: Some(62.25),
+                verify: 3_900.0,
+            },
+            left_out: 3,
+        };
+        let host = "host_propose_us=1.0 host_queue_us=2.0 host_draft_wait_us=3.0 host_plan_us=4.0 \
+                    host_launch_us=5.0 host_serve_us=6.0 host_read_wait_us=7.0 host_keep_us=8.0 left_out=3";
+        assert_eq!(
+            stat_round(2, 1, &r).line(),
+            format!(
+                "stat round proposed=2 accepted=1 card_to_draft_us=85.5 card_draft_us=[251.5,249.0] \
+                 card_to_verify_us=62.2 card_verify_us=3900.0 host_turn_us=0.5 {host}"
+            )
+        );
+        (r.host.turn, r.card.to_draft, r.card.to_verify) = (None, None, None);
+        r.card.drafts.clear();
+        assert_eq!(
+            stat_round(2, 1, &r).line(),
+            format!(
+                "stat round proposed=2 accepted=1 card_draft_us=[] card_verify_us=3900.0 {host}"
+            )
+        );
+    }
+
     /// A tensor-parallel rank's record reads as its line.
     #[test]
     fn a_tp_rank_renders_its_line() {
@@ -6510,6 +6661,38 @@ mod tests {
         plan card bytes 23113320896 (dense 3891325376 + experts 19221995520) host bytes \
         239830005760\n\
         plan (b′): A6000 (GPU1) 48642009536 B, tier 3090 (GPU0) 881 experts 14777118720 B";
+
+    /// Two rounds in a row have one boundary between them, and it counts as made ahead by its own
+    /// record: the first pass's, a step's and the last round's are no draft's. Mutants: the later
+    /// record's `ahead` read in place of the earlier's answers (2, 1); every `pair` counted answers
+    /// 4 of them.
+    #[test]
+    fn a_drafted_boundary_is_the_one_between_two_rounds() {
+        let line = |pass: &str, ahead: &str| {
+            format!(
+                "{} rereads=0 reread_bytes=0 reread_us=0{ahead}",
+                PASS_OLD
+                    .replace("driver", pass)
+                    .replace("kept=1 ", "kept=1 rows=1 ")
+            )
+        };
+        let read = |lines: &[String]| {
+            let log = Log::of(&lines.join("\n"), &[&RESIDENCY_PASS]);
+            drafted_boundaries(&log.all(&RESIDENCY_PASS).expect("whole records"))
+        };
+        let run = [
+            line("prompt", " ahead=1"),
+            line("pair", " ahead=1"),
+            line("pair", " ahead=1"),
+            line("pair", " ahead=0"),
+            line("step", " ahead=1"),
+            line("pair", " ahead=0"),
+        ];
+        assert_eq!(read(&run).expect("records of this text"), (2, 2));
+        assert_eq!(read(&run[..1]).expect("one record"), (0, 0));
+        let old = [line("pair", ""), line("pair", "")];
+        assert!(read(&old).is_err(), "a record with no ahead is no answer");
+    }
 
     /// A rank's ledger prints every item of its need, their total, what they leave of the pool
     /// and its read-set's bytes and runs.
@@ -6787,6 +6970,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let base = || {
             Record::new(&PLAN38)
@@ -6875,6 +7059,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = workstation::plan_on(workstation::A6000, 1);
         let kv = NoKv;
@@ -7126,7 +7311,7 @@ mod tests {
     fn an_off_path_save_reads_by_field() {
         let log = Log::of(
             "cache save positions=46 bytes=1000 ms=0.500 entries=2 cache_bytes=2000 off_path=true fallback=none\n\
-             cache landed positions=46 bytes=1000 calls=97 copy_ms=15.000 alloc_ms=0.000 waited_ms=0.000\n\
+             cache landed positions=46 bytes=1000 calls=97 copy_ms=15.000 alloc_ms=0.000 waited_ms=0.000 slot_ms=4.500\n\
              cache load positions=46 common=40 kept=38 slot_kept=10 bytes=1000 ms=1.500 resumed=38 waited_ms=2.500\n\
              cache save positions=60 bytes=1500 ms=9.000 entries=3 cache_bytes=3500 off_path=false fallback=fragmented",
             BLOOMERY_SERVE_DS41,
@@ -7199,6 +7384,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let pool = model::placement::churn::ChurnPool {
             pinned: 0,

@@ -41,10 +41,11 @@ impl MtpBody for Body35 {
 
     type Path = Prompt35;
 
-    /// The full vocabulary: the load opens no row list. Refused by name on a
-    /// load without the next-token layer.
+    /// The head the load opened: its row list, else the full vocabulary.
+    /// Refused by name on a load without the next-token layer.
     fn head(m: &GpuModel<Body35>) -> Result<DraftHead, GpuError> {
         match m.body("qwen35moe MtpBody")?.mtp() {
+            Some(d) if d.head_rows().is_some() => Ok(DraftHead::Rows),
             Some(_) => Ok(DraftHead::Full),
             None => Err(GpuError::Shape {
                 what: "qwen35moe MtpBody",

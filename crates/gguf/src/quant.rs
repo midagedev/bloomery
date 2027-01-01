@@ -25,7 +25,8 @@
 //! (the subnormal scales included), so no fusion question arises.
 //!
 //! Q2_0 is mainline ggml's alone (ik has no Q2_0): its decode ports
-//! llama.cpp's `dequantize_row_q2_0`, whose one product is exact.
+//! llama.cpp's `dequantize_row_q2_0`, whose one product is exact. Q1_0's decode ports
+//! llama.cpp's `dequantize_row_q1_0`, which multiplies nothing.
 //!
 //! NVFP4 is mainline ggml's too: its decode ports llama.cpp's
 //! `dequantize_row_nvfp4`, whose one product — a UE4M3 sub-block scale times
@@ -89,7 +90,7 @@ use crate::qtype::HostAct;
 /// A named type is one this build can size ([`GgmlType::blck_size`],
 /// [`GgmlType::type_size`]): it has a row in [`crate::QROWS`], the one owner
 /// of the facts a type has. Whether it can decode is a separate question
-/// ([`GgmlType::has_dequant`]), and Q4_0 and Q4_1 are named, sized and
+/// ([`GgmlType::has_dequant`]), and Q4_1 is named, sized and
 /// decoded by nothing here. `Unknown` carries every other tag: the
 /// slots ggml removed (4, 5, 31-33, 36-38) and the ids past the table. The
 /// loader accepts such tensors only far enough to name them, and every
@@ -287,6 +288,14 @@ impl GgmlType {
         self.row().map(|r| r.bytes)
     }
 
+    /// Whether a value of this type takes more bytes than one of `than`, a block's scales among them: Q5_K, Q6_K, Q8_0 and
+    /// BF16 are finer than Q4_K; IQ4_XS, Q4_0 and NVFP4 are not. `None` where either is [`GgmlType::Unknown`].
+    #[must_use]
+    pub fn finer_than(self, than: GgmlType) -> Option<bool> {
+        let (a, b) = (self.row()?, than.row()?);
+        Some(a.bytes * b.blck > b.bytes * a.blck)
+    }
+
     /// Whether [`dequant_row`] decodes this type. A named type it does not
     /// decode is sized — a file holding it opens, and its bytes can be moved —
     /// but every decode of it is [`QuantError::Unsupported`].
@@ -445,6 +454,7 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quan
                 *o = half_to_f32(u16::from_le_bytes(*c));
             }
         }
+        GgmlType::Q4_0 => dequant_q4_0(&src[..need], dst),
         GgmlType::Q5_0 => dequant_q5_0(&src[..need], dst),
         GgmlType::Q5_1 => dequant_q5_1(&src[..need], dst),
         GgmlType::Q2_K => dequant_q2_k(&src[..need], dst),
@@ -465,6 +475,7 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quan
         GgmlType::IQ3_S => dequant_iq3_s(&src[..need], dst),
         GgmlType::IQ4_NL => dequant_iq4_nl(&src[..need], dst),
         GgmlType::IQ4_XS => dequant_iq4_xs(&src[..need], dst),
+        GgmlType::Q1_0 => dequant_q1_0(&src[..need], dst),
         GgmlType::Q2_0 => dequant_q2_0(&src[..need], dst),
         GgmlType::MXFP8 => dequant_mxfp8(&src[..need], dst)?,
         GgmlType::MXFP6 => dequant_mxfp6(&src[..need], dst)?,
@@ -474,8 +485,7 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quan
         GgmlType::MLX_A4H => dequant_mlx_a4(ty, AffinePair::F16, &src[..need], dst)?,
         GgmlType::MLX_A8H => dequant_mlx_a8(ty, AffinePair::F16, &src[..need], dst)?,
         GgmlType::F8E4M3 => e4m3_unit().decode(&src[..need], dst)?,
-        GgmlType::Q4_0
-        | GgmlType::Q4_1
+        GgmlType::Q4_1
         | GgmlType::I8
         | GgmlType::I16
         | GgmlType::I32
@@ -483,7 +493,6 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quan
         | GgmlType::F64
         | GgmlType::TQ1_0
         | GgmlType::TQ2_0
-        | GgmlType::Q1_0
         | GgmlType::Q8_1
         | GgmlType::Q8_K
         | GgmlType::F8E4M3_ROWS
@@ -591,6 +600,25 @@ pub fn bf16_bits_to_f32(h: u16) -> f32 {
 }
 
 // ------------------------------------------------------------ legacy quants
+
+/// Port of `dequantize_row_q4_0` (ggml-quants.c). Block geometry (block_q4_0, 18 bytes / 32
+/// values): d f16 @0, qs[16] @2. Value j < 16 is `((qs[j] & 0xf) − 8)·d` and value j + 16 is
+/// `((qs[j] >> 4) − 8)·d`.
+fn dequant_q4_0(src: &[u8], dst: &mut [f32]) {
+    for (blk, out) in src
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0)
+    {
+        let d = half_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let (lo, hi) = out.split_at_mut(16);
+        for (j, &byte) in blk[2..18].iter().enumerate() {
+            lo[j] = (i32::from(byte & 0x0f) - 8) as f32 * d;
+            hi[j] = (i32::from(byte >> 4) - 8) as f32 * d;
+        }
+    }
+}
 
 /// Port of `dequantize_row_q5_0` (ggml-quants.c:1628). Block geometry
 /// (block_q5_0, ggml-common.h:196, 22 bytes / 32 values):
@@ -909,6 +937,28 @@ fn dequant_q8_0(src: &[u8], dst: &mut [f32]) {
         let d = half_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
         for (o, &q) in out.iter_mut().zip(&blk[2..34]) {
             *o = q as i8 as f32 * d;
+        }
+    }
+}
+
+/// Port of mainline's `dequantize_row_q1_0` (llama.cpp `43f93ee`
+/// ggml-quants.c:422). Block geometry (block_q1_0, ggml-common.h:200-205, 18
+/// bytes / 128 values): d f16 @0, qs[16] @2.
+///
+/// Value j is bit `j % 8` of `qs[j / 8]` and decodes to `d` where it is set and
+/// to `−d` where it is clear: a sign, no product.
+fn dequant_q1_0(src: &[u8], dst: &mut [f32]) {
+    for (blk, out) in src
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<128>().0)
+    {
+        let d = half_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        for (&byte, o8) in blk[2..].iter().zip(out.as_chunks_mut::<8>().0) {
+            for (k, o) in o8.iter_mut().enumerate() {
+                *o = if (byte >> k) & 1 != 0 { d } else { -d };
+            }
         }
     }
 }
@@ -2312,7 +2362,9 @@ pub fn quantize_row_q8_0_roundtrip(x: &[f32], out: &mut [f32]) {
 /// IQ2_XS take Q8_K in ggml (ggml.c:895, :1105 on the IQK build; `iqk_set_kernels_kquants` and
 /// `iqk_set_kernels_iquants` accept Q8_K only for them), and IQ2_XXS too (ggml.c:1064, mainline's
 /// ggml-cpu.c:340). IQ2_S, IQ1_S and IQ1_M take Q8_K as well (ik ggml.c:1159-1170, :1185-1196 and
-/// :1211-1222, the entries' `vec_dot_type`; mainline's ggml-cpu.c names the same). Q2_0, mainline's alone, takes Q8_0 (`f2cc7282c` ggml-cpu.c:237), the column
+/// :1211-1222, the entries' `vec_dot_type`; mainline's ggml-cpu.c names the same). Q1_0 takes Q8_K, where mainline
+/// gives it Q8_0 (`43f93ee` ggml-cpu.c:231-236): the block's 128 values are half a Q8_K block, whose 16-value
+/// sums give its dot's whole sum. Q2_0, mainline's alone, takes Q8_0 (`f2cc7282c` ggml-cpu.c:237), the column
 /// qdot's Q2_0 kernel reads. NVFP4, mainline's alone, takes Q8_0 there (`ggml_vec_dot_nvfp4_q8_0`) and Q8_2_X4 here, the
 /// column qdot's NVFP4 kernel reads, so the `gate-quant` gap between the two activations is part of its band. bloomery's
 /// NVFP4 rows take Q8_2_X4 too, the same column.
@@ -2478,6 +2530,30 @@ impl Q8Block {
 
 #[cfg(test)]
 mod tests {
+    /// The order of the types by the bytes a value takes: strict, so two types of one size are neither finer, and a block's
+    /// scales counted (NVFP4's nine bytes a sixteen are Q4_K's 144 a super-block). No answer for a type no table names.
+    #[test]
+    fn a_type_is_finer_by_the_bytes_a_value_takes() {
+        use GgmlType as T;
+        for (ty, finer) in [
+            (T::F32, true),
+            (T::BF16, true),
+            (T::Q8_0, true),
+            (T::Q6_K, true),
+            (T::Q5_K, true),
+            (T::Q4_K, false),
+            (T::Q4_0, false),
+            (T::NVFP4, false),
+            (T::IQ4_XS, false),
+            (T::Q3_K, false),
+            (T::IQ1_S, false),
+        ] {
+            assert_eq!(ty.finer_than(T::Q4_K), Some(finer), "{ty:?}");
+        }
+        assert_eq!(T::Unknown(9999).finer_than(T::Q4_K), None);
+        assert_eq!(T::Q4_K.finer_than(T::Unknown(9999)), None);
+    }
+
     #[test]
     fn activation_roundtrips_refuse_non_finite_blocks() {
         let mut accepted = Vec::new();
@@ -2671,12 +2747,13 @@ mod tests {
     }
 
     /// A row is what the dispatchers it feeds do: a type decodes when a CPU matmul takes it, and
-    /// besides those only BF16 decodes (named here, not read from the row), and
+    /// besides those only BF16 and Q4_0 decode (named here, not read from the row), and
     /// `dequant_row` decodes one zero block exactly when the row says so.
     #[test]
     fn a_row_is_what_its_dispatchers_do() {
         for row in QROWS {
-            let expected = row.host_act != HostAct::None || row.ty == GgmlType::BF16;
+            let expected =
+                row.host_act != HostAct::None || matches!(row.ty, GgmlType::BF16 | GgmlType::Q4_0);
             assert_eq!(row.dequant, expected, "{}: decode support", row.name);
             let zero_block = dequant_row(
                 row.ty,
@@ -2725,6 +2802,8 @@ mod tests {
     // ggml-cpu.c:340) names Q8_K as its vec_dot_type.
     // PIN(2026-10-25): IQ2_S, IQ1_S and IQ1_M take Q8_K, no longer refused: qdot decodes them through its generic
     // host dot, and ik's ggml.c names Q8_K as their vec_dot_type.
+    // PIN(2026-12-31): Q1_0 takes Q8_K, no longer refused: qdot fuses it against the K-quants' column. Mainline's
+    // vec_dot_type for it is Q8_0, whose column holds four scales and no sums where a Q1_0 block has one scale.
     // PIN(2026-10-23): NVFP4 takes Q8_2_X4, no longer refused: qdot fuses it against MXFP4's column. Mainline's
     // vec_dot_type for it is Q8_0; `gate-quant` clause (c) holds the encoder to its own half step and clause (d)
     // adds the gap to ggml's column to the band. NVFP4_ROWS, bloomery's own type with no ggml row, takes the same
@@ -2742,6 +2821,7 @@ mod tests {
             (GgmlType::IQ2_S, Some(Q8K)),
             (GgmlType::IQ1_S, Some(Q8K)),
             (GgmlType::IQ1_M, Some(Q8K)),
+            (GgmlType::Q1_0, Some(Q8K)),
             (GgmlType::Q4_K, Some(Q8_2X4)),
             (GgmlType::Q5_K, Some(Q8_2X4)),
             (GgmlType::Q6_K, Some(Q8_2X4)),
@@ -2895,6 +2975,31 @@ mod tests {
         assert_eq!(KMASK_IQ2XS, core::array::from_fn(|j| 1u8 << j));
     }
 
+    /// Q4_0 over its block layout: byte `j` of a block holds value `j` in its low nibble and value
+    /// `j + 16` in its high one, each `(code − 8)·d`, every code in both. Mutant: the nibbles
+    /// swapped, or the offset 7.
+    #[test]
+    fn q4_0_decodes_every_code_in_both_nibbles() {
+        let mut src = Vec::new();
+        for d in [0.5f32, -0.25] {
+            src.extend_from_slice(&super::f32_to_f16_bits(d).to_le_bytes());
+            src.extend((0..16u8).map(|j| j | ((15 - j) << 4)));
+        }
+        let mut dst = [0.0f32; 64];
+        dequant_row(GgmlType::Q4_0, &src, &mut dst).unwrap();
+        for (b, d) in [0.5f32, -0.25].into_iter().enumerate() {
+            for j in 0..16 {
+                assert_eq!(dst[32 * b + j], (j as f32 - 8.0) * d, "block {b} value {j}");
+                assert_eq!(
+                    dst[32 * b + 16 + j],
+                    (7.0 - j as f32) * d,
+                    "block {b} value {}",
+                    16 + j
+                );
+            }
+        }
+    }
+
     /// IQ4_NL over its block layout: every code in both nibbles of each byte
     /// position, at scales that are a normal, a subnormal, a negative and a
     /// zero f16, decodes to `d·kvalues_iq4nl[code]` computed in f64 (exact,
@@ -3028,6 +3133,75 @@ mod tests {
                 ty: GgmlType::Q2_0,
                 dst: 96,
                 blck: 64
+            })
+        );
+    }
+
+    /// The signs `dequantize_row_q1_0` of mainline llama.cpp `43f93ee` gives the
+    /// block of [`q1_0_matches_mainline`] at d = 1.0, eight values a line, set bit
+    /// for +1, value 0 the first character of its line.
+    const Q1_0_MAINLINE: [&str; 16] = [
+        "++-+----", "----++--", "+-+-+-+-", "-+-++++-", "+++++--+", "--+---++", "+--+-+++",
+        "-+++----", "++--++--", "---++-+-", "+-+++++-", "-+---+-+", "+++---++", "--++-+++",
+        "+---+---", "-++-++--",
+    ];
+
+    /// Q1_0 against mainline ggml's decode: a block whose sixteen code bytes are all
+    /// different and none a palindrome of bits, so a reversed bit order, a swapped
+    /// byte or a swapped sign each move a value. At d = 1.0 the row is
+    /// [`Q1_0_MAINLINE`]; every other scale (subnormal, negative, zero, negative zero,
+    /// the largest finite) is that sign times d, down to the sign of a zero. The
+    /// second block of a row reads its own scale. A row one byte short, or not whole
+    /// blocks, is refused by name.
+    #[test]
+    fn q1_0_matches_mainline() {
+        let codes: [u8; 16] = std::array::from_fn(|j| (j as u8).wrapping_mul(37).wrapping_add(11));
+        let blocks = |d: [u16; 2]| -> Vec<u8> {
+            d.iter()
+                .enumerate()
+                .flat_map(|(i, d)| {
+                    let flip = if i == 0 { 0 } else { 0xff };
+                    d.to_le_bytes()
+                        .into_iter()
+                        .chain(codes.map(move |c| c ^ flip))
+                })
+                .collect()
+        };
+        let scales = [
+            0x3c00u16, 0x0001, 0x03ff, 0x0400, 0xb555, 0x0000, 0x8000, 0x7bff, 0xfbff,
+        ];
+        let mut dst = [0.0f32; 256];
+        for s in 0..scales.len() {
+            let ds: [u16; 2] = std::array::from_fn(|i| scales[(s + i) % scales.len()]);
+            dequant_row(GgmlType::Q1_0, &blocks(ds), &mut dst).unwrap();
+            for (p, &got) in dst.iter().enumerate() {
+                let up = Q1_0_MAINLINE[p % 128 / 8].as_bytes()[p % 8] == b'+';
+                let d = super::half_to_f32(ds[p / 128]);
+                let want = if up == (p < 128) { d } else { -d };
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "d {:#06x} value {p}: got {got:e}, want {want:e}",
+                    ds[p / 128]
+                );
+            }
+        }
+        let src = blocks([0x3c00; 2]);
+        assert_eq!(
+            dequant_row(GgmlType::Q1_0, &src[..35], &mut dst),
+            Err(QuantError::ShortSrc {
+                ty: GgmlType::Q1_0,
+                src: 35,
+                need: 36,
+                n: 256
+            })
+        );
+        assert_eq!(
+            dequant_row(GgmlType::Q1_0, &src, &mut dst[..64]),
+            Err(QuantError::UnalignedDst {
+                ty: GgmlType::Q1_0,
+                dst: 64,
+                blck: 128
             })
         );
     }
@@ -4329,7 +4503,7 @@ mod tests {
         ] {
             assert!(ty.dequants_alone(), "{ty}");
         }
-        for ty in [GgmlType::Q4_0, GgmlType::I8, GgmlType::F8E4M3_ROWS] {
+        for ty in [GgmlType::Q4_1, GgmlType::I8, GgmlType::F8E4M3_ROWS] {
             assert!(!ty.dequants_alone(), "{ty}: no decode");
         }
     }

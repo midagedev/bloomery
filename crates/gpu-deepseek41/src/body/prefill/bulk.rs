@@ -20,6 +20,11 @@
 //! pass's thread moves aside for the length of the pass ([`Aside`]) and
 //! enqueues a chunk's joins and routes while the next chunk's union runs.
 //!
+//! **The engram rows.** The pass's own threads read them from the drive while
+//! the layers before a site run ([`super::ahead`]), where the site's step runs
+//! over a whole batch and its table is Q8_0; else the group's images carry
+//! them, read before the pass.
+//!
 //! **Which layers.** All of the body's: a layer the CED triangle leaves a few
 //! rows splits as one with thousands does, by its counts. Its three stacks are
 //! each of any type the grouped GEMM reads ([`accepts::ds41_bulk_refuses`]):
@@ -39,9 +44,17 @@
 //! dropped at the call's end. With the residency machine on, the span is the
 //! tail slots of the experts' stacks, lent for the call ([`Loan`]): their
 //! experts reach the pass as copies, a layer ahead ([`Bulk::ahead`]), and fill
-//! their slots again behind it, and then the machine picks by what the call's
-//! last rows routed. With the machine off, no owner can lend a slot: a lever
+//! their slots again behind it. With the machine off, no owner can lend a slot: a lever
 //! that names the pass has the load keep a span, and an unset one runs none.
+//!
+//! **The pick.** The machine chooses the card's experts again for the decode by
+//! what the call's last rows routed. A fresh load's first long prompt moves
+//! most of them, gigabytes over the link, so the call's last pass starts a
+//! layer's moves as soon as it has read the layer ([`Bulk::pick_under`]): the
+//! copies run under the layers after it. The slots the call borrowed hold its
+//! room until the pass is over, so they take their part of the pick behind the
+//! way back ([`Body::bulk_close`]), and the two leave the experts one pick
+//! would.
 //!
 //! **A K/V that grows.** A call's positions take their pages before its room
 //! opens ([`Body::begin_call`]), from the tail of the same stacks, and a reset
@@ -56,10 +69,11 @@
 //! machine picks behind the last one alone, by the last rows of the whole call:
 //! the sequence keeps those of the parts before ([`super::OpenCall`]).
 //!
-//! **What a load pays.** The card keeps the pass's tables alone; the pinned
-//! host memory ([`Bulk::ready`]) is made at load under a lever that names the
-//! pass, else by the first call that runs one, and again by the first larger
-//! one.
+//! **What a load pays.** The card keeps the pass's tables alone. The pinned
+//! host memory ([`Bulk::ready`]) is made at load for the largest pass the
+//! load's positions hold, where the plan leaves it room beside every host
+//! expert; where the plan pages experts out for it, by the first call that
+//! runs a pass, and again by the first larger one.
 //!
 //! **A copy that fails.** Inside the pass it reaches the layer's sums as other
 //! bytes than its expert's. The next layer's split asks the lane behind its
@@ -85,23 +99,25 @@ use bloomery_gpu::host::bulk::{
     BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, Ring, Rooms, Segment,
 };
 use bloomery_gpu::host::bulk_share::{BulkShare, ShareShape, ShareStats, copy_of};
-use bloomery_gpu::host::reseat::tally;
+use bloomery_gpu::host::reseat::{Reseating, tally};
 use bloomery_gpu::host::slots::{HOST, Slot};
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::host::swap::{Piece, SwapSource, Transform};
 use bloomery_gpu::{WindowMut, make_beside};
 use bloomery_levers::PrefillBulk;
 use model::arch::deepseek41::batch::{
-    AttnBatchLens, BulkFront, bulk_chunks, bulk_half, bulk_host_bytes, bulk_most, bulk_room,
+    AttnBatchLens, BulkFront, BulkHostMade, bulk_chunks, bulk_half, bulk_host_bytes, bulk_most,
+    bulk_room,
 };
 use model::arch::names::routed_stacks;
 use model::placement::accepts;
 use model::r8file::R8Pair;
-use runtime::reseat::ROWS;
+use runtime::reseat::{Policy, ROWS};
 use runtime::xsplit::Constants;
 
 use super::*;
 use crate::chain::ffn::{BulkStack, FfnBulk, HOST_SUMS, HostChunk};
+use crate::chain::glue::SiteRows;
 use crate::router::N_USED;
 use crate::swap::R8Kernels;
 
@@ -116,6 +132,12 @@ const CHUNK_ROWS: usize = batch41::BULK_WIDE;
 
 /// Slots a row the union's slabs have room for: the plan's.
 const SHARE_SLOTS: usize = batch41::BULK_SHARE_SLOTS;
+
+/// The copies of a pick under a pass that may wait for their staging at once: a
+/// layer's moves on a card that holds up to this many of its experts, so the
+/// pass's thread enqueues them and goes on to the next layer. The machine's own
+/// bound is for a pick nothing runs beside.
+const PICK_AHEAD: u64 = 96;
 
 /// What the split prices a layer's experts at, whose bytes the lane gives.
 /// [derived] the lane's 27.9 GB/s; a host expert's listing at the 130 GB/s the
@@ -325,16 +347,40 @@ fn chunks(rows: &[usize], cap: usize) -> Vec<Chunk> {
     out
 }
 
-/// The fewest ids of a prompt an unset lever runs in bulk, four times a named one's
-/// ([`least`]): a server read 8,192 ids at 835 and 943 ids/s against 472 and 507 in groups
-/// (`docs/cards/ds41bulk-8k.card`), and at 4,096 the prompt tied and the steps after it lost
-/// (`docs/cards/ds41bulk-1214.card`).
+/// The most ids an unset lever asks of a prompt before it runs in bulk ([`from_of`]), four times a
+/// named one's ([`least`]). V4.1's Q3_K_M file takes it on a card of 32 GB: a server read 8,192 ids
+/// at 835 and 943 ids/s against 472 and 507 in groups (`docs/cards/ds41bulk-8k.card`), and at 4,096
+/// the prompt tied and the steps after it lost (`docs/cards/ds41bulk-1214.card`).
 pub const BULK_FROM: usize = 16 * T_MAX;
+
+/// Bytes of routed experts off the card that one id of a prompt pays for ([`from_of`]).
+///
+/// A pass reads much the same experts however few ids it holds, over the link or in the host's
+/// sums, so its fixed cost goes with the bytes the card does not hold; past that an id costs it
+/// 1.4 to 2.1 ms less than the groups. [derived] Q3_K_M leaves 234 GB of them to the host of a 32 GB
+/// card, and its prompt with the 128 steps behind it lost 1.4 s at 4,096 ids and won 7.2 s at 8,192:
+/// even at 4,760 ids, 49 MB an id. IQ1_M leaves 90 GB, 1,800 ids by the same measure, and 2,048 ids took
+/// it 2.55 s against 6.37 in groups.
+const OFF_CARD_AN_ID: u64 = 50_000_000;
+
+/// An unset lever's fewest ids on a load that leaves `off_card` bytes of routed experts to the host:
+/// the least size of a pass with an id for each [`OFF_CARD_AN_ID`] of them, from a named lever's
+/// fewest up to [`BULK_FROM`].
+fn from_of(off_card: u64) -> usize {
+    let ids = usize::try_from(off_card.div_ceil(OFF_CARD_AN_ID)).unwrap_or(BULK_FROM);
+    ids.clamp(4 * T_MAX, BULK_FROM).next_power_of_two()
+}
+
+/// Bytes of the widest expert of `source`'s layers `layers`.
+fn widest(source: &FileExperts, layers: Range<usize>) -> usize {
+    let bytes = |l| source.part_bytes(l).iter().sum();
+    layers.map(bytes).max().unwrap_or(0)
+}
 
 /// The fewest ids of a prompt whose call runs in bulk (or the lever's rows, where they are
 /// fewer) and the fewest rows a longer call's passes are planned at: a pass streams the same
 /// experts however few rows it holds, and a shorter call's groups end first. `from` is an unset
-/// lever's ([`BodyLevers::bulk_from`]).
+/// lever's ([`BodyLevers::bulk_from_ids`]).
 fn least(lever: PrefillBulk, from: usize) -> usize {
     match lever {
         PrefillBulk::Unset => from,
@@ -345,7 +391,7 @@ fn least(lever: PrefillBulk, from: usize) -> usize {
 /// Whether a text call of `n` ids asks for a bulk pass.
 pub(super) fn asked(levers: &BodyLevers, n: usize) -> bool {
     let rows = levers.bulk_rows();
-    rows > 0 && long(least(levers.bulk, levers.bulk_from), rows, n)
+    rows > 0 && long(least(levers.bulk, levers.bulk_from_ids()), rows, n)
 }
 
 /// Whether a call of `n` ids is a prompt's of `least` ids or more ([`least`]), or of
@@ -587,8 +633,8 @@ struct Size {
     reason = "one a body, moved once when the lane is made"
 )]
 enum Room {
-    /// The slots' loan until the first call makes the lane: under an unset
-    /// lever, whose load pins no memory for a pass no prompt may ask for.
+    /// The slots' loan until the lane is made: by the load, or by the first call
+    /// where the plan pages experts out for the pass's host memory.
     Waiting(Loan),
     Made(Span),
     /// The making failed; the load drops the pass.
@@ -596,6 +642,14 @@ enum Room {
 }
 
 impl Room {
+    /// Whether slot `s` of layer `l`'s stacks holds its expert in the open call.
+    fn keeps(&self, l: usize, s: u32) -> bool {
+        match self {
+            Room::Made(span) => span.keeps(l, s),
+            Room::Waiting(_) | Room::Gone => true,
+        }
+    }
+
     fn span(&mut self) -> Result<&mut Span, GpuError> {
         match self {
             Room::Made(s) => Ok(s),
@@ -628,11 +682,10 @@ pub(in crate::body) struct Bulk {
     /// The buffers a block's attention projections run batch-wide in.
     front: WideProj,
     /// The layers' split, taken in turn, their pinned rows made for the largest
-    /// size a call has run ([`Bulk::ready`]).
+    /// size made ready ([`Bulk::ready`]).
     shares: [BulkShare; 2],
-    /// Of the host half, the bytes made and counted in the host's books
-    /// ([`Body::bulk_host`]).
-    host_made: u64,
+    /// The host halves made, at load and by the calls ([`Body::bulk_host`]).
+    host_made: BulkHostMade,
     /// After the views of its span.
     room: Room,
     /// The sizes a call picks from, ascending; one or more.
@@ -643,6 +696,9 @@ pub(in crate::body) struct Bulk {
     images: Vec<u32>,
     /// The layers that run through `front` ([`Body::set_bulk_wide`]).
     wide: Range<usize>,
+    /// The tensors whose format `front` does not read, one a sub-layer that
+    /// runs a chunk at a time for it.
+    by_chunk: Vec<String>,
     first: usize,
     n_embd: usize,
     ff: usize,
@@ -650,6 +706,12 @@ pub(in crate::body) struct Bulk {
     /// Per layer the picks of the call's last [`ROWS`] rows, over its
     /// passes.
     tails: Vec<Vec<u32>>,
+    /// How the pass under way picks its layers as it leaves them: the call's
+    /// last pass alone ([`Body::bulk_ends`]).
+    picks: Option<Policy>,
+    /// The pick that pass has begun, its residency call open until the prompt
+    /// call's end ([`Body::bulk_close`]).
+    picking: Option<Reseating>,
     /// Layers the last pass ran in bulk.
     layers: usize,
     /// What the calls since the last reading lent, and how long the slots took
@@ -661,6 +723,88 @@ pub(in crate::body) struct Bulk {
     /// A copy of the next give-back counts as failed
     /// ([`Body::fail_next_give_back`]).
     fail_copies: bool,
+    /// The card's clock over the layers' experts, while the batch's is on
+    /// ([`Body::set_prefill_card_timing`]).
+    clock: Option<ExpertClock>,
+    /// The host's cut union calls ([`model::moe::UnionScratch::cut_calls`]) at the last reading.
+    cuts: u64,
+    /// The engram tables where every engram step of the card's layers takes its rows from the
+    /// host, the room a pass reads them into, made with the shares' ([`Bulk::ready`]), and
+    /// whether the passes do ([`Body::set_rows_ahead`]).
+    site_rows: Option<SiteRows>,
+    row_stage: Option<RowStage>,
+    reads_ahead: bool,
+    /// Over the passes since the last reading: the steps' waits for rows, in microseconds, and
+    /// the reads they took.
+    row_wait_us: u64,
+    row_reads: u64,
+}
+
+/// Three events a layer around its routed experts on the card: before the
+/// resident ones' GEMM, behind it, and behind the last copied ones'.
+struct ExpertClock {
+    marks: Vec<[CudaEvent; 3]>,
+    /// The slots the resident experts of a layer read, of the layers the pass
+    /// under way has recorded.
+    slots: Vec<Option<u64>>,
+    /// Over the passes since the last reading ([`Body::take_bulk_stats`]).
+    read: ExpertTimes,
+}
+
+impl ExpertClock {
+    fn new(gpu: &Gpu, layers: usize) -> Result<ExpertClock, GpuError> {
+        let ctx = gpu.context();
+        let event = || ctx.new_event_with_flags(Some(sys::CUevent_flags_enum_CU_EVENT_DEFAULT));
+        let marks = (0..layers)
+            .map(|_| Ok([event()?, event()?, event()?]))
+            .collect::<Result<_, GpuError>>()?;
+        Ok(ExpertClock {
+            marks,
+            slots: vec![None; layers],
+            read: ExpertTimes::default(),
+        })
+    }
+
+    /// Read the layers the pass that ended recorded, its launches waited for.
+    fn end_pass(&mut self) -> Result<(), GpuError> {
+        for ([from, held, sent], slots) in self.marks.iter().zip(&mut self.slots) {
+            let Some(slots) = slots.take() else {
+                continue;
+            };
+            self.read.layers += 1;
+            self.read.held_slots += slots;
+            self.read.held_ms += f64::from(from.elapsed_ms(held)?);
+            self.read.sent_ms += f64::from(held.elapsed_ms(sent)?);
+        }
+        Ok(())
+    }
+}
+
+/// The card's time over the routed experts of the layers a pass ran.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExpertTimes {
+    pub layers: u64,
+    /// The slots the resident experts read, a row's pick each.
+    pub held_slots: u64,
+    pub held_ms: f64,
+    /// From the resident experts' end to the last copied one's, the card's
+    /// waits for the link among them.
+    pub sent_ms: f64,
+}
+
+impl std::fmt::Display for ExpertTimes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the resident experts of {} layers read {} slots in {:.1} ms ({:.2} us a slot), the copied ones \
+             behind them took {:.1} ms with the waits for the link",
+            self.layers,
+            self.held_slots,
+            self.held_ms,
+            self.held_ms * 1e3 / self.held_slots.max(1) as f64,
+            self.sent_ms
+        )
+    }
 }
 
 impl Bulk {
@@ -669,18 +813,17 @@ impl Bulk {
     /// where the residency machine holds them (`w`'s stacks), else, under a
     /// lever that names the pass, bytes of the load's own. A named pass has its
     /// room held to what can be lent now.
-    fn new(gpu: &Gpu, w: &Weights, body: &Body) -> Result<Bulk, GpuError> {
+    fn new(
+        gpu: &Gpu,
+        w: &Weights,
+        body: &Body,
+        source: Arc<FileExperts>,
+    ) -> Result<Bulk, GpuError> {
         let hp = &body.hp;
         let (n, ff, n_expert) = (hp.n_embd, hp.experts.ff, hp.experts.n_expert);
         let layers = body.layers.clone();
         let (most, named) = (body.levers.bulk.rows(), body.levers.bulk.named() > 0);
         let lends = body.levers.residency != Residency::Off;
-        let source = Arc::new(FileExperts::open(
-            &body.file,
-            body.levers.host.r8,
-            layers.clone(),
-            n_expert,
-        )?);
         if body.tier.is_some() {
             return Err(GpuError::Shape {
                 what: BULK,
@@ -716,17 +859,13 @@ impl Bulk {
             .map(|l| Segment::bytes_of(source.part_bytes(l), SEGMENT_EXPERTS))
             .max()
             .unwrap_or(0);
-        let expert = layers
-            .clone()
-            .map(|l| source.part_bytes(l).iter().sum::<usize>())
-            .max()
-            .unwrap_or(0);
+        let expert = self::widest(&source, layers.clone());
         let shape = body.batch_shape(body.levers.group, body.tap_width());
         let planned = |rows: usize| {
             bulk_room(&shape, expert as u64, rows).map_err(|e| GpuError::plan(BULK, e))
         };
         let kept = planned(most)?.kept.bytes();
-        let sizes = sizes(most, least(body.levers.bulk, body.levers.bulk_from))
+        let sizes = sizes(most, least(body.levers.bulk, body.levers.bulk_from_ids()))
             .into_iter()
             .map(|rows| {
                 let lens = SetLens::of(body, rows)?;
@@ -783,6 +922,18 @@ impl Bulk {
             experts: n_expert,
             part: SEGMENT_EXPERTS,
         };
+        let mut by_chunk = body.attn.chunked_projections(w)?;
+        for l in layers.clone() {
+            if let Some(name) = body.glue.wkv(l)
+                && !body.glue.wide_engram(w, l)?
+            {
+                by_chunk.push(name.to_string());
+            }
+        }
+        let mut from_host = true;
+        for (i, l) in layers.clone().enumerate() {
+            from_host &= !body.steps[i].engram || body.glue.wide_rows_ahead(w, l)?;
+        }
         let bulk = Bulk {
             open: None,
             unpack,
@@ -790,20 +941,31 @@ impl Bulk {
             rows: FfnBulk::new(gpu, sets * T_MAX, [n, ff], counts)?,
             front: WideProj::new(gpu, &BulkFront::of(hp))?,
             shares: BulkShare::pair(gpu, shape, PRICES)?,
-            host_made: 0,
+            host_made: BulkHostMade::default(),
             room,
             segment: widest.next_multiple_of(256) / 4,
             images: vec![0; params],
             wide: 0..usize::MAX,
+            by_chunk,
             first: layers.start,
             n_embd: n,
             ff,
             n_expert,
             tails: vec![Vec::new(); layers.len()],
+            picks: None,
+            picking: None,
             layers: 0,
             loans: LoanStats::default(),
             owed: false,
             fail_copies: false,
+            clock: None,
+            cuts: 0,
+            site_rows: (from_host && body.rows.site_rows().sites() > 0)
+                .then(|| body.rows.site_rows()),
+            row_stage: None,
+            reads_ahead: true,
+            row_wait_us: 0,
+            row_reads: 0,
             source,
             sizes,
         };
@@ -885,13 +1047,20 @@ impl Bulk {
         Ok(size)
     }
 
-    /// The pinned part of the host's half of a pass of size `at`
-    /// ([`Body::bulk_host`]): the shares' rows, and the lane where no call made
-    /// it.
+    /// The part of the host's half of a pass of size `at` beside the union's
+    /// ([`Body::bulk_host`]): the shares' rows, the engram rows' room, and the
+    /// lane where no call made it.
     fn ready(&mut self, gpu: &Gpu, at: usize) -> Result<(), GpuError> {
         let t0 = Instant::now();
         let (rows, chunks) = bulk_chunks(self.sizes[at].rows);
         BulkShare::fit(&mut self.shares, gpu, rows, chunks)?;
+        let tokens = self.sizes[at].lens.sets * T_MAX;
+        if let Some(rows) = &self.site_rows
+            && self.row_stage.as_ref().is_none_or(|s| s.tokens() < tokens)
+        {
+            self.row_stage = None;
+            self.row_stage = Some(RowStage::new(gpu, rows, tokens)?);
+        }
         self.room = match std::mem::replace(&mut self.room, Room::Gone) {
             Room::Waiting(loan) => {
                 let lane = lane_over(gpu, &self.source, self.first + self.tails.len())?;
@@ -899,18 +1068,26 @@ impl Bulk {
             }
             r => r,
         };
+        self.host_made.pin(self.sizes[at].host);
         self.loans.ready_us += micros(t0);
         Ok(())
     }
 
-    /// Pinned host bytes the pass holds.
+    /// The room of the engram rows, where a pass has made one.
+    pub(super) fn row_stage(&mut self) -> Option<&mut RowStage> {
+        self.row_stage.as_mut()
+    }
+
+    /// Host bytes the pass holds beside the union's slabs: the pinned ones and
+    /// the engram rows' ids.
     fn pinned_bytes(&self) -> usize {
         let lane = match &self.room {
             Room::Made(Span::Lent(h)) => h.lane.staging_bytes(),
             Room::Made(Span::Own { lane, .. }) => lane.staging_bytes(),
             Room::Waiting(_) | Room::Gone => 0,
         };
-        lane + BulkShare::host_bytes(&self.shares)
+        let rows = self.row_stage.as_ref().map_or(0, RowStage::bytes);
+        lane + BulkShare::host_bytes(&self.shares) + rows
     }
 
     /// Device bytes the load keeps beside the span: the runs' tables, the wide
@@ -1030,21 +1207,13 @@ impl Bulk {
         batch.proj.close_group();
     }
 
-    /// Whether slot `s` of layer `l`'s stacks holds its expert in the open call.
-    fn keeps(&self, l: usize, s: u32) -> bool {
-        match &self.room {
-            Room::Made(span) => span.keeps(l, s),
-            Room::Waiting(_) | Room::Gone => true,
-        }
-    }
-
     /// The slots layer `l` lent with the experts the map says they hold,
     /// ascending: none where the open call left them alone. What its rows
     /// read, not what the give-back fills ([`Bulk::fill`]).
     fn lent(&self, hybrid: &Hybrid<HostRun>, l: usize) -> Vec<(u32, u32)> {
         let mut slots: Vec<(u32, u32)> = (0..self.n_expert as u32)
             .filter_map(|id| match hybrid.slots().slot(l, id) {
-                Some(Slot::Card(s)) if !self.keeps(l, s) => Some((s, id)),
+                Some(Slot::Card(s)) if !self.room.keeps(l, s) => Some((s, id)),
                 _ => None,
             })
             .collect();
@@ -1070,7 +1239,7 @@ impl Bulk {
         };
         let kept: Vec<u32> = (0..self.n_expert as u32)
             .map(|id| match hybrid.slots().slot(l, id) {
-                Some(Slot::Card(s)) if self.keeps(l, s) => s,
+                Some(Slot::Card(s)) if self.room.keeps(l, s) => s,
                 _ => HOST,
             })
             .collect();
@@ -1096,7 +1265,7 @@ impl Bulk {
         let layers = (from..to)
             .map(|l| {
                 let copied = |id: &u32| match hybrid.slots().slot(l, *id) {
-                    Some(Slot::Card(s)) => !self.keeps(l, s),
+                    Some(Slot::Card(s)) => !self.room.keeps(l, s),
                     _ => true,
                 };
                 (l, (0..self.n_expert as u32).filter(copied).collect())
@@ -1125,6 +1294,45 @@ impl Bulk {
         for (ids, _) in lent.copies.iter().take(SEGMENTS) {
             open.ring.push(lane, l, ids)?;
         }
+        Ok(())
+    }
+
+    /// Layer `l`'s part of the pick behind the call, in its last pass, every
+    /// launch that reads the layer's slots enqueued: the experts of the slots the
+    /// call did not borrow chosen by the layer's last rows, their copies under the
+    /// layers that follow. Nothing in another pass, or where the call picks none
+    /// or the layer has no expert on the card (`resident`).
+    fn pick_under(
+        &mut self,
+        gpu: &Gpu,
+        hybrid: &mut Hybrid<HostRun>,
+        (l, resident): (usize, usize),
+    ) -> Result<(), GpuError> {
+        let Some(policy) = self.picks.filter(|_| resident > 0) else {
+            return Ok(());
+        };
+        let t0 = Instant::now();
+        if self.picking.is_none() {
+            // This body's calls keep the heat of the text before them, which the
+            // pick then weighs.
+            hybrid.keep_prior();
+            self.picking = hybrid.reseat_open(gpu.stream(), self.n_expert, policy)?;
+            if self.picking.is_some() {
+                hybrid.call_backlog(PICK_AHEAD)?;
+            }
+        }
+        let Some(open) = self.picking.as_mut() else {
+            return Ok(());
+        };
+        let (room, tail) = (&self.room, &self.tails[l - self.first]);
+        hybrid.reseat_layer(
+            gpu.stream(),
+            open,
+            l,
+            |s| !room.keeps(l, s),
+            |counts| tail_counts(tail, counts),
+        )?;
+        self.loans.under_us += micros(t0);
         Ok(())
     }
 
@@ -1246,6 +1454,7 @@ impl Bulk {
             n_embd,
             ff,
             tails,
+            clock,
             ..
         } = &mut *self;
         let span = room.span()?;
@@ -1254,6 +1463,11 @@ impl Bulk {
             missing: "the pass's room (Bulk::open)",
         })?;
         let lent = &lent[at];
+        let mark = |k: usize| match clock.as_ref() {
+            Some(c) => c.marks[at][k].record(stream).map_err(GpuError::from),
+            None => Ok(()),
+        };
+        mark(0)?;
         if resident > 0 {
             let s = CardStacks::of(w, l)?.ok_or(GpuError::State {
                 what: BULK,
@@ -1269,6 +1483,7 @@ impl Bulk {
             };
             ffn.enqueue_bulk_experts(gpu, b, k, l, &stack, rows)?;
         }
+        mark(1)?;
         let lane = span.lane();
         let src = source.layer(l)?;
         let copied = Copied {
@@ -1296,6 +1511,15 @@ impl Bulk {
         let hosted = share.split(stream, (hybrid, l), (lane, ring), |seg, places, held| {
             copied.run(gpu, (&mut *ffn, b, &mut *k), l, (seg, places, held), rows)
         })?;
+        mark(2)?;
+        if let Some(c) = clock {
+            let held = |id: &(u32, u32)| match hybrid.slots().slot(l, id.0) {
+                Some(Slot::Card(s)) => span.keeps(l, s),
+                _ => false,
+            };
+            let slots = (0..).zip(share.counts().iter().copied()).filter(held);
+            c.slots[at] = Some(slots.map(|(_, n)| u64::from(n)).sum());
+        }
         share.keep_last(ROWS, &mut tails[at]);
         if next {
             self.ahead(hybrid, l + 1)?;
@@ -1509,21 +1733,33 @@ impl Body {
             self.bulk_off = Some((why.to_string(), true));
             return Ok(());
         }
+        let (r8, n_expert) = (self.levers.host.r8, self.hp.experts.n_expert);
+        let source = FileExperts::open(&self.file, r8, self.layers.clone(), n_expert).map(Arc::new);
+        let told = self.levers.bulk_from;
+        if let (Ok(source), None) = (&source, told) {
+            self.levers.bulk_from = Some(from_of(self.off_card(source)?));
+        }
         let (ctx, asks) = (
             self.positions(),
-            least(lever, self.levers.bulk_from).min(lever.rows()),
+            least(lever, self.levers.bulk_from_ids()).min(lever.rows()),
         );
         if ctx < asks {
             let why = format!("the load's {ctx} positions hold no prompt of {asks} ids");
             self.bulk_off = Some((why, true));
             return Ok(());
         }
-        let made = Bulk::new(gpu, w, self).and_then(|mut b| {
+        let made = source.and_then(|source| Bulk::new(gpu, w, self, source));
+        let made = made.and_then(|mut b| {
             let most = bulk_most(lever.rows(), ctx);
             let at = b.sizes.partition_point(|s| s.rows < most);
             self.bulk_counted(&b, at)?;
             if lever.named() > 0 {
                 self.bulk_host(gpu, &mut b, (at, 0))?;
+            } else if self.host_grow.is_none() {
+                // Every host expert the plan holds stays beside it, so nothing
+                // yields and no call waits for it.
+                b.ready(gpu, at)?;
+                b.loans.ready_us = 0;
             }
             Ok(b)
         });
@@ -1539,9 +1775,21 @@ impl Body {
                     ),
                 });
             }
-            Err(e) => self.bulk_off = Some((e.to_string(), true)),
+            Err(e) => {
+                self.levers.bulk_from = told;
+                self.bulk_off = Some((e.to_string(), true));
+            }
         }
         Ok(())
+    }
+
+    /// Bytes of `source`'s routed experts that the card holds no slot for.
+    fn off_card(&self, source: &FileExperts) -> Result<u64, GpuError> {
+        let n = self.hp.experts.n_expert;
+        self.layers.clone().try_fold(0, |sum, l| {
+            let off = n.saturating_sub(self.ffn.bulk_resident(l)?) as u64;
+            Ok(sum + off * source.part_bytes(l).iter().sum::<usize>() as u64)
+        })
     }
 
     /// Whether the plan counts the host's half of `b`'s passes of size `at`;
@@ -1563,7 +1811,8 @@ impl Body {
     /// The host's half of `b`'s passes of size `at` made for a call that ends at
     /// position `through`, once the plan's host experts it displaces have
     /// yielded: the pinned memory, and the union's scratch as wide as a chunk.
-    /// Nothing where a call of that size or a larger one ran before.
+    /// Nothing where a call of that size or a larger one ran before; held to the
+    /// count of the largest size made, which a load may have pinned already.
     fn bulk_host(
         &mut self,
         gpu: &Gpu,
@@ -1571,37 +1820,39 @@ impl Body {
         (at, through): (usize, usize),
     ) -> Result<(), GpuError> {
         let counted = b.sizes[at].host;
-        let asks = counted.saturating_sub(b.host_made);
+        let asks = b.host_made.asks(counted);
         if asks == 0 {
             return Ok(());
         }
         self.bulk_counted(b, at)?;
         make_beside(self, (asks, through), || b.ready(gpu, at))?;
-        b.host_made = counted;
+        b.host_made.ask(counted);
         let cols = bulk_chunks(b.sizes[at].rows).0;
         self.hybrid.host_mut().widen_union(cols, SHARE_SLOTS)?;
         let made = b.pinned_bytes() + self.hybrid.host_mut().union_bytes();
-        if made as u64 > counted {
+        let most = b.host_made.most();
+        if made as u64 > most {
             return Err(GpuError::Shape {
                 what: BULK,
                 detail: format!(
-                    "the pass made {made} bytes of host memory, past the {counted} its plan counts"
+                    "the pass made {made} bytes of host memory, past the {most} its plan counts"
                 ),
             });
         }
         Ok(())
     }
 
-    /// The host bytes the bulk pass holds and those the plan counts for it;
-    /// `None` without the pass.
+    /// The host bytes the bulk pass holds — before its first call the pinned ones a
+    /// load made, the union's scratch then the decode's — and those the plan counts
+    /// for it; `None` without the pass.
     #[must_use]
     pub fn bulk_host_bytes(&mut self) -> Option<(u64, Option<u64>)> {
         let b = self.bulk.as_deref()?;
-        let made = match b.host_made {
-            0 => 0,
-            _ => (b.pinned_bytes() + self.hybrid.host_mut().union_bytes()) as u64,
+        let slabs = match b.host_made.asked() {
+            true => self.hybrid.host_mut().union_bytes(),
+            false => 0,
         };
-        Some((made, self.plan_prompt))
+        Some(((b.pinned_bytes() + slabs) as u64, self.plan_prompt))
     }
 
     /// The next call makes the pass's host half as a load's first does, against a
@@ -1609,7 +1860,7 @@ impl Body {
     pub fn count_no_bulk_host(&mut self) {
         self.plan_prompt = Some(0);
         if let Some(b) = self.bulk.as_deref_mut() {
-            b.host_made = 0;
+            b.host_made.unask();
         }
     }
 
@@ -1620,7 +1871,8 @@ impl Body {
     /// sized, or where the experts' slots a grown K/V left hold no pass; each
     /// such call is counted ([`LoanStats`]). A call larger than every one before
     /// makes the host memory it needs ([`Body::bulk_host`]); where that, or the
-    /// mapping of the room, fails, the load goes on without the pass ([`Body::take_bulk_refusal`]).
+    /// mapping of the room, fails, the load goes on without the pass and says so on
+    /// stderr, once ([`Body::take_bulk_refusal`]).
     pub(super) fn bulk_open(
         &mut self,
         gpu: &Gpu,
@@ -1663,6 +1915,7 @@ impl Body {
             // No slot is lent yet, so nothing is owed: the call runs in the
             // default groups, as every later one.
             Err(e) => {
+                eprintln!("bulk prompt pass: off from this call on ({e})");
                 self.bulk_off = Some((e.to_string(), false));
                 drop(k);
                 if let Some(book) = self.host_grow.as_mut() {
@@ -1722,10 +1975,23 @@ impl Body {
         })
     }
 
+    /// Ahead of a pass: whether the call `ends` with it. That one picks its layers
+    /// as it leaves them ([`Bulk::pick_under`]).
+    pub(super) fn bulk_ends(&mut self, ends: bool) {
+        if let Some(k) = self.bulk.as_deref_mut() {
+            k.picks = self.levers.reseat.filter(|_| ends);
+        }
+    }
+
     /// The end of a call in bulk, or of a part of one: its room given back,
-    /// then, where the call `picks`, the residency machine's pick by the slots
-    /// its last rows routed to each expert, which a call in groups makes as it
-    /// goes. Whether a room was open: nothing after a call that opened none.
+    /// then, where the call `picks`, what is left of the residency machine's pick
+    /// by the slots its last rows routed to each expert, which a call in groups
+    /// makes as it goes: the slots the call had borrowed, or every one where its
+    /// last pass picked none. Whether a room was open: nothing after a call that
+    /// opened none.
+    ///
+    /// A call that failed, or whose room did not come back, keeps no move: each
+    /// layer goes back to the experts it had when the pick began.
     pub(super) fn bulk_close(
         &mut self,
         gpu: &Gpu,
@@ -1738,33 +2004,55 @@ impl Body {
         if !k.is_open() {
             return Ok(false);
         }
-        k.close(gpu, w, batch)?;
+        let given = k.close(gpu, w, batch);
+        k.picks = None;
         let (stream, t0) = (gpu.stream(), Instant::now());
-        let Some(policy) = self.levers.reseat.filter(|_| picks) else {
+        let under = k.picking.take();
+        if given.is_err() || !picks {
+            let ended = under.map(|open| self.hybrid.reseat_close(stream, open, false));
+            given?;
+            ended.transpose()?;
+            return Ok(true);
+        }
+        let open = match (under, self.levers.reseat) {
+            (Some(open), _) => Some(open),
+            (None, Some(policy)) => {
+                // This body's calls keep the heat of the text before them, which the
+                // pick then weighs.
+                self.hybrid.keep_prior();
+                self.hybrid.reseat_open(stream, k.n_expert, policy)?
+            }
+            (None, None) => None,
+        };
+        let Some(mut open) = open else {
             return Ok(true);
         };
-        // This body's calls keep the heat of the text before them, which the pick then weighs.
-        self.hybrid.keep_prior();
-        let mut layers = Vec::with_capacity(k.tails.len());
-        for l in k.first..k.first + k.tails.len() {
-            if self.ffn.bulk_resident(l)? > 0 {
-                layers.push(l);
+        k.loans.under += open.did().moved as u64;
+        let picked = (k.first..).zip(&k.tails).try_for_each(|(l, tail)| {
+            if self.ffn.bulk_resident(l)? == 0 {
+                return Ok(());
             }
-        }
-        let (first, tails) = (k.first, &k.tails);
-        let did = self
-            .hybrid
-            .reseat(stream, (layers, k.n_expert), policy, |l, counts| {
-                let tail = &tails[l - first];
-                tally(tail, counts)?;
-                Ok((tail.len() / N_USED) as u32)
-            })?;
-        if let Some(did) = did {
-            k.loans.picked += did.moved as u64;
-            k.loans.unread += did.unread as u64;
-            k.loans.pick_us += micros(t0);
-        }
+            let count = |counts: &mut [u32]| tail_counts(tail, counts);
+            self.hybrid
+                .reseat_layer(stream, &mut open, l, |_| false, count)
+        });
+        let ended = self.hybrid.reseat_close(stream, open, picked.is_ok());
+        picked?;
+        let did = ended?;
+        k.loans.picked += did.moved as u64;
+        k.loans.unread += did.unread as u64;
+        k.loans.pick_us += micros(t0);
         Ok(true)
+    }
+
+    /// Time the card over a pass's routed experts, or no longer.
+    pub(super) fn time_bulk_experts(&mut self, gpu: &Gpu, on: bool) -> Result<(), GpuError> {
+        if let Some(b) = self.bulk.as_deref_mut() {
+            b.clock = on
+                .then(|| ExpertClock::new(gpu, b.tails.len()))
+                .transpose()?;
+        }
+        Ok(())
     }
 
     /// What a group that came to `ran` ends in, its launches waited for and the
@@ -1776,7 +2064,16 @@ impl Body {
         ran: Result<T, GpuError>,
     ) -> Result<T, GpuError> {
         match self.bulk.as_deref_mut().filter(|k| k.is_open()) {
-            Some(k) => k.room.span()?.lane().end_pass(gpu, ran),
+            Some(k) => {
+                let ran = k.room.span()?.lane().end_pass(gpu, ran);
+                if let Some(c) = &mut k.clock {
+                    match &ran {
+                        Ok(_) => c.end_pass()?,
+                        Err(_) => c.slots.fill(None),
+                    }
+                }
+                ran
+            }
             None => ran,
         }
     }
@@ -1829,6 +2126,35 @@ impl Body {
         true
     }
 
+    /// Whether the next bulk passes read their engram rows beside their layers; a load's do. For a
+    /// gate, which holds the two paths to each other's bits. Whether the load can.
+    #[doc(hidden)]
+    pub fn set_rows_ahead(&mut self, on: bool) -> bool {
+        let Some(b) = self.bulk.as_deref_mut() else {
+            return false;
+        };
+        b.reads_ahead = on;
+        b.site_rows.is_some()
+    }
+
+    /// Whether the group under way reads its engram rows beside its layers: a bulk pass with
+    /// their room, every one of whose engram steps runs batch-wide.
+    pub(super) fn rows_ahead(&self, w: &Weights) -> Result<bool, GpuError> {
+        let Some(k) = self.bulk.as_deref() else {
+            return Ok(false);
+        };
+        if !(k.is_open() && k.reads_ahead && k.row_stage.is_some()) {
+            return Ok(false);
+        }
+        for (step, l) in self.steps.iter().zip(self.layers.clone()) {
+            // The formats were read at load; a collector set since takes a chunk at a time.
+            if step.engram && !(k.wide.contains(&l) && self.glue.wide_rows_ahead(w, l)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The bulk pass this load holds or why it holds none, for its load report;
     /// `None` before the prompt batch's buffers are made.
     pub fn bulk_line(&self) -> Result<Option<String>, GpuError> {
@@ -1855,13 +2181,22 @@ impl Body {
                 format!("lent by the experts' slots for a call, {rows} rows and {need} B of it now")
             }
         };
+        let front = match b.by_chunk.as_slice() {
+            [] => "every projection batch-wide".to_string(),
+            [first, ..] => format!(
+                "{} attention and Engram steps in chunks of eight rows, which is slower, for the \
+                 format of {first} and its like",
+                b.by_chunk.len()
+            ),
+        };
         Ok(Some(format!(
             "{LINE} up to {top} rows a pass for a text prompt of {} ids or more ({lever}), its room \
-             {room}; {host} B of host memory beside it at that size, {}",
-            least(self.levers.bulk, self.levers.bulk_from).min(top),
-            match b.host_made {
-                0 => "made at the first call that needs it",
-                _ => "made",
+             {room}; {host} B of host memory beside it at that size, {}; {front}",
+            least(self.levers.bulk, self.levers.bulk_from_ids()).min(top),
+            match (b.host_made.asked(), b.pinned_bytes()) {
+                (false, 0) => "made at the first call that needs it",
+                (false, _) => "its pinned part made",
+                (true, _) => "made",
             }
         )))
     }
@@ -1890,6 +2225,7 @@ impl Body {
     /// What the bulk passes since the last call copied and split; `None`
     /// without the pass.
     pub fn take_bulk_stats(&mut self) -> Option<BulkReport> {
+        let cuts = self.hybrid.host_mut().union_cuts();
         self.bulk.as_deref_mut().map(|b| {
             let [even, odd] = b.shares.each_mut().map(BulkShare::take_stats);
             let mut out = BulkReport {
@@ -1909,6 +2245,11 @@ impl Body {
                 },
                 layers: b.layers,
                 device_bytes: b.device_bytes(),
+                experts: b.clock.as_mut().map(|c| std::mem::take(&mut c.read)),
+                // The slabs are made again for the pass's width, their count from zero.
+                cuts: cuts - std::mem::replace(&mut b.cuts, cuts).min(cuts),
+                row_wait_us: std::mem::take(&mut b.row_wait_us),
+                row_reads: std::mem::take(&mut b.row_reads),
                 ..BulkReport::default()
             };
             let maps = match &mut b.room {
@@ -1936,6 +2277,15 @@ pub struct BulkReport {
     pub layers: usize,
     /// Device bytes the pass holds beside the batch's own.
     pub device_bytes: usize,
+    /// The card's time over the routed experts, with the batch's card timing on.
+    pub experts: Option<ExpertTimes>,
+    /// Union calls whose slots did not fit the host's slabs: each ran in parts, and a part reads
+    /// every expert it lists again.
+    pub cuts: u64,
+    /// The engram steps' waits for rows read beside the layers, in microseconds, and the reads
+    /// they took: 0 where the images carried the rows.
+    pub row_wait_us: u64,
+    pub row_reads: u64,
 }
 
 /// What the calls' loans of the experts' slots did.
@@ -1971,11 +2321,16 @@ pub struct LoanStats {
     pub ready_us: u64,
     /// Until every lent slot held its expert again.
     pub fill_us: u64,
-    /// Experts the picks after the calls admitted, how many of those they
-    /// replaced the host set does not hold resident, and their time.
+    /// Experts the calls' picks admitted, how many of those they replaced the
+    /// host set does not hold resident, and the time the calls stood for it behind
+    /// their last pass.
     pub picked: u64,
     pub unread: u64,
     pub pick_us: u64,
+    /// Of the picked, those whose copies the last pass started, and the time its
+    /// thread took to.
+    pub under: u64,
+    pub under_us: u64,
 }
 
 /// Under this a call found its pinned memory made ([`LoanStats::ready_us`]).
@@ -1988,14 +2343,16 @@ impl std::fmt::Display for LoanStats {
         if self.calls > 0 {
             parts.push(format!(
                 "{} calls in bulk ({} passes of up to {} rows, {} slots lent, a residency flip \
-                 landing in {} of them, {} experts picked after, {} of those they replaced \
-                 read from the file if used)",
+                 landing in {} of them, {} experts picked, {} of them under the last pass in {} us \
+                 of its thread, {} of those they replaced read from the file if used)",
                 self.calls,
                 self.passes,
                 self.rows,
                 self.lent,
                 self.landing,
                 self.picked,
+                self.under,
+                self.under_us,
                 self.unread
             ));
         }
@@ -2035,6 +2392,12 @@ impl std::fmt::Display for LoanStats {
     }
 }
 
+/// A layer's picks of the call's last rows, `tail`, counted an expert; the rows.
+fn tail_counts(tail: &[u32], counts: &mut [u32]) -> Result<u32, GpuError> {
+    tally(tail, counts)?;
+    Ok((tail.len() / N_USED) as u32)
+}
+
 fn micros(t0: Instant) -> u64 {
     u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
@@ -2042,8 +2405,10 @@ fn micros(t0: Instant) -> u64 {
 /// What a layer's walk enqueues through beside the group's own: the wide
 /// projections, the pass's rows, and the share the next layer's routing goes
 /// down to.
-struct Walk<'k> {
+struct Walk<'k, 'b> {
     front: &'k mut WideProj,
+    /// The group's engram rows where the pass reads them beside its layers.
+    ahead: Option<&'k RowsAhead<'b>>,
     /// The layers that run through it; the others run as a plain call's.
     wide: Range<usize>,
     rows: &'k mut FfnBulk,
@@ -2071,7 +2436,20 @@ impl<'a> GroupCx<'a> {
         k.loans.passes += 1;
         let aside = Aside::step()?;
         self.bulk = true;
-        let ran = self.bulk_layers(k, &aside, members, observe);
+        let mut stage = k.row_stage.take();
+        let ran = match stage.as_mut().filter(|s| s.planned()) {
+            Some(s) => self.row_runs(members).and_then(|runs| {
+                s.beside(self.gpu.stream(), runs, |rows| {
+                    self.bulk_layers(k, &aside, members, Some(rows), observe)
+                })
+                .map(|((), [wait_us, reads])| {
+                    k.row_wait_us += wait_us;
+                    k.row_reads += reads;
+                })
+            }),
+            None => self.bulk_layers(k, &aside, members, None, observe),
+        };
+        k.row_stage = stage;
         self.bulk = false;
         // The thread goes back whatever else fails, and the first error is the
         // pass's own.
@@ -2088,14 +2466,49 @@ impl<'a> GroupCx<'a> {
         Ok(self.layers.len())
     }
 
-    /// Every layer over every batch of the group (module comment).
+    /// The engram rows the group's steps take: per layer with a site, each batch's
+    /// from the first token its layer runs, none for a batch it runs no token of.
+    fn row_runs(&self, members: &[Member]) -> Result<Vec<SiteRun>, GpuError> {
+        let first = members.first().map_or(0, |m| m.b);
+        let mut runs = Vec::new();
+        for (i, layer) in self.layers.clone().enumerate() {
+            if !self.steps[i].engram {
+                continue;
+            }
+            let site = self.glue.site_of(layer).ok_or_else(|| GpuError::Shape {
+                what: BULK,
+                detail: format!("layer {layer} carries no engram site"),
+            })?;
+            for m in members {
+                let from = m.token(lb_starts(self.need, i, &m.cuts).0);
+                let tokens = m.b - first + from..m.b - first + m.u;
+                if !tokens.is_empty() {
+                    runs.push(SiteRun {
+                        layer,
+                        site,
+                        set: m.set,
+                        tokens,
+                    });
+                }
+            }
+        }
+        Ok(runs)
+    }
+
+    /// The batches' first steps, then every layer over every batch of the group
+    /// (module comment), its engram rows from `ahead` where the images leave
+    /// them out.
     fn bulk_layers(
         &mut self,
         k: &mut Bulk,
         aside: &Aside,
         members: &mut [Member],
+        ahead: Option<&RowsAhead<'_>>,
         observe: &mut BatchObserver<'_>,
     ) -> Result<(), GpuError> {
+        for m in members.iter_mut() {
+            self.front(m, observe)?;
+        }
         let n = self.layers.len();
         let plan = |cx: &Self, members: &[Member], i: usize| {
             let rows: Vec<usize> = members
@@ -2121,6 +2534,7 @@ impl<'a> GroupCx<'a> {
             let next = &mut shares[self.layers.start % 2];
             let mut walk = Walk {
                 front,
+                ahead,
                 wide,
                 rows,
                 next,
@@ -2164,6 +2578,7 @@ impl<'a> GroupCx<'a> {
             };
             let mut walk = Walk {
                 front,
+                ahead,
                 wide: wide.clone(),
                 rows,
                 next: other,
@@ -2179,6 +2594,9 @@ impl<'a> GroupCx<'a> {
             } else {
                 self.bulk_joins(&mut walk, None, members, &layer, observe)?
             };
+            // The layer's last read is enqueued, and its unions are over.
+            let resident = self.ffn.bulk_resident(l)?;
+            k.pick_under(self.gpu, held(&mut self.hybrid)?, (l, resident))?;
             now = next;
             routed = after;
         }
@@ -2189,7 +2607,7 @@ impl<'a> GroupCx<'a> {
     /// thread, its joins here ([`GroupCx::bulk_joins`]).
     fn beside_unions(
         &mut self,
-        walk: &mut Walk<'_>,
+        walk: &mut Walk<'_, '_>,
         (host, share, aside): (&mut HostSide, &mut BulkShare, &Aside),
         members: &mut [Member],
         layer: &Layer<'_, 'a>,
@@ -2265,7 +2683,7 @@ impl<'a> GroupCx<'a> {
     /// chunk's behind the last join of its batches.
     fn bulk_joins(
         &mut self,
-        walk: &mut Walk<'_>,
+        walk: &mut Walk<'_, '_>,
         sums: Option<Sums<'_>>,
         members: &mut [Member],
         layer: &Layer<'_, 'a>,
@@ -2321,7 +2739,7 @@ impl<'a> GroupCx<'a> {
     /// host behind them.
     fn bulk_routes(
         &mut self,
-        k: &mut Walk<'_>,
+        k: &mut Walk<'_, '_>,
         members: &mut [Member],
         i: usize,
         c: Chunk,
@@ -2331,7 +2749,10 @@ impl<'a> GroupCx<'a> {
         let (gpu, l) = (self.gpu, self.layers.start + i);
         let mut at = c.at;
         for m in &mut members[c.first..c.first + c.members] {
-            let front = k.wide.contains(&l).then_some(&mut *k.front);
+            let front = k.wide.contains(&l).then_some(Wide {
+                proj: &mut *k.front,
+                rows: k.ahead,
+            });
             let r = self.route(m, i, front, observe)?;
             let t0 = at;
             if r.block.is_some() {
@@ -2416,7 +2837,37 @@ impl<'a> GroupCx<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BULK_FROM, Chunk, PrefillBulk, chunks, least, long, size_of_call, sizes};
+    use super::{BULK_FROM, Chunk, PrefillBulk, chunks, from_of, least, long, size_of_call, sizes};
+
+    /// An unset lever's fewest ids by the bytes the card leaves to the host: the two files measured
+    /// on a 32 GB card at the plan's experts there and at none, one between them, and both ends.
+    #[test]
+    fn an_unset_lever_asks_for_an_id_for_each_fifty_mb_off_the_card() {
+        let off = |expert: u64, held: u64| (15_360 - held) * expert;
+        for (what, bytes, ids) in [
+            ("every expert on the card", 0, 2048),
+            (
+                "IQ1_M beside 3,330 on the card",
+                off(7_480_000, 3_330),
+                2048,
+            ),
+            ("IQ1_M, none on the card", off(7_480_000, 0), 4096),
+            (
+                "experts of 12 MB beside 2,200",
+                off(12_000_000, 2_200),
+                4096,
+            ),
+            ("Q3_K_M beside 1,485", off(16_850_000, 1_485), 8192),
+            (
+                "experts of 34 MB, none on the card",
+                off(34_000_000, 0),
+                8192,
+            ),
+        ] {
+            assert_eq!(from_of(bytes), ids, "{what}: {bytes} B");
+            assert_eq!(least(PrefillBulk::Unset, from_of(bytes)), ids, "{what}");
+        }
+    }
 
     /// A prompt of exactly the fewest ids runs in bulk though its call carries
     /// one fewer, one id more does too, and one id less does not: unset, named,

@@ -19,10 +19,12 @@ use super::plan38::{Geo38, Layer38, geo};
 use super::scratch::{
     Dims, IN_IDS, IN_POS0, Inbox, Io, KvPlanes, LANE, RecStore, param_view, put_input,
 };
+use crate::DeviceBufferRaw;
 use crate::GpuError;
 use crate::flash_gqa::{listed_partials_ms_len, listed_partials_v_len_256};
 use crate::hc_gated::HcScratch;
 use crate::hc_narrow::HcPairs;
+use crate::host::bulk::{Cells, Rooms};
 use crate::kv_format::KvQ8;
 use crate::linear::{self, LinearShape};
 use crate::ple;
@@ -33,6 +35,7 @@ use crate::route_softmax::{RouterDims, RouterOut};
 use crate::site::ByName;
 use crate::tensor::WindowMut;
 use cuda_core::{CudaStream, DeviceBuffer};
+use model::arch::qwen35moe::place::{WalkRoute, walk_room_bytes};
 use runtime::hc_gated::Geometry;
 use runtime::stores;
 use runtime::stores::Access;
@@ -556,11 +559,167 @@ impl Packed38 {
     }
 }
 
+/// What a layer's parts write and read back themselves, a set a part: the
+/// mixer's output rows with a delta or a selecting layer's intermediates, the
+/// PLE site's, the shared expert's.
+struct Sets38 {
+    attn: DeviceBuffer<f32>,
+    gdn: Gdn38,
+    qg: DeviceBuffer<f32>,
+    k: DeviceBuffer<f32>,
+    v: DeviceBuffer<f32>,
+    kr: DeviceBuffer<f32>,
+    qi: DeviceBuffer<f32>,
+    key: DeviceBuffer<f32>,
+    value: DeviceBuffer<f32>,
+    gv: DeviceBuffer<f32>,
+    ngv: DeviceBuffer<f32>,
+    gate: DeviceBuffer<f32>,
+    sh_g: DeviceBuffer<f32>,
+    sh_u: DeviceBuffer<f32>,
+    sh_h: DeviceBuffer<f32>,
+}
+
+impl Sets38 {
+    /// The sets of a walk of up to `rows` rows, each buffer an allocation of
+    /// its own.
+    fn own(stream: &CudaStream, g: Geo38, rows: usize) -> Result<Sets38, GpuError> {
+        Sets38::of(&mut Cells::own(stream), g, rows, rows * g.gdn().channels())
+    }
+
+    /// The sets of a ubatch walk of up to `rows` rows, each cut from `room`'s
+    /// start. The prompt form's records take the q·k·v rows' cells once the
+    /// conv has read them (`wide38::gdn`); a short walk needs a little more
+    /// than the rows.
+    ///
+    /// # Safety
+    /// [`WalkRoom38::cut`]'s.
+    unsafe fn cut(
+        stream: &CudaStream,
+        room: &mut WalkRoom38,
+        g: Geo38,
+        rows: usize,
+    ) -> Result<Sets38, GpuError> {
+        let work = linear::delta::prompt_work_len(g.gdn(), rows);
+        let x = (rows * g.gdn().channels()).max(work);
+        // SAFETY: this fn's contract; the three sets are three parts'.
+        unsafe { room.cut(stream, |cells| Sets38::of(cells, g, rows, x)) }
+    }
+
+    /// The sets from `cells`, each from where the first begins: `x` values of
+    /// q·k·v rows and records, the rest for `rows` rows.
+    fn of(cells: &mut Cells<'_>, g: Geo38, rows: usize, x: usize) -> Result<Sets38, GpuError> {
+        let s: LinearShape = g.gdn();
+        let start = cells.mark();
+        // The mixer's output rows outlive its other intermediates: both kinds of layer are cut
+        // behind them.
+        let attn = cells.take(rows * g.attn())?;
+        let behind = cells.mark();
+        let gdn = Gdn38 {
+            x: cells.take(x)?,
+            z: cells.take(rows * s.n_v * linear::HEAD)?,
+            ba: cells.take(rows * 2 * s.n_v)?,
+            conv: cells.take(rows * s.channels())?,
+            beta: cells.take(rows * s.n_v)?,
+            decay: cells.take(rows * s.n_v)?,
+            o: cells.take(rows * s.n_v * linear::HEAD)?,
+        };
+        cells.back_to(behind);
+        let qg = cells.take(rows * g.q_rows())?;
+        let k = cells.take(rows * geo::KV)?;
+        let v = cells.take(rows * geo::KV)?;
+        let kr = cells.take(rows * geo::IDX_DIM)?;
+        let qi = cells.take(rows * geo::IDX_HEADS * geo::IDX_DIM)?;
+        cells.back_to(start);
+        let key = cells.take(rows * g.wide())?;
+        let value = cells.take(rows * g.hidden)?;
+        let gv = cells.take(rows * g.wide())?;
+        let ngv = cells.take(rows * g.wide())?;
+        let gate = cells.take(rows * geo::STREAMS)?;
+        cells.back_to(start);
+        Ok(Sets38 {
+            attn,
+            gdn,
+            qg,
+            k,
+            v,
+            kr,
+            qi,
+            key,
+            value,
+            gv,
+            ngv,
+            gate,
+            sh_g: cells.take(rows * g.ff)?,
+            sh_u: cells.take(rows * g.ff)?,
+            sh_h: cells.take(rows * g.ff)?,
+        })
+    }
+}
+
 /// The buffer of [`Arena38::res`] that holds a walk's last streams under
 /// `plans`: a walk starts in buffer 0 and each PLE site past layer 0 moves it
 /// to the other one.
 pub(super) fn final_res(plans: &[Layer38]) -> usize {
     plans.iter().skip(1).filter(|p| p.ple.is_some()).count() % 2
+}
+
+/// The card room a ubatch walk's sets of intermediates take turns in, of the
+/// bytes the plan counts for it ([`walk_room_bytes`]). A set is what one part
+/// of a layer writes and reads back: the PLE site's, a mix's, the mixer's
+/// (its output rows with a delta or a selecting layer's), the shared expert's
+/// and the card route's run. Every set is cut from the room's start; one
+/// stream runs the parts in turn, and a part writes its set before it reads
+/// it, so what the last part left there is nobody's. What one part leaves for
+/// another (the streams, the mix's and the sub-layer's outputs, the
+/// feed-forward block's input, the combine's weights, the staged PLE rows) is
+/// never cut here.
+pub(super) struct WalkRoom38 {
+    span: DeviceBuffer<u32>,
+    /// The bytes of the views cut so far.
+    views: usize,
+}
+
+impl WalkRoom38 {
+    /// The room of a walk of up to `rows` rows with the card route `route`,
+    /// every value a NaN until a part writes it: a launch that reads a set
+    /// before its part wrote it is refused by the next checked launch, not
+    /// read as zeros. Load-time only.
+    pub(super) fn new(
+        stream: &CudaStream,
+        rows: usize,
+        route: Option<WalkRoute>,
+    ) -> Result<WalkRoom38, GpuError> {
+        let bytes = walk_room_bytes(rows as u64, route);
+        let words = usize::try_from(bytes / 4)
+            .map_err(|_| GpuError::shape("qwen4exp::WalkRoom38::new", format!("{bytes} B")))?;
+        let mut span = DeviceBuffer::zeroed(stream, words)?;
+        span.fill_raw(0xFF, stream)?;
+        Ok(WalkRoom38 { span, views: 0 })
+    }
+
+    /// Cut one set, `set`, from the room's start.
+    ///
+    /// # Safety
+    /// The views `set` cuts are dropped before this room, and their launches
+    /// never run between two launches of one part over another set.
+    pub(super) unsafe fn cut<T>(
+        &mut self,
+        stream: &CudaStream,
+        set: impl FnOnce(&mut Cells<'_>) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        // SAFETY: the views end before the span and take turns (this fn's contract).
+        let mut rooms = unsafe { Rooms::over(&self.span, stream.context()) };
+        let made = set(&mut Cells::of(stream, &mut rooms))?;
+        self.views += rooms.views();
+        Ok(made)
+    }
+
+    /// The card bytes of the room and of `held`, what the holders of its sets
+    /// report as theirs: each view of the room is among those, the room once.
+    pub(super) fn with(&self, held: usize) -> usize {
+        held - self.views + self.span.num_bytes()
+    }
 }
 
 impl Arena38 {
@@ -581,7 +740,8 @@ impl Arena38 {
             ));
         }
         let route = RouterOut::with_tokens(stream, router, rows)?;
-        Arena38::alloc(stream, g, (rows, None), (rows, rows), route, ctx, by)
+        let sets = Sets38::own(stream, g, rows)?;
+        Arena38::alloc(stream, g, (rows, None), (rows, rows), sets, route, ctx, by)
     }
 
     /// A ubatch walk's arena for up to `rows` (1..=`most`) tokens over caches
@@ -589,13 +749,17 @@ impl Arena38 {
     /// buffer for `rows` tokens (the stream buffer other than `fin` in BF16), the
     /// selection's scratch for a run of [`select_run`] rows (its selecting
     /// rows run in runs of that many) and no selected-flash queries or
-    /// partials, the router's buffers for [`ROUTE_ROWS`] (it routes in runs of that many).
-    /// Load-time only.
-    pub(super) fn wide(
+    /// partials, the router's buffers for [`ROUTE_ROWS`] (it routes in runs of that many);
+    /// the parts' intermediates as sets of `room`. Load-time only.
+    ///
+    /// # Safety
+    /// [`WalkRoom38::cut`]'s: the arena is dropped before `room`.
+    pub(super) unsafe fn wide(
         stream: &CudaStream,
         g: Geo38,
         router: RouterDims,
         (rows, most, fin): (usize, usize, usize),
+        room: &mut WalkRoom38,
         ctx: usize,
         by: (ByName, ByName),
     ) -> Result<Arena38, GpuError> {
@@ -608,33 +772,34 @@ impl Arena38 {
             ));
         }
         let route = RouterOut::for_ubatch(stream, router, rows.min(ROUTE_ROWS))?;
-        let mut a = Arena38::alloc(
+        // SAFETY: this fn's contract.
+        let sets = unsafe { Sets38::cut(stream, room, g, rows)? };
+        Arena38::alloc(
             stream,
             g,
             (rows, Some(1 - fin)),
             (select_run(rows, ctx), 0),
+            sets,
             route,
             ctx,
             by,
-        )?;
-        // The prompt form's records take the q·k·v rows' room once the conv
-        // has read them (`wide38::gdn`); a short walk needs a little more
-        // than the rows.
-        let work = linear::delta::prompt_work_len(g.gdn(), rows);
-        if a.gdn.x.len() < work {
-            a.gdn.x = DeviceBuffer::zeroed(stream, work)?;
-        }
-        Ok(a)
+        )
     }
 
     /// The buffers for `rows` tokens (stream buffer `bf16`, when named, at a
-    /// halfword a value), the selection's for `sel` rows and the selected
-    /// flash's queries and partials for `parts`, the router's `route`.
+    /// halfword a value) around the parts' intermediates `sets`, the
+    /// selection's for `sel` rows and the selected flash's queries and
+    /// partials for `parts`, the router's `route`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the stream, the geometry, the rows, the selection's rows, the sets, the router's buffers, the cache and the by-name states (rust-quality R8)"
+    )]
     fn alloc(
         stream: &CudaStream,
         g: Geo38,
         (rows, bf16): (usize, Option<usize>),
         (sel, parts): (usize, usize),
+        sets: Sets38,
         route: RouterOut,
         ctx: usize,
         (by, by_fork): (ByName, ByName),
@@ -642,7 +807,6 @@ impl Arena38 {
         let f = |n: usize| DeviceBuffer::<f32>::zeroed(stream, rows * n);
         let u = |n: usize| DeviceBuffer::<u32>::zeroed(stream, rows * n);
         let (h, wide) = (g.hidden, g.wide());
-        let s: LinearShape = g.gdn();
         let width = qsa::list_width(geo::KEPT);
         let geometry = Geometry::new(geo::STREAMS as u32, g.rank as u32, h as u32)
             .map_err(|e| GpuError::shape("qwen4exp::Arena38::new", e.to_string()))?;
@@ -656,20 +820,12 @@ impl Arena38 {
             mixed: f(h)?,
             y: f(h)?,
             hc: HcScratch::new(stream, geometry)?,
-            attn: f(g.attn())?,
-            gdn: Gdn38 {
-                x: f(s.channels())?,
-                z: f(s.n_v * linear::HEAD)?,
-                ba: f(2 * s.n_v)?,
-                conv: f(s.channels())?,
-                beta: f(s.n_v)?,
-                decay: f(s.n_v)?,
-                o: f(s.n_v * linear::HEAD)?,
-            },
+            attn: sets.attn,
+            gdn: sets.gdn,
             qsa: Qsa38 {
-                qg: f(g.q_rows())?,
-                k: f(geo::KV)?,
-                v: f(geo::KV)?,
+                qg: sets.qg,
+                k: sets.k,
+                v: sets.v,
                 q: DeviceBuffer::zeroed(stream, parts * g.attn())?,
                 part_v: DeviceBuffer::zeroed(
                     stream,
@@ -679,25 +835,25 @@ impl Arena38 {
                     stream,
                     listed_partials_ms_len(parts, g.n_head, width),
                 )?,
-                kr: f(geo::IDX_DIM)?,
-                qi: f(geo::IDX_HEADS * geo::IDX_DIM)?,
+                kr: sets.kr,
+                qi: sets.qi,
                 sel: QsaScratch::new(stream, sel, ctx, geo::KEPT)?,
             },
             ple: Ple38 {
                 e: f(h)?,
                 raw: DeviceBuffer::zeroed(stream, rows * h / 16 * 9)?,
-                key: f(wide)?,
-                value: f(h)?,
-                gv: f(wide)?,
-                ngv: f(wide)?,
-                gate: f(geo::STREAMS)?,
+                key: sets.key,
+                value: sets.value,
+                gv: sets.gv,
+                ngv: sets.ngv,
+                gate: sets.gate,
             },
             route,
             sel: u(g.n_used)?,
             ffn_x: f(h)?,
-            sh_g: f(g.ff)?,
-            sh_u: f(g.ff)?,
-            sh_h: f(g.ff)?,
+            sh_g: sets.sh_g,
+            sh_u: sets.sh_u,
+            sh_h: sets.sh_h,
             sh_y: f(h)?,
             by,
             by_fork,
@@ -718,7 +874,7 @@ impl Arena38 {
         self.by.bytes() + self.by_fork.bytes() + self.packed.bytes()
     }
 
-    /// Device bytes.
+    /// Device bytes, a ubatch walk's sets among them ([`WalkRoom38::with`]).
     pub(super) fn bytes(&self) -> usize {
         let g = &self.gdn;
         let q = &self.qsa;
@@ -915,7 +1071,8 @@ impl WideRecord {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arena38, Geo38, ROUTE_ROWS, RouterDims, geo};
+    use super::{Arena38, Geo38, Geometry, ROUTE_ROWS, RouterDims, WalkRoom38, geo};
+    use crate::hc_gated::HcWideScratch;
     use crate::site::ByName;
     use crate::weights::Weights;
     use model::arch::models::shape::{MoeShape, rules};
@@ -1008,6 +1165,7 @@ mod tests {
                 experts: 0,
                 experts_used: 0,
                 bf16_words: |_| false,
+                dense_slab: None,
             },
             room: (u64::MAX, HostRead::Given),
             row_source: RowTableSource::Split,
@@ -1081,10 +1239,13 @@ mod tests {
     }
 
     /// A ubatch walk's arena holds each position the bytes the plan counts
-    /// for it (`place::UBATCH_ARENA_TOKEN_BYTES`), no more and no fewer:
+    /// for it (`place::UBATCH_ARENA_TOKEN_BYTES`) past the walk's room and
+    /// the room's (`place::WALK_ROOM_TOKEN_BYTES`), no more and no fewer:
     /// between [`ROUTE_ROWS`] and `place::UBATCH_PLANNED` rows its router's
     /// buffers and its selection's run stay one size, so the arena grows by
-    /// its token-major rows alone.
+    /// its token-major rows alone. At every size from one row up the room the
+    /// plan counts takes the walk's sets, the wide mixes' F32 form among
+    /// them; a set past it is refused by name.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_a_ubatch_arena_holds_a_position_the_bytes_the_plan_counts() {
@@ -1097,19 +1258,41 @@ mod tests {
         .expect("Qwen3.8's router");
         let w = Weights::default();
         let by = || ByName::for_sites(&gpu, &w, std::iter::empty::<&str>(), 1).expect("no site");
+        let mixes = Geometry::new(
+            geo::STREAMS as u32,
+            Q38_GEO.rank as u32,
+            Q38_GEO.hidden as u32,
+        )
+        .expect("Qwen3.8's mixes");
         let bytes = |rows: usize| {
-            let a = Arena38::wide(
-                gpu.stream(),
-                Q38_GEO,
-                router,
-                (rows, rows, 1),
-                8192,
-                (by(), by()),
-            )
-            .expect("a ubatch arena");
-            a.bytes() as u64
+            let mut room = WalkRoom38::new(gpu.stream(), rows, None).expect("the walk's room");
+            let size = (rows, rows, 1);
+            // SAFETY: the arena and the mixes are dropped before the room; no launch runs.
+            let (a, hc) = unsafe {
+                let a = Arena38::wide(
+                    gpu.stream(),
+                    Q38_GEO,
+                    router,
+                    size,
+                    &mut room,
+                    8192,
+                    (by(), by()),
+                )
+                .unwrap_or_else(|e| panic!("a ubatch arena of {rows} rows: {e}"));
+                let hc = room
+                    .cut(gpu.stream(), |cells| {
+                        HcWideScratch::of(gpu.stream(), cells, mixes, rows, false)
+                    })
+                    .unwrap_or_else(|e| panic!("the mixes of {rows} rows: {e}"));
+                (a, hc)
+            };
+            (room.with(a.bytes() + hc.bytes()) - hc.wgt.num_bytes()) as u64
         };
-        let plan = model::arch::qwen35moe::place::UBATCH_ARENA_TOKEN_BYTES;
+        for rows in [1, 5, 8, 64, 512] {
+            bytes(rows);
+        }
+        let plan = model::arch::qwen35moe::place::UBATCH_ARENA_TOKEN_BYTES
+            + model::arch::qwen35moe::place::WALK_ROOM_TOKEN_BYTES;
         let (lo, hi) = (
             ROUTE_ROWS,
             model::arch::qwen35moe::place::UBATCH_PLANNED as usize,

@@ -408,7 +408,7 @@ pub(crate) fn hc_in(
             &mut s.hc,
         )?;
     } else {
-        // An f32 fn (a BF16 one is widened at load): one block a token.
+        // An f32 fn (a BF16 one is widened at load).
         let params = HcFn::of(w, WHAT, [&n.fn_, &n.scale, &n.base], (d.hc_eps, d.hc_iters))?;
         hc.enqueue_pre_fn(
             stream,

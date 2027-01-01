@@ -143,11 +143,14 @@ mod gate {
     /// The context the placed refusal's load is planned at.
     const PLACED_CTX: usize = 4096;
 
-    /// The system message both long chats open with: long enough that the user message's mark
-    /// lies past the fewest ids a cut call runs (`app::arch::qwen3moe::GEMM_FROM`), so the
-    /// server cuts the prompt call there.
+    /// What the system message both long chats open with says, [`SYSTEM_TIMES`] over: long enough
+    /// that the cut at the user message keeps the fewest ids the seat asks of one
+    /// (`Body3::LEAST_RUN`), so the server cuts the prompt call there.
     const LONG_SYSTEM: &str = "You read long lists of words. Answer every question about a list \
          with one word from it, and never explain the answer.";
+    /// How often the long chats' system message says [`LONG_SYSTEM`], some 25 ids: about 450, past
+    /// the seat's 400.
+    const SYSTEM_TIMES: usize = 18;
     /// The words the long chats' user messages cycle through: the first in this order, the
     /// second in the reverse, so the two share nothing after the system message.
     const LONG_WORDS: [&str; 16] = [
@@ -165,7 +168,7 @@ mod gate {
         window: usize,
     }
 
-    /// The long chats for a draft of `window` positions: [`LONG_SYSTEM`], then `window` +
+    /// The long chats for a draft of `window` positions: [`LONG_SYSTEM`] repeated, then `window` +
     /// [`LONG_PAST`] words of [`LONG_WORDS`], forwards for the first and backwards for the
     /// second.
     fn long_chats(window: usize) -> Long {
@@ -180,7 +183,7 @@ mod gate {
         };
         let chat = |rev: bool| {
             json!([
-                {"role": "system", "content": LONG_SYSTEM},
+                {"role": "system", "content": LONG_SYSTEM.repeat(SYSTEM_TIMES)},
                 {"role": "user", "content": format!("{} Which word came first?", words(rev))},
             ])
         };
@@ -297,6 +300,7 @@ mod gate {
             ubatch: ubatch_size()?,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         };
         let q = crate::q3place::PlaceQ3::qwen35(&split, Place::parse("cuda0")?, o)?;
         let ceiling = 2 * std::fs::metadata(model)?.len();
@@ -407,7 +411,9 @@ mod gate {
     /// The one setup every arm of this gate uses, so the plain and the drafted
     /// server differ by the draft alone. The whole-card seat refuses a card
     /// budget, which the fixture tier's box command exports for the gates that
-    /// plan a fixture, so no arm inherits one; the placed arm sets its own.
+    /// plan a fixture, so no arm inherits one; the placed arm sets its own. Every arm keeps its
+    /// verifies on the gemvs (`BLOOMERY_QWEN35_TILE=off`), whose rows are the steps' bit for bit:
+    /// the clauses hold a drafted text to the plain one's.
     fn spawn(
         case: &Case,
         arm: Option<&Arm>,
@@ -419,7 +425,8 @@ mod gate {
         let mut cmd = serve_cmd()?;
         cmd.env_remove("BLOOMERY_DRAFT")
             .env_remove("BLOOMERY_DSPARK_MODEL")
-            .env_remove(bloomery_levers::CARD_BUDGET);
+            .env_remove(bloomery_levers::CARD_BUDGET)
+            .env(bloomery_levers::QWEN35_TILE, "off");
         match arm {
             Some(Arm::Dspark(dir)) => {
                 cmd.env("BLOOMERY_DRAFT", "dspark");

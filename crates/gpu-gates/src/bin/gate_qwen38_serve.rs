@@ -94,8 +94,15 @@
 //! - the positions the server serves: `/props`' `n_ctx` is the context it
 //!   was started at ([`props_ctx`]);
 //! - `shared_system_prompt_stays_in_the_slot`: different questions sharing one
-//!   system message keep its message-start checkpoint in the live slot and
+//!   system message of at least [`LEAST_RUN`] ids keep its message-start
+//!   checkpoint in the live slot and
 //!   answer a fresh run's ids. Removing the message-start registration keeps zero;
+//! - `short_system_prompt_is_one_call`, `short_system_prompt_bits_are_a_cut_calls`
+//!   ([`short_system_prompt`]): under a shorter system message each prompt runs
+//!   as one call and keeps nothing of the other's, and its ids and
+//!   probabilities are bit for bit those of the same prompt run as the two
+//!   calls a cut at the message start makes. FAIL-first: the seat's least run
+//!   at 0 cuts both prompts;
 //! - `systemone_is_the_schema_path` (`shared/systemone_clause.rs`, the clause
 //!   `gate_qwen3_serve` holds too; the plain arm's main server, after
 //!   `cache`): the rows of `tools/ref/clef/suite.jsonl` that fit the
@@ -248,7 +255,10 @@
 //!   the word the unset rule picked, adaptive, with a `residency host`
 //!   record (`slots_default_residency_opens_the_rule_picked`); the requests
 //!   crossed residency boundaries, a prompt pass and a decode pass
-//!   (`slots_default_residency_passes_end_prompt_and_decode`); after a
+//!   (`slots_default_residency_passes_end_prompt_and_decode`); a request
+//!   alone on the server then drafts, and every boundary between two of its
+//!   windows was made under the later one's draft, ahead of its verify
+//!   (`slots_default_boundaries_run_under_the_draft`); after a
 //!   one-id flush the chooser's `mtp width` record is its own aggregate —
 //!   windows the widths above 0 and E inside the window's rows
 //!   (`slots_default_width_record_is_the_choosers`; a round of both slots
@@ -630,8 +640,8 @@ mod gate {
     use bloomery_gpu_gates::serve_client::{
         LookupCompletion, MAX_CTX, MaxCtx, PrefixRestore, agree, card_bytes_hold_at_max_ctx, curl,
         draft_counts, ids_of, json_of, metric, parse_ids, prefix_restore, server_log,
-        shared_system_prompt, slot_action, slot_erased, sse_event, sse_events, stepped_completion,
-        stop_of, tokenized,
+        shared_system_prompt, short_system_prompt, slot_action, slot_erased, sse_event, sse_events,
+        stepped_completion, stop_of, system_of, tokenized,
     };
     use bloomery_gpu_gates::tier::{self, Tag};
     use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path, verdict};
@@ -711,6 +721,9 @@ mod gate {
     );
     /// The context the servers are started at (`SERVER_ARGS`).
     const CTX: usize = 4096;
+    /// The seat's least run in ids (`LEAST_RUN` in `shared/serve_seats/qwen38.rs`): a system
+    /// message past it is cut after, one short of it is not.
+    const LEAST_RUN: usize = 400;
     /// The slots the seat serves under `--parallel 2`, the count of the slots clause's second
     /// server, which runs the seat at its own defaults.
     const SLOTS_DEFAULT: usize = 2;
@@ -3029,6 +3042,7 @@ mod gate {
                     "slots_default_rounds_carry_both_slots",
                     "slots_default_rounds_of_both_run_one_pass",
                     "slots_default_residency_passes_end_prompt_and_decode",
+                    "slots_default_boundaries_run_under_the_draft",
                     "slots_default_width_record_is_the_choosers",
                     "slots_default_residency_reset_is_a_200_with_its_record",
                 ] {
@@ -3166,6 +3180,29 @@ mod gate {
                 && kinds
                     .iter()
                     .any(|k| matches!(k.as_str(), "step" | "pair" | "slots" | "slots_drafted")),
+        );
+        // One request alone: each window is one slot's chain and its verify,
+        // so the boundary between two windows is the later draft's to make.
+        // A round of both slots drafts on another path, which makes none.
+        // FAIL-first: a chain that waits for its ids without making the
+        // boundary leaves every one to the verify's launch, ahead=0.
+        let before = seat_log(&err_log)?.all(&record::RESIDENCY_PASS)?.len();
+        let lone = answer(
+            "slots-default",
+            streamed(&addr, &a_ids, SLOTS_PREDICT)?,
+            "lone A",
+        )?;
+        let passes = seat_log(&err_log)?.all(&record::RESIDENCY_PASS)?;
+        let (between, ahead) = record::drafted_boundaries(&passes[before.min(passes.len())..])?;
+        println!(
+            "slots-default lone: drafts {:?}; {ahead} of {between} boundaries between two \
+             windows made under the later one's draft",
+            lone.as_ref().map(|s| s.drafts),
+        );
+        check(
+            ok,
+            "slots_default_boundaries_run_under_the_draft",
+            adaptive && between > 0 && ahead == between,
         );
         // The chooser's record of each slot's request prints at that slot's
         // next prompt call: a one-id flush on each prompt, which takes the
@@ -3731,7 +3768,14 @@ mod gate {
                 .into_iter()
                 .find(|f| matches!(f.word("site"), Ok("warm"))))
         };
-        let mut e = fill_run(dir, "elastic-fill", elastic_cmd(levers, true)?)?;
+        // `split` picks the experts it streams by the lane's rate as each load measures or keeps it, so
+        // two loads may send different picks to the card; `admit` goes by the prompt's counts alone.
+        let cmd = |elastic: bool| -> Result<Command, GateError> {
+            let mut cmd = elastic_cmd(levers, elastic)?;
+            cmd.env(bloomery_levers::XSTREAM, "admit");
+            Ok(cmd)
+        };
+        let mut e = fill_run(dir, "elastic-fill", cmd(true)?)?;
         let mut fill_dir = "elastic-fill";
         let mut fill = warm_fill(&e.log)?;
         let mut room_cap = None::<u64>;
@@ -3769,12 +3813,9 @@ mod gate {
             );
             room_cap = Some(cap);
             fill_dir = "elastic-fill-room";
-            // The stream's ring grows last into what the experts leave, so a capped split plan
-            // hands the freed bytes to the ring and its staging: the room arms admit instead.
-            let mut cmd = elastic_cmd(levers, true)?;
-            cmd.env(bloomery_levers::CARD_EXPERTS_CAP, cap.to_string())
-                .env(bloomery_levers::XSTREAM, "admit");
-            e = fill_run(dir, fill_dir, cmd)?;
+            let mut capped = cmd(true)?;
+            capped.env(bloomery_levers::CARD_EXPERTS_CAP, cap.to_string());
+            e = fill_run(dir, fill_dir, capped)?;
             fill = warm_fill(&e.log)?;
         }
         let static_name = if room_cap.is_some() {
@@ -3782,11 +3823,9 @@ mod gate {
         } else {
             "elastic-fill-static"
         };
-        let mut static_cmd = elastic_cmd(levers, false)?;
+        let mut static_cmd = cmd(false)?;
         if let Some(cap) = room_cap {
-            static_cmd
-                .env(bloomery_levers::CARD_EXPERTS_CAP, cap.to_string())
-                .env(bloomery_levers::XSTREAM, "admit");
+            static_cmd.env(bloomery_levers::CARD_EXPERTS_CAP, cap.to_string());
         }
         let st = fill_run(dir, static_name, static_cmd)?;
         let Some(fill) = fill else {
@@ -3824,13 +3863,10 @@ mod gate {
                 return Ok(ok);
             }
         };
-        let mut wide = elastic_cmd(levers, false)?;
+        let mut wide = cmd(false)?;
         let widened = card_budget_of(&wide, levers)?.saturating_add(fill.u64("bytes")?);
         wide.env(bloomery_levers::CARD_BUDGET, widened.to_string())
             .env(bloomery_levers::CARD_EXPERTS_CAP, want.to_string());
-        if room_cap.is_some() {
-            wide.env(bloomery_levers::XSTREAM, "admit");
-        }
         let t = fill_run(dir, "elastic-fill-wide", wide)?;
         let have = plan_card_experts(&t.log)?;
         println!(
@@ -4245,7 +4281,17 @@ mod gate {
                 ))
             })
             .transpose()?;
-        println!("churn-unset-climbs: residency unset why {why:?}, residency host {host:?}");
+        // The set the unset word runs on this plan: a paged one keeps `mid`.
+        let paged = log
+            .first(&record::PAGED_EXPERTS)?
+            .map(|p| p.u64("paged"))
+            .transpose()?
+            .unwrap_or(0);
+        let set = bloomery_levers::residency38_set(paged);
+        println!(
+            "churn-unset-climbs: residency unset why {why:?}, residency host {host:?}, {paged} B \
+             paged"
+        );
         // `unset: p0→p<q> (host: the churn pool did not fit, raised)`.
         let climbed = why.as_deref().and_then(|w| {
             let q = w.strip_prefix("unset: p0→p")?;
@@ -4260,7 +4306,11 @@ mod gate {
             climbed.is_some_and(|q| {
                 q > 0
                     && host.as_ref().is_some_and(|(word, hosted, pinned)| {
-                        hosted == "hosted" && *pinned == q && *word == format!("mid-p{q}-s1")
+                        hosted == "hosted"
+                            && *pinned == q
+                            && usize::try_from(q).is_ok_and(|q| {
+                                *word == set.word(q, bloomery_levers::RESIDENCY38_SPARES)
+                            })
                     })
             }),
         );
@@ -6976,7 +7026,9 @@ mod gate {
 
         ok &= props_ctx(&url)?;
         ok &= cache(&url, &err_log, false, "plain")?;
-        ok &= shared_system_prompt(&url, dir, TURN_A, [TURN_A, TURN_B], N_PREDICT)?;
+        let long = system_of(&url, TURN_A, LEAST_RUN)?;
+        ok &= shared_system_prompt(&url, dir, &long, [TURN_A, TURN_B], N_PREDICT)?;
+        ok &= short_system_prompt(&url, (dir, &err_log), TURN_A, [TURN_A, TURN_B], N_PREDICT)?;
         ok &= fork_item(&url)?;
         check(
             &mut ok,

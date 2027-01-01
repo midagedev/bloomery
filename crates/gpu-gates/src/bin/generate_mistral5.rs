@@ -447,6 +447,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             );
             let held = match header.place(&name) {
                 Some(gguf::Place::File { .. }) => "file run",
+                Some(gguf::Place::Runs { .. }) => "runs of a file",
                 Some(gguf::Place::Stack { .. }) => "stack in place",
                 Some(gguf::Place::Made) => "made by the part source",
                 None => "not located",
@@ -590,8 +591,11 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         let (before, resident) = (t.elapsed(), m.resident_bytes());
         let (rss0, hwm0) = rss_kib();
         let t = Instant::now();
-        Body::arm_draft(&mut m, (&hp, src), (ctx, reserve))?;
+        let bulk = Body::arm_draft(&mut m, (&hp, src), (ctx, reserve))?;
         let arm = t.elapsed();
+        if let Some(line) = bulk {
+            println!("{line}");
+        }
         let (rss1, hwm1) = rss_kib();
         println!(
             "draft: the next-token block of {} armed in {:.3} s (the verify arms {:.3} s before), {} drafts a window, resident_bytes={} (+{} for the block), host rss_kib {rss0} -> {rss1}, peak {hwm0} -> {hwm1}",
@@ -703,6 +707,8 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         Ok(m.body(WHAT)?.host_tier().map(|tier| tier.stats()))
     };
     let host0 = host_at(&m)?;
+    let frees0 = bloomery_gpu::waits::frees_waited();
+    let late0 = threads::pool().stats().unstarted;
     m.body_parts(WHAT)?.2.log_residency(n + 1);
     let t = Instant::now();
     let mut walk = draft_mtp.map(|k| mistral5_mtp::MtpWalk::after_prompt(&m, ids[0], k));
@@ -751,6 +757,8 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     }
     let steps = t.elapsed();
     let host1 = host_at(&m)?;
+    let frees1 = bloomery_gpu::waits::frees_waited();
+    let late1 = threads::pool().stats().unstarted;
     if stats {
         print_stats(&probes, 4);
     }
@@ -801,6 +809,12 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     } else if let (Some(a), Some(b)) = (host0, host1) {
         println!("host a step: {}", host_line(&a, &b, ids.len() - 1));
     }
+    let gates = frees1.1 - frees0.1;
+    println!(
+        "frees gate: {gates} waits, mean {:.1} us; pool: {} workers a wait that a row pass ended without",
+        (frees1.0 - frees0.0).as_secs_f64() * 1e6 / gates.max(1) as f64,
+        (late1 - late0) / gates.max(1)
+    );
     println!(
         "look: prompt of {} ids in {:.1} ms ({:.0} tok/s), {} steps in {:.1} ms ({:.1} tok/s, host \
          wall, not a measurement)",
@@ -1043,7 +1057,7 @@ fn host_line(
 }
 
 /// The residency boundaries of a decode in one line: the flips made a boundary, those that landed and those whose copy was late,
-/// and the host's wait for a landing job's staging.
+/// the host's wait for a landing job's staging, and a boundary's host time with the part of it that issues the new copies.
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn residency_line(
     passes: &[(
@@ -1058,12 +1072,13 @@ fn residency_line(
     let mut made: Vec<u64> = passes.iter().map(|(_, r)| r.made as u64).collect();
     let mut wait: Vec<u64> = passes.iter().map(|(_, r)| r.wait_us).collect();
     let mut call: Vec<u64> = passes.iter().map(|(_, r)| r.boundary_us).collect();
+    let mut issue: Vec<u64> = passes.iter().map(|(_, r)| r.issue_us).collect();
     let sum = |f: fn(&bloomery_gpu::host::swap::PassReport) -> u64| -> u64 {
         passes.iter().map(|(_, r)| f(r)).sum()
     };
     format!(
         "residency: {} boundaries, flips made {} (p50 {} p95 {} max {}), landed {} late {}, wait_us sum {} p95 {} max {}, \
-         boundary_us p50 {} p95 {}, bytes {}",
+         boundary_us p50 {} p95 {}, issue_us p50 {} p95 {}, bytes {}",
         passes.len(),
         sum(|r| r.made as u64),
         at(&mut made, 50),
@@ -1076,6 +1091,8 @@ fn residency_line(
         at(&mut wait, 100),
         at(&mut call, 50),
         at(&mut call, 95),
+        at(&mut issue, 50),
+        at(&mut issue, 95),
         sum(|r| r.bytes),
     )
 }

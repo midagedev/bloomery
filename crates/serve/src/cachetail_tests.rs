@@ -22,7 +22,7 @@ use vision::{GridPlan, Patches};
 use super::cachetail::{self, Ask, Wait};
 use super::{Gen, GenParams, Outcome, Slot, Timings, generate, sampler_of};
 use crate::engine::{
-    CacheNote, Engine, EngineError, Pending, SamplingParams, Saved, StateError, Tokenizer,
+    CacheNote, Engine, EngineError, Landed, Pending, SamplingParams, Saved, StateError, Tokenizer,
 };
 use crate::media::{Held, ImageKey, MediaFeed, Prepared};
 use crate::mock::{IMAGE_ID, MockEngine, SaveStats};
@@ -195,10 +195,11 @@ impl Engine for Hybrid {
     }
     fn snapshot_begin(&self) -> Result<Pending, StateError> {
         let p = self.inner.snapshot_begin()?;
-        Ok(Pending::new(
-            Hybrid::wrap(p.state()),
-            Arc::clone(p.flight()),
-        ))
+        let wrapped = Pending::new(Hybrid::wrap(p.state()), Arc::clone(p.flight()));
+        Ok(match p.front(usize::MAX) {
+            Some((from, front)) => wrapped.with_front(from, Arc::clone(front.flight())),
+            None => wrapped,
+        })
     }
     fn resume(&mut self, state: &Arc<dyn Saved>) -> Result<(), StateError> {
         self.inner.resume(&Hybrid::unwrap(state)?)
@@ -229,12 +230,32 @@ impl Rig {
 
     /// [`Rig::with`], the mock taking images.
     fn build(slots: usize, tail: usize, sync: bool, cache_ram: u64, media: bool) -> Rig {
+        Rig::of((slots, tail, sync, cache_ram), media, None)
+    }
+
+    /// One slot, async snapshots whose first `front` a turn that goes on waits
+    /// for alone, a cache that holds many states.
+    fn fronted(tail: usize, front: Duration) -> Rig {
+        let parts = Some((front, COPY));
+        Rig::of((1, tail, false, 1 << 26), false, parts).prompt(Some(PER_ROW))
+    }
+
+    /// `parts`: how long a copy's front takes, and the slot's rows with it.
+    fn of(
+        (slots, tail, sync, cache_ram): (usize, usize, bool, u64),
+        media: bool,
+        parts: Option<(Duration, Duration)>,
+    ) -> Rig {
         MOVED.set(Duration::ZERO);
         let mock = MockEngine::new(32768)
             .with_slots(slots)
             .with_cache_ram(cache_ram);
         let mock = if media { mock.with_media().0 } else { mock };
         let (mock, stats) = mock.with_async_snapshots(COPY);
+        let mock = match parts {
+            Some((front, rows)) => mock.with_front(front, 2 * ITEM).with_rows_first(rows),
+            None => mock,
+        };
         let notes = Arc::new(Mutex::new(Vec::new()));
         let unsized_snapshots = Arc::new(AtomicBool::new(false));
         let engine = Hybrid {
@@ -595,6 +616,43 @@ fn the_copy_rate_is_the_last_timed_copy_and_goes_stale() {
         r.estimate_ms(500),
         Some(10.0),
         "a copy that landed renews it"
+    );
+}
+
+/// A copy on a request's path and one on the copy stream keep a request waiting
+/// for different parts of it: each renews the rate of its own wait, a landing
+/// beside the requests both, and each ages by itself.
+#[test]
+fn a_copy_on_the_path_says_nothing_of_the_wait_beside_it() {
+    let beside = |copy_ms, slot_ms| Landed {
+        copy_ms,
+        slot_ms,
+        front_ms: None,
+        calls: 1,
+        alloc_ms: 0.0,
+    };
+    let mut r = cachetail::Rate::default();
+    r.landed(1000, 10.0);
+    assert_eq!(r.wait_ms(1000, false), Some(10.0), "none ran beside yet");
+    r.landed_beside(1000, &beside(8.0, 2.0));
+    assert_eq!(
+        (r.estimate_ms(1000), r.wait_ms(1000, false)),
+        (Some(8.0), Some(2.0))
+    );
+    r.landed(1000, 40.0);
+    assert_eq!(
+        (r.estimate_ms(1000), r.wait_ms(1000, false)),
+        (Some(40.0), Some(2.0)),
+        "a slow copy on the path"
+    );
+    for _ in 0..cachetail::STALE {
+        r.skipped();
+    }
+    r.landed(1000, 40.0);
+    assert_eq!(
+        (r.estimate_ms(1000), r.wait_ms(1000, false)),
+        (Some(40.0), None),
+        "the wait beside is read again by a copy there"
     );
 }
 
@@ -1280,6 +1338,64 @@ fn a_state_judged_twice_counts_once() {
         "no copy on the path"
     );
     r.sound();
+}
+
+/// A conversation that goes on waits for the front of its copy alone, which is
+/// what a skip would avoid: less than its last turn costs to read again, so
+/// the state is copied. A bulk job's items on the same engine wait for the
+/// copy to have read the slot, and are skipped.
+#[test]
+fn a_turn_that_goes_on_is_judged_by_the_front_it_waits_for() {
+    let mut r = Rig::fronted(TAIL, 2 * MS);
+    let mut chat = Chat::new(35, PREFIX);
+    let mut ids = chat.ids.clone();
+    for turn in 1..=4 {
+        let o = r.serve(0, &ids);
+        assert_eq!(r.copies(), turn, "turn {turn}: {:?}", r.skips());
+        r.land();
+        tick(MS);
+        ids = chat.turn(&o.tokens, ITEM);
+    }
+    assert_eq!(r.slot.snapshots_skipped(), 0);
+    for i in 0..3 {
+        r.serve(0, &item(36, i, ITEM));
+        r.land();
+        tick(MS);
+    }
+    assert_eq!(r.copies(), 5, "the first item's prefix");
+    assert_eq!(r.slot.snapshots_skipped(), 2, "{:?}", r.skips());
+    r.sound();
+}
+
+/// The one copy is priced by who waits for it: a request that takes it on its
+/// own path waits for all of it; off the path, another conversation waits until
+/// the slot is read, and a turn that goes on for the front.
+#[test]
+fn a_copy_is_priced_by_what_its_waiter_waits_for() {
+    let front = 2 * MS;
+    let mut r = Rig::of((1, TAIL, false, 1 << 26), false, Some((front, 8 * MS)));
+    r = r.prompt(Some(PER_ROW));
+    let mut chat = Chat::new(37, PREFIX);
+    let first = chat.ids.clone();
+    let o = r.serve(0, &first);
+    r.land();
+    tick(MS);
+    // The next turn, not copied at its end yet.
+    r.slot.select(0).expect("a select");
+    outcome(&mut r.slot, &chat.turn(&o.tokens, ITEM));
+    let est = |r: &Rig, gap_ms| {
+        let asked = r.slot.tail_ask(0, gap_ms).expect("no fault");
+        let (ask, _) = asked.expect("a covered state and every rate");
+        ask.wait.expect("the trade").copy_est_ms
+    };
+    // The state grew by the turn since the copy the rate is of.
+    let grown = est(&r, None) / (COPY.as_secs_f64() * 1e3);
+    assert!((1.0..1.2).contains(&grown), "{grown} copies on the path");
+    let goes_on = est(&r, Some(0.0));
+    assert!((goes_on - 2.0).abs() < 1e-6, "{goes_on} ms goes on");
+    r.slot.goes_on[0] = false;
+    let other = est(&r, Some(0.0));
+    assert!((other - 8.0 * grown).abs() < 1e-6, "{other} ms another");
 }
 
 /// A skip at the seal that does not stand (the cover left the cache before the

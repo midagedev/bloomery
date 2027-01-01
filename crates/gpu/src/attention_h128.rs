@@ -40,7 +40,10 @@ use crate::attention_h128_ring;
 use crate::flash_gqa::{HEAD, window_segments};
 use crate::flash_gqa_h128_prefill::{self, H128PrefillArgs, H128PrefillKernels};
 use crate::flash_gqa_h128_swa::{H128SwaArgs, H128SwaKernels, group_sinks_refusal, served_group};
-use crate::gemm::{GEMM_MAX_SLOTS, Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute};
+use crate::gemm::{
+    GEMM_MAX_SLOTS, Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute, Nvfp4Twin,
+    TWIN_ROWS,
+};
 use crate::kv_quant_h128::{KvQuantH128Kernels, QuantAppendArgs, QuantAttnArgs};
 use crate::linear::out_gate::{OutGateArgs, OutGateKernels};
 use crate::qk_rms::{QkRmsArgs, QkRmsKernels};
@@ -115,6 +118,15 @@ const SITES: &[SiteTy] = &[
     SiteTy::Fp8B128,
     SiteTy::Bf16,
     SiteTy::Nvfp4,
+    SiteTy::Iq1S,
+    SiteTy::Iq1M,
+    SiteTy::Iq2Xxs,
+    SiteTy::Iq2Xs,
+    SiteTy::Iq2S,
+    SiteTy::Iq3Xxs,
+    SiteTy::Iq3S,
+    SiteTy::Q2K,
+    SiteTy::Q2_0,
 ];
 
 struct Projection {
@@ -175,17 +187,57 @@ impl Projection {
         })
     }
 
-    /// Whether the wide arm over `acts` runs this projection's native FP4 product.
-    fn reads_fp4(&self, acts: &WideActs) -> bool {
-        self.ty == SiteTy::Nvfp4 && acts.q32.as_ref().is_some_and(GemmAct32::has_native_form)
+    /// The type the wide arm's product reads: the resident weight's, or NVFP4 where `twin` holds the projection.
+    fn read_ty(&self, twin: Option<&Nvfp4Twin>) -> SiteTy {
+        if twin.is_some_and(|t| t.holds(&self.name)) {
+            SiteTy::Nvfp4
+        } else {
+            self.ty
+        }
     }
 
-    /// Whether the projection has a gemv of `m` columns ([`site::kgemv_on`]): the K-quants, IQ4_XS
-    /// and NVFP4 at one column; past one, all but a Q6_K row of an odd super-block count, whose
-    /// gemv takes one column.
+    /// Whether the wide arm over `acts` runs this projection's native FP4 product.
+    fn reads_fp4(&self, acts: &WideActs, twin: Option<&Nvfp4Twin>) -> bool {
+        self.read_ty(twin) == SiteTy::Nvfp4
+            && acts.q32.as_ref().is_some_and(GemmAct32::has_native_form)
+    }
+
+    /// Whether the projection has a gemv of `m` columns, up to [`BY_NAME_COLS`]: the K-quants, the raw-block types and
+    /// NVFP4 over the q8_1 columns ([`site::kgemv_on`]), past one column all but a Q6_K row of an odd super-block count,
+    /// whose gemv takes one; and Q8_0 over the f32 rows themselves ([`Projection::reads_rows`]).
     fn has_gemv(&self, m: usize) -> bool {
-        kgemv_order(self.ty).is_some()
-            && (m == 1 || self.ty != SiteTy::Q6K || (self.k / 256).is_multiple_of(2))
+        self.reads_rows()
+            || kgemv_order(self.ty).is_some()
+                && (m == 1 || self.ty != SiteTy::Q6K || (self.k / 256).is_multiple_of(2))
+    }
+
+    /// Whether the projection's gemv reads the f32 rows, not a q8_1 column of them ([`site::resident_gemv_pair_on`]). A
+    /// tile of the wide arm is 128 rows by 32 columns, so a K or V of two key heads is two blocks there however few the
+    /// columns, each walking the width alone; the gemv is a warp a row.
+    fn reads_rows(&self) -> bool {
+        self.ty == SiteTy::Q8_0
+    }
+
+    /// The first `m` rows of `x`, this projection's input, to the imatrix collector where one is armed.
+    fn feed(&self, gpu: &Gpu, x: &DeviceBuffer<f32>, m: usize) -> Result<(), GpuError> {
+        match crate::imatrix::collector() {
+            Some(c) => c.feed_dense(gpu, &self.name, x, (m, self.k)),
+            None => Ok(()),
+        }
+    }
+
+    /// The projection of the first `m` (1..=[`BY_NAME_COLS`]) f32 rows of `x` into `y`, token-major, by the gemv of a
+    /// site that reads them as they are ([`Projection::reads_rows`]): each row the one-row launch's bit for bit.
+    fn enqueue_row_gemv(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        x: &DeviceBuffer<f32>,
+        m: usize,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        self.feed(gpu, x, m)?;
+        site::resident_gemv_cols(gpu, None, (w, &self.name), x, m, y)
     }
 
     /// The projection of the `act.m()` columns `act` holds (the q8_1 rows of `x`) into `y`,
@@ -206,9 +258,7 @@ impl Projection {
         fault: FaultSink,
         (stage, y): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
     ) -> Result<(), GpuError> {
-        if let Some(c) = crate::imatrix::collector() {
-            c.feed_dense(gpu, &self.name, x, (act.m(), self.k))?;
-        }
+        self.feed(gpu, x, act.m())?;
         site::kgemv_tokens_on(
             gpu,
             gpu.stream(),
@@ -221,6 +271,24 @@ impl Projection {
         )
     }
 
+    /// The projection of `act`'s columns, the rows `x`, by the gemv of its type: over the q8_1 columns
+    /// ([`Projection::enqueue_gemv`]) or the rows themselves ([`Projection::enqueue_row_gemv`]).
+    fn enqueue_columns(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        kk: &ByNameKernels,
+        (act, x): (&Q8Act, &DeviceBuffer<f32>),
+        fault: FaultSink,
+        (stage, y): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
+    ) -> Result<(), GpuError> {
+        if self.reads_rows() {
+            self.enqueue_row_gemv(gpu, w, x, act.m(), y)
+        } else {
+            self.enqueue_gemv(gpu, w, kk, act, x, fault, (stage, y))
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "one typed projection's borrowed launch state (rust-quality R8)"
@@ -230,19 +298,19 @@ impl Projection {
         gpu: &Gpu,
         w: &Weights,
         k: &WideKernels<'_>,
-        a: &WideActs,
+        (a, twin): (&WideActs, Option<&Nvfp4Twin>),
         x: &DeviceBuffer<f32>,
         route: &GemmRoute,
         m: usize,
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        if let Some(c) = crate::imatrix::collector() {
-            c.feed_dense(gpu, &self.name, x, (m, self.k))?;
-        }
+        self.feed(gpu, x, m)?;
+        let name = self.name.as_str();
+        let src = twin.map_or(SiteWeight::Resident(name), |t| SiteWeight::of_twin(name, t));
         site::gemm(
             gpu,
             k,
-            (self.ty, w, SiteWeight::Resident(&self.name)),
+            (self.read_ty(twin), w, src),
             self.rows,
             &a.input(x),
             (route, GemmInput::PerSlot),
@@ -485,12 +553,34 @@ impl Binding {
     pub fn has_gate(&self) -> bool {
         self.gate.is_some()
     }
-    /// Whether any projection of the layer has a one-column gemv ([`Scratch::set_narrow`]).
+    /// Whether a scratch of the layer holds the gemv arm ([`Scratch::set_narrow`]): some projection has a gemv over q8_1
+    /// columns. A layer of Q8_0 projections alone holds none and runs the wide arm at every width, so its one-row walk is a
+    /// row of its prompt pass bit for bit.
     fn has_gemv(&self) -> bool {
         [&self.q, &self.k, &self.v, &self.o]
             .into_iter()
             .chain(self.gate.as_ref())
-            .any(|p| p.has_gemv(1))
+            .any(|p| p.has_gemv(1) && !p.reads_rows())
+    }
+    /// The projections with an NVFP4 twin ([`Nvfp4Twin::takes`]), each with its slot of the scratch's
+    /// ([`Scratch::new_prompt_twin`]): the four a walk reads together a slot each, the O projection, whose product
+    /// is enqueued after theirs, the query's.
+    fn twins(&self) -> impl Iterator<Item = (usize, &Projection)> {
+        [
+            (0, Some(&self.q)),
+            (1, self.gate.as_ref()),
+            (2, Some(&self.k)),
+            (3, Some(&self.v)),
+            (0, Some(&self.o)),
+        ]
+        .into_iter()
+        .filter_map(|(slot, p)| p.map(|p| (slot, p)))
+        .filter(|(_, p)| Nvfp4Twin::takes(p.ty))
+    }
+    /// Whether the layer has a projection with an NVFP4 twin ([`Scratch::new_prompt_twin`]).
+    #[must_use]
+    pub fn has_twin(&self) -> bool {
+        self.twins().next().is_some()
     }
     /// Maximum append-then-attend chunk: past it a ring's append writes over a key an earlier row of the walk still reads.
     /// Plane rows have no overwrite hazard. A longer walk is appended and attended in chunks ([`Binding::enqueue_attend`]),
@@ -647,23 +737,11 @@ impl Binding {
         }
         if matches!(input, AttnInput::Bf16Ready)
             && s.w4a16_takes(self, m)
-            && let (Some(g), Some(sg), Some(n)) =
-                (self.gate.as_ref(), s.gate.as_mut(), s.narrow.as_ref())
+            && let (Some(sg), Some(n)) = (s.gate.as_mut(), s.narrow.as_ref())
         {
             s.arms.w4a16 += 4;
-            site::w4a16_quad_on(
-                gpu.stream(),
-                &k.by.kgemv,
-                [
-                    (self.q.ty, w, &self.q.name),
-                    (g.ty, w, &g.name),
-                    (self.k.ty, w, &self.k.name),
-                    (self.v.ty, w, &self.v.name),
-                ],
-                &n.stage,
-                (m, self.q.k),
-                [&mut s.q, sg, &mut s.k, &mut s.v],
-            )?;
+            let ys = [&mut s.q, sg, &mut s.k, &mut s.v];
+            s.arms.beside += self.enqueue_bf16_qkv(gpu, w, k, &n.stage, (m, s.beside), ys)?;
         } else {
             self.enqueue_norm(gpu, w, s, x, m)?;
             self.enqueue_qkv(gpu, w, k, s, m)?;
@@ -788,16 +866,76 @@ impl Binding {
         )
     }
 
+    /// The served q, output gate, k and v of `m` rows, `ys` in that order, over the normed rows' BF16 pairs `xb`
+    /// ([`Scratch::set_served`]): one launch where the four are of one type the quad entry reads ([`site::w4a16_fits`]), else
+    /// k and v in q's launch where `beside` asks for it and an entry runs the three ([`site::a16_with_kv_fits`]) and the
+    /// gate in its own, else a launch each ([`site::a16_on`]). Returns the launches that ran k and v beside q.
+    fn enqueue_bf16_qkv(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        k: &Kernels,
+        xb: &DeviceBuffer<f32>,
+        (m, beside): (usize, bool),
+        ys: [&mut DeviceBuffer<f32>; 4],
+    ) -> Result<u64, GpuError> {
+        let gate = (self.gate.as_ref()).ok_or_else(|| self.misfit(m))?;
+        let parts = [&self.q, gate, &self.k, &self.v];
+        let hidden = self.q.k;
+        if site::w4a16_fits(&parts.map(|p| p.ty), hidden) {
+            site::w4a16_quad_on(
+                gpu.stream(),
+                &k.by.kgemv,
+                parts.map(|p| (p.ty, w, p.name.as_str())),
+                xb,
+                (m, hidden),
+                ys,
+            )?;
+            return Ok(0);
+        }
+        if beside && site::a16_with_kv_fits(self.q.ty, [self.k.ty, self.v.ty], hidden) {
+            let [q, g, key, value] = ys;
+            site::a16_with_kv_on(
+                gpu.stream(),
+                &k.by.kgemv,
+                (self.q.ty, w, &self.q.name),
+                [&self.k.name, &self.v.name],
+                xb,
+                (m, hidden),
+                [q, key, value],
+            )?;
+            site::a16_on(
+                gpu,
+                &k.by.kgemv,
+                (gate.ty, w, &gate.name),
+                xb,
+                (m, gate.k),
+                g,
+            )?;
+            return Ok(1);
+        }
+        for (p, y) in parts.into_iter().zip(ys) {
+            site::a16_on(gpu, &k.by.kgemv, (p.ty, w, &p.name), xb, (m, p.k), y)?;
+        }
+        Ok(0)
+    }
+
     /// The columns this layer's projections read of its normed rows, for the launch that ends the sub-layer before it to write
     /// ([`Gemm32Kernels::enqueue_gated_join_rms32`]) over a walk of `m` rows; the layer's [`Binding::enqueue_norm`] and
     /// quantizer then run nothing. The caller enqueues that launch before the layer. `None`: a walk whose projections run
     /// the gemv or the W4A16 arm, and a layer or scratch [`WideActs::joined`] does not take.
     pub fn joined_input<'s>(&self, s: &'s mut Scratch, m: usize) -> Option<&'s mut GemmAct32> {
-        if m <= s.narrow_cols() || s.w4a16_takes(self, m) || self.fits(s, m).is_err() {
+        if m <= s.narrow_cols()
+            || s.w4a16_takes(self, m)
+            || s.gemv_in_turn(self, m)
+            || self.fits(s, m).is_err()
+        {
             return None;
         }
-        let gate = self.gate.as_ref().map_or(self.q.ty, |g| g.ty);
-        let act = s.input.joined(&[self.q.ty, self.k.ty, self.v.ty, gate])?;
+        let twin = s.twin.on(m);
+        let gate = self.gate.as_ref().unwrap_or(&self.q);
+        let tys = [&self.q, &self.k, &self.v, gate].map(|p| p.read_ty(twin));
+        let act = s.input.joined(&tys)?;
         s.staged = m;
         Some(act)
     }
@@ -820,35 +958,25 @@ impl Binding {
             && let (Some(g), Some(sg), Some(n)) =
                 (self.gate.as_ref(), s.gate.as_mut(), s.narrow.as_mut())
         {
-            // The served arm: the normed rows' BF16 pairs in the gemv's staging, then q, out gate, k and v in one launch.
-            if let Some(c) = crate::imatrix::collector() {
-                for p in [&self.q, g, &self.k, &self.v] {
-                    c.feed_dense(gpu, &p.name, &s.xn, (m, p.k))?;
-                }
+            // The served arm: the normed rows' BF16 pairs in the gemv's staging, then the four projections over them.
+            for p in [&self.q, g, &self.k, &self.v] {
+                p.feed(gpu, &s.xn, m)?;
             }
-            let hidden = self.q.k;
             site::bf16_pairs_on(
                 gpu.stream(),
                 &k.by.kgemv,
                 &s.xn,
-                m * hidden,
+                m * self.q.k,
                 fault,
                 &mut n.stage,
             )?;
             s.arms.w4a16 += 4;
-            return site::w4a16_quad_on(
-                gpu.stream(),
-                &k.by.kgemv,
-                [
-                    (self.q.ty, w, &self.q.name),
-                    (g.ty, w, &g.name),
-                    (self.k.ty, w, &self.k.name),
-                    (self.v.ty, w, &self.v.name),
-                ],
-                &n.stage,
-                (m, hidden),
-                [&mut s.q, sg, &mut s.k, &mut s.v],
-            );
+            let ys = [&mut s.q, sg, &mut s.k, &mut s.v];
+            s.arms.beside += self.enqueue_bf16_qkv(gpu, w, k, &n.stage, (m, s.beside), ys)?;
+            return Ok(());
+        }
+        if s.gemv_in_turn(self, m) {
+            return self.enqueue_qkv_in_turn(gpu, w, k, s, m);
         }
         let wide = WideKernels {
             gemm: &k.gemm,
@@ -877,15 +1005,16 @@ impl Binding {
         // The wide forms of the projections that run the wide arm, the q8_1 column of those that run the gemv.
         let (mut wide_tys, mut n_wide) = ([self.q.ty; 4], 0);
         for p in projections.into_iter().flatten().filter(|p| !gemv(p)) {
-            wide_tys[n_wide] = p.ty;
+            wide_tys[n_wide] = p.read_ty(s.twin.on(m));
             n_wide += 1;
+            s.twin.write(gpu, w, &p.name, m)?;
         }
         if std::mem::take(&mut s.staged) != m {
             s.input
                 .quantize(gpu, &wide, fault, &s.xn, m, &wide_tys[..n_wide])?;
         }
         if let Some(n) = s.narrow.as_mut()
-            && projections.into_iter().flatten().any(gemv)
+            && (projections.into_iter().flatten()).any(|p| gemv(p) && !p.reads_rows())
         {
             gpu.enqueue_quantize_q8_1_on(gpu.stream(), &s.xn, &mut n.input[m - 1], fault)?;
         }
@@ -899,8 +1028,10 @@ impl Binding {
             gate: sg,
             narrow: n,
             arms,
+            twin,
             ..
         } = s;
+        let twin = twin.on(m);
         // q, out gate, k and v of a walk on the gemv, all NVFP4: one launch over the four tensors'
         // rows at the walk's columns (`site::kgemv_quad_on`, each value the gemv's of that column bit
         // for bit). `arms.gemv` counts the four projections it replaces, `arms.quad` the launch.
@@ -928,26 +1059,122 @@ impl Binding {
                 [q, sg, sk, v],
             );
         }
+        // K and V over the f32 rows: one launch at one column where it fits (`site::resident_gemv_pair_on`).
+        let paired = [&self.k, &self.v]
+            .into_iter()
+            .all(|p| p.reads_rows() && gemv(p));
+        if paired {
+            for p in [&self.k, &self.v] {
+                p.feed(gpu, xn, m)?;
+            }
+            let names = [self.k.name.as_str(), self.v.name.as_str()];
+            let one = site::resident_gemv_pair_on(
+                gpu,
+                gpu.stream(),
+                (w, names),
+                xn,
+                m,
+                [&mut *sk, &mut *v],
+            )?;
+            arms.gemv += 2;
+            arms.pair += u64::from(one);
+        }
         for (p, y) in [
             (Some(&self.q), Some(q)),
-            (Some(&self.k), Some(sk)),
-            (Some(&self.v), Some(v)),
+            ((!paired).then_some(&self.k), Some(sk)),
+            ((!paired).then_some(&self.v), Some(v)),
             (self.gate.as_ref(), sg.as_mut()),
         ] {
             let (Some(p), Some(y)) = (p, y) else {
                 continue;
             };
             match n.as_mut() {
+                Some(_) if gemv(p) && p.reads_rows() => {
+                    p.enqueue_row_gemv(gpu, w, xn, m, y)?;
+                    arms.gemv += 1;
+                }
                 Some(n) if gemv(p) => {
                     let Narrow { input, stage, .. } = n;
                     p.enqueue_gemv(gpu, w, &k.by, &input[m - 1], xn, fault, (stage, y))?;
                     arms.gemv += 1;
                 }
                 _ => {
-                    p.enqueue(gpu, w, &wide, input, xn, route, m, y)?;
+                    p.enqueue(gpu, w, &wide, (&*input, twin), xn, route, m, y)?;
                     arms.wide += 1;
-                    arms.fp4 += u64::from(p.reads_fp4(input));
+                    arms.fp4 += u64::from(p.reads_fp4(input, twin));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Binding::enqueue_qkv`] by the gemv over the rows in turn ([`Scratch::gemv_in_turn`]), its columns a launch.
+    fn enqueue_qkv_in_turn(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        k: &Kernels,
+        s: &mut Scratch,
+        m: usize,
+    ) -> Result<(), GpuError> {
+        let fault = gpu.layer_sink(self.layer)?;
+        let Scratch {
+            xn,
+            q,
+            k: sk,
+            v,
+            gate: sg,
+            narrow: Some(Narrow { input, stage, .. }),
+            arms,
+            ..
+        } = s
+        else {
+            return Err(self.misfit(m));
+        };
+        let quad = (self.gate.as_ref())
+            .is_some_and(|g| site::kgemv_quad_fits([self.q.ty, g.ty, self.k.ty, self.v.ty]));
+        let projections = [
+            Some(&self.q),
+            self.gate.as_ref(),
+            Some(&self.k),
+            Some(&self.v),
+        ];
+        for at in (0..m).step_by(input.len()) {
+            let c = input.len().min(m - at);
+            let x = rows_of(xn, (at, c), self.hidden)?;
+            let act = &mut input[c - 1];
+            if (projections.into_iter().flatten()).any(|p| !p.reads_rows()) {
+                gpu.enqueue_quantize_q8_1_on(gpu.stream(), &x, act, fault)?;
+            }
+            if let (true, Some(g), Some(sg)) = (quad, self.gate.as_ref(), sg.as_mut()) {
+                let sites = [&self.q, g, &self.k, &self.v];
+                for p in sites {
+                    p.feed(gpu, &x, c)?;
+                }
+                arms.gemv += 4;
+                arms.quad += 1;
+                site::kgemv_quad_on(
+                    gpu.stream(),
+                    &k.by.kgemv,
+                    sites.map(|p| (p.ty, w, p.name.as_str())),
+                    act,
+                    [
+                        &mut *rows_mut(q, (at, c), self.q.rows)?,
+                        &mut *rows_mut(sg, (at, c), g.rows)?,
+                        &mut *rows_mut(sk, (at, c), self.k.rows)?,
+                        &mut *rows_mut(v, (at, c), self.v.rows)?,
+                    ],
+                )?;
+                continue;
+            }
+            let ys = [Some(&mut *q), sg.as_mut(), Some(&mut *sk), Some(&mut *v)];
+            for (p, y) in projections.into_iter().zip(ys) {
+                let (Some(p), Some(y)) = (p, y) else {
+                    continue;
+                };
+                let mut y = rows_mut(y, (at, c), p.rows)?;
+                p.enqueue_columns(gpu, w, &k.by, (&*act, &*x), fault, (&mut *stage, &mut *y))?;
+                arms.gemv += 1;
             }
         }
         Ok(())
@@ -1202,9 +1429,12 @@ impl Binding {
         m: usize,
     ) -> Result<(), GpuError> {
         self.fits(s, m)?;
-        // The O projection's gemv reads no route; its wide arm reads the one `enqueue_qkv` wrote for these rows.
+        // The O projection's gemv and its served arm read no route; its wide arm reads the one `enqueue_qkv` wrote for
+        // these rows.
+        let w4a16 = s.w4a16_takes(self, m);
+        let in_turn = s.gemv_in_turn(self, m);
         let o_gemv = s.narrow_takes(m) && self.o.has_gemv(m);
-        if !o_gemv && s.routed != m {
+        if !(o_gemv || w4a16 || in_turn) && s.routed != m {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
@@ -1219,7 +1449,6 @@ impl Binding {
             gemm: &k.gemm,
             g32: Some(&k.g32),
         };
-        let w4a16 = s.w4a16_takes(self, m);
         if w4a16
             && self.gate.is_some()
             && crate::imatrix::collector().is_none()
@@ -1240,8 +1469,8 @@ impl Binding {
                 },
             )?;
             s.arms.w4a16 += 1;
-            return site::w4a16_on(
-                gpu.stream(),
+            return site::a16_on(
+                gpu,
                 &k.by.kgemv,
                 (self.o.ty, w, &self.o.name),
                 &n.stage,
@@ -1285,14 +1514,40 @@ impl Binding {
                 &mut n.stage,
             )?;
             s.arms.w4a16 += 1;
-            return site::w4a16_on(
-                gpu.stream(),
+            return site::a16_on(
+                gpu,
                 &k.by.kgemv,
                 (self.o.ty, w, &self.o.name),
                 &n.stage,
                 (m, query),
                 &mut s.delta,
             );
+        }
+        if in_turn && let Some(n) = s.narrow.as_mut() {
+            let Narrow { output, stage, .. } = n;
+            for at in (0..m).step_by(output.len()) {
+                let c = output.len().min(m - at);
+                let x = rows_of(into_o, (at, c), self.o.k)?;
+                let act = &mut output[c - 1];
+                if !self.o.reads_rows() {
+                    gpu.enqueue_quantize_q8_1_on(gpu.stream(), &x, act, fault)?;
+                }
+                let mut y = rows_mut(&mut s.delta, (at, c), self.o.rows)?;
+                self.o.enqueue_columns(
+                    gpu,
+                    w,
+                    &k.by,
+                    (&*act, &*x),
+                    fault,
+                    (&mut *stage, &mut *y),
+                )?;
+                s.arms.gemv += 1;
+            }
+            return Ok(());
+        }
+        if o_gemv && self.o.reads_rows() {
+            s.arms.gemv += 1;
+            return self.o.enqueue_row_gemv(gpu, w, into_o, m, &mut s.delta);
         }
         if o_gemv && let Some(n) = s.narrow.as_mut() {
             let Narrow { output, stage, .. } = n;
@@ -1303,12 +1558,15 @@ impl Binding {
                 .o
                 .enqueue_gemv(gpu, w, &k.by, act, into_o, fault, (stage, &mut s.delta));
         }
+        s.twin.write(gpu, w, &self.o.name, m)?;
+        let twin = s.twin.on(m);
         s.output
-            .quantize(gpu, &wide, fault, into_o, m, &[self.o.ty])?;
+            .quantize(gpu, &wide, fault, into_o, m, &[self.o.read_ty(twin)])?;
         s.arms.wide += 1;
-        s.arms.fp4 += u64::from(self.o.reads_fp4(&s.output));
+        s.arms.fp4 += u64::from(self.o.reads_fp4(&s.output, twin));
+        let acts = (&s.output, twin);
         self.o
-            .enqueue(gpu, w, &wide, &s.output, into_o, &s.route, m, &mut s.delta)
+            .enqueue(gpu, w, &wide, acts, into_o, &s.route, m, &mut s.delta)
     }
 }
 
@@ -1782,10 +2040,38 @@ pub struct Scratch {
     narrow_off: bool,
     /// [`Scratch::set_served`]'s switch.
     served: bool,
+    /// [`Scratch::set_beside`]'s switch.
+    beside: bool,
     /// [`Scratch::set_tiles`]'s switch.
     tiles: bool,
     /// The projection launches enqueued since [`Scratch::take_arm_sites`], by arm.
     arms: ArmSites,
+    /// The low-bit projections' NVFP4 twin ([`Scratch::new_prompt_twin`]).
+    twin: ProjTwin,
+}
+
+/// The NVFP4 twin of a scratch's low-bit projections, none where the scratch was not made with one, and
+/// [`Scratch::set_twin`]'s switch.
+#[derive(Default)]
+struct ProjTwin {
+    twin: Option<Nvfp4Twin>,
+    off: bool,
+}
+
+impl ProjTwin {
+    /// The twin the projections of a walk of `m` rows read.
+    fn on(&self, m: usize) -> Option<&Nvfp4Twin> {
+        self.twin.as_ref().filter(|_| !self.off && m >= TWIN_ROWS)
+    }
+
+    /// Write projection `name`'s planes for a walk of `m` rows that reads them; nothing for a projection the
+    /// twin does not hold.
+    fn write(&mut self, gpu: &Gpu, w: &Weights, name: &str, m: usize) -> Result<(), GpuError> {
+        match self.twin.as_mut() {
+            Some(t) if !self.off && m >= TWIN_ROWS => t.write_held(gpu, w, name),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The projection launches a scratch enqueued, by arm: counted when enqueued, so the launches of an eager walk (a captured
@@ -1799,9 +2085,15 @@ pub struct ArmSites {
     /// Quad launches (`nvfp4_gemv1_quad` at one column, `nvfp4_gemv_mma_quad` at more): a layer's q, output gate, k
     /// and v read as one launch (each counted in `gemv` too).
     pub quad: u64,
+    /// Launches that ran a layer's Q8_0 k and v at one column as one (`site::resident_gemv_pair_on`; each counted in
+    /// `gemv` too).
+    pub pair: u64,
     /// Projections that ran the served W4A16 arm ([`Scratch::set_served`]): a layer's q, output gate, k and v as one
     /// launch and its O projection as another.
     pub w4a16: u64,
+    /// Launches of the served arm that ran a layer's Q8_0 k and v beside its q (`site::a16_with_kv_on`; the three are
+    /// counted in `w4a16` too).
+    pub beside: u64,
     /// Attention launches of the tensor-core walk ([`Kernels::enqueue_tiles`]), one a unit and layer.
     pub tiles: u64,
     /// Projections of `wide` that ran the native FP4 product ([`Scratch::set_wide_fp4`]).
@@ -1884,7 +2176,7 @@ enum Arm {
     Columns,
 }
 
-fn layout(bindings: &[Binding], rows: usize, arm: Arm) -> Result<Layout, GpuError> {
+fn layout(bindings: &[Binding], rows: usize, (arm, twin): (Arm, bool)) -> Result<Layout, GpuError> {
     let first = bindings
         .first()
         .ok_or_else(|| GpuError::shape(WHAT, "at least one binding required"))?;
@@ -1907,6 +2199,13 @@ fn layout(bindings: &[Binding], rows: usize, arm: Arm) -> Result<Layout, GpuErro
             input = input.union(WideActs::wants(g.ty));
         }
         output = output.union(WideActs::wants(b.o.ty));
+        if twin && b.has_twin() {
+            let nvfp4 = WideActs::wants(SiteTy::Nvfp4);
+            input = input.union(nvfp4);
+            if Nvfp4Twin::takes(b.o.ty) {
+                output = output.union(nvfp4);
+            }
+        }
         segs = segs.max(window_segments(b.window));
     }
     // The f32 source buffers are already owned above; no duplicate form is needed.
@@ -1919,7 +2218,7 @@ fn layout(bindings: &[Binding], rows: usize, arm: Arm) -> Result<Layout, GpuErro
         ..f.without_native()
     };
     let (input, output) = (native(input), native(output));
-    // The gemv arm's precondition: a layer with a projection that has a gemv, and widths of whole q8_1 super-blocks (a
+    // The gemv arm's precondition: a layer that holds one ([`Binding::has_gemv`]), and widths of whole q8_1 super-blocks (a
     // `Q8Act` column takes no other). A scratch that fails one runs the wide arm at every projection, whatever `set_narrow`
     // says, and `Scratch::narrow_held` reads which; one that meets it holds the columns `arm` names.
     let narrow = if first.hidden.is_multiple_of(Q8ACT_SB)
@@ -1950,7 +2249,7 @@ impl Scratch {
     /// ([`Scratch::narrow_held`]), whose walks all run the wide arm. A plan of such a scratch counts no arm term past one
     /// row ([`Scratch::planned_bytes`]).
     pub fn new(gpu: &Gpu, bindings: &[Binding], rows: usize) -> Result<Self, GpuError> {
-        Self::build(gpu, bindings, (rows, rows), Arm::Step)
+        Self::build(gpu, bindings, (rows, rows), (Arm::Step, false))
     }
 
     /// A scratch of `rows` rows whose gemv arm serves walks of up to `rows` or [`BY_NAME_COLS`] rows, whichever is fewer
@@ -1959,7 +2258,7 @@ impl Scratch {
     /// build with the native FP4 product it holds the FP4 columns beside the q8 blocks of 32, so its NVFP4 projections of
     /// longer walks can run on the tensor cores (W4A4, as the dense block's wide arm; [`Scratch::set_wide_fp4`]).
     pub fn new_columns(gpu: &Gpu, bindings: &[Binding], rows: usize) -> Result<Self, GpuError> {
-        Self::build(gpu, bindings, (rows, rows), Arm::Columns)
+        Self::build(gpu, bindings, (rows, rows), (Arm::Columns, false))
     }
 
     /// [`Scratch::new_columns`] whose partial segments hold `part_rows` rows (1 to `rows`): a row-at-a-time attention of more
@@ -1976,14 +2275,60 @@ impl Scratch {
                 format!("partial segments of {part_rows} rows in a scratch of {rows}"),
             ));
         }
-        Self::build(gpu, bindings, (rows, part_rows), Arm::Columns)
+        Self::build(gpu, bindings, (rows, part_rows), (Arm::Columns, false))
+    }
+
+    /// [`Scratch::new_prompt`] with an NVFP4 twin of the low-bit projections ([`Nvfp4Twin::takes`]): in a walk
+    /// of [`TWIN_ROWS`] rows or more each is re-encoded before its product, which reads the twin on the FP4
+    /// columns ([`Scratch::set_wide_fp4`]); a shorter walk, and one after [`Scratch::set_twin`]`(false)`, reads the
+    /// file's bytes. The twin's bytes are beside [`Scratch::planned_bytes_columns`]'s count
+    /// ([`Scratch::twin_bytes`]). Refused by name where no projection has a twin.
+    pub fn new_prompt_twin(
+        gpu: &Gpu,
+        w: &Weights,
+        bindings: &[Binding],
+        (rows, part_rows): (usize, usize),
+    ) -> Result<Self, GpuError> {
+        let mut slots = vec![Vec::new(); 4];
+        for (slot, p) in bindings.iter().flat_map(Binding::twins) {
+            slots[slot].push(p.name.as_str());
+        }
+        let twin = Nvfp4Twin::new(gpu, w, &slots)?;
+        let mut s = Self::build(gpu, bindings, (rows, part_rows), (Arm::Columns, true))?;
+        s.twin.twin = Some(twin);
+        Ok(s)
+    }
+
+    /// Whether the low-bit projections of a long walk read their NVFP4 twin, where the scratch holds one, and
+    /// their rows as FP4 ones, where it does that ([`Scratch::read_as_fp4`]): on as it is made.
+    pub fn set_twin(&mut self, on: bool) {
+        self.twin.off = !on;
+        for q in [&mut self.input, &mut self.output]
+            .into_iter()
+            .filter_map(|a| a.q128.as_mut())
+        {
+            q.set_fp4(on);
+        }
+    }
+
+    /// The low-bit projections of a long walk read the file's values over rows rounded to FP4
+    /// ([`WideActs::read_as_fp4`]). Load-time only.
+    pub fn read_as_fp4(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        self.input.read_as_fp4(gpu)?;
+        self.output.read_as_fp4(gpu)
+    }
+
+    /// Device bytes of the NVFP4 twin, 0 where the scratch holds none.
+    #[must_use]
+    pub fn twin_bytes(&self) -> usize {
+        self.twin.twin.as_ref().map_or(0, Nvfp4Twin::bytes)
     }
 
     fn build(
         gpu: &Gpu,
         bindings: &[Binding],
         (rows, part_rows): (usize, usize),
-        arm: Arm,
+        (arm, twin): (Arm, bool),
     ) -> Result<Self, GpuError> {
         let Layout {
             hidden,
@@ -1994,7 +2339,7 @@ impl Scratch {
             output,
             gate,
             narrow,
-        } = layout(bindings, rows, arm)?;
+        } = layout(bindings, rows, (arm, twin))?;
         let _ = Self::planned(bindings, (rows, part_rows), arm)?;
         let stream = gpu.stream();
         let wide = |n: bool| -> Result<Option<DeviceBuffer<f32>>, GpuError> {
@@ -2033,8 +2378,11 @@ impl Scratch {
             },
             narrow_off: false,
             served: false,
+            beside: bloomery_levers::kv_beside()
+                .map_err(|e| GpuError::plan(WHAT, e.to_string()))?,
             tiles: false,
             arms: ArmSites::default(),
+            twin: ProjTwin::default(),
         };
         scratch.set_wide_fp4(false);
         Ok(scratch)
@@ -2051,7 +2399,7 @@ impl Scratch {
     }
 
     /// Whether the scratch holds the gemv arm at all ([`layout`]'s precondition): `false` for a scratch of layers with
-    /// no projection that has a gemv, or of a width that is no whole number of q8_1 super-blocks, which runs the wide arm
+    /// no projection that has a gemv over q8_1 columns ([`Binding::has_gemv`]), or of a width that is no whole number of q8_1 super-blocks, which runs the wide arm
     /// at every projection whatever [`Scratch::set_narrow`] says. A scratch that holds it runs the gemv for walks of up
     /// to [`Scratch::narrow_cols`] rows.
     #[must_use]
@@ -2078,14 +2426,45 @@ impl Scratch {
         !self.narrow_off && m <= self.narrow_cols()
     }
 
-    /// Whether the projections of a walk of 2 to [`Scratch::narrow_cols`] rows, at a layer whose q, output gate, k, v
-    /// and O are NVFP4 (`site::w4a16_fits`), run the served W4A16 arm instead of the gemv: each weight value decoded
-    /// exactly to BF16 and met with the rows' BF16 values on the tensor cores, the q, gate, k and v in one launch.
+    /// The most rows the served W4A16 arm takes: the columns its staging holds as BF16 pairs, two of them in the words
+    /// of one f32 column of the gemv's, up to a launch's [`A16_COLS`](crate::raw_a16::A16_COLS); 0 for a scratch of one
+    /// column or of no arm.
+    fn served_cols(&self) -> usize {
+        match self.narrow_cols() {
+            0 | 1 => 0,
+            cols => (2 * cols).min(crate::raw_a16::A16_COLS),
+        }
+    }
+
+    /// Whether a walk of `m` rows, more than the gemv's columns and no more than the served arm's, runs `b`'s projections
+    /// on the gemv as launches of its columns in turn: with the served arm off, at a layer whose every projection has one.
+    /// Each row is then the one-row walk's bit for bit, as within the columns.
+    fn gemv_in_turn(&self, b: &Binding, m: usize) -> bool {
+        let cols = self.narrow_cols();
+        !self.served
+            && !self.narrow_off
+            && m > cols
+            && m <= self.served_cols()
+            && (b.gate.iter())
+                .chain([&b.q, &b.k, &b.v, &b.o])
+                .all(|p| p.has_gemv(cols))
+    }
+
+    /// Whether the projections of a walk of 2 rows to twice [`Scratch::narrow_cols`] (sixteen at most), at a layer whose
+    /// q, output gate, k, v and O each have a BF16 entry (`site::a16_fits`), run the served W4A16 arm instead of the gemv or the wide arm: each weight read once,
+    /// its values in BF16 met with the rows' BF16 values on the tensor cores, the q, gate, k and v in one launch where
+    /// they are of one type (`site::w4a16_fits`).
     /// Off by default: the gemv's columns are each the one-row walk's bit for bit, the twin a gate holds a verify's rows
     /// to; on, a verify's rows are the gemv's within the BF16 rounding of the normed rows and of the O projection's
-    /// input. One-row walks and walks past the narrow arm's rows take their own arms either way.
+    /// input. One-row walks and walks of more rows take their own arms either way.
     pub fn set_served(&mut self, on: bool) {
         self.served = on;
+    }
+
+    /// Whether a served walk runs a layer's Q8_0 k and v in its low-bit q's launch ([`site::a16_with_kv_on`]) or in
+    /// launches of their own, the same bits either way: `BLOOMERY_KV_BESIDE`'s word unless set here.
+    pub fn set_beside(&mut self, on: bool) {
+        self.beside = on;
     }
 
     /// Whether a walk of at least [`PREFILL_ROWS`] rows attends on the tensor cores where the layer admits it
@@ -2130,10 +2509,11 @@ impl Scratch {
             return false;
         };
         self.served
-            && m >= 2
-            && self.narrow_takes(m)
-            && site::w4a16_fits(&[b.q.ty, g.ty, b.k.ty, b.v.ty], b.q.k)
-            && site::w4a16_fits(&[b.o.ty], b.o.k)
+            && !self.narrow_off
+            && (2..=self.served_cols()).contains(&m)
+            && [&b.q, g, &b.k, &b.v, &b.o]
+                .into_iter()
+                .all(|p| site::a16_fits(p.ty, p.k))
     }
 
     /// The normed input rows, `rows` of `hidden` f32, row-major: [`Binding::enqueue_norm`]
@@ -2212,7 +2592,7 @@ impl Scratch {
             output,
             gate,
             narrow,
-        } = layout(bindings, rows, arm)?;
+        } = layout(bindings, rows, (arm, false))?;
         let shape = Head128Scratch {
             hidden: hidden as u64,
             query: (heads * HEAD) as u64,
@@ -2637,11 +3017,18 @@ mod tests {
                 .map(|(&a, &b)| f64::from(a) * f64::from(b))
                 .sum()
         };
-        // One row (the step), three (a verify's walk on the gemv) and nine (past the gemv's eight columns: the wide arm), and
-        // the nine again over the FP4 columns.
-        let past = BY_NAME_COLS + 1;
-        for (m, fp4_on) in [(1usize, false), (3, false), (past, false), (past, true)] {
-            let gemv = m <= BY_NAME_COLS;
+        // One row (the step), three (a verify's walk on the gemv), nine (past the gemv's eight columns: two launches of it in
+        // turn) and seventeen (past two of them: the wide arm), and the seventeen again over the FP4 columns.
+        let past = crate::raw_a16::A16_COLS + 1;
+        for (m, fp4_on) in [
+            (1usize, false),
+            (3, false),
+            (BY_NAME_COLS + 1, false),
+            (past, false),
+            (past, true),
+        ] {
+            let gemv = m < past;
+            let turns = m.div_ceil(BY_NAME_COLS) as u64;
             let fp4 = fp4_on && crate::NATIVE_FP4;
             let held = |w: &[f32], x: &[f32]| if fp4 { band_fp4(w, x) } else { band(w, x) };
             let one = std::slice::from_ref(&binding);
@@ -2740,14 +3127,14 @@ mod tests {
             binding
                 .enqueue_out(&gpu, &w, &kernels, &mut s, m)
                 .expect("stage 4");
-            // The five sites (q, k, v, gate, output) took one arm each: the gemv's up to its eight columns (q, k, v
-            // and gate as one quad launch at every width), the wide arm's above.
+            // The five sites (q, k, v, gate, output) took one arm each: the gemv's at one launch an eight columns (q, k, v
+            // and gate as one quad launch at every width) up to two of them, the wide arm's above.
             assert_eq!(
                 s.take_arm_sites(),
                 if gemv {
                     ArmSites {
-                        gemv: 5,
-                        quad: 1,
+                        gemv: 5 * turns,
+                        quad: turns,
                         ..ArmSites::default()
                     }
                 } else {
@@ -2866,6 +3253,237 @@ mod tests {
                     },
                     "the wide twin ran every site on the wide arm"
                 );
+            }
+        }
+    }
+
+    /// A layer of Glimmer's heads (32 over 2 key heads) whose k and v are Q8_0 beside NVFP4 q, gate and output, the published
+    /// low-bit files' mix of a small Q8_0 pair and types with a q8_1 gemv: a walk of one row and of three runs all five on the
+    /// gemv, k and v of the one-row walk in one launch, each k and v value the host's f64 dot within the f32 sums' rounding
+    /// (a lane's 16 terms and the five-step tree over them; a code times a scale is exact) and each row of three the one-row
+    /// walk's bit for bit, nine the same as two launches of the gemv's columns; seventeen run the wide arm. Mutants: `reads_rows`
+    /// false (k and v on the wide arm: the arms), the pair's two outputs swapped (the k and v values),
+    /// `resident_gemv_pair_on` without its one-launch arm (`pair` 0), [`Scratch::gemv_in_turn`] false (the arms of nine).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_q8_0_k_and_v_run_the_gemv_over_the_f32_rows() {
+        use crate::test_gguf::{Rng, f32_tensor, nvfp4_random_scales, nvfp4_tensors, write_file};
+        use gguf::Split;
+        use gguf::quant::{GgmlType, dequant_row};
+        const HIDDEN: usize = 512;
+        const QW: usize = 32 * HEAD;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let mut rng = Rng(0x9e80_1a77e5);
+        let mut tensors = vec![
+            f32_tensor(&names::attn_norm(0), &vec![1.0; HIDDEN]),
+            f32_tensor(&names::attn_q_norm(0), &vec![1.0; HEAD]),
+            f32_tensor(&names::attn_k_norm(0), &vec![1.0; HEAD]),
+        ];
+        let small = [names::attn_k(0), names::attn_v(0)];
+        let mut host = std::collections::HashMap::new();
+        for (name, scale, (rows, k)) in glimmer_projections(HIDDEN) {
+            if !small.contains(&name) {
+                let bytes = nvfp4_random_scales(rows, k, &mut rng, 0x30..0x38);
+                let stem = name.strip_suffix(".weight").expect("a weight's name");
+                tensors.extend(nvfp4_tensors(stem, (rows, k), bytes, scale));
+                continue;
+            }
+            // A block: a half-precision scale in 2^-9 to 2^-8 and 32 codes.
+            let bytes: Vec<u8> = (0..rows * k / 32)
+                .flat_map(|_| {
+                    let d = (0x1800 + rng.below(0x400) as u16).to_le_bytes();
+                    let codes: [u8; 32] = std::array::from_fn(|_| rng.below(256) as u8);
+                    d.into_iter().chain(codes)
+                })
+                .collect();
+            let mut values = vec![0.0f32; rows * k];
+            dequant_row(GgmlType::Q8_0, &bytes, &mut values).expect("the host's rows");
+            host.insert(name.clone(), values);
+            tensors.push((name, vec![k as u64, rows as u64], GgmlType::Q8_0, bytes));
+        }
+        let path = write_file("h128-q8-0-kv", &tensors);
+        let split = Split::open(&path).expect("the file opens");
+        let w = Weights::load_where(stream, &split, |_| true).expect("resident");
+        let binding = Binding::load(&split, &w, 0, &glimmer_spec(), HIDDEN, 1e-5, 4096)
+            .expect("the layer binds");
+        let kernels = Kernels::load(&gpu).expect("the kernels");
+        let _ = std::fs::remove_dir_all(path.parent().expect("the file's directory"));
+        let one = std::slice::from_ref(&binding);
+        let past = crate::raw_a16::A16_COLS + 1;
+        let x: Vec<f32> = (0..past * HIDDEN).map(|_| rng.uni(-2.0, 2.0)).collect();
+        let attended: Vec<f32> = (0..past * QW).map(|_| rng.uni(-1.0, 1.0)).collect();
+        // The five projections' rows of a walk over rows `at .. at + m`, and the arms it ran.
+        let walk = |at: usize, m: usize| {
+            let mut s = Scratch::new_columns(&gpu, one, m).expect("a scratch");
+            s.normed_mut()
+                .copy_from_host(stream, &x[at * HIDDEN..(at + m) * HIDDEN])
+                .expect("the normed rows");
+            s.attended
+                .copy_from_host(stream, &attended[at * QW..(at + m) * QW])
+                .expect("the attended rows");
+            binding
+                .enqueue_qkv(&gpu, &w, &kernels, &mut s, m)
+                .expect("stage 2");
+            binding
+                .enqueue_out(&gpu, &w, &kernels, &mut s, m)
+                .expect("stage 4");
+            let read = |b: &DeviceBuffer<f32>| b.to_host_vec(stream).expect("rows");
+            let rows = [
+                (names::attn_q(0), read(s.q())),
+                (names::attn_k(0), read(s.k())),
+                (names::attn_v(0), read(s.v())),
+                (names::attn_gate(0), read(s.gate().expect("a gate"))),
+                (names::attn_output(0), read(s.delta())),
+            ];
+            (rows, s.take_arm_sites())
+        };
+        let gemv = |pair: u64| ArmSites {
+            gemv: 5,
+            pair,
+            ..ArmSites::default()
+        };
+        // (Terms a lane sums + the tree's five + one) roundings of 2^-24.
+        let eps = (HIDDEN / 32 + 6) as f64 * 2f64.powi(-24);
+        let steps: Vec<_> = (0..9).map(|t| walk(t, 1)).collect();
+        for (t, (rows, arms)) in steps.iter().enumerate() {
+            assert_eq!(*arms, gemv(1), "row {t}: the arms of a one-row walk");
+            let xt = &x[t * HIDDEN..(t + 1) * HIDDEN];
+            for (name, got) in rows.iter().filter(|(name, _)| small.contains(name)) {
+                for (wr, &got) in host[name].chunks(HIDDEN).zip(got) {
+                    let (want, abs) = wr.iter().zip(xt).fold((0.0f64, 0.0f64), |at, (&w, &x)| {
+                        let term = f64::from(w) * f64::from(x);
+                        (at.0 + term, at.1 + term.abs())
+                    });
+                    let (err, band) = ((f64::from(got) - want).abs(), eps * abs);
+                    assert!(
+                        err <= band,
+                        "{name} row {t}: {got} against {want}, band {band}"
+                    );
+                }
+            }
+        }
+        for m in [3usize, 9] {
+            let (rows, arms) = walk(0, m);
+            let want = ArmSites {
+                gemv: 5 * m.div_ceil(BY_NAME_COLS) as u64,
+                ..ArmSites::default()
+            };
+            assert_eq!(arms, want, "the arms of a walk of {m} rows");
+            for (i, (name, got)) in rows.iter().enumerate() {
+                let want = steps[..m].iter().flat_map(|(rows, _)| &rows[i].1);
+                let moved = got
+                    .iter()
+                    .zip(want)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits());
+                assert_eq!(
+                    moved.count(),
+                    0,
+                    "{name}: values of {m} rows off the one-row walks'"
+                );
+            }
+        }
+        let (_, arms) = walk(0, past);
+        assert_eq!(
+            arms,
+            ArmSites {
+                wide: 5,
+                ..ArmSites::default()
+            },
+            "the arms of a walk past two launches of the gemv's eight columns"
+        );
+    }
+
+    /// A served walk of a layer whose q is of a low-bit type and whose k and v are Q8_0, as the published low-bit files mix
+    /// them, runs k and v in q's launch, or told off in their own ([`Scratch::set_beside`]), and leaves in q, k, v and the
+    /// gate the bits of a launch each ([`site::a16_on`]). Mutants: `a16_with_kv_fits` false (`beside` 0), k and v swapped
+    /// in the call (their values), the switch not read (`beside` 1 told off).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_served_walk_runs_q8_0_k_and_v_beside_a_low_bit_q() {
+        use crate::raw_a16::tests::random;
+        use crate::test_gguf::{Rng, f32_tensor, write_file};
+        use gguf::Split;
+        use gguf::quant::GgmlType;
+        const HIDDEN: usize = 512;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let mut rng = Rng(0x0be5_1de9);
+        let mut tensors = vec![
+            f32_tensor(&names::attn_norm(0), &vec![1.0; HIDDEN]),
+            f32_tensor(&names::attn_q_norm(0), &vec![1.0; HEAD]),
+            f32_tensor(&names::attn_k_norm(0), &vec![1.0; HEAD]),
+        ];
+        let small = [names::attn_k(0), names::attn_v(0)];
+        for (name, _, (rows, k)) in glimmer_projections(HIDDEN) {
+            let (ty, bytes) = if small.contains(&name) {
+                // A block: a half-precision scale in 2^-9 to 2^-8 and 32 codes.
+                let blocks = (0..rows * k / 32).flat_map(|_| {
+                    let d = (0x1800 + rng.below(0x400) as u16).to_le_bytes();
+                    let codes: [u8; 32] = std::array::from_fn(|_| rng.below(256) as u8);
+                    d.into_iter().chain(codes)
+                });
+                (GgmlType::Q8_0, blocks.collect())
+            } else {
+                let (raw, _) = random(GgmlType::Q3_K, 110, (rows, k / 256), &mut rng);
+                (GgmlType::Q3_K, raw)
+            };
+            tensors.push((name, vec![k as u64, rows as u64], ty, bytes));
+        }
+        let path = write_file("h128-kv-beside-q", &tensors);
+        let split = Split::open(&path).expect("the file opens");
+        let w = Weights::load_where(stream, &split, |_| true).expect("resident");
+        let binding = Binding::load(&split, &w, 0, &glimmer_spec(), HIDDEN, 1e-5, 4096)
+            .expect("the layer binds");
+        let kernels = Kernels::load(&gpu).expect("the kernels");
+        let _ = std::fs::remove_dir_all(path.parent().expect("the file's directory"));
+        let one = std::slice::from_ref(&binding);
+        let read = |b: &DeviceBuffer<f32>, n: usize| {
+            let mut rows = b.to_host_vec(stream).expect("rows");
+            rows.truncate(n);
+            rows
+        };
+        for (m, on) in [(3usize, true), (16, true), (16, false)] {
+            let x: Vec<f32> = (0..m * HIDDEN).map(|_| rng.uni(-2.0, 2.0)).collect();
+            let mut s = Scratch::new_columns(&gpu, one, m).expect("a scratch");
+            s.set_served(true);
+            s.set_beside(on);
+            s.normed_mut()
+                .copy_from_host(stream, &x)
+                .expect("the normed rows");
+            binding
+                .enqueue_qkv(&gpu, &w, &kernels, &mut s, m)
+                .expect("stage 2");
+            assert_eq!(
+                s.take_arm_sites(),
+                ArmSites {
+                    w4a16: 4,
+                    beside: u64::from(on),
+                    ..ArmSites::default()
+                },
+                "the arms of a served walk of {m} rows, k and v beside q: {on}"
+            );
+            let xd = DeviceBuffer::from_host(stream, &x).expect("the rows");
+            let mut xb = DeviceBuffer::<f32>::zeroed(stream, m * HIDDEN / 2).expect("the pairs");
+            let kk = &kernels.by.kgemv;
+            site::bf16_pairs_on(stream, kk, &xd, m * HIDDEN, gpu.unlabelled_sink(), &mut xb)
+                .expect("the BF16 pairs");
+            let gate = binding.gate.as_ref().expect("a gate projection");
+            for (p, got, rows) in [
+                (&binding.q, s.q(), 32 * HEAD),
+                (&binding.k, s.k(), 2 * HEAD),
+                (&binding.v, s.v(), 2 * HEAD),
+                (gate, s.gate().expect("the gate's rows"), 32 * HEAD),
+            ] {
+                let mut y = DeviceBuffer::<f32>::zeroed(stream, m * rows).expect("the output");
+                site::a16_on(&gpu, kk, (p.ty, &w, &p.name), &xb, (m, HIDDEN), &mut y)
+                    .expect("a launch of its own");
+                let (want, got) = (read(&y, m * rows), read(got, m * rows));
+                let moved = want
+                    .iter()
+                    .zip(&got)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits());
+                assert_eq!(moved.count(), 0, "{} at {m} rows", p.name);
             }
         }
     }

@@ -83,10 +83,10 @@
 //!
 //! - (s11) the resident bonus (`BLOOMERY_ROUTE_RESIDENT_BONUS`) of a seat that registers the `route bonus` record
 //!   (V4.1's), the fixture's plan holding some of its experts on the card and some on the host: (s1)'s plain start,
-//!   every lever unset, prints one `route bonus` record, the family's bonus (`S11_BONUS`) `why=default`, and its decode
+//!   `BLOOMERY_DRAFT=off` and every other lever unset, prints one `route bonus` record, the family's bonus (`S11_BONUS`) `why=default`, and its decode
 //!   step's graph holds one launch more per routed layer than a start under `BLOOMERY_ROUTE_RESIDENT_BONUS=0` (which prints no `route
-//!   bonus` record); a start under `BLOOMERY_DRAFT=lookup` listens and prints `lambda=0.000 why=draft` (the family's
-//!   default was measured on plain decode, so an unset one is not applied beside a draft); a start with no card budget (the
+//!   bonus` record); a start under `BLOOMERY_DRAFT=lookup` listens and prints the plain start's record (a verify row
+//!   picks as the step at its position does, over the same card experts); a start with no card budget (the
 //!   card holds every expert, so no layer keeps only some) prints `lambda=0.000 why=no_hot_subset`; a bonus set
 //!   beside the draft listens and prints `why=set` (the verify pair's rows take it as the step does), and a top-k cut
 //!   beside the draft is refused by name.
@@ -868,6 +868,10 @@ type Hashed = JoinHandle<Result<Vec<String>, String>>;
 /// and the names to remove.
 type EnvEdit<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
 
+/// The environment of (s11)'s starts with no draft: with the variable unset a V4.1 seat serves the DSpark file it finds
+/// beside the model, whose verify graphs and card room are not the plain step's that (s11) counts.
+const PLAIN: &[(&str, &str)] = &[(DRAFT, "off")];
+
 fn hash_in_background(files: Vec<PathBuf>) -> Hashed {
     std::thread::spawn(move || {
         std::thread::scope(|s| {
@@ -1143,14 +1147,21 @@ impl Gate {
         Ok(Up { served, addr, err })
     }
 
-    /// (s1).
+    /// Whether the family's seat registers the `route bonus` record, which (s11) reads.
+    fn has_route_bonus(&self) -> bool {
+        let mut kinds = self.family.kinds().iter();
+        kinds.any(|k| k.name == record::ROUTE_BONUS.name)
+    }
+
+    /// (s1). A server (s11) compares others with starts under [`PLAIN`].
     fn plain(&self) -> Result<bool, GateError> {
         let args = self.file_args();
         let mut ok = true;
         if let Some(p) = self.plan_run("s1", &args, None)? {
             ok &= check("s1_plan_run_exits_0", p.rc == Some(0));
         }
-        let mut up = self.start("s1", &args, None)?;
+        let env = if self.has_route_bonus() { PLAIN } else { &[] };
+        let mut up = self.start_env("s1", (env, &[]), &args, None)?;
         let addr = up.addr.clone();
         let url = |p: &str| format!("http://{addr}{p}");
         ok &= check("s1_health_ok", health(&url)?);
@@ -1233,7 +1244,7 @@ impl Gate {
             matches!(default.as_slice(), [(l, w)] if (l - S11_BONUS).abs() < 1e-9 && w == "default"),
         );
         let zero = record::Log::of(
-            &self.log_under("s11_zero", (&[(ROUTE_RESIDENT_BONUS, "0")], &[]))?,
+            &self.log_under("s11_zero", (&[(ROUTE_RESIDENT_BONUS, "0"), PLAIN[0]], &[]))?,
             kinds,
         );
         let (n_plain, n_zero) = (nodes(&plain)?, nodes(&zero)?);
@@ -1251,11 +1262,15 @@ impl Gate {
         );
         let drafted = picks(&draft)?;
         println!("s11: draft lookup: route bonus {drafted:?}");
+        // PIN(2026-12-31): an unset bonus beside a draft is the plain start's; it was 0. The family's
+        // default was measured on plain decode, and a verify row picks as the step at its position does
+        // (`walk_pair` runs the step's own front, bonus launch included), so over the same card experts,
+        // which a lookup draft leaves in place, the drafted picks are the plain run's.
         ok &= check(
-            "s11_unset_beside_a_draft_runs_0_and_listens",
-            matches!(drafted.as_slice(), [(l, w)] if l.abs() < 1e-9 && w == "draft"),
+            "s11_unset_beside_a_draft_runs_the_plain_starts_bonus_and_listens",
+            drafted == default,
         );
-        let whole = self.log_under("s11_whole", (&[], &[CARD_BUDGET]))?;
+        let whole = self.log_under("s11_whole", (PLAIN, &[CARD_BUDGET]))?;
         let whole = record::Log::of(&whole, kinds);
         let Some(plan) = whole.first(&record::PLAN)? else {
             return Err("the whole-on-the-card start's log holds no `plan` record".into());
@@ -2231,12 +2246,7 @@ fn run() -> Result<(), GateError> {
     ok &= guarded("s8", gate.dry_run());
     tier::sc("s10_exit_table")?;
     ok &= guarded("s10", gate.exit_table());
-    if gate
-        .family
-        .kinds()
-        .iter()
-        .any(|k| k.name == record::ROUTE_BONUS.name)
-    {
+    if gate.has_route_bonus() {
         tier::sc("s11_route_bonus")?;
         ok &= guarded("s11", gate.route_bonus());
     }

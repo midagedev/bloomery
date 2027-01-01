@@ -11,7 +11,7 @@
 //! 1. `math`: [`expf_ik`] and [`logf_poly`] within [`MATH_ULPS`] of the f64
 //!    functions (exp on [−87, 88], log on [1, 1 + e²⁰], the range softplus
 //!    passes it).
-//! 2. `conv`: the conv and prep of 512, 2 and 1 tokens at position 1,000
+//! 2. `conv`: the conv and prep of 512, 9, 8, 3, 2 and 1 tokens at position 1,000
 //!    over a random conv ring — output, β, decay and the ring after it; the
 //!    same with each token's β and α read from one joined projection's rows
 //!    (`ba_pitch` 2·n_v), and a pitch below n_v refused by name; 512
@@ -801,13 +801,16 @@ mod gate {
         }
         tally(no_local_depot(&[
             "gdn_conv_prep",
+            "gdn_conv_rows",
             "gdn_delta",
             "gdn_norm_gate",
             "kda_conv_prep",
             "kda_delta",
             "gdn_norm_gate_sigmoid",
+            "gdn_norm_gate_cols4",
             "gdn_delta_lanes",
             "gdn_delta_recovery",
+            "gdn_delta_verify",
             "gdn_chunk_prepare",
             "gdn_delta_prepared",
             "gdn_carry_keep",
@@ -917,9 +920,9 @@ mod gate {
         let mut out = Vec::new();
 
         // Every token past the sequence start: the first three read the
-        // ring, and a 512-token call's last rows overwrite the slots they
-        // read.
-        for m in [PROMPT, 2, 1] {
+        // ring, and the last rows of a call past eight tokens overwrite the
+        // slots they read. Eight is the longest call of a unit a token.
+        for m in [PROMPT, PASS_ROWS + 1, PASS_ROWS, 3, 2, 1] {
             let t = tk.slice(0, m);
             let pos = positions(P0, m);
             let d = cx.conv(unl, &l, &t, &dirty, &pos, m)?;

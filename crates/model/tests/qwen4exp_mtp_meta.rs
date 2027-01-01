@@ -213,7 +213,20 @@ const LIST_ROWS: u32 = 40_960;
 // the card's own sum and holds the boundary with it to the planner on both sides, and the room
 // without it to this pin [derived: the box's landing batch read 1,370,448 and 444,448
 // from the room before the term, as the pin's last line did].
-const CARD_MAX_CTX_MTP: [(&str, u64); 2] = [("A6000", 1_370_447), ("3090", 444_447)];
+// PIN(2027-01-01): the target's dense part is one allocation (qwen4exp_meta's CARD_ROUNDING),
+// 398,458,880 B less, 14,411.8 positions at 27,648 B: the room before the passes' heads holds
+// 1,384,860 and 458,860; the pin is one fewer.
+// PIN(2027-01-01): a plan whose card the token embedding does not fit reads it on the host,
+// CARD_TABLE_GRANULES, 24,424.3 positions at 27,648 B: the room before the passes' heads holds
+// 1,409,284 and 483,284; the pin is one fewer.
+// PIN(2027-01-01): the target walk's shared room leaves its scratch (qwen4exp_meta's CARD_SCRATCH),
+// 1,208,172,544 B at 4,096 positions, 43,698.4 positions at 27,648 B: the room before the passes'
+// heads holds 1,452,982 and 526,983; the pin is one fewer.
+const CARD_MAX_CTX_MTP: [(&str, u64); 2] = [("A6000", 1_452_981), ("3090", 526_982)];
+// PIN(2027-01-01): what the card gives up by reading the target's token embedding on the host, in
+// granules [derived: qwen4exp_meta's CARD_DENSE + CARD_ROUNDING less the same without the table,
+// 5,507,121,152 − 4,831,838,208 B].
+const CARD_TABLE_GRANULES: u64 = 675_282_944;
 
 /// The plan with the shared draft (`place::PlanInputs::plan_mtp`): on each
 /// card at 4,096 and 32,768 positions the target's plan is `plan`'s field
@@ -265,6 +278,7 @@ fn hw_qwen4exp_mtp_plan() {
         HeadSet::List {
             ids: ids.into(),
             digest,
+            lead: None,
         },
     )
     .unwrap_or_else(|e| panic!("MtpInputs::read with a list: {e}"));
@@ -437,8 +451,10 @@ fn hw_qwen4exp_mtp_plan() {
         // grows them with the context), by the card's own sum (`CardTotals::bytes`), and the
         // draft's card bytes beside them: the passes' prompt term (`placement::heads`) is in it.
         // `pinned` leaves that term out: the room CARD_MAX_CTX_MTP was derived from.
+        // The token embedding is on the card at this context and read on the host at the boundary.
         let fixed = c.bytes() - c.kv_bytes - c.stage_rows_bytes + at.draft_card_bytes()
-            - at.draft.cards[0].kv_bytes;
+            - at.draft.cards[0].kv_bytes
+            - CARD_TABLE_GRANULES;
         let pinned = fixed - c.prompt_bytes;
         let limit = at.plan.usable_bytes(spec) - spec.margin_bytes;
         let kv = |ctx: u64| -> u64 {
@@ -486,13 +502,21 @@ fn hw_qwen4exp_mtp_plan() {
         );
     }
     let own = Split::open(OWN).unwrap_or_else(|e| panic!("open {OWN}: {e}"));
-    let refused = MtpInputs::read(&own, &target, &inputs, HeadSet::Full)
-        .err()
-        .map_or("read".to_string(), |e| e.to_string());
+    // The file with both matrices of its own reads too, and borrows neither (#1283).
+    let own = MtpInputs::read(&own, &target, &inputs, HeadSet::Full);
+    let (own_ok, own_is) = match &own {
+        Ok(m) => match &m.draft.source {
+            MtpSource::File { borrows, .. } => {
+                (!borrows.embedding && !borrows.head, format!("{borrows:?}"))
+            }
+            s @ MtpSource::InFile { .. } => (false, format!("{s:?}")),
+        },
+        Err(e) => (false, e.to_string()),
+    };
     check(
         &mut o,
-        format!("the unshared file is refused by name: {refused}"),
-        refused.contains("tensor token_embd.weight: is in the draft file"),
+        format!("the unshared file reads and borrows neither matrix: {own_is}"),
+        own_ok,
     );
     let other = MtpInputs::read(
         &draft,
@@ -501,6 +525,7 @@ fn hw_qwen4exp_mtp_plan() {
         HeadSet::List {
             ids: vec![0u32, 1].into(),
             digest: [0; 32],
+            lead: None,
         },
     )
     .err()
@@ -602,8 +627,19 @@ fn hw_qwen4exp_mtp_plan() {
 // 6,438,912 B of rounding: 12,582,912 B, six granules, the term's five and the slack of its last
 // expert's granules) [derived: the planner on this tree printed this row, as the box's log
 // did].
+// PIN(2027-01-01): the A6000 249 on the first 44 layers and 248 on the rest (was 246 on the first
+// 31), both cards 400 on the first 30 and 399 on the rest (was 397 on the first 17). The stage's
+// dense part is one allocation (qwen4exp_meta's CARD_ROUNDING), 398,458,880 B less of its budget;
+// the tier keeps its 7,234 experts, its bytes and rounding, on other layers [derived: as BP_PLAIN].
+// PIN(2027-01-01): the A6000 253 on the first 38 layers and 252 on the rest, both cards
+// 404 on the first 24 layers and 403 on the rest: the stage reads the target's token embedding on the
+// host (qwen4exp_meta's CARD_TABLE); the tier keeps its 7,234 experts on other layers [derived: as
+// BP_PLAIN].
+// PIN(2027-01-01): the A6000 262 on the first 40 layers and 261 on the rest, both cards
+// 413 on the first 26 layers and 412 on the rest: the stage's walk cuts its sets from one room; the tier
+// keeps its 7,234 experts on other layers [derived: as BP_PLAIN].
 const BP_DRAFTED: (u64, usize, u64, u64, usize, u64, u64, u64) =
-    (246, 31, 245, 397, 17, 7_234, 22_670_745_600, 139_976_704);
+    (262, 40, 261, 413, 26, 7_234, 22_670_745_600, 139_976_704);
 
 /// Plan (b′) of the Qwen3.8 file with the shared draft (`place::machine_bp`
 /// with `MtpInputs::card_bytes` as the A6000's reserve, `plan_mtp_with`

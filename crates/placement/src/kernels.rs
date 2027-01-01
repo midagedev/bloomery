@@ -22,6 +22,7 @@ use crate::placement::{ModelTensor, PlacementError};
 pub mod attention;
 pub mod ffn;
 pub mod heads;
+pub mod narrow;
 
 /// The common card gate·up `_sel` entry that runs a stack of type `ty`.
 #[must_use]
@@ -80,6 +81,22 @@ pub const fn gemm(ty: GgmlType) -> Option<GemmEntry> {
     ty.card().gemm
 }
 
+/// The rows of a tile of the prompt GEMMs ([`gemm`]) over q8 rows, which read a matrix in whole tiles.
+pub const GEMM_ROWS: usize = 16;
+
+/// Whether the launch of more than [`narrow::COLS`] rows that a dense site of type `ty` runs takes a matrix of `rows`
+/// rows: over q8 rows ([`SiteEntry::reads_wide`]) it is a GEMM, whole tiles of [`GEMM_ROWS`]; over f32 rows, or for a
+/// type no dense site reads, any count.
+#[must_use]
+pub const fn wide_takes_rows(ty: GgmlType, rows: usize) -> bool {
+    match dense(ty) {
+        Some(site) if !matches!(site.reads_wide(), SiteAct::F32) => {
+            rows > 0 && rows.is_multiple_of(GEMM_ROWS)
+        }
+        _ => true,
+    }
+}
+
 /// Whether the prompt GEMM `entry` reads its activation in 32-value blocks
 /// (`Gemm32Weight`'s entries: Q8_0, Q5_0, Q5_1, IQ4_NL, Q2_0 and NVFP4, over a
 /// `GemmAct32`), else in the grouped GEMM's q8_1 blocks of 128 (`GemmAct`):
@@ -95,7 +112,8 @@ pub const fn gemm_reads_blocks32(entry: GemmEntry) -> bool {
         | GemmEntry::Q2_0
         | GemmEntry::Nvfp4
         | GemmEntry::Mxfp8 => true,
-        GemmEntry::Q3k
+        GemmEntry::Q2k
+        | GemmEntry::Q3k
         | GemmEntry::Q4k
         | GemmEntry::Q5k
         | GemmEntry::Q6k
@@ -104,9 +122,68 @@ pub const fn gemm_reads_blocks32(entry: GemmEntry) -> bool {
         | GemmEntry::Iq2s
         | GemmEntry::Iq1s
         | GemmEntry::Iq1m
+        | GemmEntry::Q1_0
         | GemmEntry::Iq3xxs
         | GemmEntry::Iq3s
         | GemmEntry::Iq4xs => false,
+    }
+}
+
+/// How a prompt batch over a route table turns a layer's gate and up products into the rows its
+/// down's GEMM reads: the launches `bloomery_gpu::gemm::enqueue_gemm_batch` runs between the route
+/// table and the down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchFold {
+    /// The grouped gate GEMM's f32 rows, then the grouped up GEMM, whose SwiGLU epilogue writes the
+    /// 32-value rows.
+    UpEpilogue32,
+    /// The 32-value gate and up, whose SwiGLU writes the 32-value rows.
+    GateUp32,
+    /// The gate's and the up's f32 rows, each through the GEMM of the form it reads, then the
+    /// K-quant quantizer over them, which writes the q8_1 rows of 128 values: it reads f32 rows
+    /// alone, so it follows a gate and up of either form.
+    Rows128,
+}
+
+impl BatchFold {
+    /// The fold of a gate and up whose GEMM reads 32-value blocks (`gate_up32`, else the grouped
+    /// GEMM's) over a down whose GEMM does (`down32`).
+    #[must_use]
+    pub const fn of(gate_up32: bool, down32: bool) -> BatchFold {
+        match (gate_up32, down32) {
+            (false, true) => BatchFold::UpEpilogue32,
+            (true, true) => BatchFold::GateUp32,
+            (false | true, false) => BatchFold::Rows128,
+        }
+    }
+
+    /// Whether the fold writes 32-value rows, else the q8_1 rows of 128 values.
+    #[must_use]
+    pub const fn writes_blocks32(self) -> bool {
+        match self {
+            BatchFold::UpEpilogue32 | BatchFold::GateUp32 => true,
+            BatchFold::Rows128 => false,
+        }
+    }
+}
+
+/// The prompt batch's fold for a layer of these gate, up and down types. `None` where the layer
+/// has no prompt batch: a type no prompt GEMM reads ([`gemm`]), a gate and an up whose GEMMs read
+/// two forms, or a fold whose rows are not the ones the down reads. The plan keeps such a layer
+/// off the card of a body that runs its card experts through the batch
+/// ([`accepts::qwen38_pair`](super::accepts::qwen38_pair)).
+#[must_use]
+pub const fn batch_fold([gate, up, down]: [GgmlType; 3]) -> Option<BatchFold> {
+    let (Some(gate), Some(up), Some(down)) = (gemm(gate), gemm(up), gemm(down)) else {
+        return None;
+    };
+    let (gate32, up32) = (gemm_reads_blocks32(gate), gemm_reads_blocks32(up));
+    let down32 = gemm_reads_blocks32(down);
+    let fold = BatchFold::of(gate32, down32);
+    if gate32 == up32 && fold.writes_blocks32() == down32 {
+        Some(fold)
+    } else {
+        None
     }
 }
 
@@ -120,6 +197,24 @@ pub const fn dense(ty: GgmlType) -> Option<SiteEntry> {
 #[must_use]
 pub const fn head(ty: GgmlType) -> Option<HeadEntry> {
     ty.card().head
+}
+
+/// Whether a row-list launch reads an `output.weight` of type `ty`: a draft's head over a list of
+/// the vocabulary's ids reads those rows alone, in place, instead of the whole matrix [`head`]'s
+/// launch reads (`bloomery_gpu::head_rows` for the types that read q8_1 rows, `q8f32`'s `_ids`
+/// entries for those that read f32 rows).
+#[must_use]
+pub const fn head_rows(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::Q8_0
+            | GgmlType::BF16
+            | GgmlType::MXFP8
+            | GgmlType::Q4_K
+            | GgmlType::Q5_K
+            | GgmlType::Q6_K
+            | GgmlType::IQ4_XS
+    )
 }
 
 /// The card embedding row lookup for a token table of type `ty`.
@@ -452,6 +547,10 @@ pub const fn card_gate_up_runs(ty: GgmlType) -> bool {
                 | GateUpEntry::Iq2s
                 | GateUpEntry::Iq1s
                 | GateUpEntry::Iq1m
+                | GateUpEntry::Q1_0
+                | GateUpEntry::Q2k
+                | GateUpEntry::Q2_0
+                | GateUpEntry::Q3k
                 | GateUpEntry::Iq3xxs
                 | GateUpEntry::Iq3s
                 | GateUpEntry::Iq4xs
@@ -462,8 +561,8 @@ pub const fn card_gate_up_runs(ty: GgmlType) -> bool {
 /// Whether the common card leg launches the down entry of a routed down stack
 /// of type `ty` in the file's blocks: the table's [`down`] row, for the entries whose launchers take
 /// an activation of more columns than a run uses, with the form the leg
-/// quantizes for them: the 128-value [`DownAct::Q8Act`] (Q3_K, Q4_K, Q5_K, Q6_K,
-/// MXFP4, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ4_XS) or the 32-value [`DownAct::Q8Blocks32`]
+/// quantizes for them: the 128-value [`DownAct::Q8Act`] (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
+/// MXFP4, Q1_0, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ4_XS) or the 32-value [`DownAct::Q8Blocks32`]
 /// (Q5_1, Q8_0, IQ4_NL, Q2_0). A Q6_K down reads [`DownAct::Q8Act`], the form the
 /// common families' down buffers hold. The Q5_0 row reads the packed layout,
 /// not the file's blocks.
@@ -482,9 +581,11 @@ pub const fn card_down_runs(ty: GgmlType) -> bool {
                 | DownEntry::Iq2s
                 | DownEntry::Iq1s
                 | DownEntry::Iq1m
+                | DownEntry::Q1_0
                 | DownEntry::Iq3xxs
                 | DownEntry::Iq3s
-                | DownEntry::Iq4xs,
+                | DownEntry::Iq4xs
+                | DownEntry::Q2k,
             DownAct::Q8Act
         )) | Some((
             DownEntry::Q5_1 | DownEntry::Q8_0 | DownEntry::Iq4nl | DownEntry::Q2_0,
@@ -509,7 +610,7 @@ pub const fn card_sel32_runs(ty: GgmlType) -> bool {
 
 /// Whether a type runs in every role the common leg launches
 /// ([`card_gate_up_runs`] and [`card_down_runs`]). The plans do not read
-/// this: each role has its own arm, so a Q3_K or Q6_K down (in [`card_down_runs`],
+/// this: each role has its own arm, so a Q6_K down (in [`card_down_runs`],
 /// not here) is on the card beside a gate and up [`card_gate_up_runs`] admits.
 #[must_use]
 pub const fn card_runs(ty: GgmlType) -> bool {
@@ -519,7 +620,7 @@ pub const fn card_runs(ty: GgmlType) -> bool {
 /// Whether the common card leg runs a routed down stack of `ty` over the
 /// 128-value [`DownAct::Q8Act`]: the one form the mimo2 and solar2 bodies'
 /// leg buffers and an expert tier card's leg hold, so their plans place a
-/// down only by this. Q3_K and Q6_K are two; the 32-value downs (Q5_1, Q8_0, IQ4_NL)
+/// down only by this. Q3_K and Q6_K are two; the 32-value downs (Q5_1, Q8_0, IQ4_NL, Q2_0)
 /// are not.
 #[must_use]
 pub const fn card_q8act_down_runs(ty: GgmlType) -> bool {
@@ -587,6 +688,50 @@ pub const fn relu2_entry(ty: GgmlType) -> Option<DownEntry> {
         Some((entry @ (DownEntry::Iq1s | DownEntry::Iq2xxs), _)) => Some(entry),
         _ => up(ty),
     }
+}
+
+/// Whether the relu² leg's clamped form over the 128-value [`DownAct::Q8Act`] runs a routed stack
+/// of `ty`, in either role: the i-quants in the file's blocks, whose raw-block `_sel` over that
+/// form (`QuantSelKernels::enqueue_gemv_sel`, an up as a down-shaped `_sel`) runs the step and
+/// whose grouped GEMM ([`gemm`]) runs the prompt over the same quantized rows. Beside
+/// [`relu2_leg_runs`], whose form is the 32-value one; a type may be in both.
+#[must_use]
+pub const fn relu2_q8act_runs(ty: GgmlType) -> bool {
+    matches!(
+        down(ty),
+        Some((
+            DownEntry::Iq1s
+                | DownEntry::Iq1m
+                | DownEntry::Iq2xxs
+                | DownEntry::Iq2xs
+                | DownEntry::Iq2s
+                | DownEntry::Iq3xxs
+                | DownEntry::Iq3s
+                | DownEntry::Iq4xs,
+            DownAct::Q8Act
+        ))
+    )
+}
+
+/// The activation form the relu² leg's clamped run reads a layer's `up` and `down` stacks over:
+/// the 128-value one where both run it ([`relu2_q8act_runs`]), else the 32-value one where both
+/// run that ([`relu2_leg_runs`]); `None` for a layer that has no one form, which the leg refuses.
+#[must_use]
+pub const fn relu2_clamped_act(up: GgmlType, down: GgmlType) -> Option<DownAct> {
+    if relu2_q8act_runs(up) && relu2_q8act_runs(down) {
+        Some(DownAct::Q8Act)
+    } else if relu2_leg_runs(up) && relu2_leg_runs(down) {
+        Some(DownAct::Q8Blocks32)
+    } else {
+        None
+    }
+}
+
+/// Whether the relu² leg's clamped run reads a routed stack of `ty` over either form, beside a
+/// stack of its own type. A layer's two types run where [`relu2_clamped_act`] names their form.
+#[must_use]
+pub const fn relu2_clamped_runs(ty: GgmlType) -> bool {
+    relu2_clamped_act(ty, ty).is_some()
 }
 
 /// The values a [`DownAct::Q8Act`] column holds whole: its super-blocks of 256.
@@ -906,12 +1051,21 @@ mod tests {
     // Q3_K (`q3k_down_sel`, a column a slot over the q8_1 blocks of 128 the K-quant downs
     // read); it has no gate·up row, so `card_runs` is unchanged, as is every other pair.
     // Each pin test failed first on the list without it.
+    // PIN(2026-12-31): the gate·up, down, activation-form and GEMM pairs, the file-block run sets
+    // and the file-block layout gain Q1_0 (`q1_0_gate_up_sel`, `q1_0_gemv_sel`, `gemm_q1_0`: two of
+    // its 128-value blocks a super-block, over the q8_1 blocks of 128 its kin read), and the
+    // gate·up pairs and the leg's gate·up set gain Q2_K (`q2_k_gate_up_sel`), Q3_K
+    // (`q3k_gate_up_sel`) and Q2_0 (`q2_0_gate_up_sel` over the q8_1 blocks of 128 every gate·up
+    // reads; its down and its prompt GEMM keep the 32-value form); every other pair is unchanged.
+    // Each pin test failed first on the list without it.
     #[test]
     fn gate_up_admits_exactly_the_pinned_pairs() {
         assert_eq!(
             rows(gate_up),
             [
                 (GgmlType::Q8_0, GateUpEntry::Q8_0),
+                (GgmlType::Q2_K, GateUpEntry::Q2k),
+                (GgmlType::Q3_K, GateUpEntry::Q3k),
                 (GgmlType::Q4_K, GateUpEntry::Q4k),
                 (GgmlType::Q5_K, GateUpEntry::Q5k),
                 (GgmlType::Q6_K, GateUpEntry::Q6k),
@@ -925,6 +1079,8 @@ mod tests {
                 (GgmlType::IQ2_S, GateUpEntry::Iq2s),
                 (GgmlType::IQ4_XS, GateUpEntry::Iq4xs),
                 (GgmlType::IQ1_M, GateUpEntry::Iq1m),
+                (GgmlType::Q2_0, GateUpEntry::Q2_0),
+                (GgmlType::Q1_0, GateUpEntry::Q1_0),
                 (GgmlType::MXFP8, GateUpEntry::Mxfp8),
                 (GgmlType::NVFP4_ROWS, GateUpEntry::Nvfp4),
                 (GgmlType::MXFP4_ROWS, GateUpEntry::Mxfp4),
@@ -932,6 +1088,8 @@ mod tests {
         );
     }
 
+    // PIN(2026-12-31): Q2_K joined (`q2_k_gemv_sel` over the file's blocks); every other pair is
+    // unchanged.
     #[test]
     fn down_admits_exactly_the_pinned_pairs() {
         let entries: Vec<_> = ALL
@@ -944,6 +1102,7 @@ mod tests {
                 (GgmlType::Q5_0, DownEntry::Q5_0),
                 (GgmlType::Q5_1, DownEntry::Q5_1),
                 (GgmlType::Q8_0, DownEntry::Q8_0),
+                (GgmlType::Q2_K, DownEntry::Q2k),
                 (GgmlType::Q3_K, DownEntry::Q3k),
                 (GgmlType::Q4_K, DownEntry::Q4k),
                 (GgmlType::Q5_K, DownEntry::Q5k),
@@ -960,6 +1119,7 @@ mod tests {
                 (GgmlType::IQ4_XS, DownEntry::Iq4xs),
                 (GgmlType::IQ1_M, DownEntry::Iq1m),
                 (GgmlType::Q2_0, DownEntry::Q2_0),
+                (GgmlType::Q1_0, DownEntry::Q1_0),
                 (GgmlType::MXFP8, DownEntry::Mxfp8),
                 (GgmlType::NVFP4_ROWS, DownEntry::Nvfp4),
                 (GgmlType::MXFP4_ROWS, DownEntry::Mxfp4),
@@ -968,7 +1128,7 @@ mod tests {
     }
 
     /// The K-quant (Q3_K among them), MXFP4 and i-quant (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S,
-    /// IQ2_S, IQ4_XS, IQ1_M) downs read the 128-value `Q8Act`; every other down reads the 32-value
+    /// IQ2_S, IQ4_XS, IQ1_M) downs and Q1_0's read the 128-value `Q8Act`; every other down reads the 32-value
     /// `Q8Blocks32`.
     #[test]
     fn down_reads_the_activation_form_of_its_entry() {
@@ -982,6 +1142,7 @@ mod tests {
                 (GgmlType::Q5_0, DownAct::Q8Blocks32),
                 (GgmlType::Q5_1, DownAct::Q8Blocks32),
                 (GgmlType::Q8_0, DownAct::Q8Blocks32),
+                (GgmlType::Q2_K, DownAct::Q8Act),
                 (GgmlType::Q3_K, DownAct::Q8Act),
                 (GgmlType::Q4_K, DownAct::Q8Act),
                 (GgmlType::Q5_K, DownAct::Q8Act),
@@ -998,6 +1159,7 @@ mod tests {
                 (GgmlType::IQ4_XS, DownAct::Q8Act),
                 (GgmlType::IQ1_M, DownAct::Q8Act),
                 (GgmlType::Q2_0, DownAct::Q8Blocks32),
+                (GgmlType::Q1_0, DownAct::Q8Act),
                 (GgmlType::MXFP8, DownAct::Q8Blocks32),
                 (GgmlType::NVFP4_ROWS, DownAct::Q8Blocks32),
                 (GgmlType::MXFP4_ROWS, DownAct::Q8Act),
@@ -1142,7 +1304,7 @@ mod tests {
     /// other, each by an entry: MXFP4's and the two i-quants' their own down entries (an up of
     /// [`up`]'s rule would have none: their downs' table form is the 128-value one), every other
     /// type's [`up`]'s; [`card_relu2_runs`] still refuses all three, and the i-quants with no
-    /// 32-value entry (IQ2_XS, IQ2_S, IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS) stay off the leg.
+    /// 32-value entry (IQ2_XS, IQ2_S, IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS) and Q1_0 stay off the leg.
     /// Mutants: `relu2_leg_runs` without the MXFP4 arm or without [`relu2_iq_runs`],
     /// `relu2_entry` reading [`up`] alone, [`relu2_iq_runs`] reading every i-quant down.
     #[test]
@@ -1176,6 +1338,7 @@ mod tests {
             GgmlType::IQ2_XS,
             GgmlType::IQ2_S,
             GgmlType::IQ1_M,
+            GgmlType::Q1_0,
             GgmlType::IQ3_XXS,
             GgmlType::IQ3_S,
             GgmlType::IQ4_XS,
@@ -1188,6 +1351,50 @@ mod tests {
             if card_relu2_runs(ty) {
                 assert_eq!(relu2_entry(ty), up(ty), "{ty:?}");
             }
+        }
+    }
+
+    /// The relu² leg's clamped run reads every i-quant over the 128-value form, each with a grouped
+    /// GEMM entry over the same rows for the prompt; a layer runs one form, so an i-quant beside
+    /// MXFP4 has none, IQ1_S and IQ2_XXS (in both forms' tables) run beside either, and the
+    /// 32-value types keep the form they had. Mutants: [`relu2_clamped_act`] asking one stack alone
+    /// (a layer of an i-quant and MXFP4 gets a form); an entry dropped from [`relu2_q8act_runs`].
+    #[test]
+    fn the_clamped_relu2_leg_reads_a_layer_over_one_form() {
+        use GgmlType::{
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, MXFP4, Q4_K, Q8_0,
+        };
+        let wide: Vec<GgmlType> = ALL.into_iter().filter(|&ty| relu2_q8act_runs(ty)).collect();
+        let mut want = [IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS].to_vec();
+        want.sort_by_key(|ty| ALL.iter().position(|a| a == ty));
+        assert_eq!(wide, want);
+        for &ty in &wide {
+            let gemm = gemm(ty).unwrap_or_else(|| panic!("{ty}: no prompt GEMM"));
+            assert!(!gemm_reads_blocks32(gemm), "{ty}");
+            for &down in &wide {
+                assert_eq!(
+                    relu2_clamped_act(ty, down),
+                    Some(DownAct::Q8Act),
+                    "{ty} {down}"
+                );
+            }
+        }
+        for (up, down) in [(IQ3_S, MXFP4), (MXFP4, IQ3_S), (Q8_0, IQ2_S), (Q4_K, Q4_K)] {
+            assert_eq!(relu2_clamped_act(up, down), None, "{up} {down}");
+        }
+        for (up, down) in [(MXFP4, MXFP4), (MXFP4, IQ1_S), (IQ2_XXS, Q8_0)] {
+            assert_eq!(
+                relu2_clamped_act(up, down),
+                Some(DownAct::Q8Blocks32),
+                "{up} {down}"
+            );
+        }
+        for ty in ALL {
+            assert_eq!(
+                relu2_clamped_runs(ty),
+                relu2_leg_runs(ty) || relu2_q8act_runs(ty),
+                "{ty}"
+            );
         }
     }
 
@@ -1226,6 +1433,8 @@ mod tests {
     // PIN(2026-10-26): IQ4_XS adds the existing selected GEMV as an ordinary site (UTC).
     // PIN(2026-12-24): and MXFP6 (`mxfp6_gemv` through `site::gemv`), bloomery's own type; every
     // other pair is unchanged. FAIL-first: without the pair here the type's row is one too many.
+    // PIN(2026-12-31): and Q2_K, Q2_0 and the i-quants beside IQ4_XS, each its raw-block `_sel` over
+    // the matrix as one expert (`site::kgemv`); every other pair is unchanged.
     #[test]
     fn dense_admits_exactly_the_pinned_pairs() {
         assert_eq!(
@@ -1234,13 +1443,22 @@ mod tests {
                 (GgmlType::F32, SiteEntry::F32),
                 (GgmlType::Q5_0, SiteEntry::Q5_0),
                 (GgmlType::Q8_0, SiteEntry::Q8_0),
+                (GgmlType::Q2_K, SiteEntry::Q2k),
                 (GgmlType::Q3_K, SiteEntry::Q3k),
                 (GgmlType::Q4_K, SiteEntry::Q4k),
                 (GgmlType::Q5_K, SiteEntry::Q5k),
                 (GgmlType::Q6_K, SiteEntry::Q6k),
                 (GgmlType::BF16, SiteEntry::Bf16),
                 (GgmlType::NVFP4, SiteEntry::Nvfp4),
+                (GgmlType::IQ2_XXS, SiteEntry::Iq2xxs),
+                (GgmlType::IQ2_XS, SiteEntry::Iq2xs),
+                (GgmlType::IQ3_XXS, SiteEntry::Iq3xxs),
+                (GgmlType::IQ1_S, SiteEntry::Iq1s),
+                (GgmlType::IQ3_S, SiteEntry::Iq3s),
+                (GgmlType::IQ2_S, SiteEntry::Iq2s),
                 (GgmlType::IQ4_XS, SiteEntry::Iq4xs),
+                (GgmlType::IQ1_M, SiteEntry::Iq1m),
+                (GgmlType::Q2_0, SiteEntry::Q2_0),
                 (GgmlType::MXFP8, SiteEntry::Mxfp8),
                 (GgmlType::FP8_B128, SiteEntry::Fp8B128),
                 (GgmlType::MXFP6, SiteEntry::Mxfp6),
@@ -1262,6 +1480,7 @@ mod tests {
     // other pair is unchanged.
     // PIN(2026-11-23): and MXFP8 (`gemm_mxfp8p` over its two planes, the `_sel`
     // pair's integer rule); every other pair is unchanged.
+    // PIN(2026-12-31): and Q2_K (`gemm_q2k` over the file's blocks); every other pair is unchanged.
     #[test]
     fn gemm_admits_exactly_the_pinned_pairs() {
         assert_eq!(
@@ -1270,6 +1489,7 @@ mod tests {
                 (GgmlType::Q5_0, GemmEntry::Q5_0),
                 (GgmlType::Q5_1, GemmEntry::Q5_1),
                 (GgmlType::Q8_0, GemmEntry::Q8_0),
+                (GgmlType::Q2_K, GemmEntry::Q2k),
                 (GgmlType::Q3_K, GemmEntry::Q3k),
                 (GgmlType::Q4_K, GemmEntry::Q4k),
                 (GgmlType::Q5_K, GemmEntry::Q5k),
@@ -1285,6 +1505,7 @@ mod tests {
                 (GgmlType::IQ4_XS, GemmEntry::Iq4xs),
                 (GgmlType::IQ1_M, GemmEntry::Iq1m),
                 (GgmlType::Q2_0, GemmEntry::Q2_0),
+                (GgmlType::Q1_0, GemmEntry::Q1_0),
                 (GgmlType::MXFP8, GemmEntry::Mxfp8),
                 (GgmlType::NVFP4_ROWS, GemmEntry::Nvfp4),
             ]
@@ -1307,17 +1528,22 @@ mod tests {
     // PIN(2026-10-28): the head gains NVFP4 (`site::kgemv`, or the one-expert `_sel32` gemv at a
     // width of no super-block, over the matrix's planes and the tensor's scale); every other pair
     // is unchanged. FAIL-first: the type's row with no head entry leaves the list one pair short.
+    // PIN(2026-12-31): the head gains Q3_K (`Gpu::enqueue_gemv_q3k`) and IQ3_S and IQ4_XS (their
+    // `_sel` over the matrix as one expert, as Q5_K's); every other pair is unchanged.
     #[test]
     fn head_admits_exactly_the_pinned_pairs() {
         assert_eq!(
             rows(head),
             [
                 (GgmlType::Q8_0, HeadEntry::Q8_0),
+                (GgmlType::Q3_K, HeadEntry::Q3k),
                 (GgmlType::Q4_K, HeadEntry::Q4k),
                 (GgmlType::Q5_K, HeadEntry::Q5k),
                 (GgmlType::Q6_K, HeadEntry::Q6k),
                 (GgmlType::BF16, HeadEntry::Bf16),
                 (GgmlType::NVFP4, HeadEntry::Nvfp4),
+                (GgmlType::IQ3_S, HeadEntry::Iq3s),
+                (GgmlType::IQ4_XS, HeadEntry::Iq4xs),
             ]
         );
     }
@@ -1327,6 +1553,8 @@ mod tests {
     // PIN(2026-12-19): NVFP4 joined `EmbedEntry` (`embed_rows_nvfp4` over the resident planes
     // and the tensor's scale, bit for bit `scale · dequant_row`) so an NVFP4 `token_embd`
     // (Muse Glimmer's 756 MB table) loads on card; every other pair is unchanged.
+    // PIN(2026-12-31): IQ1_M, IQ2_S and IQ3_S joined (`embed_rows_iq1m`, `embed_rows_iq2s`,
+    // `embed_rows_iq3s` over the file's blocks); every other pair is unchanged.
     #[test]
     fn embed_admits_exactly_the_pinned_pairs() {
         assert_eq!(
@@ -1340,14 +1568,17 @@ mod tests {
                 (GgmlType::BF16, EmbedEntry::Bf16),
                 (GgmlType::NVFP4, EmbedEntry::Nvfp4),
                 (GgmlType::IQ4_NL, EmbedEntry::Iq4nl),
+                (GgmlType::IQ3_S, EmbedEntry::Iq3s),
+                (GgmlType::IQ2_S, EmbedEntry::Iq2s),
                 (GgmlType::IQ4_XS, EmbedEntry::Iq4xs),
+                (GgmlType::IQ1_M, EmbedEntry::Iq1m),
             ]
         );
     }
 
     /// The layout of each file type and its default routed layout: Q5_K,
-    /// MXFP8 and IQ4_XS require a program-specific routed rule, and no routed
-    /// entry reads MXFP6.
+    /// MXFP8, IQ4_XS, Q2_0, IQ3_XXS and IQ3_S require a program-specific
+    /// routed rule, and no routed entry reads MXFP6.
     // PIN(2026-10-23): NVFP4_ROWS loads as NVFP4's planes (its routed card
     // columns); every other pair is unchanged.
     // PIN(2026-10-25): IQ2_XS, IQ1_S, IQ2_S and IQ1_M load as the file's
@@ -1356,6 +1587,9 @@ mod tests {
     // PIN(2026-12-04): ordinary IQ4_NL matrices retain their file blocks (`embed_rows_iq4nl`).
     // PIN(2026-12-24): MXFP6 loads as its own planes and is no routed stack's layout; every other
     // pair is unchanged. FAIL-first: without the pair here the type's row is one too many.
+    // PIN(2026-12-31): Q2_K, Q2_0, IQ3_XXS and IQ3_S matrices keep their file blocks, which their
+    // `_sel` entries read for a dense site; a routed stack of one still needs a program's rule, but
+    // Q2_K's, whose routed column is the file's blocks as its K-quant kin's are.
     #[test]
     fn the_card_layouts_are_the_pinned_pairs() {
         assert_eq!(
@@ -1366,6 +1600,7 @@ mod tests {
                 (GgmlType::Q5_0, CardFormat::Q5_0),
                 (GgmlType::Q5_1, CardFormat::Q5_1),
                 (GgmlType::Q8_0, CardFormat::Q8_0Planes),
+                (GgmlType::Q2_K, CardFormat::KQuant),
                 (GgmlType::Q3_K, CardFormat::KQuant),
                 (GgmlType::Q4_K, CardFormat::KQuant),
                 (GgmlType::Q5_K, CardFormat::KQuant),
@@ -1374,11 +1609,15 @@ mod tests {
                 (GgmlType::NVFP4, CardFormat::Nvfp4Planes),
                 (GgmlType::IQ2_XXS, CardFormat::KQuant),
                 (GgmlType::IQ2_XS, CardFormat::KQuant),
+                (GgmlType::IQ3_XXS, CardFormat::KQuant),
                 (GgmlType::IQ1_S, CardFormat::KQuant),
                 (GgmlType::IQ4_NL, CardFormat::KQuant),
+                (GgmlType::IQ3_S, CardFormat::KQuant),
                 (GgmlType::IQ2_S, CardFormat::KQuant),
                 (GgmlType::IQ4_XS, CardFormat::KQuant),
                 (GgmlType::IQ1_M, CardFormat::KQuant),
+                (GgmlType::Q2_0, CardFormat::KQuant),
+                (GgmlType::Q1_0, CardFormat::KQuant),
                 (GgmlType::MXFP8, CardFormat::Mxfp8Planes),
                 (GgmlType::NVFP4_ROWS, CardFormat::Nvfp4Planes),
                 (GgmlType::FP8_B128, CardFormat::Fp8B128Planes),
@@ -1394,6 +1633,9 @@ mod tests {
                         | GgmlType::MXFP6
                         | GgmlType::IQ4_XS
                         | GgmlType::IQ4_NL
+                        | GgmlType::Q2_0
+                        | GgmlType::IQ3_XXS
+                        | GgmlType::IQ3_S
                 )
             });
             assert_eq!(CardFormat::of_routed(ty), routed, "{ty:?}");
@@ -1413,6 +1655,7 @@ mod tests {
             [
                 GgmlType::Q5_1,
                 GgmlType::Q8_0,
+                GgmlType::Q2_K,
                 GgmlType::Q3_K,
                 GgmlType::Q4_K,
                 GgmlType::Q5_K,
@@ -1428,6 +1671,7 @@ mod tests {
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
                 GgmlType::Q2_0,
+                GgmlType::Q1_0,
                 GgmlType::MXFP4_ROWS,
             ]
         );
@@ -1439,11 +1683,13 @@ mod tests {
         // which `card_format_of_role` decodes. Derivation: the gate is one row a layer the damp
         // entry reads as f32, whatever the file's type. FAIL-first: without Q8_0 here the held
         // list is one too many.
+        // PIN(2026-12-31): and Q2_K, Q2_0, IQ3_XXS and IQ3_S, whose own layout is the file's blocks.
         assert_eq!(
             held(CardFormat::Bf16AsF32),
             [
                 GgmlType::F16,
                 GgmlType::Q8_0,
+                GgmlType::Q2_K,
                 GgmlType::Q3_K,
                 GgmlType::Q4_K,
                 GgmlType::Q5_K,
@@ -1451,11 +1697,15 @@ mod tests {
                 GgmlType::BF16,
                 GgmlType::IQ2_XXS,
                 GgmlType::IQ2_XS,
+                GgmlType::IQ3_XXS,
                 GgmlType::IQ1_S,
                 GgmlType::IQ4_NL,
+                GgmlType::IQ3_S,
                 GgmlType::IQ2_S,
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
+                GgmlType::Q2_0,
+                GgmlType::Q1_0,
             ]
         );
         // PIN(2026-10-22): independent BF16 heads also occupy MXFP8 planes.
@@ -1493,9 +1743,27 @@ mod tests {
         // PIN(2026-12-24): and f32, an index pool's projection requantized the same way (a
         // llama.cpp-converted Hy4.1-flash file keeps the two in f32); derivation: the same planes
         // for the same rows, `gguf::card`'s `an_f32_matrix_in_q8_0_planes_counts_whole_blocks`.
+        // PIN(2026-12-31): and q4_0, q5_0, q2_0 and iq4_nl, a shared expert's matrix no by-name entry reads at
+        // its width (`ModelTensors::card_format`); derivation: a block of each is i8 codes times one f16 scale a
+        // whole number of 32-value groups, which the planes hold exactly (`gguf::requant::q8_0_exact`).
+        // PIN(2026-12-31): and bf16, the same projections and the per-head latent matrices of a file
+        // kept close to its checkpoint (Hy4.1-flash's GSQ-RCO files); derivation: as f32's, a row of k
+        // values is k bytes of codes and k / 16 of scales whatever width the file's values have.
+        // PIN(2026-12-31): and bf16, a bottleneck matrix of a hyper-connection mix whose load asked for
+        // the planes (`Role::HyperBottleneck`); derivation: a bf16 block is one value, so the planes of k
+        // values are the f32 row's, k bytes of codes and k / 16 of scales.
         assert_eq!(
             held(CardFormat::Q8_0Planes),
-            [GgmlType::F32, GgmlType::Q8_0, GgmlType::Q6_K]
+            [
+                GgmlType::F32,
+                GgmlType::Q5_0,
+                GgmlType::Q8_0,
+                GgmlType::Q6_K,
+                GgmlType::BF16,
+                GgmlType::IQ4_NL,
+                GgmlType::Q2_0,
+                GgmlType::Q4_0,
+            ]
         );
         for (f, ty) in [
             (CardFormat::Q5_0, GgmlType::Q5_0),
@@ -1524,17 +1792,19 @@ mod tests {
     }
 
     /// The common card leg runs exactly the pinned types, each of which has
-    /// both rows: the K-quants, MXFP4 and the i-quants whose raw-block gate·up
-    /// and `Q8Act` down entries `iq_sel.rs` launches.
+    /// both rows: the K-quants but Q6_K, MXFP4, Q2_0, Q1_0 and the i-quants.
     // PIN(2026-10-23): IQ2_XXS joins `card_runs` with its gate·up and down
     // entries (the PIN above the gate·up pairs); every other type is unchanged.
     // PIN(2026-10-25): and IQ1_S, IQ2_S and IQ1_M, with theirs.
+    // PIN(2026-12-31): and Q2_K, Q3_K, Q2_0 and Q1_0, with theirs.
     #[test]
     fn card_runs_admits_exactly_the_pinned_types() {
         let runs: Vec<GgmlType> = ALL.into_iter().filter(|&ty| card_runs(ty)).collect();
         assert_eq!(
             runs,
             [
+                GgmlType::Q2_K,
+                GgmlType::Q3_K,
                 GgmlType::Q4_K,
                 GgmlType::Q5_K,
                 GgmlType::MXFP4,
@@ -1546,6 +1816,8 @@ mod tests {
                 GgmlType::IQ2_S,
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
+                GgmlType::Q2_0,
+                GgmlType::Q1_0,
                 GgmlType::MXFP4_ROWS,
             ]
         );
@@ -1555,13 +1827,15 @@ mod tests {
     }
 
     /// The leg checks each role by its own rule: the gate·up and down sets
-    /// differ (Q5_1, Q8_0, IQ4_NL, Q3_K and Q6_K run only as downs; Q8_0's gate·up
-    /// row has no arm) and the Q5_0 down row has no arm. A rank's downs are
+    /// differ (Q5_1, Q8_0, IQ4_NL and Q6_K run only as downs; Q8_0's and Q6_K's
+    /// gate·up rows have no arm) and the Q5_0 down row has no arm. A rank's downs are
     /// that same down set.
     // PIN(2026-10-22): Q6_K joined `card_down_runs` (the Q8Act down the leg
     // already launches), so the rank-only extra is empty. It was `[Q6_K]`
     // while the common down set left Q6_K out.
     // PIN(2026-12-24): Q3_K joined the down set alone (`q3k_down_sel`).
+    // PIN(2026-12-31): Q2_K joined the down set (`q2_k_gemv_sel`), and Q2_K, Q3_K, Q2_0 and Q1_0 the
+    // gate·up set.
     #[test]
     fn the_leg_admits_each_role_by_its_own_rule() {
         let gate_up_runs: Vec<GgmlType> = ALL
@@ -1572,6 +1846,8 @@ mod tests {
         assert_eq!(
             gate_up_runs,
             [
+                GgmlType::Q2_K,
+                GgmlType::Q3_K,
                 GgmlType::Q4_K,
                 GgmlType::Q5_K,
                 GgmlType::MXFP4,
@@ -1583,6 +1859,8 @@ mod tests {
                 GgmlType::IQ2_S,
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
+                GgmlType::Q2_0,
+                GgmlType::Q1_0,
                 GgmlType::MXFP4_ROWS
             ]
         );
@@ -1591,6 +1869,7 @@ mod tests {
             [
                 GgmlType::Q5_1,
                 GgmlType::Q8_0,
+                GgmlType::Q2_K,
                 GgmlType::Q3_K,
                 GgmlType::Q4_K,
                 GgmlType::Q5_K,
@@ -1606,12 +1885,13 @@ mod tests {
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
                 GgmlType::Q2_0,
+                GgmlType::Q1_0,
                 GgmlType::MXFP4_ROWS
             ]
         );
         assert!(gate_up(GgmlType::Q8_0).is_some() && !card_gate_up_runs(GgmlType::Q8_0));
         assert!(down(GgmlType::Q6_K).is_some() && card_down_runs(GgmlType::Q6_K));
-        assert!(card_down_runs(GgmlType::Q3_K) && gate_up(GgmlType::Q3_K).is_none());
+        assert!(gate_up(GgmlType::Q6_K).is_some() && !card_gate_up_runs(GgmlType::Q6_K));
         assert!(down(GgmlType::Q5_0).is_some() && !card_down_runs(GgmlType::Q5_0));
     }
 

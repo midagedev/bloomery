@@ -41,7 +41,13 @@
 //! not told of it, and its back sums the retained card rows with the gated
 //! shared expert in one launch, including the empty host list's zero addition;
 //! where the down's format has the form ([`Card38::joins_down`]) that launch
-//! runs the down too.
+//! runs the down too. Where the router's ids are the card's places and the
+//! gate·up's format has the form ([`Card38::fuses`]), a walk of two rows or more
+//! launches no handoff there and its gate·up quantizes its own rows.
+//!
+//! A selecting layer's BF16 projections of the mix's rows are one launch at
+//! every row count ([`QsaPlan::wide`]), and the pools and the selection behind
+//! them run beside the projections they do not read.
 //!
 //! One row on the f32 arm launches less for the same bits: a mix after a
 //! combine or an init folds its norm into its down, from one of the arena's
@@ -79,8 +85,8 @@ use super::body::ATTN_SCALE_256;
 use super::card38::{CARD_LAUNCHES, Card38, TIER_CARD_LAUNCHES};
 use super::narrow_tap::NarrowTaps38;
 use super::plan38::{
-    GDN_GATE, GdnPlan, Geo38, HcSite, Layer38, Mixer38, PlePlan, QsaPlan, geo, head_enters,
-    head_site,
+    GDN_GATE, GdnPlan, Geo38, HcSite, Layer38, Mixer38, PlePlan, QsaPlan, WideJoin, geo,
+    head_enters, head_site,
 };
 use super::router::gated;
 use super::scratch::{Append256, Io, cells_view};
@@ -118,6 +124,7 @@ use crate::qsa::{
 };
 use crate::recur::RecStore;
 use crate::rope_neox::{PartialNeoxSeqsArgs, RopeNeoxKernels};
+use crate::route_steer::Steer;
 use crate::rows::RowKernels;
 use crate::site::{self, ByName, ByNameKernels, Out};
 use crate::tensor::{DeviceTensor, Window, WindowMut};
@@ -139,10 +146,11 @@ pub(super) const MMA: bool = true;
 /// β·α projections, the conv, the delta step, the gated norm and the output
 /// projection. The step's conv and delta step are one.
 pub(super) const GDN_LAUNCHES: usize = 7;
-/// A selecting layer's mixer launches at one row: q, k and v; the indexer
-/// key's projection, its append and the pool; the indexer query's projection
-/// and the selection's two; the q/k norm, turn and append; the selected
-/// flash's two, its merge under the gate; the output projection.
+/// A selecting layer's mixer launches with each projection its own
+/// ([`Layer38::joined_saves`]): q, k and v; the indexer key's and query's; the
+/// pool and the keys' append; the selection's two; the q/k norm, turn and
+/// append; the selected flash's two, its merge under the gate; the output
+/// projection.
 pub(super) const QSA_LAUNCHES: usize = 13;
 /// The PLE site's launches: the previous combine, the key and value
 /// projections, the gate and the conv.
@@ -162,10 +170,11 @@ pub(super) const HEAD_MIX_LAUNCHES: usize = 3;
 
 // A layer's launches past those the constants count are its by-name
 // projections' ([`Layer38::by_extra`]): the quantization of each K-quant
-// site's input rows, and past one row the token-major copy of a row-major
-// type's result ([`site::by_name_extra`], from the resident types); and on
-// the narrow arm the packing of the rows its sites read
-// ([`Layer38::narrow_packs`]); a mix is as many launches on either.
+// site's input rows (a delta layer's gated norm writes its output
+// projection's), and past one row the token-major copy of a row-major launch's
+// result ([`site::by_name_extra`], from the resident types); and on the narrow
+// arm the packing of the rows its sites read ([`Layer38::narrow_packs`]); a
+// mix is as many launches on either.
 
 /// The captured decode step's launches for `plans` with `card`'s card
 /// experts and `tier`'s tier layers (module doc), its layer taps armed
@@ -246,9 +255,9 @@ fn walk_launches(
             } else {
                 FFN_LAUNCHES
             };
-            MIX_LAUNCHES + mixer
-                - if one { p.one_row_saves() } else { 0 }
-                - if enters { p.entries() } else { 0 }
+            // The handoff, and the quantizer behind the gate·up.
+            let fused = 2 * usize::from(m > 1 && untiered && card.fuses(l));
+            MIX_LAUNCHES + mixer - p.joined_saves(one) - if enters { p.entries() } else { 0 }
                 + p.by_extra(m)
                 + if narrow { p.narrow_packs() } else { 0 }
                 + ffn
@@ -259,6 +268,7 @@ fn walk_launches(
                     (true, false) => CARD_LAUNCHES,
                     (false, _) => 0,
                 }
+                - fused
         })
         .sum::<usize>()
         + HEAD_MIX_LAUNCHES
@@ -649,6 +659,8 @@ pub(super) struct Parts38<'a> {
     pub(super) taps: Option<&'a mut Taps38>,
     pub(super) draft_taps: Option<&'a mut DraftTaps>,
     pub(super) slots: &'a DeviceTensor<u32>,
+    /// The resident bonus on the unit's picks; a prompt pass has none.
+    pub(super) steer: Option<&'a Steer>,
     pub(super) card: &'a mut Card38,
     /// The stage card's tier side on a load with an expert tier.
     pub(super) tier: Option<&'a mut TierSide38>,
@@ -970,7 +982,8 @@ impl Parts38<'_> {
 
     /// Layer `l`'s router over `x` (`None`: the arena's `ffn_x`): the routed
     /// slots, then the shared expert's with the sigmoid of its gate; its
-    /// logits and ids into layer `l`'s route taps when a gate armed them.
+    /// logits and ids into layer `l`'s route taps when a gate armed them. A resident
+    /// bonus makes the routed picks again behind the router's launch.
     fn route(
         &mut self,
         branch: &mut Branch,
@@ -1007,6 +1020,10 @@ impl Parts38<'_> {
         } else {
             let k = &self.c.k.router;
             k.enqueue_fused(stream, w, x, self.m, sink, &mut s.route)?;
+        }
+        if let Some(steer) = self.steer {
+            let row = (self.slots.buf(), l * self.c.geo.experts);
+            steer.enqueue(stream, l, row, self.m, &mut s.route)?;
         }
         if let Some(fork) = fork {
             // The card leg waits for the quantize alone; the shared expert runs
@@ -1092,6 +1109,9 @@ impl Parts38<'_> {
             return self.card.enqueue_routed(&self.c, l, &mut self.s.route);
         }
         let s = &*self.s;
+        if self.fuses(l) {
+            return self.card.enqueue_fused(&self.c, l, self.m, &s.route.ids);
+        }
         if joins_rows(self.card, self.tier.as_deref(), l) {
             return self.card.enqueue_rows(&self.c, l, self.m, &s.sel);
         }
@@ -1108,6 +1128,12 @@ impl Parts38<'_> {
             && self.taps.is_none()
             && self.tier_k(l) == 0
             && self.card.routes(l)
+    }
+
+    /// Layer `l`'s gate·up reads the router's ids and leaves q8_1
+    /// ([`Card38::fuses`]): two rows or more, no tier.
+    fn fuses(&self, l: usize) -> bool {
+        self.m > 1 && self.tier_k(l) == 0 && self.card.fuses(l)
     }
 
     /// The tier's experts of layer `l`: 0 off the tier and on a load
@@ -1132,8 +1158,8 @@ impl Parts38<'_> {
             &mut DeviceBuffer<u32>,
         ) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
-        if self.routes(l) {
-            // The gate·up leaves the ids, which are the places.
+        if self.routes(l) || self.fuses(l) {
+            // The ids are the places, and no host leg reads the image.
             return Ok(());
         }
         let sink = self.c.gpu.layer_sink(l)?;
@@ -1213,9 +1239,16 @@ impl Parts38<'_> {
     /// weight.
     fn shared_add(&mut self, l: usize, hsum: Option<&DeviceBuffer<f32>>) -> Result<(), GpuError> {
         let Some(hsum) = hsum else {
-            let own = self.routes(l);
+            let (own, fused) = (self.routes(l), self.fuses(l));
+            let g = self.c.geo;
             let s = &mut *self.s;
-            let sel = if own { &s.route.ids } else { &s.sel };
+            let sel = if fused {
+                (&s.route.ids, g.w_pitch())
+            } else if own {
+                (&s.route.ids, g.n_used)
+            } else {
+                (&s.sel, g.n_used)
+            };
             return self.card.enqueue_hostless_join(
                 &self.c,
                 (l, self.m),
@@ -1498,10 +1531,11 @@ fn gdn(
     gdn_out(c, gp, s, m, sink)
 }
 
-/// A delta layer's projections over every row of `s.mixed`: q·k·v, then
-/// `branch` forked, the joined β·α into `ba` in one launch
-/// ([`beta_alpha_rows`]) and `z` on the branch, beside the conv and the
-/// delta step. The fork returned is joined before the gated norm reads `z`.
+/// A delta layer's projections over every row of `s.mixed`: q·k·v, and on
+/// `branch` beside it the joined β·α into `ba` in one launch
+/// ([`beta_alpha_rows`]), which the conv waits for, then `z`, which runs on
+/// beside q·k·v's end, the conv and the delta step. The fork returned is
+/// joined before the gated norm reads `z`.
 fn gdn_in<'b>(
     c: &Ctx38<'_>,
     gp: &GdnPlan,
@@ -1518,12 +1552,11 @@ fn gdn_in<'b>(
         ..
     } = s;
     let mixed = c.mixed_rows(c.gpu.stream(), (packed, gp.narrow.input), mixed, m, sink)?;
-    let ahead = branch.fork()?;
-    let on = (ahead.stream(), &mut *by_fork);
+    let fork = branch.fork()?;
+    let on = (fork.stream(), &mut *by_fork);
     beta_alpha(c, gp, on, mixed, (m, sink), &mut g.ba)?;
     c.project(by, &gp.qkv, mixed, m, sink, Out::whole(&mut g.x))?;
-    ahead.join()?;
-    let fork = branch.fork()?;
+    fork.meet()?;
     c.project_on(
         fork.stream(),
         by_fork,
@@ -1676,7 +1709,8 @@ fn gdn_seq(
 }
 
 /// A delta layer's gated norm and output projection over every row, into
-/// `s.y`.
+/// `s.y`; the norm writes the q8_1 rows of a projection that reads them
+/// itself ([`Layer38::by_extra`] counts no quantization there).
 fn gdn_out(
     c: &Ctx38<'_>,
     gp: &GdnPlan,
@@ -1694,32 +1728,36 @@ fn gdn_out(
         packed,
         ..
     } = s;
-    c.k.linear.norm_gate.enqueue_norm_gate(
-        stream,
-        NormGateArgs {
-            o: &g.o,
-            z: &g.z,
-            w: f32_gain(w, &gp.ssm_norm)?,
-            gate: GDN_GATE,
-            eps: c.eps,
-            n_v: nv,
-            m,
-            fault: sink,
-            y: &mut *attn,
-        },
-    )?;
+    let norm = NormGateArgs {
+        o: &g.o,
+        z: &g.z,
+        w: f32_gain(w, &gp.ssm_norm)?,
+        gate: GDN_GATE,
+        eps: c.eps,
+        n_v: nv,
+        m,
+        fault: sink,
+        y: &mut *attn,
+    };
     debug_assert_eq!(nv * linear::HEAD, c.geo.attn());
+    let site = (w, gp.ssm_out.as_str());
+    if let Some((form, mut written)) = by.form(c.gpu, site, m)? {
+        let norm_gate = &c.k.linear.norm_gate;
+        norm_gate.enqueue_norm_gate_into(stream, norm, form)?;
+        let kernels = (c.k.by.as_ref(), Some(&c.k.g32));
+        let to = (sink, &mut written);
+        return by.part_on(c.gpu, stream, kernels, site, to, attn, m, Out::whole(y));
+    }
+    c.k.linear.norm_gate.enqueue_norm_gate(stream, norm)?;
     let dims = (m, c.geo.attn());
     let attn = c.pack(stream, (packed, gp.narrow.out), attn, dims, sink)?;
     c.project(by, &gp.ssm_out, attn, m, sink, Out::whole(y))
 }
 
-/// The rows a selecting layer's indexer keys of one sequence read and
-/// write: the mix, the raw keys' projection, each row's position and live
-/// key count.
+/// What the pools and the append of one sequence's indexer keys read of its
+/// rows: their raw keys, each row's position and live key count.
 struct KeysIo<'b> {
-    x: Rows38<'b>,
-    kr: &'b mut DeviceBuffer<f32>,
+    kr: &'b DeviceBuffer<f32>,
     pos: &'b DeviceBuffer<u32>,
     n_keys: &'b DeviceBuffer<u32>,
 }
@@ -1742,13 +1780,13 @@ struct AttendIo<'b> {
 
 /// A selecting attention layer's mixer at `m` rows, layer `l` of each
 /// sequence of `seqs`, the attention site's mix in `s.mixed`, its output
-/// projection into `s.y`: q, k and v over every row, q on `branch`
-/// ([`qsa_qkv`]); the indexer keys' projection over every row, the pools the
-/// rows complete and the keys' append to each sequence's ring ([`qsa_keys`]
-/// for one sequence, one launch each over several, `crate::seq_rows`); the
-/// indexer queries over every row ([`qsa_query`]) and the join; each row's
-/// selection over its sequence's pooled keys; then the q/k norm, turn and
-/// append and the selected flash over each sequence's K/V planes
+/// projection into `s.y`: q, k, v and the indexer's keys and queries over
+/// every row, the attention's on `branch` where they do not share the
+/// indexer's launch ([`qsa_in`]); the pools the rows complete and the keys'
+/// append to each sequence's ring ([`qsa_keys`] for one sequence, one launch
+/// each over several, `crate::seq_rows`); each row's selection over its
+/// sequence's pooled keys, beside the branch, and the join; then the q/k norm,
+/// turn and append and the selected flash over each sequence's K/V planes
 /// ([`kv_attend`]; over several f16 caches one launch each), under each
 /// head's gate into `s.attn`; then the output projection over every row.
 fn qsa(
@@ -1760,34 +1798,23 @@ fn qsa(
     (l, m): (usize, usize),
     sink: FaultSink,
 ) -> Result<(), GpuError> {
-    let fork = qsa_qkv(c, qp, branch, s, (m, sink))?;
+    let fork = qsa_in(c, qp, branch, s, (m, sink))?;
     match seqs {
         Seqs38::One { stores, .. } => {
             let (kv, ring, pooled) = qsa_of(stores, l)?;
             {
                 let Arena38 {
-                    mixed,
                     qsa: qa,
                     pos,
                     n_keys,
-                    by,
-                    packed,
                     ..
                 } = &mut *s;
                 let keys = KeysIo {
-                    x: packed.of(mixed, qp.narrow.input),
-                    kr: &mut qa.kr,
+                    kr: &qa.kr,
                     pos,
                     n_keys,
                 };
-                if fork.is_some() {
-                    qsa_key_rows(c, qp, by, keys.x, keys.kr, (m, sink))?;
-                }
                 qsa_keys(c, qp, (ring, pooled), keys, (m, sink))?;
-            }
-            if let Some(fork) = fork {
-                qsa_query(c, qp, s, (m, sink))?;
-                fork.join()?;
             }
             let Arena38 {
                 qsa: qa,
@@ -1812,6 +1839,8 @@ fn qsa(
                     scratch: &mut qa.sel,
                 },
             )?;
+            // The selection reads none of q, k and v.
+            fork.map_or(Ok(()), Forked::join)?;
             let io = AttendIo {
                 qg: &qa.qg,
                 q: &mut qa.q,
@@ -1827,7 +1856,7 @@ fn qsa(
             // sequence's window; this call selects only that sequence's cache planes.
             unsafe { kv_attend(c, qp, kv, io, (&mut qa.part_v, &mut qa.part_ms), m, sink) }?;
         }
-        Seqs38::Slots(seqs) => qsa_slots(c, qp, fork, seqs, s, (l, m), sink)?,
+        Seqs38::Slots(seqs) => qsa_slots(c, qp, fork, seqs, s, l, sink)?,
     }
     let Arena38 {
         attn,
@@ -1842,11 +1871,10 @@ fn qsa(
 }
 
 /// [`qsa`]'s launches bound to the sequences of a pass of several, `fork`
-/// the branch [`qsa_qkv`] forked: the indexer keys' projection over every
-/// row, then over every sequence's rows in one launch each, each over its
-/// own store and rotation table (`crate::seq_rows`), the pools, the keys'
-/// append, the indexer queries' projection and the join, and the selection;
-/// then on f16 caches the q/k norm, turn and append and the selected flash in
+/// the branch [`qsa_in`] forked: over every sequence's rows in one launch
+/// each, each over its own store and rotation table (`crate::seq_rows`), the
+/// pools, the keys' append and the selection, then the join; then on f16
+/// caches the q/k norm, turn and append and the selected flash in
 /// one launch each, on q8_0 caches [`kv_attend`] once a sequence over its
 /// rows' windows.
 fn qsa_slots(
@@ -1855,7 +1883,7 @@ fn qsa_slots(
     fork: Option<Forked<'_>>,
     seqs: &mut [SlotSeq38<'_>],
     s: &mut Arena38,
-    (l, m): (usize, usize),
+    l: usize,
     sink: FaultSink,
 ) -> Result<(), GpuError> {
     let (w, stream) = (c.w, c.gpu.stream());
@@ -1873,18 +1901,11 @@ fn qsa_slots(
     }
     {
         let Arena38 {
-            mixed,
             qsa: qa,
             pos,
             n_keys,
-            by,
-            packed,
             ..
         } = &mut *s;
-        if fork.is_some() {
-            let mixed = packed.of(mixed, qp.narrow.input);
-            qsa_key_rows(c, qp, by, mixed, &mut qa.kr, (m, sink))?;
-        }
         let k = &c.k.qsa;
         k.enqueue_pool_seqs(
             stream,
@@ -1899,10 +1920,6 @@ fn qsa_slots(
             &keys,
         )?;
         k.enqueue_key_append_seqs(stream, (&qa.kr, pos), (c.ctx, sink), &keys)?;
-    }
-    if let Some(fork) = fork {
-        qsa_query(c, qp, s, (m, sink))?;
-        fork.join()?;
     }
     let Arena38 {
         qsa: qa,
@@ -1926,6 +1943,8 @@ fn qsa_slots(
         &keys,
     )?;
     drop(keys);
+    // The selection reads none of q, k and v.
+    fork.map_or(Ok(()), Forked::join)?;
     let (sel, width) = (&qa.sel, qa.sel.width());
     if planes.iter().all(|(_, kv, _)| kv.seqs_serve()) {
         let kv = planes
@@ -1999,13 +2018,14 @@ fn qsa_slots(
     Ok(())
 }
 
-/// A selecting layer's q (with each head's gate), k and v over every row
-/// of `s.mixed`: `branch` forked, k and v, then q on the branch, beside
-/// them and the indexer's keys and queries. The fork returned is joined
-/// before the attention reads q. At one row on the f32 arm the three and the
-/// indexer's two are one launch where the plan says so ([`QsaPlan::joined`]),
-/// and nothing is forked: the callers' indexer projections go with the fork.
-fn qsa_qkv<'b>(
+/// A selecting layer's projections of every row of `s.mixed`: the indexer's
+/// keys and queries on the main stream, one launch where the plan joins them
+/// ([`QsaPlan::wide`]), k and v with them or, like q (with each head's gate),
+/// on `branch`, beside the indexer's pools, append and selection, which read
+/// none of the three. The fork returned is joined before the attention does.
+/// At one row on the f32 arm all five are one launch where the plan says so
+/// ([`QsaPlan::joined`]), and nothing is forked.
+fn qsa_in<'b>(
     c: &Ctx38<'_>,
     qp: &QsaPlan,
     branch: &'b mut Branch,
@@ -2020,51 +2040,49 @@ fn qsa_qkv<'b>(
         packed,
         ..
     } = s;
-    let mixed = c.mixed_rows(c.gpu.stream(), (packed, qp.narrow.input), mixed, m, sink)?;
+    let stream = c.gpu.stream();
+    let mixed = c.mixed_rows(stream, (packed, qp.narrow.input), mixed, m, sink)?;
+    let index = [
+        (qp.idx_k.as_str(), &mut qa.kr),
+        (qp.idx_q.as_str(), &mut qa.qi),
+    ];
     if m == 1 && qp.joined && mixed.xb.is_none() {
         let sites = [
             (qp.q.as_str(), &mut qa.qg),
             (qp.k.as_str(), &mut qa.k),
             (qp.v.as_str(), &mut qa.v),
         ];
-        let index = [
-            (qp.idx_k.as_str(), &mut qa.kr),
-            (qp.idx_q.as_str(), &mut qa.qi),
-        ];
-        site::join_on(c.gpu.stream(), &c.k.join, c.w, mixed.x, sites, index)?;
+        site::join_on(stream, &c.k.join, c.w, mixed.x, sites, index)?;
         return Ok(None);
     }
     let fork = branch.fork()?;
-    c.project(by, &qp.k, mixed, m, sink, Out::whole(&mut qa.k))?;
-    c.project(by, &qp.v, mixed, m, sink, Out::whole(&mut qa.v))?;
-    c.project_on(
-        fork.stream(),
-        by_fork,
-        &qp.q,
-        mixed,
-        m,
-        sink,
-        Out::whole(&mut qa.qg),
-    )?;
+    match qp.wide {
+        WideJoin::All => {
+            let [kr, qi] = index;
+            let (k, v) = (qp.k.as_str(), qp.v.as_str());
+            let sites = [(k, &mut qa.k), (v, &mut qa.v), kr, qi];
+            site::join_wide_on(stream, &c.k.join, c.w, (mixed.x, m), sites)?;
+        }
+        WideJoin::Index => site::join_wide_on(stream, &c.k.join, c.w, (mixed.x, m), index)?,
+        WideJoin::None => {
+            for (name, y) in index {
+                c.project(by, name, mixed, m, sink, Out::whole(y))?;
+            }
+        }
+    }
+    let on = fork.stream();
+    let whole = Out::whole(&mut qa.qg);
+    c.project_on(on, by_fork, &qp.q, mixed, m, sink, whole)?;
+    if qp.wide != WideJoin::All {
+        for (name, y) in [(&qp.k, &mut qa.k), (&qp.v, &mut qa.v)] {
+            c.project_on(on, by_fork, name, mixed, m, sink, Out::whole(y))?;
+        }
+    }
     Ok(Some(fork))
 }
 
-/// A selecting layer's indexer keys of every row, their projection of
-/// `mixed` into `kr`, token-major.
-fn qsa_key_rows(
-    c: &Ctx38<'_>,
-    qp: &QsaPlan,
-    bn: &mut ByName,
-    mixed: Rows38<'_>,
-    kr: &mut DeviceBuffer<f32>,
-    (m, sink): (usize, FaultSink),
-) -> Result<(), GpuError> {
-    c.project(bn, &qp.idx_k, mixed, m, sink, Out::whole(kr))
-}
-
-/// A selecting layer's indexer keys of one sequence's `m` rows, projected
-/// already ([`qsa_key_rows`]): the pools those rows complete, then the rows'
-/// raw keys appended to the store's ring.
+/// The pools `m` rows of one sequence complete over their indexer keys
+/// `io.kr` ([`qsa_in`]), then the rows' raw keys appended to the store's ring.
 fn qsa_keys(
     c: &Ctx38<'_>,
     qp: &QsaPlan,
@@ -2079,7 +2097,7 @@ fn qsa_keys(
     c.k.qsa.enqueue_pool(
         stream,
         PoolArgs {
-            kr: &*kr,
+            kr,
             ring: &*ring,
             gain: f32_gain(w, &qp.idx_k_norm)?,
             table: c.table,
@@ -2094,7 +2112,7 @@ fn qsa_keys(
     c.k.qsa.enqueue_key_append(
         stream,
         KeyAppendArgs {
-            kr: &*kr,
+            kr,
             pos,
             m,
             ctx,
@@ -2102,25 +2120,6 @@ fn qsa_keys(
             ring,
         },
     )
-}
-
-/// A selecting layer's indexer queries over every row of `s.mixed` into
-/// `qi`, token-major.
-fn qsa_query(
-    c: &Ctx38<'_>,
-    qp: &QsaPlan,
-    s: &mut Arena38,
-    (m, sink): (usize, FaultSink),
-) -> Result<(), GpuError> {
-    let Arena38 {
-        mixed,
-        qsa: qa,
-        by,
-        packed,
-        ..
-    } = s;
-    let mixed = packed.of(mixed, qp.narrow.input);
-    c.project(by, &qp.idx_q, mixed, m, sink, Out::whole(&mut qa.qi))
 }
 
 /// A selecting layer's attention over one sequence's `m` rows and its K/V
@@ -2483,6 +2482,8 @@ impl<'a> LayerProgram for Pass38<'a> {
         self.p.route(&mut self.branch, l, None)?;
         let key = port.key(at);
         let stream = self.p.c.gpu.stream();
+        // The gate·up of such a layer reads the ids themselves.
+        let fused = self.p.fuses(l);
         let s = &mut *self.p.s;
         let g = self.p.c.geo;
         if !self.p.card.hostless(l) {
@@ -2494,7 +2495,7 @@ impl<'a> LayerProgram for Pass38<'a> {
                 key,
             )?;
         }
-        if !self.p.card.has(l) {
+        if !self.p.card.has(l) || fused {
             return Ok(());
         }
         let p = Places {

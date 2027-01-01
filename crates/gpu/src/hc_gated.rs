@@ -89,9 +89,10 @@ use crate::gemm::{
     STAGE_FLOATS, STAGES, TileRows, bf16_mma_body, bf16_mma_launch, bf16_mma_tile, form_col,
     land_values, mma_launch_words, mma_tile_origin, store_refused,
 };
+use crate::host::bulk::Cells;
 use crate::linear::{sigmoid, silu};
 use crate::q8f32::{
-    Bf16Words, Q8F32Kernels, RowValues, f32_lane_partial_1col, f32_lane_partials_view,
+    Bf16Words, LANE_UNROLL, Q8F32Kernels, RowValues, f32_lane_partial_1col, f32_lane_partials_view,
     gemv_lane_sums, q8_0_lane_partials_mcol,
 };
 use crate::tensor::{DeviceTensor, Window, WindowMut, check_alignment};
@@ -107,9 +108,12 @@ use cuda_device::{
 use cuda_host::cuda_module;
 use gguf::quant::GgmlType;
 use runtime::hc_gated::card::{DOWN_WARPS, NORM_THREADS, NORM_WARPS};
-use runtime::hc_gated::{Geometry, HcRefused, INSTANCES, MAX_COLS, Sizes};
+use runtime::hc_gated::{
+    Geometry, HcRefused, INSTANCES, MAX_COLS, MixForm, Sizes, may_go_ahead, mix_form,
+};
 use std::sync::Arc;
 
+pub mod ahead;
 mod enter;
 
 /// Streams of the instances these kernels are built for.
@@ -196,8 +200,11 @@ const UP_LANE_WORDS_256: usize = 2;
 const _: () = assert!(UP_WORDS == 80 && UP_LANE_WORDS * 32 >= UP_WORDS && UP_WORDS > 64);
 const _: () = assert!(UP_WORDS_256 == 64 && UP_LANE_WORDS_256 * 32 == UP_WORDS_256);
 const _: () = assert!(RANK.is_multiple_of(32) && RANK_256.is_multiple_of(32));
-/// Columns one walk of a BF16 up row takes.
-const UP_GROUP: usize = 4;
+/// Chunks of 32 values of a BF16 up row, for the wider rank.
+const UP_CHUNKS: usize = RANK / 32;
+const _: () = assert!(RANK_256 <= RANK);
+// A BF16 down row is walked eight chunks a trip, with no tail.
+const _: () = assert!((runtime::hc_gated::HIDDEN_ALIGN as usize).is_multiple_of(32 * LANE_UNROLL));
 const _: () = assert!((runtime::hc_gated::HIDDEN_ALIGN as usize).is_multiple_of(UP_WARPS));
 
 /// Threads of a combine block, a value each.
@@ -631,22 +638,95 @@ unsafe fn down_row_bf16<const M: usize, const R: usize>(
     unsafe { down_row_end::<M, R>(f, (row, s, lane), fault, part) };
 }
 
-/// [`up_mix_value`] for a BF16 up in its words: each of the four up rows
-/// against each column of the bottleneck by the F32 core's lane walk over
-/// the widened values (lane `L` values `32t + L`, `t` up to `R/32`), then
-/// the butterfly and [`mix_col`]. The walk takes up to [`UP_GROUP`] columns
-/// at once, the lane's four values of step `t` against each of them, so a
-/// value is loaded once for the group and only the group's sums stay live;
-/// a column's multiply-adds keep their order in `t`.
+/// Lane `lane`'s values of hidden value `h`'s four BF16 up rows, widened:
+/// value `32t + lane` of stream `s`'s row at `[s][t]` for `t < R/32`, 0.0
+/// past it. Every word is loaded before the first is widened, so a warp waits
+/// for its rows once.
 ///
 /// # Safety
-/// `w` holds the up's `STREAMS·hidden` rows of `R` values two a word,
-/// otherwise [`up_mix_value`]'s contract.
+/// `w` holds the up's `STREAMS·hidden` rows of `R` values two a word, `h <
+/// hidden`, `lane < 32`.
 #[inline(always)]
 #[allow(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
+unsafe fn up_rows_bf16<const R: usize>(
+    w: &[u32],
+    (hidden, h, lane): (usize, usize, usize),
+) -> [[f32; UP_CHUNKS]; STREAMS] {
+    let mut q = [[0u32; UP_CHUNKS]; STREAMS];
+    for s in 0..STREAMS {
+        thread::__unroll_config::<0>();
+        for t in 0..UP_CHUNKS {
+            thread::__unroll_config::<0>();
+            if t < R / 32 {
+                // SAFETY: row s·hidden + h < STREAMS·hidden and 32t + lane <
+                // R: the value's word is inside the words.
+                q[s][t] = unsafe { *w.get_unchecked(((s * hidden + h) * R + 32 * t + lane) / 2) };
+            }
+        }
+    }
+    let mut v = [[0.0f32; UP_CHUNKS]; STREAMS];
+    for s in 0..STREAMS {
+        thread::__unroll_config::<0>();
+        for t in 0..UP_CHUNKS {
+            thread::__unroll_config::<0>();
+            if t < R / 32 {
+                // A row starts on a word (R is even), so the lane names the half.
+                v[s][t] = Bf16Words::widen(q[s][t], lane % 2 == 1);
+            }
+        }
+    }
+    v
+}
+
+/// Column `c`'s four lane partials: the rows' values `v` ([`up_rows_bf16`])
+/// against the column of the bottleneck `lo_s`, one fused multiply-add each
+/// in increasing `t`.
+///
+/// # Safety
+/// `lo_s` holds `(c + 1)·R` f32, `lane < 32`.
+#[inline(always)]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+)]
+unsafe fn up_col_bf16<const R: usize>(
+    v: &[[f32; UP_CHUNKS]; STREAMS],
+    lo_s: *const f32,
+    (c, lane): (usize, usize),
+) -> [f32; STREAMS] {
+    let mut x = [0.0f32; UP_CHUNKS];
+    for t in 0..UP_CHUNKS {
+        thread::__unroll_config::<0>();
+        if t < R / 32 {
+            // SAFETY: c·R + 32t + lane < (c + 1)·R: inside lo_s.
+            x[t] = unsafe { *lo_s.add(c * R + 32 * t + lane) };
+        }
+    }
+    let mut f = [0.0f32; STREAMS];
+    for t in 0..UP_CHUNKS {
+        thread::__unroll_config::<0>();
+        if t < R / 32 {
+            for s in 0..STREAMS {
+                thread::__unroll_config::<0>();
+                f[s] = f32::mul_add(v[s][t], x[t], f[s]);
+            }
+        }
+    }
+    f
+}
+
+/// [`up_mix_value`] for a BF16 up in its words: the four up rows read once
+/// for every column ([`up_rows_bf16`]), then column by column the F32 core's
+/// lane walk over them ([`up_col_bf16`]: lane `L` values `32t + L`, `t` up to
+/// `R/32`), the butterfly and [`mix_col`].
+///
+/// # Safety
+/// `w` holds the up's `STREAMS·hidden` rows of `R` values two a word,
+/// otherwise [`up_mix_value`]'s contract.
+#[inline(always)]
 unsafe fn up_mix_value_bf16<const M: usize, const R: usize>(
     w: &[u32],
     lo_s: *const f32,
@@ -655,38 +735,14 @@ unsafe fn up_mix_value_bf16<const M: usize, const R: usize>(
     fault: FaultSink,
     mixed: &mut DisjointSlice<f32>,
 ) {
+    // SAFETY: the words hold the up's rows, h < hidden and lane < 32.
+    let v = unsafe { up_rows_bf16::<R>(w, (hidden, h, lane)) };
     let mut mine = [0.0f32; STREAMS];
-    for g in 0..M.div_ceil(UP_GROUP) {
-        let mut f = [[0.0f32; STREAMS]; UP_GROUP];
-        for t in 0..(R / 32) {
-            thread::__unroll_config::<0>();
-            let mut v = [0.0f32; STREAMS];
-            for s in 0..STREAMS {
-                thread::__unroll_config::<0>();
-                // SAFETY: row s·hidden + h < STREAMS·hidden and 32t + lane <
-                // R: inside the words.
-                v[s] = unsafe { Bf16Words(w).at((s * hidden + h) * R + 32 * t + lane) };
-            }
-            for j in 0..UP_GROUP {
-                thread::__unroll_config::<0>();
-                let c = g * UP_GROUP + j;
-                if c < M {
-                    // SAFETY: c < M and 32t + lane < R: inside lo_s.
-                    let x = unsafe { *lo_s.add(c * R + 32 * t + lane) };
-                    for s in 0..STREAMS {
-                        thread::__unroll_config::<0>();
-                        f[j][s] = f32::mul_add(v[s], x, f[j][s]);
-                    }
-                }
-            }
-        }
-        for j in 0..UP_GROUP {
-            thread::__unroll_config::<0>();
-            let c = g * UP_GROUP + j;
-            if c < M {
-                keep_sums(&f[j], lane == c, &mut mine);
-            }
-        }
+    for c in 0..M {
+        thread::__unroll_config::<0>();
+        // SAFETY: c < M, whose M·R values lo_s holds.
+        let f = unsafe { up_col_bf16::<R>(&v, lo_s, (c, lane)) };
+        keep_sums(&f, lane == c, &mut mine);
     }
     if lane < M {
         // SAFETY: lane < M, so this fn's contract is mix_col's for column lane.
@@ -1769,6 +1825,13 @@ pub enum Before<'a> {
     /// The previous site's combine: `res += wgt · y` per stream, `wgt` the
     /// scratch's, written by the previous inject site's mix.
     Combine { y: &'a DeviceBuffer<f32> },
+    /// [`Before::Combine`] of a mix that goes on with the previous mix's rows
+    /// from row `row` alone: its column `c` takes the weights that mix left
+    /// for row `row + c`, `y` and the streams those of its own columns.
+    CombineFrom {
+        y: &'a DeviceBuffer<f32>,
+        row: usize,
+    },
     /// The first layer's streams: every stream a copy of `y` (the token's
     /// embedding).
     Init { y: &'a DeviceBuffer<f32> },
@@ -1924,6 +1987,15 @@ pub(crate) fn refused(what: &'static str, e: HcRefused) -> GpuError {
     GpuError::shape(what, e.to_string())
 }
 
+/// The refusal of [`Before::CombineFrom`] by a mix that reads the combine
+/// weights from the scratch's first row alone.
+pub(crate) fn from_row(what: &'static str, row: usize) -> GpuError {
+    GpuError::shape(
+        what,
+        format!("a combine from row {row}: this mix reads the weights from row 0"),
+    )
+}
+
 /// The checks both arms' mixes run before their first launch, named `what`:
 /// the streams, the sub-layer's input `y` (when `before` reads one) and the
 /// mixed output hold the `z` of their columns, and the site's weights are
@@ -1991,6 +2063,18 @@ pub(crate) fn check_mix(
 pub struct HcGatedKernels {
     module: hc_kernels::LoadedModule,
     enter: enter::EnterKernels,
+    ahead: ahead::AheadKernels,
+    /// [`takes_ahead`] of the device.
+    takes_ahead: bool,
+}
+
+/// Whether the mixes of two columns or more run [`MixForm::Ahead`] on `ctx`'s device ([`may_go_ahead`] of
+/// `BLOOMERY_HC_AHEAD`, this build and the device). Load-time only.
+pub(crate) fn takes_ahead(ctx: &CudaContext) -> Result<bool, GpuError> {
+    let what = "hc_gated::takes_ahead";
+    let asked = bloomery_levers::hc_ahead().map_err(|e| GpuError::plan(what, e))?;
+    let own_memory = !crate::raw_device_integrated(ctx.cu_device())?;
+    may_go_ahead(asked, cfg!(bloomery_grid_wait), own_memory).map_err(|e| GpuError::plan(what, e))
 }
 
 impl HcGatedKernels {
@@ -2000,29 +2084,54 @@ impl HcGatedKernels {
         // the module above; the launchers check its launch contracts.
         let module = unsafe { crate::shared_module!(hc_kernels, ctx)? };
         let enter = enter::EnterKernels::load(ctx)?;
-        Ok(HcGatedKernels { module, enter })
+        let ahead = ahead::AheadKernels::load(ctx)?;
+        Ok(HcGatedKernels {
+            module,
+            enter,
+            ahead,
+            takes_ahead: takes_ahead(ctx)?,
+        })
     }
 
     /// Enqueue one site's mix over `m` columns: the norm (after `before`),
     /// the down, the up and mean — three launches in order on `stream`. An
     /// inject site (weights with an inject) also leaves its combine weights
     /// in the scratch for the next site's [`Before::Combine`]; the head (no
-    /// inject) leaves them as they were. Asynchronous, allocation-free,
-    /// capturable.
+    /// inject) leaves them as they were. In the form [`mix_form`] names for the
+    /// site on this device. Asynchronous, allocation-free, capturable.
     pub fn enqueue_mix(&self, stream: &CudaStream, a: MixArgs<'_>) -> Result<(), GpuError> {
+        let has = HcGatedKernels::goes_ahead(a.scratch.geo, a.w.down, a.w.up);
+        self.enqueue_mix_in(stream, mix_form(self.takes_ahead && has, a.m), a)
+    }
+
+    /// [`HcGatedKernels::enqueue_mix`] in the form `form`, the same bits in
+    /// either. [`MixForm::Ahead`] is refused by name at a site
+    /// [`HcGatedKernels::goes_ahead`] does not take.
+    pub fn enqueue_mix_in(
+        &self,
+        stream: &CudaStream,
+        form: MixForm,
+        a: MixArgs<'_>,
+    ) -> Result<(), GpuError> {
         let what = "hc_gated::enqueue_mix";
+        if form == MixForm::Ahead {
+            return self.enqueue_ahead_mix(what, stream, a);
+        }
         let geo = a.scratch.geo;
         let m = geo.cols(a.m).map_err(|e| refused(what, e))?;
-        let (y, combine, init) = match a.before {
-            Before::Plain => (None, 0u32, 0u32),
-            Before::Combine { y } => (Some(y), 1, 0),
-            Before::Init { y } => (Some(y), 0, 1),
+        let (y, combine, init, row) = match a.before {
+            Before::Plain => (None, 0u32, 0u32, 0),
+            Before::Combine { y } => (Some(y), 1, 0, 0),
+            Before::CombineFrom { y, row } => (Some(y), 1, 0, row),
+            Before::Init { y } => (Some(y), 0, 1, 0),
         };
-        check_mix(what, (geo, geo.sizes(m)), (a.res.len(), y, &*a.mixed), &a.w)?;
+        let z = geo.sizes(m);
+        check_mix(what, (geo, z), (a.res.len(), y, &*a.mixed), &a.w)?;
         let hidden = launch_u32(what, "hidden", geo.d())?;
         let mu = launch_u32(what, "m", m)?;
         let inject = u32::from(a.w.inject.is_some());
         let s = &mut *a.scratch;
+        let wgt = Window::<f32>::of(&s.wgt, row * geo.s() * size_of::<f32>(), z.wgt)?;
         let prep = self.module.prepare_hc_gated_norm_4(LaunchConfig1D::new(
             launch_u32(what, "norm grid", STREAMS * m)?,
             NORM_THREADS as u32,
@@ -2034,7 +2143,7 @@ impl HcGatedKernels {
             stream,
             &prep,
             y.unwrap_or(a.w.gamma),
-            &s.wgt,
+            &wgt,
             a.w.gamma,
             hidden,
             a.eps,
@@ -2045,6 +2154,7 @@ impl HcGatedKernels {
             a.res,
             &mut s.xn,
         )?;
+        drop(wgt);
         let grid = down_q8_blocks(geo.r()) + if inject == 1 { DOWN_INJ_BLOCKS } else { 0 };
         let cfg = LaunchConfig1D::new(launch_u32(what, "down grid", grid)?, DOWN_THREADS, 0);
         let inj_buf = match a.w.inject {
@@ -3233,16 +3343,33 @@ impl HcWideScratch {
         cols: usize,
         bf16_xn: bool,
     ) -> Result<HcWideScratch, GpuError> {
+        HcWideScratch::of(stream, &mut Cells::own(stream), geo, cols, bf16_xn)
+    }
+
+    /// [`HcWideScratch::new`]'s scratch from `cells`, which a room's other scratches may hold
+    /// between two mixes: each mix writes what it reads there first. The combine weights alone, a
+    /// mix's word to the next one, are an allocation of their own.
+    pub(crate) fn of(
+        stream: &CudaStream,
+        cells: &mut Cells<'_>,
+        geo: Geometry,
+        cols: usize,
+        bf16_xn: bool,
+    ) -> Result<HcWideScratch, GpuError> {
         let z = geo.sizes(cols);
+        let act = |cells: &mut Cells<'_>, k: usize| match cells.room() {
+            Some(room) => GemmAct32::cut(room, cols, k),
+            None => GemmAct32::new(stream, cols, k),
+        };
         Ok(HcWideScratch {
-            xn: DeviceBuffer::zeroed(stream, if bf16_xn { z.xn.div_ceil(2) } else { z.xn })?,
-            xq: GemmAct32::new(stream, cols, geo.wide())?,
-            down: DeviceBuffer::zeroed(stream, z.lo + z.wgt)?,
-            lo: DeviceBuffer::zeroed(stream, z.lo)?,
-            lo_words: DeviceBuffer::zeroed(stream, z.lo / 2)?,
-            lo_refused: DeviceBuffer::zeroed(stream, cols)?,
-            loq: GemmAct32::new(stream, cols, geo.r())?,
-            g: DeviceBuffer::zeroed(stream, z.xn)?,
+            xn: cells.take(if bf16_xn { z.xn.div_ceil(2) } else { z.xn })?,
+            xq: act(cells, geo.wide())?,
+            down: cells.take(z.lo + z.wgt)?,
+            lo: cells.take(z.lo)?,
+            lo_words: cells.take(z.lo / 2)?,
+            lo_refused: cells.take(cols)?,
+            loq: act(cells, geo.r())?,
+            g: cells.take(z.xn)?,
             wgt: DeviceBuffer::zeroed(stream, z.wgt)?,
             cols,
             geo,
@@ -3362,6 +3489,7 @@ impl HcWideKernels {
         let (y, combine, init) = match a.before {
             Before::Plain => (None, 0u32, 0u32),
             Before::Combine { y } => (Some(y), 1, 0),
+            Before::CombineFrom { row, .. } => return Err(from_row(what, row)),
             Before::Init { y } => (Some(y), 0, 1),
         };
         check_mix(what, (geo, z), (a.res.len(), y, &*a.mixed), &a.w)?;
@@ -3728,6 +3856,63 @@ mod tests {
         let x = f32::from_bits(0x3f80_0001);
         let gate = f32::from_bits(0x3f7f_fffe);
         assert_eq!(mix_step(-1.0, x, gate, 1).to_bits(), 0xa880_0000);
+    }
+
+    /// The BF16 up walk ([`up_rows_bf16`], [`up_col_bf16`]) at rank `R` against the plain loop:
+    /// each lane's partial of each of the four rows, one fused multiply-add a chunk of 32 in
+    /// increasing order, bit for bit in every column.
+    fn up_walk_is_the_plain_loop<const R: usize>() {
+        let mut state = 0x2545_f491u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        let (hidden, h) = (3, 1);
+        // Values over five binades of both signs, so a sum taken in another order rounds
+        // differently.
+        let bits: Vec<u32> = (0..STREAMS * hidden * R)
+            .map(|_| {
+                let r = next();
+                (r & 1) << 15 | (125 + (r >> 1) % 5) << 7 | (r >> 8) & 127
+            })
+            .collect();
+        let words: Vec<u32> = bits
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[low, high]| low | high << 16)
+            .collect();
+        let lo: Vec<f32> = (0..8 * R)
+            .map(|_| {
+                let r = next();
+                f32::from_bits((r & 1) << 31 | (125 + (r >> 1) % 5) << 23 | next() >> 1)
+            })
+            .collect();
+        for lane in 0..32 {
+            // SAFETY: the words hold STREAMS·hidden rows of R values, h < hidden.
+            let v = unsafe { up_rows_bf16::<R>(&words, (hidden, h, lane)) };
+            for c in 0..8 {
+                // SAFETY: lo holds eight columns of R values.
+                let got = unsafe { up_col_bf16::<R>(&v, lo.as_ptr(), (c, lane)) };
+                let want: [f32; STREAMS] = core::array::from_fn(|s| {
+                    (lane..R).step_by(32).fold(0.0f32, |f, i| {
+                        let w = f32::from_bits(bits[(s * hidden + h) * R + i] << 16);
+                        w.mul_add(lo[c * R + i], f)
+                    })
+                });
+                assert_eq!(
+                    got.map(f32::to_bits),
+                    want.map(f32::to_bits),
+                    "rank={R} lane={lane} column={c}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_bf16_up_walk_adds_a_rows_chunks_in_order() {
+        up_walk_is_the_plain_loop::<RANK>();
+        up_walk_is_the_plain_loop::<RANK_256>();
     }
 
     #[test]

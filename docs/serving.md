@@ -25,18 +25,19 @@ bloomery-serve -m /path/to/Qwen3.8-Flash-Next-FP4-Local               # serve a 
 picks the seat, the engine of that model family; the [README's Use table](../README.md#use) lists them. `--model
 <seat>` names the seat yourself, and `bloomery-serve --model <seat> --help` prints the flags that seat takes.
 
-**An Engram file of its own.** Some DeepSeek-V4.1 sets keep the Engram tables, which the model looks rows up in as it
-runs, in a file beside the shards; ISTA-DASLab's GSQ-RCO builds share one. Download it with the shards and `-m` is enough:
+**An Engram file of its own.** Some DeepSeek-V4.1 and Hy4.1-Flash sets keep the Engram tables (Hy4's n-gram table), which
+the model looks rows up in as it runs, in a file beside the shards; ISTA-DASLab's GSQ-RCO builds of a model share one.
+Download it with the shards and `-m` is enough:
 
 ```sh
 bloomery-serve -m /models/v41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf   # the tables lie beside it
 bloomery-serve -m <first shard> --ple /data/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf    # the tables lie elsewhere
 ```
 
-`--ple FILE`, llama.cpp's flag, names the file; `BLOOMERY_V41_ENGRAM` is the same setting as a variable, and naming two
-different files with them is refused, as is a path that is no file, before anything is downloaded. With neither, the start takes the file the model's header names, or the one GGUF
-beside the first shard that holds the model's tables. Two that fit, and none, are refused by name; the second says what to
-download. A file of another checkpoint, row count or row width is refused, and so is `--ple` for a model that holds its
+`--ple FILE`, llama.cpp's flag, names the file on both seats; `BLOOMERY_V41_ENGRAM` is the same setting as a variable for
+V4.1, and naming two different files with them is refused, as is a path that is no file, before anything is downloaded.
+With neither, the start takes the file the model's header names, or the one GGUF beside the first shard that holds the
+model's tables. Two that fit, and none, are refused by name; the second says what to download. A file of another checkpoint, row count or row width is refused, and so is `--ple` for a model that holds its
 own tables. The checkpoint is told by the names the two files state, a date such as 1214 among them, since the tables of
 two checkpoints have one shape: where either file states no name, the file is taken. An `engram tables:` line names the file the start took. `--hf` downloads the shards and
 not this file. The tables stay on the drive and their rows are read as they are needed, so put the file on an NVMe drive.
@@ -121,9 +122,11 @@ draw is the plain one; the `samplers` echoed in `generation_settings` then lacks
 with `adaptive_p` is a 400 (the sampler is not implemented). Mirostat replaces the chain and ignores the others, as in
 llama.cpp. A request that sets none of these draws the ids it drew before they existed; with one on, the draw reads the
 whole logits row (one row copy per token). A drafted request draws the same ids as an undrafted one of the same seed.
-Three exceptions, where a text can part from the undrafted one, greedy ones too. DFlash 2 on Muse Glimmer 1.5 verifies its rows
+Four exceptions, where a text can part from the undrafted one, greedy ones too. DFlash 2 on Muse Glimmer 1.5 verifies its rows
 together, and a sum over several rows rounds otherwise than a step's own (several busy slots of that model do the same without a
-draft, section 3). The other two are on the Qwen3.8 seat. DFlash 2 on Qwen3.8 and
+draft, section 3). A dense `qwen35` file (Qwen3.8-27B) that drafts two ids a round or more verifies its rows on BF16
+tensor cores by default (`BLOOMERY_QWEN35_TILE`, section 9.3); `off` keeps the
+plain text. The other two are on the Qwen3.8 seat. DFlash 2 on Qwen3.8 and
 Qwen4-35B-A3B runs the prompt's last id as a step of its own, where the plain and the MTP loads read it with the rest of the prompt: that
 row is rounded another way. And a Qwen4-35B-A3B GGUF that drafts by DFlash 2 runs its short passes' Q8_0 products over BF16 rows,
 where the plain and the MTP loads run them over f32 rows (`BLOOMERY_QWEN38_NARROW`; the load prints `load dense=bf16` or `f32`): the rows a draft's
@@ -310,7 +313,7 @@ and for a call that holds an image, the prompt runs in one call.
 | Seat | A part holds | The other streams wait for |
 |---|---|---|
 | Qwen3.8 (no `--mmproj`) | 4,096 ids | under 3 s |
-| DeepSeek-V4.1 | one pass of its long prompts: 16,384 ids, or 8,192 where the card lends less room | 6 s (10 s in one call) |
+| DeepSeek-V4.1 | one pass of its long prompts: 16,384 ids, or where the card lends less room 8,192, and 4,096 or 2,048 on a file whose passes start there | 6 s (10 s in one call) |
 | Ling 3.3 | 16,384 ids | 13 s (25 s in one call) |
 | GLM-5.3 (`--model glm`), MiMo-V2 (`--model mimo2`) | 1,024 ids (two groups of 512) | GLM about 5 s |
 | Qwen3, Qwen3.6 and Qwen4 with every expert on the card | 4,096 ids | Qwen4-35B 0.3 s |
@@ -362,12 +365,36 @@ suite; Inkling 2 Mini UD-Q4_K_XL on an RTX 5090). `BLOOMERY_DRAFT` chooses the d
 
 | `BLOOMERY_DRAFT` | What drafts |
 |---|---|
-| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); on Hy4.1-Flash, its DFly2.1 draft where the folder is beside the model; on Ling-3.3-flash, its DSpark draft where the file is beside the model; no draft on V4.1 |
+| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); on Hy4.1-Flash, its DFly2.1 draft where the folder is beside the model; on Ling-3.3-flash, its DSpark draft where the file is beside the model; on a Muse Glimmer 1.5 GGUF file, its DFlash 2 draft where the file is beside the model; on V4.1, its DSpark draft where the file is beside the model and takes no expert's room on the cards |
 | `mtp` | the MTP draft, kept on whatever the context |
 | `off` | nothing |
-| `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target; on Hy4.1-Flash, its DFly2.1 draft beside the model; on Ling-3.3-flash, its DSpark draft (`--draft-model`, or a `dspark-*.gguf` beside the model) |
+| `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it, else the one `dspark-*.gguf` beside the model); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target; on Hy4.1-Flash, its DFly2.1 draft beside the model; on Ling-3.3-flash, its DSpark draft (`--draft-model`, or a `dspark-*.gguf` beside the model); on Muse Glimmer 1.5, its DFlash 2 draft (`BLOOMERY_DSPARK_MODEL`, a GGUF file or the NVFP4 assistant folder, or the one DFlash GGUF beside the model) |
 | `lookup` | the n-gram lookup draft (Qwen3.8, Hy4-Flash, Hy4.1-Flash and Ling-3.3-flash, and on the qwen3 seat a whole-card verifying load) |
 | `recall` | the recall draft: the ids that followed the longest earlier match of the context's tail (Inkling 2's whole-card load, and on the qwen3 seat a whole-card verifying load); no file |
+
+**The draft beside a Muse Glimmer 1.5 file.** The published `dflash-*.gguf` in the model file's folder drafts with no
+word said; its header, not its name, says it is this model's draft. It serves one slot beside a trunk the card holds
+whole. Where the start asks for something else (`--parallel` above 1 or `auto`, `--host-layers` above 0,
+`BLOOMERY_PREFILL=steps`), where the card holds the trunk only without it, and where two drafts or another model's lie
+there, the seat runs plain steps and a `draft unset draft=off` record says why. `BLOOMERY_DRAFT=dspark` refuses those
+starts by name instead, and `BLOOMERY_DRAFT=off` leaves the draft out.
+
+**The draft beside a V4.1 file.** V4.1 Flash's DSpark draft is a file of its own, `dspark-*.gguf` (8.5 GB) in
+[ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF).
+In the model file's folder it is found with no word said; its header, not its name, says it is this model's draft:
+
+```
+hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "dspark-*" --local-dir <the model's folder>
+```
+
+It scores its proposals with the target's own `output.weight`, whatever type that is in. Unset, it drafts where it takes no
+expert's room: on a card of its own (`BLOOMERY_DSPARK_CARD`). On the target's card its 8 GB leave a third of the experts there to the host,
+and a round then costs what it saves, so plain steps are the default (`BLOOMERY_DRAFT=dspark` drafts all the same). It serves one slot. Beside `--parallel` above 1 or `auto`, a served image encoder (one found beside the model too: `--no-mmproj` leaves it
+out) or a route trace,
+where the draft leaves a slot half the context or less or the cards fewer experts, and where two drafts or another model's lie there, the seat runs
+plain steps and a `draft unset draft=off` or `draft yield` record says why; a start with no draft file prints the first
+with where to get one. `BLOOMERY_DRAFT=dspark` refuses those starts by name instead, and `BLOOMERY_DRAFT=off` leaves the
+draft out.
 
 **The yield rule (Qwen3.8, GLM-5.3 and the qwen3 seat).** Unset, the MTP draft yields to the context. It goes off when the plan with it leaves a slot half
 the positions of the plan without it or fewer, or holds no context at all, a set `--ctx-size` included. A `draft
@@ -377,7 +404,27 @@ draft's card bytes (the layer's weights, one attention layer's K/V a position, t
 verdict of a dense file and of a routed one, so the contexts the rule compares are the ones each load opens with. The draft also goes off under
 `--place gate` and with stores shorter than one window. On Qwen3.8 it also goes off on a plan that pages experts from
 NVMe (section 5.4) and on a checkpoint folder without the MTP layer. Each prints a `load draft=off` record with the
-reason, never a refusal.
+reason, never a refusal. A next-token layer, an embedding or an `output` of a type the draft does not read turns it off the
+same way: the record names the tensor and the model serves without the draft (`BLOOMERY_DRAFT=mtp` on such a file stops the
+load instead).
+
+**Which rows the draft scores (Qwen3.8 and Qwen4).** The MTP draft borrows the model's own `output` in every type the seat's
+head runs. On a Q8_0, BF16, MXFP8, Q6_K, Q5_K, Q4_K or IQ4_XS one it can score a list of the rows instead of all of them
+(`BLOOMERY_MTP_HEAD_ROWS`), which costs a draft less; unset, a model of Qwen3.8's tokenizer takes the list that ships with
+the engine: 76,000 rows, or that list and every id below 100,000 (132,956 rows, the word `wide`) over a Q5_K, Q4_K or
+IQ4_XS `output`. A draft ends at an id outside its list, and the 76,000 rows leave out about one id in ten of a technical
+English answer, so try `wide` where a file's drafts stop early. On any other type the draft scores the whole vocabulary: a
+list you name is refused by name, and unset the load's `mtp head` record says `from=whole-output`. An answer's tokens are
+the same either way.
+
+A draft in a layer of its own (Qwen3.8-Flash-Next, Qwen4) does not read all 76,000 rows for every text. It scores the 45,829
+that English, code and Korean use, and goes to the 76,000 once 8 of a conversation's last 64 ids are outside them, as
+Chinese and Japanese are after 10 to 20 ids, most often inside the prompt. It comes back the same way. Each of the two lists
+also holds the last 1,024 ids the conversations used and the list lacked, so a rare word is missed once. Each slot has its own
+list, and a round that drafts for several slots at once scores the longer one if any of them needs it. The load line says
+`head=rows=46853/77024` and the `mtp head` record `lead=45829`. A card with no memory left for the longer list's captured
+walks stays on the shorter one until a conversation starts over, and the log says so. To score one list and nothing else, give
+its path, in a checkout of this repository `BLOOMERY_MTP_HEAD_ROWS=crates/model/data/mtp-head-rows-qwen38-cjk-76000.txt`.
 
 **The draft's store grows with the sequence (Qwen3.8).** The MTP draft keeps its own K/V store, backed with card pages as a
 sequence's positions grow, past what the load backed. A request whose draft store the card cannot give pages for does
@@ -574,6 +621,18 @@ between steps. A prompt call streams its hottest host experts onto the card, so 
 with `--place` unset, `a` or `bp`. On Qwen3.8 a call that arrives once decode has routed experts of its own puts the
 pool back where it found it at its end, so a long prompt does not reset the placement its reply decodes from.
 
+A Qwen3.8 or Qwen4 file (architecture word `qwen4exp`) with experts in host memory moves them by a faster rule than the
+other families (`eager-p0-s1`, unset): Qwen3.8-Flash-Next, and Qwen4 on a card too small for all of its experts. The rule
+plans after every pass, at most 48 experts and 200 MB of them, its experts are on the card one pass later, and it
+remembers what earlier requests used. Replayed over Flash-Next's own routes at 12,665 card experts, the card holds 93 to
+94 % of what a pass reads, against 87 to 88 % under `BLOOMERY_RESIDENCY=mid-p0-s1`, the rule of most other families, which
+brings the earlier one back [derived]. A plan that reads experts from the drive keeps `mid-p0-s1`.
+
+The same files leave more of the card to experts in three ways. Their dense weights share one allocation, where a small one
+would take a 2 MiB page of its own. A layer's parts use one scratch room in turn. And the token embedding stays in host
+memory where that seats more experts on the card (a file that uses the embedding as its head keeps it on the card). Of
+these files, only Qwen3.8-Flash-Next was measured with the rule and the three changes.
+
 Residency makes tokens depend on history: section 12 says how, and `BLOOMERY_RESIDENCY=off` gives repeatable tokens at
 its cost in speed. `POST /residency/reset` returns to the load's placement.
 
@@ -606,32 +665,42 @@ the picks are not the file's own. Set `BLOOMERY_ROUTE_RESIDENT_BONUS` for a stri
 By kind of text 0.3 read 0.017 on code, 0.046 on English and 0.036 on Korean, where 90.2 % of the first picks are the same. The older
 `bq3km` file loses more: its perplexity rose 7.1 % at 0.3 and 1.5 % at 0.2 (`docs/research/route-dials.md`). A pyramid file
 (`PyramidB`) keeps its own bonus, 0.15 on the first routed layer to 0.70 on the last. Beside an expert tier card
-(`--place bp`) the unset bonus is 0.1. A load with a draft takes none, and a card that holds every expert picks what it
-would without it.
+(`--place bp`) the unset bonus is 0.1. A load with a draft takes the same bonus, and a card that holds every expert picks
+what it would without it. V4.1's DSpark draft takes room from the experts, and the bonus favours the ones the card
+still holds, so its text can part from a start without the draft; at `BLOOMERY_ROUTE_RESIDENT_BONUS=0` neither load's
+picks depend on what the card holds. The table was measured without a draft.
 
 Ling 3.3 Flash takes no bonus unless you set one, because its answers move much more. Against the file's own routing, over 1,020
 positions of each text, 0.05 read a KL of 0.100 on Korean (the same first pick at 91.9 %) and 0.237 on code (81.6 %), where the
 perplexity rose 16.6 %. On code 0.1 read 0.438.
 
-**A long prompt in one pass** (V4.1, on by default). A text prompt of 8,192 ids or more is read layer by layer over up to 16,384 rows at
-once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. Behind a server with nothing set, on
+**A long prompt in one pass** (V4.1, on by default). A text prompt of 2,048, 4,096 or 8,192 ids or more, by how many bytes of the file's
+experts the card leaves to the host (one id for each 50 MB; the load prints the number), is read layer by layer over up to 16,384 rows at once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. Behind a server with nothing set, on
 one RTX 5090, a 16K prompt of the 1214 file with its r8 sidecar read at 1,401 and 1,422 tok/s against 587 and 594, and an
-8K one at 835 and 943 against 472 and 507; the 128 ids after the 8K prompt came at 42 and 49 tok/s against 47 and 55 ([numbers](numbers.md)). A
-pass from 4,096 ids on was slower with the decode after it counted, so an unset lever leaves those to the groups. A shorter call and one with media run in groups of 512 rows as before.
+8K one at 835 and 943 against 472 and 507; the 128 ids after the 8K prompt came at 42 and 49 tok/s against 47 and 55 ([numbers](numbers.md)). A pass
+reads much the same experts for a short prompt as for a long one, so a file of large experts pays for it later: on that one, 234 GB of experts off the
+card, a pass at 4,096 ids was slower with the decode after it counted, so it starts at 8,192. The 1214 `IQ1_M` file leaves 90 GB and starts at 2,048,
+which took 2.55 s against 6.37 in groups; 4,096 took 3.75 against 10.55. A pass reads more of the experts on the card, whose sums round otherwise than the CPU's, so an
+answer may differ in its last bits and then in its words; `BLOOMERY_PREFILL_BULK=off` keeps every prompt in the groups. A shorter call and one with media run in groups of 512 rows as before.
 The card room is lent by the experts' slots for the call and given back at its end, so a server that never sees a long prompt keeps its
 card experts. A K/V that has grown past its floor holds some of those slots, so each call plans its room over what is left: a pass of
-16,384 rows, or of 8,192 where the slots lend less, or the groups where they lend too little for that. While another slot
+16,384 rows, or where the slots lend less of 8,192, and of 4,096 and 2,048 on a file whose passes start there, or the groups where they lend too
+little for the least of those. While another slot
 is generating or reading a long prompt, a prompt of more than one pass runs a pass at a time between the rounds
 (section 3), and each pass borrows its room and gives it back. The load's report
-prints the choice and the room (`bulk prompt pass: …`), and each prompt call prints how it ran and why. The first call that takes a pass
-also makes host memory for it, once, and the load keeps it (1,497,563,136 B at 16,384 rows). The plan counts it like the K/V's growth: experts
-the host's room holds only until then stay in RAM until that call, which gives up as many bytes as it makes while the K/V is inside its floor. Experts the plan leaves on the disk are read ahead of the pass, two layers from the
+prints the choice and the room (`bulk prompt pass: …`), and each prompt call prints how it ran and why. A pass whose
+memory cannot be made goes off until the server ends and says so once: `bulk prompt pass: off from this call on (…)`. A pass
+also keeps host memory (1,497,563,136 B at 16,384 rows), which the plan counts like the K/V's growth. Where the host's room holds it beside every
+expert the plan leaves there, the load makes its pinned part, so the first long prompt does not wait for it. Where some of those experts fit only
+until then, they stay in RAM until the first call that takes a pass, which gives up as many bytes as it makes while the K/V is inside its floor.
+The last pass of a prompt also starts the card's choice of experts for the answer, a layer at a time behind its last read, so those copies cross
+the link while the later layers run. Experts the plan leaves on the disk are read ahead of the pass, two layers from the
 card's; the call's second line prints the bytes and how long the copies still waited for them.
 `BLOOMERY_PREFILL_BULK=<rows>` sets the most rows (a multiple of 512, up to 65,536), takes prompts and passes from 2,048 on, makes that host
 memory at the load, and refuses by name a load that cannot run the pass; `off` turns it off. Unset, a load that cannot lend its slots runs without the pass and says why:
 `BLOOMERY_RESIDENCY=off` or an unset residency that resolves to `off`, an expert tier card (`--place bp`), and routed experts of a type the pass does not
-read, named with the first such tensor. It reads the K-quants from Q3_K to Q6_K and the I-quants (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS), each
-layer's gate, up and down in a type of its own; Q8_0, IQ4_NL, NVFP4 and MXFP4 experts are read in the groups.
+read, named with the first such tensor. It reads the K-quants from Q2_K to Q6_K and the I-quants (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) and Q1_0, each
+layer's gate, up and down in a type of its own; Q8_0, IQ4_NL, Q2_0, NVFP4 and MXFP4 experts are read in the groups.
 
 **How a Hy4 prompt's attention runs.** `BLOOMERY_PROMPT_ATTENTION` takes one of two words, for Hy4-Flash and Hy4.1-Flash prompts only.
 `rows`, the default, is one launch over whole key rows on the tensor cores. `segments` runs the launches a decode step runs, and
@@ -676,9 +745,21 @@ llama-server's `-1` (no limit) is refused: the cache is host memory beside the l
   restores.
 - The qwen3 seat keeps only the longest prefix the live slot holds and runs no saved prompt cache. For Qwen3.5 and
   Qwen3.6, when the vocabulary and chat template both carry `<|im_start|>`, it cuts prompt calls at message starts, so
-  a shared system prompt stays in the live slot for another question.
-- Saving runs off the request path. `timings.cache_ms` and `/metrics`' `prompt_cache_seconds_total` count the cache's
-  work.
+  a shared system prompt stays in the live slot for another question. A cut adds a call, so a shorter system prompt is
+  read again with each question instead: one under 400 tokens, there and on the Qwen4 and Qwen3.8-Flash-Next
+  seat, which cuts the same way. Questions in a row that share one get the cut once they have read
+  that many of its tokens again.
+- Saving runs off the request path on the seats with a copy stream of their own (Qwen3.8, GLM-5.3, MiniMax-M3, Muse Spark,
+  Muse Glimmer, Mistral Large 4, Mistral 5): a finished request's state is copied as the server goes on, into host memory the
+  load pins for it, all of `--cache-ram` at once. Muse Glimmer pins more beside it, which the budget does not count: a copy
+  of the window rings a slot, and one of a DFlash2 draft's context, as the last prompt left them, which the next turn goes
+  back to. A request that starts another conversation waits for what is left of the state's
+  copy on the card; the state's checkpoints, which are in host memory already, are copied beside it and not waited for. One
+  that goes on with the same conversation on Muse Glimmer and Mistral 5 waits at most for the copy's front, the parts the
+  conversation writes again (Muse Glimmer's window rings, 102 MB, and the rows of the last reply; Mistral 5's convolution
+  rings and recurrent states), and runs beside the rest. On the other seats (V4.1, MiMo, GLM-5.4, Ling-3.3-flash, Hy4), and
+  on Muse Glimmer with `--host-layers`, the request that takes the slot waits for the copy. `timings.cache_ms` and
+  `/metrics`' `prompt_cache_seconds_total` count the cache's work on a request's path, waits included.
 - A finished request's state is not saved when the wait the save would cost the next request is worth more than reading
   the state's last rows again. This is a bulk job's shape, one long prefix and many short items, where the cache already
   restores all of each item's state but its few last rows and the next item waits for a copy nobody will read (measured
@@ -690,19 +771,20 @@ llama-server's `-1` (no limit) is refused: the cache is host memory beside the l
   does not restore, and
   `avoided > 1.1 × reread`, where `reread` is those rows times the cost of a prompt row (the time over the rows of the
   slot's last eight prompts of 32 rows or more) and `avoided` is the wait the skipped copy would have cost the next
-  request: the copy's time (the snapshot's bytes at the rate of the last copy) less the gap to that request where the
-  copy runs on the card's copy stream, the whole copy's time where the request would wait for it on its own path. The
-  gap is the median of the slot's last three gaps from a request's end to the next arrival, 0 with a request already
-  queued. The read is priced as certain, as if the state were asked for again, and the cost of a row carries a call's
+  request: where the copy runs on the card's copy stream, the time it keeps that request waiting (until the slot is read,
+  at the rate of the last copy; the last copy's front where the slot's last request went on with its conversation and the
+  seat's copies have one) less the gap to that request; the whole copy's time where the request would wait for it on its
+  own path. The gap is the median of the slot's last three gaps from a request's end to the next arrival, 0 with a request
+  already queued. The read is priced as certain, as if the state were asked for again, and the cost of a row carries a call's
   fixed cost, so the rule errs toward saving. A term not known yet (no gap, no copy timed, no prompt timed) saves
   the state as before, and so does a copy rate more than 128 skips old: one copy then reads it again.
-  Which seats ask which question: the seats that copy on a stream of their own (Qwen3.8, GLM-5.3, MiniMax-M3, Muse Spark,
-  Mistral Large 4) ask at the end of each request, with the gap, and again on the request path where a request that
-  cuts the slot would take the snapshot itself (with `--parallel` above 1 for any request that cuts the slot's state, with
-  one slot for one that keeps under half of it, and for one served from a cached state), there without a gap; V4.1 and MiMo copy on the
-  request path only, so they ask only there and judge by the rows and their price, with no arrival to predict. A state
-  that is handed over to the cache as it is, with no copy (a slot's parked state given back for a request that cuts it,
-  a slot given up by the turn-taking table), is kept whatever its tail: a skip would avoid nothing and only lose rows.
+  Which seats ask which question: the seats that copy on a stream of their own (the list above) ask at the end of each
+  request, with the gap, and again on the request path where a request that cuts the slot would take the snapshot itself
+  (with `--parallel` above 1 for any request that cuts the slot's state, with one slot for one that keeps under half of
+  it, and for one served from a cached state), there without a gap; the seats that copy on the request path ask only
+  there and judge by the rows and their price, with no arrival to predict. A state that is handed over to the cache as
+  it is, with no copy (a slot's parked state given back for a request that cuts it, a slot given up by the turn-taking
+  table), is kept whatever its tail: a skip would avoid nothing and only lose rows.
   A request that comes back to a state not saved reads those last rows again, at most `BLOOMERY_CACHE_TAIL` of them;
   what a request restores is otherwise the same. Each skip is one log line (`cache skip positions=N
   why=tail=ROWS limit=T at=seal|save_held avoided_ms=… reread_ms=… copy_est_ms=… [gap_ms=…] …`), counted once in
@@ -1678,7 +1760,8 @@ whose experts are not NVFP4 run the same under all three words. A word that is n
 for a card with FP4 tensor cores, `fp4` quantizes the rows that enter the query, key, value, output-gate and output
 projections of a prompt unit to FP4 and runs those products on the card's FP4 cores, as the dense block's products of the
 same unit already run. `q8` keeps those rows in 8 bits on the integer product. Unset, a load runs `fp4` where it can and
-`q8` elsewhere: a file whose attention projections are not NVFP4 (a GGUF) or a build for a card without FP4 tensor cores.
+`q8` elsewhere: a file whose attention projections are not NVFP4 (a GGUF whose prompt reads the file's own values, see
+`BLOOMERY_PASS_WEIGHTS` below) or a build for a card without FP4 tensor cores.
 `fp4` is faster on a long prompt and rounds the rows more coarsely, so a prompt's first token and the cache it leaves
 differ slightly. Only prompt units of more than 8 rows read it: decode steps and a draft's verify rows run the same under
 both words. A named `fp4` stops the start by name where nothing could read it, `BLOOMERY_PREFILL=steps` included. A word
@@ -1697,7 +1780,8 @@ both words. A named `tiles` beside `BLOOMERY_PREFILL=steps` and a word that is n
 the SwiGLU between them as one launch (`BLOOMERY_PASS_MLP=fused`), a unit holds 2,048 rows (`BLOOMERY_PASS_ROWS=2048`), and
 each residual join runs with the next norm and its FP4 rounding as one launch (`BLOOMERY_PASS_JOIN=fused`). `split` runs
 three launches in each place, and 512 rows is the unit of a load on `split`. Unset, a load runs `fused` where it can and
-`split` elsewhere (a GGUF, or a build for another card), and the rows follow the dense block's word. On an integrated card
+`split` elsewhere (a GGUF whose prompt reads the file's own values, or a build for another card), and the rows follow the
+dense block's word. On an integrated card
 (GB10) the three stay `split`, 512 rows and `split` unless named: no fused arm has been run there. Decode steps and a
 draft's verify rows run the same under every word. A named `fused` the load cannot run, and a named word or count beside
 `BLOOMERY_PREFILL=steps`, stop the start by name.
@@ -1716,9 +1800,82 @@ The fused launch keeps no gate and up rows in the card's memory, so its 2,048-ro
 512-row pass on `split`; `BLOOMERY_PASS_ROWS=2048` beside `split` takes about 430 MB more. `BLOOMERY_PASS_MLP=split BLOOMERY_PASS_JOIN=split`
 runs every one of these as separate launches over units of 512 rows.
 
+**A low-bit GGUF's prompt over 4-bit products: `BLOOMERY_PASS_WEIGHTS`.** On Muse Glimmer 1.5 and on a dense Qwen3.5 to
+Qwen3.8 file (the Qwen3.8-27B). `fp4` makes an NVFP4 copy
+of each low-bit matrix on the card (IQ1 to IQ4, Q2_0, Q2_K to Q6_K), one matrix at a time, for every prompt unit of 128 rows
+or more, and runs that unit on FP4 products, the dense block's gate, up and SwiGLU as one launch. `file` reads the prompt with
+the file's own values. `fp4` needs a build for a card
+with FP4 tensor cores and every layer on the card. The weights and the rows of such a unit are rounded to 4 bits, so the
+first token and the cache a prompt leaves differ from `file`'s. Decode steps, a draft's verify rows, prompt units of fewer
+than 128 rows and Q8_0 matrices read the file's values under both words. The copies take turns in a few matrices' room: about
+0.2 GB for the whole load, whatever the layer count. On Qwen3.8-27B they take 0.10 GB, and the 4-bit rows beside them 0.23 GB
+at prompt units of 4,096 rows or 0.11 GB at 2,048, as the start counts them. On Glimmer the word brings the FP4 projections, the 2,048-row units and
+the joined norms with it.
+
+Unset, Glimmer runs `fp4` where it can and `file` elsewhere: a build for another card, a file with a matrix finer than Q4_K,
+an integrated card (GB10), a named `BLOOMERY_PASS_MLP=split`, layers on the host, or a card that holds the model, its draft
+and the context asked for only without the copies. A finer matrix is one of Q5_K, Q6_K or more bits in the attention's
+projections or the dense blocks, k and v at Q8_0 aside: no such file is scored, and it has more to lose to the rounding
+(`pass_weights_why=fine-type`). A named `fp4` runs on it. The pass of 2,048 rows with the copies takes about 75 MB less of the
+card than the pass of 512 rows on `file`, so only a load with a DFlash draft, which keeps a unit's rows for the draft, or a
+named `BLOOMERY_PASS_ROWS=512` can lack that room. For the exact values set `BLOOMERY_PASS_WEIGHTS=file`. A named `fp4` the
+load cannot run (a file that routes experts, a load with layers on the host), and one beside `BLOOMERY_PASS_MLP=split` or
+`BLOOMERY_PREFILL=steps`, stop the start by name.
+
+What `fp4` costs on Glimmer, on an RTX 5090, over documents in English, Korean and code (at 65,536 ids English, technical
+notes and code), 128 scored positions each:
+
+| file | prompt ids | documents | against | mean KL divergence, nat | worst group | perplexity ratio | same top token |
+|---|---|---|---|---|---|---|---|
+| `GSQ-RCO IQ3_XXS` | 512 to 16,384 | 30 | the exact rows | 0.0100 ± 0.0008 | 0.0136 | 1.0037 ± 0.0025 | 95.9 % |
+| `GSQ-RCO IQ3_XXS` | 65,536 | 6 | `file` | 0.0114 ± 0.0022 | 0.0161 | 1.0097 ± 0.0050 | 96.4 % |
+| `GSQ-RCO IQ2_S` | 512 to 16,384 | 30 | `file` | 0.0097 ± 0.0008 | 0.0156 | 1.0062 ± 0.0029 | 95.9 % |
+| `INT4-Q4_K` | 512 to 16,384 | 30 | `file` | 0.0143 ± 0.0025 | 0.0313 | 1.0037 ± 0.0046 | 95.2 % |
+| `INT4-Q4_K` | 65,536 | 6 | `file` | 0.0131 ± 0.0015 | 0.0154 | 1.0042 ± 0.0079 | 94.9 % |
+
+`file` itself stands 0.0014 from the exact rows on the `IQ3_XXS`. The worst groups are code at 16,384 ids (both `GSQ-RCO`
+files), the technical notes at 65,536 (both files read there; the perplexity ratio 1.024 on the `IQ3_XXS`, 1.011 on the
+`Q4_K`) and English at 4,096. The `IQ2_S` is not read at 65,536 ids.
+
+Unset, Qwen3.8-27B runs `fp4` where it can too, and keeps `file` for the reasons Glimmer does, in the same words, plus two of
+its own: prompt units of fewer than 128 rows (`-ub 64`: `pass_weights_why=short-units`), and a dense Qwen3.5 to Qwen3.8 file
+that is not one of Qwen3.8-27B's `GSQ-RCO` files `IQ3_S` and `IQ3_XXS` by its size, its `general.basename` and its
+`general.file_type` (`unscored-model`). The other two, `IQ2_S` and `IQ2_XS`, were scored and did not hold (the table). Where the card lacks the
+room, `fp4` gives way first (`no-room`), before a draft nobody asked for and before the context. In this family `fp4` goes by where the prompt ends. A
+prompt that ends at or before position 16,384 reads every low-bit matrix as NVFP4. A longer one reads the delta layers' matrices
+and the attention's k and v at the file's values, in all its units, because their rounding adds up over a long prompt: with
+every matrix rounded `IQ3_XXS` stands at 0.0223 ± 0.0043 and a perplexity ratio of 1.037 ± 0.009 at 65,536 ids. What `fp4`
+costs on an RTX 5090 against `file`, the `GSQ-RCO IQ3_XXS` file where the row names none:
+
+| prompt | documents | mean KL divergence, nat | worst group | perplexity ratio | same top token |
+|---|---|---|---|---|---|
+| 512 to 16,384 ids | 30 | 0.0104 ± 0.0010 | 0.0234 | 1.0029 ± 0.0026 | 95.9 % |
+| the same, `IQ3_S` | 30 | 0.0104 ± 0.0009 | 0.0174 | 1.0038 ± 0.0026 | 96.4 % |
+| the same, `IQ2_S`, which keeps `file` | 30 | 0.0094 ± 0.0007 | 0.0154 | 1.0091 ± 0.0026 | 95.8 % |
+| the same, `IQ2_XS`, which keeps `file` | 30 | 0.0154 ± 0.0018 | 0.0466 | 1.0157 ± 0.0041 | 96.0 % |
+| 65,536 ids, sent at once | 15 | 0.0064 ± 0.0010 | 0.0093 | 1.0025 ± 0.0026 | 97.7 % |
+| the same, `IQ3_S` | 15 | 0.0071 ± 0.0013 | 0.0105 | 0.9999 ± 0.0042 | 96.6 % |
+| the same, `IQ2_S`, which keeps `file` | 15 | 0.0070 ± 0.0011 | 0.0094 | 1.0112 ± 0.0029 | 97.0 % |
+| 65,536 ids, the first 16,384 read by an earlier turn | 15 | 0.0064 ± 0.0010 | 0.0098 | 1.0083 ± 0.0037 | 97.2 % |
+
+An earlier read of six documents of 65,536 ids stood higher, at 0.0127 ± 0.0024 and 1.008 ± 0.005 sent at once and at 0.0147 ± 0.0037 and
+1.021 ± 0.008 in the last row's case. The worst groups are code at 16,384 ids and the technical notes at 65,536. The model's
+other low-bit files are not scored.
+
+The server tells the model where each prompt ends, so a prompt cut into parts, at a checkpoint or for another slot's turn,
+leaves the cache the uncut prompt leaves. A new turn of fewer than 128 ids is read at the file's values, so a conversation's
+cache can differ a little from the one the same text sent at once leaves. A conversation that grows past position 16,384 is the last row of the table: the turns
+before it were read with every matrix rounded, their cache stays as it is, and the next turns read the longer form. Its answer
+can then differ from that of the same conversation sent at once to an empty slot. Set `BLOOMERY_PASS_WEIGHTS=file` where the two
+must agree.
+
+Two more words measure the two roundings apart and
+are slower: `fp4-weights` reads the NVFP4 copies with 8-bit rows, `fp4-rows` the file's values with rows rounded to 4 bits. A
+cache in host memory holds what the running server's word wrote; no server of the two families writes one to a file.
+
 The load line names them (`proj_act=fp4 pass_attn=tiles pass_mlp=fused pass_join=fused`, and `pass_rows=2048`), with the
 reason after a word the load fell back to (`proj_act=q8 proj_act_why=projections-not-nvfp4`,
-`pass_mlp=split pass_mlp_why=integrated-card`).
+`pass_mlp=split pass_mlp_why=integrated-card`, `pass_weights=file pass_weights_why=host-layers`).
 What the first two change in speed and quality is measured, on an RTX 5090 only, in [`numbers.md`](numbers.md#muse-glimmer-15-the-prompt-pass-on-the-tensor-cores-main-after-0413).
 For 8-bit projection rows and the attention a decode step runs, set `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`;
 `BLOOMERY_PROJ_ACT=q8` alone keeps the faster attention, whose rounding the quality check could not see.
@@ -1862,7 +2019,7 @@ with the seat's usage, before `--hf` downloads anything.
 | `mistrallarge4` | N or `auto` | no, slots step in turn | yes | no | yes (Pixtral) | |
 | `flint` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `glimmer` | N or `auto` | yes, eight slots a pass; the lookup draft's windows step in turn, and so do the slots with layers on the host (`--host-layers` above 0, or the layers a GGUF file that does not fit puts there) or under `BLOOMERY_PREFILL=steps` | yes | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`), `--host-layers N\|auto` (a GGUF file) |
-| `hy4` | N or `auto` | no, slots step in turn | yes | no | yes | `--prefill pass\|steps`, `--draft-model DIR` |
+| `hy4` | N or `auto` | no, slots step in turn | yes | no | yes | `--prefill pass\|steps`, `--draft-model DIR`, `--ple FILE` |
 | `musespark` | N or `auto` | no, slots step in turn | yes | no | no | |
 | `ergo` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55` | N or `auto` | no, slots step in turn | no | no | no | |
@@ -1908,7 +2065,7 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
 
 ### 9.3 Drafts by seat
 
-- **V4.1 (DSpark).** `BLOOMERY_DRAFT=dspark` sits on the tier card under `--place bp`, else on the smallest visible
+- **V4.1 (DSpark).** The draft (unset with its file beside the model where it takes no expert's room, or `BLOOMERY_DRAFT=dspark`) sits on the tier card under `--place bp`, else on the smallest visible
   card: the stage itself (which then holds fewer experts), or a smaller card that joins the plan to hold the draft and
   no expert. `-devd` or `BLOOMERY_DSPARK_CARD` names the card. `--parallel` above 1 with DSpark is refused.
 - **The qwen3 seat.** Unset or `mtp`, `BLOOMERY_DRAFT` drafts a `qwen35moe` or `qwen35` file's own next-token layer on
@@ -1924,6 +2081,21 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   place. The draft fits a target by its shapes, not its name, so fine-tunes with Qwen3.6's shapes (Sage-A1.5,
   Ornith-1.5) take it. A draft whose ids, mask or taps do not fit is refused before a weight is read.
   `BLOOMERY_DRAFT=lookup` serves the n-gram lookup draft on the same whole-card load.
+  The feed-forward products of a dense trunk read the rows of a pass of two to four side by side, each weight read once
+  for all of them and each row its step's bit for bit, where the card has its own memory and the weights are Q2_K,
+  Q2_0, Q4_K, Q5_K, Q6_K or a raw i-quant: the load prints `load side_by_side rows=2..4 sites=<n>`. IQ2_XS costs
+  less at two rows read one after the other, so it reads only three and four side by side, and the line counts its
+  products apart: `rows=3..4 sites=<n>` behind the others.
+  `BLOOMERY_COLS8=none` keeps the launches that read a row after another.
+  A drafted load of a dense trunk on one slot runs the rest of its verifies of three rows and more, and all of one of five
+  and more, on the card's BF16 tensor cores,
+  where a weight is read once for all of a pass's rows. The load prints `load tile_from=3 tile_sites=<n> (unset)`, or `load tile=off (…)`
+  with the reason where the file has no weight of a type the tile reads or its trunk routes experts, whose picks another
+  rounding can move (`BLOOMERY_QWEN35_TILE=3` puts such a file on the tile). It is faster and not exact: on Qwen3.8-27B
+  IQ3_XXS the rows' mean KL divergence from the exact ones, with the feed-forward products on the tile too, is 0.0013,
+  with the same first id on 98.6 % of 8,695 positions.
+  `BLOOMERY_QWEN35_TILE=off` keeps the exact rows, so a greedy drafted text is the plain one. The lookup draft (one id a
+  round) and a load of several slots keep them unasked.
 - **The mistrallarge4 seat.** `BLOOMERY_DRAFT=lookup` serves the n-gram draft, one context a slot. `BLOOMERY_DRAFT=dspark`
   serves the DSpark draft of `BLOOMERY_DSPARK_MODEL` on the card `BLOOMERY_DSPARK_CARD` names (else the common placement
   rule picks), from one slot: `--parallel` above 1 and an image under it are refused by name. The draft's card bytes (its
@@ -2037,10 +2209,10 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   It opens Tencent's `Q4_K_M` files (AngelSlim), the `Q4_K_M` files llama.cpp's own converter makes and bloomery's own
   file, whose dense weights and head are Q4_K, Q5_K and Q6_K
   ([quantize.md](quantize.md#bloomerys-own-hy41-flash-file)); the `IQ2_M` of that converter passes the header checks
-  and has not been run. The template of a converted file and of bloomery's own takes the efforts `no_think` and `high`
-  alone: `medium` and `max` go to it as `high`, and `low`, `minimal` and `xhigh` are a 400. A file whose routed gate
-  or up experts are Q3_K, or whose token embedding is
-  BF16 (Tencent's `IQ2_AH`), is refused before anything loads, by the tensor's name. The n-gram table stays in the
+  and has not been run. ISTA-DASLab's GSQ-RCO builds keep the n-gram table in a file of its own, which `--ple` names
+  where it is not beside the build (section 1). The template of a converted file and of bloomery's own takes the efforts
+  `no_think` and `high` alone: `medium` and `max` go to it as `high`, and `low`, `minimal` and `xhigh` are a 400. A token embedding
+  in BF16, as in the GSQ-RCO builds, is read as it is. The n-gram table stays in the
   file: a token reads 64 of its rows (54 or 96 bytes each) from wherever the file is. On an SSD the seat asks the
   drive for those rows alone. On a hard disk, or an array with one in it, it lets the drive read ahead: the first long
   prompt waits while most of the table comes in, and later ones find it in memory for as long as the host keeps it

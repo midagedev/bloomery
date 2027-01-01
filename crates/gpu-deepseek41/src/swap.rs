@@ -61,9 +61,10 @@ pub const LIVE_DELAY: u64 = 4;
 /// last kernels and its head. So the engine stream need not be empty, but
 /// nothing on it waits on this thread: every host word its waits read was
 /// written by a service that has returned. The one host wait a boundary
-/// makes is for a landing flip's staging. The flip's job `n` was issued
-/// `LIVE_DELAY` = 4 boundaries back (a live delay of 1 or more, which the
-/// machine holds), and its staging waits only for its ring slot's previous
+/// makes is for a landing flip's staging. The flip's job `n` was issued at an
+/// earlier boundary, the last one under the rule's `eager` set and the one
+/// [`LIVE_DELAY`] back under the others (the machine refuses a delay of 0),
+/// and its staging waits only for its ring slot's previous
 /// copy, an earlier job issued at or before that boundary. That copy
 /// waits on the copy stream for its own staging (an earlier, due job: the
 /// same argument) and for the boundary event recorded when it was issued,

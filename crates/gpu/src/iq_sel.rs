@@ -13,7 +13,8 @@
 //!
 //! - `iq2_xxs_gate_up_sel`, `iq2_xs_gate_up_sel`, `iq2_s_gate_up_sel`,
 //!   `iq1_s_gate_up_sel`, `iq1_m_gate_up_sel`, `iq3_xxs_gate_up_sel`,
-//!   `iq3_s_gate_up_sel`, `iq4_xs_gate_up_sel`: the
+//!   `iq3_s_gate_up_sel`, `iq4_xs_gate_up_sel`, `q1_0_gate_up_sel`,
+//!   `q2_k_gate_up_sel`, `q2_0_gate_up_sel`: the
 //!   [`crate::iq`] gate·up
 //!   with its rule as a launch argument ([`crate::kquant::act`]), one warp a
 //!   thread row, eight rows a 256-thread block; thread row `n = slot ·
@@ -25,18 +26,23 @@
 //!   plane kernels — so a row's `g` equals `iq3_xxs_rows` /
 //!   `iq4_xs_rows` over `IqFormat::repack` of the same row, bit for bit;
 //!   only the reading differs (the raw-block windows below). IQ3_S, IQ2_S,
-//!   IQ1_S and IQ1_M have no plane kernels: their rows equal `iq.rs`'s host
+//!   IQ1_S, IQ1_M and Q1_0 have no plane kernels: their rows equal `iq.rs`'s host
 //!   rule (`lane_partial_host`).
 //!   IQ2_XXS's entry fills the block's shared table ([`Iq2XxsTab`]) as its
 //!   `down_tab` entry does, ahead of any return.
 //! - `iq2_xs_gemv_sel`, `iq2_s_gemv_sel`, `iq1_s_gemv_sel`, `iq1_m_gemv_sel`,
-//!   `iq3_xxs_gemv_sel`, `iq3_s_gemv_sel`, `iq4_xs_gemv_sel`:
+//!   `iq3_xxs_gemv_sel`, `iq3_s_gemv_sel`, `iq4_xs_gemv_sel`, `q1_0_gemv_sel`:
 //!   the same
 //!   per-row dot as a down — slot `s` dots the rows of expert `sel[s]` with
 //!   column `s` of a [`Q8Act`] of at least `n_slots` columns (a
 //!   [`crate::kquant::SelDown`]) and stores `y` from lane 0. Both callers
 //!   share one decode and one dot ([`RawSb`]), so a down row is the gate·up's
 //!   `g` for the same stack row and column.
+//! - `q2_k_gemv_sel`, `q2_0_gemv_sel`: the same down over Q2_K's super-blocks
+//!   (its row `q2_k_rows`' over `IqFormat::repack` of the same row, bit for
+//!   bit) and over Q2_0's blocks, four a super-block. A dense matrix is one
+//!   expert, slot `s` its column `s` (`site::kgemv`); Q2_0's routed down reads
+//!   the 32-value activation instead (`q2_0_gemv_sel32`).
 //! - `iq2_xxs_gemv_sel`: the down's body over IQ2_XXS with slot `s` reading
 //!   column `s / slots_per_col` — a routed up (a token's slots share its
 //!   column) and a down (`slots_per_col` 1) are the same entry
@@ -59,7 +65,9 @@
 //! Raw-block windows. A super-block of absolute row `ra` (the expert's row
 //! `sel[slot] · rows_per_expert + r`) starts at byte `ra · bb · n_sb + bb ·
 //! hb`, `bb` the format's block bytes (IQ2_XXS 66, IQ2_XS 74, IQ2_S 82, IQ1_S 50, IQ1_M 56,
-//! IQ3_XXS 98, IQ3_S 110, IQ4_XS 136), and every field is read through whole words:
+//! IQ3_XXS 98, IQ3_S 110, IQ4_XS 136, Q2_K 84, Q2_0 72: four blocks of 18, Q1_0 36: two
+//! blocks of 18), and every field is
+//! read through whole words:
 //! - IQ2_XXS: `x` even; `d` as IQ3_XXS's, sub-block `ib`'s `idx` and `aux`
 //!   words (`x + 2 + 8·ib`) two windows over the words that hold its eight
 //!   bytes — the third word is the one holding the last byte, so no read
@@ -99,13 +107,25 @@
 //! - IQ4_XS: 136-byte super-blocks are word-aligned; `d | scales_h << 16` is
 //!   word `x/4`, `scales_l` word `x/4 + 1`, sub-block `ib`'s code words
 //!   `x/4 + 2 + 4·ib .. + 4`.
+//! - Q2_K: 84-byte super-blocks are word-aligned; sub-block `ib`'s two scale
+//!   bytes (low nibble the scale, high nibble the minimum of a 16-value half)
+//!   are halfword `ib & 1` of word `x/4 + ib/2`, its codes bits `2(ib & 3) ..` of
+//!   every byte of words `x/4 + 4 + 8·(ib/4) ..+ 8`, and `d | dmin << 16` word
+//!   `x/4 + 20`.
+//! - Q1_0: 36-byte super-blocks of two 18-byte blocks are word-aligned; block
+//!   `h = ib/4` lies in the five words from `x/4 + 4h`, its `d` half `h` of the
+//!   first and sub-block `ib`'s four code bytes the pair of words from `ib & 3`
+//!   shifted by `16 + 16h` bits, a weight `±1` a bit.
 //! - IQ4_NL: block `g` of the stream (`g = ra · k/32 + b`) starts at byte
 //!   `18·g`; five words from word `9·g >> 1` cover it, `d` the half word `g`'s
 //!   parity picks and code word `i < 4` the window `2 + 4i .. 2 + 4i + 4` of
 //!   the block, `iq4_word`'s low- and high-nibble value words in `[lo0..lo3,
 //!   hi0..hi3]` order (values `0..16` then `16..32`).
-//! - Q2_0 (a plain 64-value block type, read here beside IQ4_NL for its 32-value
-//!   activation): block `g` of the stream (`g = ra · k/64 + b/2`) starts at
+//! - Q2_0 over the 128-value activation: block `ib / 2` of the four at `x + 18·
+//!   (ib/2)`, `d` one half of a word, the half's eight code bytes two windows as
+//!   IQ2_XXS's, each byte's four codes the values `code − 1` of one dp4a word.
+//! - Q2_0 (a plain 64-value block type) over the 32-value activation, beside
+//!   IQ4_NL: block `g` of the stream (`g = ra · k/64 + b/2`) starts at
 //!   byte `18·g`; the same five words cover it, and the 32-value half `b & 1`
 //!   is the eight code bytes `2 + 8·(b & 1) ..` of the block, each byte
 //!   spreading its four 2-bit codes to the four byte lanes of one dp4a word
@@ -142,8 +162,8 @@ use crate::fault::{FaultSink, FaultSite};
 use crate::flash::half_bits_to_f32;
 use crate::hybrid::HOST;
 use crate::iq::{
-    ActCols, Iq2XxsTab, dp4_all, dp4_halves, iq1_group, iq1m_scale_bits, iq2_group, iq2s_group,
-    iq2xxs_sub, iq3_group, iq3s_group, iq4_word, x_words,
+    ActCols, Iq2XxsTab, byte_sum_halves, dp4_all, dp4_halves, iq1_group, iq1m_scale_bits,
+    iq2_group, iq2s_group, iq2xxs_sub, iq3_group, iq3s_group, iq4_word, unit_signs4, x_words,
 };
 use crate::kquant::SelDown;
 use crate::kquant::act::{self, Act};
@@ -153,6 +173,7 @@ use crate::quant_sel::{QuantSelKernels, RawType};
 use crate::tensor::{DeviceTensor, Q8Act};
 use crate::{GpuError, launch_u32};
 use cuda_core::{CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::vector::U32x2;
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread, warp};
 use cuda_host::cuda_module;
 use gguf::iq_tables::KVALUES_IQ4NL;
@@ -179,19 +200,48 @@ pub(crate) trait RawSb {
     /// ([`Iq2XxsTab`]), nothing (`()`) for the other formats.
     type Tab: Copy;
 
-    /// Sub-block `ib` of the super-block starting at byte `x`: its eight
-    /// weight words in value order, its factors and its scale `d` — the values
-    /// `iq2_xs_lane_partials` / `iq3_xxs_lane_partials` / `iq4_xs_lane_partials`
-    /// compute from the planes, so the fma that consumes them is theirs. The
+    /// The stream words that hold a sub-block, as read.
+    type Raw: Copy;
+
+    /// The words that hold sub-block `ib` of the super-block starting at byte `x`. The
     /// caller keeps `x` even (IQ2_XS, IQ3_XXS) or word-aligned (IQ4_XS) and the
     /// block's `Self::BB` bytes from `x` inside `w`'s stream (rust-quality R28:
     /// a crate-internal fn over unchecked reads under a caller-kept boundary).
-    fn sub(w: &[u32], x: usize, ib: usize, tab: Self::Tab) -> ([u32; 8], Self::Fac, f32);
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw;
+
+    /// [`RawSb::load`] of a stream that starts on 16 bytes: a format whose super-blocks keep a
+    /// wider alignment than a word's reads its words in fewer loads.
+    #[inline(always)]
+    fn load_wide(w: &[u32], x: usize, ib: usize) -> Self::Raw {
+        Self::load(w, x, ib)
+    }
+
+    /// Sub-block `ib` of the super-block starting at byte `x` out of its words `raw`
+    /// ([`RawSb::load`] at the same `x` and `ib`): its eight
+    /// weight words in value order, its factors and its scale `d` — the values
+    /// `iq2_xs_lane_partials` / `iq3_xxs_lane_partials` / `iq4_xs_lane_partials`
+    /// compute from the planes, so the fma that consumes them is theirs.
+    fn decode(raw: Self::Raw, x: usize, ib: usize, tab: Self::Tab) -> ([u32; 8], Self::Fac, f32);
+
+    /// [`RawSb::decode`] of [`RawSb::load`], under its contract.
+    #[inline(always)]
+    fn sub(w: &[u32], x: usize, ib: usize, tab: Self::Tab) -> ([u32; 8], Self::Fac, f32) {
+        Self::decode(Self::load(w, x, ib), x, ib, tab)
+    }
 
     /// The sub-block's integer sum `I` of the plane rule: the factors times
     /// the `dp4a` chains of the weight words `wv` against the activation words
     /// `xw`.
     fn dot(wv: &[u32; 8], fac: Self::Fac, xw: &[u32; 8]) -> i32;
+
+    /// The lane's sum `f` with the sub-block's term: `fma(d·d_x, I, f)`, `(wv,
+    /// fac, d)` what [`RawSb::sub`] gave and `(xw, dx)` the activation's words
+    /// and scale. A format with a minimum folds its second term here.
+    #[inline(always)]
+    fn fold(f: f32, (wv, fac, d): (&[u32; 8], Self::Fac, f32), (xw, dx): (&[u32; 8], f32)) -> f32 {
+        let i = Self::dot(wv, fac, xw);
+        (d * dx).mul_add(i as f32, f)
+    }
 }
 
 /// IQ2_XS's raw super-block ([`RawSb`]).
@@ -201,26 +251,33 @@ impl RawSb for Iq2Xs {
     const BB: usize = 74;
     type Fac = (i32, i32);
     type Tab = ();
+    type Raw = [u32; 5];
 
     #[inline(always)]
-    fn sub(w: &[u32], x: usize, ib: usize, _: ()) -> ([u32; 8], (i32, i32), f32) {
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
         let at = x + 2 + 8 * ib;
-        let (i0, sh) = ((at >> 2), 8 * (at & 3) as u32);
-        let sa = x + 66 + ib;
+        let (i0, sa) = (at >> 2, x + 66 + ib);
         // SAFETY: the whole super-block lies inside the stream by this fn's
         // contract, and every word read below holds one of its bytes: x is
         // even, so the f16 at x is one half of word x >> 2; bytes at .. at + 8
         // (the sub-block's four u16 codes) lie inside it, so the three words of
         // their window do; the scale byte x + 66 + ib is one more.
-        let (dw, v0, v1, v2, sw) = unsafe {
-            (
+        unsafe {
+            [
                 *w.get_unchecked(x >> 2),
                 *w.get_unchecked(i0),
                 *w.get_unchecked(i0 + 1),
                 *w.get_unchecked(i0 + 2),
                 *w.get_unchecked(sa >> 2),
-            )
-        };
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn decode(raw: [u32; 5], x: usize, ib: usize, _: ()) -> ([u32; 8], (i32, i32), f32) {
+        let [dw, v0, v1, v2, sw] = raw;
+        let sh = 8 * ((x + 2 + 8 * ib) & 3) as u32;
+        let sa = x + 66 + ib;
         let d = half_bits_to_f32((dw >> (8 * (x & 2) as u32)) as u16) * 0.125;
         let (c0, c1) = (q8_0_code(v0, v1, sh), q8_0_code(v1, v2, sh));
         let s = (sw >> (8 * (sa & 3) as u32)) & 0xff;
@@ -250,24 +307,31 @@ impl RawSb for Iq2Xxs {
     const BB: usize = 66;
     type Fac = i32;
     type Tab = Iq2XxsTab;
+    type Raw = [u32; 4];
 
     #[inline(always)]
-    fn sub(w: &[u32], x: usize, ib: usize, tab: Iq2XxsTab) -> ([u32; 8], i32, f32) {
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
         let at = x + 2 + 8 * ib;
-        let (i0, sh) = ((at >> 2), 8 * (at & 3) as u32);
+        let i0 = at >> 2;
         // SAFETY: the whole super-block lies inside the stream by this fn's
         // contract, and every word read below holds one of its bytes: x is
         // even, so the f16 at x is one half of word x >> 2; at is even, so
         // the sub-block's bytes at .. at + 8 start in word i0 and end in word
         // (at + 7) >> 2 (i0 + 1 when at is a word start, i0 + 2 otherwise).
-        let (dw, v0, v1, v2) = unsafe {
-            (
+        unsafe {
+            [
                 *w.get_unchecked(x >> 2),
                 *w.get_unchecked(i0),
                 *w.get_unchecked(i0 + 1),
                 *w.get_unchecked((at + 7) >> 2),
-            )
-        };
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn decode(raw: [u32; 4], x: usize, ib: usize, tab: Iq2XxsTab) -> ([u32; 8], i32, f32) {
+        let [dw, v0, v1, v2] = raw;
+        let sh = 8 * ((x + 2 + 8 * ib) & 3) as u32;
         let d = half_bits_to_f32((dw >> (8 * (x & 2) as u32)) as u16) * 0.125;
         let (wv, ai) = iq2xxs_sub(q8_0_code(v0, v1, sh), q8_0_code(v1, v2, sh), tab);
         (wv, ai, d)
@@ -286,9 +350,10 @@ impl RawSb for Iq2S {
     const BB: usize = 82;
     type Fac = (i32, i32);
     type Tab = ();
+    type Raw = [u32; 7];
 
     #[inline(always)]
-    fn sub(w: &[u32], x: usize, ib: usize, _: ()) -> ([u32; 8], (i32, i32), f32) {
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
         let (at, sg, qa, sa) = (x + 2 + 4 * ib, x + 34 + 4 * ib, x + 66 + ib, x + 74 + ib);
         // SAFETY: the whole super-block lies inside the stream by this fn's
         // contract, and every word read below holds one of its bytes: x is
@@ -296,8 +361,8 @@ impl RawSb for Iq2S {
         // four index bytes at .. at + 4 and four sign bytes sg .. sg + 4 lie
         // inside it, so the two words of each window do; so do the qh byte qa
         // and the scale byte sa.
-        let (dw, i0, i1, s0, s1, qw, sw) = unsafe {
-            (
+        unsafe {
+            [
                 *w.get_unchecked(x >> 2),
                 *w.get_unchecked(at >> 2),
                 *w.get_unchecked((at >> 2) + 1),
@@ -305,8 +370,14 @@ impl RawSb for Iq2S {
                 *w.get_unchecked((sg >> 2) + 1),
                 *w.get_unchecked(qa >> 2),
                 *w.get_unchecked(sa >> 2),
-            )
-        };
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn decode(raw: [u32; 7], x: usize, ib: usize, _: ()) -> ([u32; 8], (i32, i32), f32) {
+        let [dw, i0, i1, s0, s1, qw, sw] = raw;
+        let (at, sg, qa, sa) = (x + 2 + 4 * ib, x + 34 + 4 * ib, x + 66 + ib, x + 74 + ib);
         let d = half_bits_to_f32((dw >> (8 * (x & 2) as u32)) as u16) * 0.125;
         let c = q8_0_code(i0, i1, 8 * (at & 3) as u32);
         let sgn = q8_0_code(s0, s1, 8 * (sg & 3) as u32);
@@ -339,9 +410,10 @@ impl RawSb for Iq1S {
     const BB: usize = 50;
     type Fac = i32;
     type Tab = ();
+    type Raw = [u32; 4];
 
     #[inline(always)]
-    fn sub(w: &[u32], x: usize, ib: usize, _: ()) -> ([u32; 8], i32, f32) {
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
         let (at, qa) = (x + 2 + 4 * ib, x + 34 + 2 * ib);
         // SAFETY: the whole super-block lies inside the stream by this fn's
         // contract, and every word read below holds one of its bytes: x is
@@ -349,14 +421,20 @@ impl RawSb for Iq1S {
         // four index bytes at .. at + 4 lie inside it, so the two words of
         // their window do; qa is even, so the qh halfword at qa is one half
         // of word qa >> 2.
-        let (dw, i0, i1, qw) = unsafe {
-            (
+        unsafe {
+            [
                 *w.get_unchecked(x >> 2),
                 *w.get_unchecked(at >> 2),
                 *w.get_unchecked((at >> 2) + 1),
                 *w.get_unchecked(qa >> 2),
-            )
-        };
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn decode(raw: [u32; 4], x: usize, ib: usize, _: ()) -> ([u32; 8], i32, f32) {
+        let [dw, i0, i1, qw] = raw;
+        let (at, qa) = (x + 2 + 4 * ib, x + 34 + 2 * ib);
         let d = half_bits_to_f32((dw >> (8 * (x & 2) as u32)) as u16) * 0.125;
         let c = q8_0_code(i0, i1, 8 * (at & 3) as u32);
         let h = (qw >> (8 * (qa & 3) as u32)) & 0xffff;
@@ -388,23 +466,29 @@ impl RawSb for Iq1M {
     const BB: usize = 56;
     type Fac = (i32, i32);
     type Tab = ();
+    type Raw = [u32; 4];
 
     #[inline(always)]
-    fn sub(w: &[u32], x: usize, ib: usize, _: ()) -> ([u32; 8], (i32, i32), f32) {
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
         let wb = x >> 2;
         // SAFETY: x is a multiple of 56, so wb is a word of the stream and the
         // whole super-block (words wb .. wb + 14) lies inside it by this fn's
         // contract: word wb + ib holds the sub-block's four index bytes, word
         // wb + 8 + ib/2 its qh halfword, and words wb + 12 and wb + 13 the
         // four scale halfwords.
-        let (c, qw, s01, s23) = unsafe {
-            (
+        unsafe {
+            [
                 *w.get_unchecked(wb + ib),
                 *w.get_unchecked(wb + 8 + (ib >> 1)),
                 *w.get_unchecked(wb + 12),
                 *w.get_unchecked(wb + 13),
-            )
-        };
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn decode(raw: [u32; 4], _: usize, ib: usize, _: ()) -> ([u32; 8], (i32, i32), f32) {
+        let [c, qw, s01, s23] = raw;
         let hq = (qw >> (16 * (ib & 1) as u32)) & 0xffff;
         let sc: [u16; 4] = [
             s01 as u16,
@@ -458,35 +542,37 @@ impl RawSb for Iq3Xxs {
     const BB: usize = 98;
     type Fac = i32;
     type Tab = ();
+    type Raw = [u32; 6];
 
     #[inline(always)]
-    fn sub(w: &[u32], x: usize, ib: usize, _: ()) -> ([u32; 8], i32, f32) {
-        // x is even, so the f16 at x is one half of word x >> 2, inside the
-        // stream by this fn's contract.
-        // SAFETY: x even and x + 2 inside the stream.
-        let dw = unsafe { *w.get_unchecked(x >> 2) };
-        let d = half_bits_to_f32((dw >> (8 * (x & 2) as u32)) as u16) * 0.25;
-        let at = x + 2 + 8 * ib;
-        let (i0, sh) = ((at >> 2), 8 * (at & 3) as u32);
-        // SAFETY: bytes at .. at + 8 (the sub-block's eight index bytes)
-        // lie inside the stream, so the three words of their window do.
-        let (cw0, cw1) = unsafe {
-            let v0 = *w.get_unchecked(i0);
-            let v1 = *w.get_unchecked(i0 + 1);
-            let v2 = *w.get_unchecked(i0 + 2);
-            (q8_0_code(v0, v1, sh), q8_0_code(v1, v2, sh))
-        };
-        let aa = x + 66 + 4 * ib;
-        let (a0, a1) = window4(aa);
-        // SAFETY: bytes aa .. aa + 4 (the sub-block's aux word) lie inside
-        // the stream, so the words holding the first and the last of them do.
-        let ax = unsafe {
-            q8_0_code(
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
+        let i0 = (x + 2 + 8 * ib) >> 2;
+        let (a0, a1) = window4(x + 66 + 4 * ib);
+        // SAFETY: the whole super-block lies inside the stream by this fn's
+        // contract, and every word read below holds one of its bytes: x is
+        // even, so the f16 at x is one half of word x >> 2; the sub-block's
+        // eight index bytes from x + 2 + 8 * ib lie inside it, so the three
+        // words of their window do; so do the words holding the first and the
+        // last of the aux word's four bytes.
+        unsafe {
+            [
+                *w.get_unchecked(x >> 2),
+                *w.get_unchecked(i0),
+                *w.get_unchecked(i0 + 1),
+                *w.get_unchecked(i0 + 2),
                 *w.get_unchecked(a0),
                 *w.get_unchecked(a1),
-                8 * (aa & 3) as u32,
-            )
-        };
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn decode(raw: [u32; 6], x: usize, ib: usize, _: ()) -> ([u32; 8], i32, f32) {
+        let [dw, v0, v1, v2, a0, a1] = raw;
+        let d = half_bits_to_f32((dw >> (8 * (x & 2) as u32)) as u16) * 0.25;
+        let sh = 8 * ((x + 2 + 8 * ib) & 3) as u32;
+        let (cw0, cw1) = (q8_0_code(v0, v1, sh), q8_0_code(v1, v2, sh));
+        let ax = q8_0_code(a0, a1, 8 * ((x + 66 + 4 * ib) & 3) as u32);
         let ai = (2 * (ax >> 28) + 1) as i32;
         let (w0, w1) = iq3_group(cw0, cw0 >> 8, ax);
         let (w2, w3) = iq3_group(cw0 >> 16, cw0 >> 24, ax >> 7);
@@ -508,11 +594,12 @@ impl RawSb for Iq3S {
     const BB: usize = 110;
     type Fac = i32;
     type Tab = ();
+    type Raw = [u32; 8];
 
     #[inline(always)]
-    fn sub(w: &[u32], x: usize, ib: usize, _: ()) -> ([u32; 8], i32, f32) {
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
         let at = x + 2 + 8 * ib;
-        let (i0, sh) = ((at >> 2), 8 * (at & 3) as u32);
+        let i0 = at >> 2;
         let (qa, sa, ga) = (x + 66 + ib, x + 106 + (ib >> 1), x + 74 + 4 * ib);
         // SAFETY: the whole super-block lies inside the stream by this fn's
         // contract, and every word read below holds one of its bytes: x is
@@ -520,8 +607,8 @@ impl RawSb for Iq3S {
         // eight index bytes at .. at + 8 lie inside it, so the three words of
         // their window do; so do the qh byte qa, the scale byte sa and the
         // four sign bytes ga .. ga + 4 (ga is even, a window over two words).
-        let (dw, v0, v1, v2, qw, sw, g0, g1) = unsafe {
-            (
+        unsafe {
+            [
                 *w.get_unchecked(x >> 2),
                 *w.get_unchecked(i0),
                 *w.get_unchecked(i0 + 1),
@@ -530,8 +617,15 @@ impl RawSb for Iq3S {
                 *w.get_unchecked(sa >> 2),
                 *w.get_unchecked(ga >> 2),
                 *w.get_unchecked((ga >> 2) + 1),
-            )
-        };
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn decode(raw: [u32; 8], x: usize, ib: usize, _: ()) -> ([u32; 8], i32, f32) {
+        let [dw, v0, v1, v2, qw, sw, g0, g1] = raw;
+        let sh = 8 * ((x + 2 + 8 * ib) & 3) as u32;
+        let (qa, sa, ga) = (x + 66 + ib, x + 106 + (ib >> 1), x + 74 + 4 * ib);
         let d = half_bits_to_f32((dw >> (8 * (x & 2) as u32)) as u16);
         let (cw0, cw1) = (q8_0_code(v0, v1, sh), q8_0_code(v1, v2, sh));
         let sg = q8_0_code(g0, g1, 8 * (ga & 3) as u32);
@@ -557,29 +651,52 @@ impl RawSb for Iq4Xs {
     const BB: usize = 136;
     type Fac = i32;
     type Tab = ();
+    type Raw = [u32; 6];
 
     #[inline(always)]
-    fn sub(w: &[u32], x: usize, ib: usize, _: ()) -> ([u32; 8], i32, f32) {
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
         let w0 = x >> 2;
-        // SAFETY: words w0 and w0 + 1 (d | scales_h << 16 and scales_l) lie
-        // inside the stream by this fn's contract.
-        let (m0, sl) = unsafe { (*w.get_unchecked(w0), *w.get_unchecked(w0 + 1)) };
-        let d = half_bits_to_f32(m0 as u16);
-        let s = ib as u32;
-        let ls = ((sl >> (8 * (s >> 1) + 4 * (s & 1))) & 15) | (((m0 >> (16 + 2 * s)) & 3) << 4);
-        let ai = ls as i32 - 32;
         let c = w0 + 2 + 4 * ib;
-        // SAFETY: words c .. c + 3 (sub-block ib's sixteen code bytes) lie
-        // inside the super-block, word w0 + 33 its last, by this fn's
-        // contract.
-        let (q0, q1, q2, q3) = unsafe {
-            (
+        // SAFETY: words w0 and w0 + 1 (d | scales_h << 16 and scales_l) and
+        // c .. c + 3 (sub-block ib's sixteen code bytes) lie inside the
+        // super-block, word w0 + 33 its last, by this fn's contract.
+        unsafe {
+            [
+                *w.get_unchecked(w0),
+                *w.get_unchecked(w0 + 1),
                 *w.get_unchecked(c),
                 *w.get_unchecked(c + 1),
                 *w.get_unchecked(c + 2),
                 *w.get_unchecked(c + 3),
+            ]
+        }
+    }
+
+    /// The header and each half of the code bytes in one load: 136-byte super-blocks keep every
+    /// one of the three on 8 bytes.
+    #[inline(always)]
+    fn load_wide(w: &[u32], x: usize, ib: usize) -> Self::Raw {
+        let w0 = x >> 2;
+        let c = w0 + 2 + 4 * ib;
+        // SAFETY: the words [`RawSb::load`] reads, inside the stream by its contract; x is a
+        // multiple of 136 from a stream on 16 bytes, so words w0, c and c + 2 start on 8.
+        let (h, l, r) = unsafe {
+            (
+                (*w.as_ptr().add(w0).cast::<U32x2>()).0,
+                (*w.as_ptr().add(c).cast::<U32x2>()).0,
+                (*w.as_ptr().add(c + 2).cast::<U32x2>()).0,
             )
         };
+        [h[0], h[1], l[0], l[1], r[0], r[1]]
+    }
+
+    #[inline(always)]
+    fn decode(raw: [u32; 6], _: usize, ib: usize, _: ()) -> ([u32; 8], i32, f32) {
+        let [m0, sl, q0, q1, q2, q3] = raw;
+        let d = half_bits_to_f32(m0 as u16);
+        let s = ib as u32;
+        let ls = ((sl >> (8 * (s >> 1) + 4 * (s & 1))) & 15) | (((m0 >> (16 + 2 * s)) & 3) << 4);
+        let ai = ls as i32 - 32;
         let (l0, h0) = iq4_word(q0);
         let (l1, h1) = iq4_word(q1);
         let (l2, h2) = iq4_word(q2);
@@ -590,6 +707,221 @@ impl RawSb for Iq4Xs {
     #[inline(always)]
     fn dot(wv: &[u32; 8], fac: i32, xw: &[u32; 8]) -> i32 {
         fac * dp4_all(wv, xw)
+    }
+}
+
+/// What a Q2_K sub-block's sums are scaled by: the scale and the minimum of
+/// each 16-value half, and the super-block's `dmin`.
+#[derive(Clone, Copy)]
+pub(crate) struct Q2kFac {
+    k: (i32, i32),
+    m: (i32, i32),
+    dmin: f32,
+}
+
+impl Q2kFac {
+    /// The halves' scales, their minimums and `dmin`.
+    #[inline(always)]
+    pub(crate) fn parts(self) -> ((i32, i32), (i32, i32), f32) {
+        (self.k, self.m, self.dmin)
+    }
+}
+
+/// Q2_K's raw super-block ([`RawSb`]), its rule `iq::q2_k_lane_partials`':
+/// `f = fma(d·d_x, SA, f)` then `f = fma(−(dmin·d_x), SM, f)`, `SA` the halves'
+/// scales times their code sums and `SM` their minimums times the activation's
+/// sums.
+pub(crate) struct Q2k;
+
+impl RawSb for Q2k {
+    const BB: usize = 84;
+    type Fac = Q2kFac;
+    type Tab = ();
+    type Raw = [u32; 10];
+
+    #[inline(always)]
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
+        let w0 = x >> 2;
+        let c = w0 + 4 + 8 * (ib >> 2);
+        // SAFETY: the super-block is words w0 .. w0 + 21, inside the stream by
+        // this fn's contract (84-byte super-blocks keep x word-aligned): the
+        // scale halfword of ib < 8 in words w0 .. w0 + 4, the 128-value half's
+        // eight code words c .. c + 8 in w0 + 4 .. w0 + 20, and d | dmin << 16
+        // word w0 + 20.
+        unsafe {
+            [
+                *w.get_unchecked(w0 + (ib >> 1)),
+                *w.get_unchecked(w0 + 20),
+                *w.get_unchecked(c),
+                *w.get_unchecked(c + 1),
+                *w.get_unchecked(c + 2),
+                *w.get_unchecked(c + 3),
+                *w.get_unchecked(c + 4),
+                *w.get_unchecked(c + 5),
+                *w.get_unchecked(c + 6),
+                *w.get_unchecked(c + 7),
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn decode(raw: [u32; 10], _: usize, ib: usize, _: ()) -> ([u32; 8], Q2kFac, f32) {
+        let [sw, dw, v0, v1, v2, v3, v4, v5, v6, v7] = raw;
+        let sc = sw >> (16 * (ib & 1) as u32);
+        let fs = 2 * (ib & 3) as u32;
+        let two = 0x0303_0303;
+        (
+            [
+                (v0 >> fs) & two,
+                (v1 >> fs) & two,
+                (v2 >> fs) & two,
+                (v3 >> fs) & two,
+                (v4 >> fs) & two,
+                (v5 >> fs) & two,
+                (v6 >> fs) & two,
+                (v7 >> fs) & two,
+            ],
+            Q2kFac {
+                k: ((sc & 15) as i32, ((sc >> 8) & 15) as i32),
+                m: (((sc >> 4) & 15) as i32, ((sc >> 12) & 15) as i32),
+                dmin: half_bits_to_f32((dw >> 16) as u16),
+            },
+            half_bits_to_f32(dw as u16),
+        )
+    }
+
+    #[inline(always)]
+    fn dot(wv: &[u32; 8], fac: Q2kFac, xw: &[u32; 8]) -> i32 {
+        let (q0, q1) = dp4_halves(wv, xw);
+        fac.k.0 * q0 + fac.k.1 * q1
+    }
+
+    #[inline(always)]
+    fn fold(f: f32, (wv, fac, d): (&[u32; 8], Q2kFac, f32), (xw, dx): (&[u32; 8], f32)) -> f32 {
+        let sa = Self::dot(wv, fac, xw);
+        let (b0, b1) = byte_sum_halves(xw);
+        let sm = fac.m.0 * b0 + fac.m.1 * b1;
+        let f = (d * dx).mul_add(sa as f32, f);
+        (-(fac.dmin * dx)).mul_add(sm as f32, f)
+    }
+}
+
+/// Q2_0's four blocks of 64 values as a super-block ([`RawSb`]): sub-block
+/// `ib` is half `ib & 1` of block `ib >> 1`, and its weight bytes are the
+/// values `code − 1` themselves, so the term takes no activation sum and no
+/// factor.
+pub(crate) struct Q2_0;
+
+impl RawSb for Q2_0 {
+    const BB: usize = 4 * Q2_0_BLOCK_BYTES;
+    type Fac = ();
+    type Tab = ();
+    type Raw = [u32; 4];
+
+    #[inline(always)]
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
+        let b = x + Q2_0_BLOCK_BYTES * (ib >> 1);
+        let at = b + 2 + 8 * (ib & 1);
+        let i0 = at >> 2;
+        // SAFETY: the whole super-block lies inside the stream by this fn's
+        // contract, and every word read below holds one of its bytes: b is
+        // even, so the f16 at b is one half of word b >> 2; at is even, so
+        // the half's code bytes at .. at + 8 start in word i0 and end in word
+        // (at + 7) >> 2 (i0 + 1 when at is a word start, i0 + 2 otherwise).
+        unsafe {
+            [
+                *w.get_unchecked(b >> 2),
+                *w.get_unchecked(i0),
+                *w.get_unchecked(i0 + 1),
+                *w.get_unchecked((at + 7) >> 2),
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn decode(raw: [u32; 4], x: usize, ib: usize, _: ()) -> ([u32; 8], (), f32) {
+        let [dw, v0, v1, v2] = raw;
+        let b = x + Q2_0_BLOCK_BYTES * (ib >> 1);
+        let sh = 8 * ((b + 2 + 8 * (ib & 1)) & 3) as u32;
+        let d = half_bits_to_f32((dw >> (8 * (b & 2) as u32)) as u16);
+        let (c0, c1) = (q8_0_code(v0, v1, sh), q8_0_code(v1, v2, sh));
+        (
+            [
+                q2_0_values(c0),
+                q2_0_values(c0 >> 8),
+                q2_0_values(c0 >> 16),
+                q2_0_values(c0 >> 24),
+                q2_0_values(c1),
+                q2_0_values(c1 >> 8),
+                q2_0_values(c1 >> 16),
+                q2_0_values(c1 >> 24),
+            ],
+            (),
+            d,
+        )
+    }
+
+    #[inline(always)]
+    fn dot(wv: &[u32; 8], _: (), xw: &[u32; 8]) -> i32 {
+        dp4_all(wv, xw)
+    }
+}
+
+/// Q1_0's two blocks of 128 values as a super-block ([`RawSb`]): sub-block
+/// `ib` is four of block `ib >> 2`'s sixteen code bytes, a weight `±1` a bit
+/// under the block's own `d`, so the term takes no factor.
+pub(crate) struct Q1_0;
+
+/// Bytes of one `block_q1_0` (128 values).
+pub const Q1_0_BLOCK_BYTES: usize = 18;
+
+impl RawSb for Q1_0 {
+    const BB: usize = 2 * Q1_0_BLOCK_BYTES;
+    type Fac = ();
+    type Tab = ();
+    type Raw = [u32; 3];
+
+    #[inline(always)]
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
+        let wb = (x >> 2) + 4 * (ib >> 2);
+        let c = wb + (ib & 3);
+        // SAFETY: the super-block is words x/4 .. x/4 + 9, inside the stream by
+        // this fn's contract (36-byte super-blocks keep x word-aligned): block
+        // `ib >> 2` lies in the five words from wb, its d in one half of the first
+        // and the sub-block's four code bytes across c and c + 1.
+        unsafe {
+            [
+                *w.get_unchecked(wb),
+                *w.get_unchecked(c),
+                *w.get_unchecked(c + 1),
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn decode(raw: Self::Raw, _: usize, ib: usize, _: ()) -> ([u32; 8], (), f32) {
+        let [dw, lo, hi] = raw;
+        let half = ib >> 2;
+        let c = q8_0_code(lo, hi, 16 + 16 * half as u32);
+        (
+            [
+                unit_signs4(c),
+                unit_signs4(c >> 4),
+                unit_signs4(c >> 8),
+                unit_signs4(c >> 12),
+                unit_signs4(c >> 16),
+                unit_signs4(c >> 20),
+                unit_signs4(c >> 24),
+                unit_signs4(c >> 28),
+            ],
+            (),
+            half_bits_to_f32((dw >> (16 * half as u32)) as u16),
+        )
+    }
+
+    #[inline(always)]
+    fn dot(wv: &[u32; 8], _: (), xw: &[u32; 8]) -> i32 {
+        dp4_all(wv, xw)
     }
 }
 
@@ -685,10 +1017,8 @@ pub(crate) fn gate_up_sel_body<G: RawSb, U: RawSb>(
                 U::sub(wu, xu, b & 7, tab_u),
             )
         };
-        let i = G::dot(&wgw, gai, &xw);
-        fg = (gd * dx).mul_add(i as f32, fg);
-        let i = U::dot(&wuw, uai, &xw);
-        fu = (ud * dx).mul_add(i as f32, fu);
+        fg = G::fold(fg, (&wgw, gai, gd), (&xw, dx));
+        fu = U::fold(fu, (&wuw, uai, ud), (&xw, dx));
         b += 32;
     }
     let g = warp::reduce_sum_f32(fg);
@@ -700,20 +1030,36 @@ pub(crate) fn gate_up_sel_body<G: RawSb, U: RawSb>(
     }
 }
 
-/// The body of a down entry over raw format `D` (module doc): thread row `n =
-/// slot · rows_per_expert + r` dots weight row `sel[slot] · rows_per_expert +
-/// r` with activation column `slot / slots_per_col` of a [`Q8Act`] — the
-/// gate·up body's walk and term over one stack — and stores `y[n]` from lane
-/// 0. The downs pass `slots_per_col` 1 (column `slot`).
+/// Rows a warp of a raw down takes. A row of two super-blocks is sixteen
+/// sub-blocks, half a warp's lanes: a warp takes two such rows, a half each,
+/// so that the launch holds half the warps and no lane idles. Every other row
+/// is a warp's own. Both rows are one expert's, so an odd expert keeps one.
+#[inline(always)]
+pub(crate) fn down_warp_rows(n_sb: u32, rows_per_expert: u32) -> u32 {
+    if n_sb == 2 && rows_per_expert & 1 == 0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// The body of a down entry over raw format `D` (module doc): output row `n =
+/// slot · rows_per_expert + r` is weight row `sel[slot] · rows_per_expert +
+/// r` dotted with activation column `slot / slots_per_col` of a [`Q8Act`] — the
+/// gate·up body's walk and term over one stack. Warp `at` takes the
+/// [`down_warp_rows`] rows from `at` times that many, each on its own lanes,
+/// and stores `y[n]` from the row's first lane: the same bits either way, the
+/// second half of a lone row's lanes adding zeros. The downs pass
+/// `slots_per_col` 1 (column `slot`).
 ///
 /// The caller keeps the entry's launch contract over its `n_slots` slots: the
 /// stack holds `D::BB`-byte super-block streams of `n_experts ·
 /// rows_per_expert` rows of `n_sb` super-blocks, `slots_per_col >= 1`, the
 /// activation planes at least `ceil(n_slots / slots_per_col)` columns of `256
 /// · n_grp` q words and `2 · n_sb` scales (`n_grp = ceil(n_sb / 4)`),
-/// `sel.len() >= n_slots`, `y.len() >= n_slots · rows_per_expert`; `row <
-/// n_slots · rows_per_expert` is the calling warp's row (one warp a row), all
-/// 32 lanes of the warp here; `tab` is `D`'s table, filled by the entry
+/// `sel.len() >= n_slots`, `y.len() >= n_slots · rows_per_expert`; the rows of
+/// warp `at` lie below `n_slots · rows_per_expert`, no two warps share an `at`, and
+/// all 32 lanes of the warp are here; `tab` is `D`'s table, filled by the entry
 /// before any return (rust-quality R28: a crate-internal fn over unchecked
 /// reads under a caller-kept boundary).
 #[allow(
@@ -732,10 +1078,18 @@ pub(crate) fn down_sel_body<D: RawSb>(
     n_sb: u32,
     n_grp: u32,
     fault: FaultSink,
-    row: usize,
+    at: usize,
     y: &mut DisjointSlice<f32>,
     tab: D::Tab,
 ) {
+    let lane = warp::lane_id() as usize;
+    let two = down_warp_rows(n_sb, rows_per_expert) == 2;
+    // The row's sub-block this lane starts at: its lane of the warp, or of its half.
+    let (row, b0) = if two {
+        (2 * at + (lane >> 4), lane & 15)
+    } else {
+        (at, lane)
+    };
     // In u32: the launchers bound n_slots · rows_per_expert to u32, and a
     // usize division is a 64-bit emulation ahead of the first weight load.
     let (r, slot) = (
@@ -743,10 +1097,9 @@ pub(crate) fn down_sel_body<D: RawSb>(
         (row as u32 / rows_per_expert) as usize,
     );
     // SAFETY: slot < n_slots <= sel.len() by this fn's contract; the load is
-    // warp-uniform (the warp's lanes share `row`, hence `slot`), so the
-    // returns below never diverge a warp.
+    // warp-uniform (the warp's rows are one expert's, hence one `slot`), so
+    // the returns below never diverge a warp.
     let id = unsafe { *sel.get_unchecked(slot) };
-    let lane = warp::lane_id() as usize;
     if id >= n_experts {
         if id != HOST && lane == 0 {
             fault.raise(FaultSite::ExpertId);
@@ -766,22 +1119,28 @@ pub(crate) fn down_sel_body<D: RawSb>(
     let n_sub = 8 * n_sb as usize;
     let base = row_abs * D::BB * n_sb as usize;
     let mut f = 0.0f32;
-    let mut b = lane;
+    let mut b = b0;
     while b < n_sub {
         let x = base + D::BB * (b >> 3);
         // SAFETY: b < n_sub, so super-block b >> 3 of row row_abs is inside
         // the stack by this fn's contract; column col < ceil(n_slots /
-        // slots_per_col) of the activation; all 32 lanes of the warp are here
-        // (the returns above are warp-uniform).
+        // slots_per_col) of the activation.
         let ((xw, dx), (wv, fac, d)) = unsafe { (a.col(0, b), D::sub(w, x, b & 7, tab)) };
-        let i = D::dot(&wv, fac, &xw);
-        f = (d * dx).mul_add(i as f32, f);
+        f = D::fold(f, (&wv, fac, d), (&xw, dx));
         b += 32;
     }
-    let sum = warp::reduce_sum_f32(f);
-    if lane == 0 {
+    // `warp::reduce_sum_f32`'s butterfly, its first step only where the row has all 32 lanes.
+    let mut sum = f;
+    if !two {
+        sum += warp::shuffle_xor_f32(sum, 16);
+    }
+    sum += warp::shuffle_xor_f32(sum, 8);
+    sum += warp::shuffle_xor_f32(sum, 4);
+    sum += warp::shuffle_xor_f32(sum, 2);
+    sum += warp::shuffle_xor_f32(sum, 1);
+    if b0 == 0 {
         // SAFETY: row < n_slots · rows_per_expert <= y.len() by this fn's
-        // contract; only lane 0 of the warp writes y[row].
+        // contract; of the lanes that share a row only its first writes y[row].
         unsafe { *y.get_unchecked_mut(row) = sum };
     }
 }
@@ -862,8 +1221,7 @@ pub(crate) fn down_sel32_body<D: RawSb>(
                 D::sub(w, x, b & 7, tab),
             )
         };
-        let i = D::dot(&wv, fac, &xw);
-        f = (d * dx).mul_add(i as f32, f);
+        f = D::fold(f, (&wv, fac, d), (&xw, dx));
         b += 32;
     }
     let sum = warp::reduce_sum_f32(f);
@@ -955,6 +1313,13 @@ pub const Q2_0_BLOCK_BYTES: usize = 18;
 pub(crate) fn spread2(x: u32) -> u32 {
     let y = (x & 0xff) | ((x & 0xff) << 12);
     (y | (y << 6)) & 0x0303_0303
+}
+
+/// The four values `code − 1` (`-1..=2`) of the low byte of `x`, one a byte
+/// lane: 1 taken off each code under a guard bit no borrow passes.
+#[inline(always)]
+pub(crate) fn q2_0_values(x: u32) -> u32 {
+    ((spread2(x) | 0x8080_8080) - 0x0101_0101) ^ 0x8080_8080
 }
 
 /// One Q2_0 row's dot with activation column `col`, lane `lane`'s partial
@@ -1306,8 +1671,8 @@ pub fn q2_0_row_dot32_host(
 
 /// A gate·up launch ([`QuantSelKernels::enqueue_gate_up`]).
 pub struct IqGateUp<'a> {
-    /// The format of both stacks: IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S or
-    /// IQ4_XS.
+    /// The format of both stacks: IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S,
+    /// IQ4_XS, Q1_0, Q2_K or Q2_0.
     pub ty: GgmlType,
     /// The gate stack: `n_experts · rows_per_expert` rows of the file's
     /// super-blocks as the KQuant word stream ([`stream_words`] words a
@@ -1492,7 +1857,7 @@ pub(crate) fn raw_gate_up_launch<'a>(
 /// The experts of a raw stack of `bb`-byte super-blocks — the words a row
 /// the card upload's, `stream_words` over the rows' bytes — or the shape
 /// error naming `what` and `name`.
-fn stack_experts(
+pub(crate) fn stack_experts(
     what: &'static str,
     name: &'static str,
     bb: usize,
@@ -1529,8 +1894,8 @@ fn stack_experts(
 }
 
 impl QuantSelKernels {
-    /// Enqueue the i-quant gate·up of `a.ty` (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S,
-    /// IQ1_M, IQ3_XXS, IQ3_S or IQ4_XS):
+    /// Enqueue the raw-block gate·up of `a.ty` (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S,
+    /// IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS, Q1_0, Q2_K or Q2_0):
     /// slot `s` writes `h[s · rows_per_expert ..][..rows_per_expert]` as
     /// `a.rule` over the rows of expert `sel[s]` of both stacks dotted with
     /// column `s / slots_per_col` of `a.act` (module doc for [`HOST`] and ids
@@ -1563,8 +1928,8 @@ impl QuantSelKernels {
         self.launch_raw_gate_up(stream, a.ty, grid, &launch, fault, h)
     }
 
-    /// Enqueue the i-quant down `_sel` of `ty` (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M,
-    /// IQ3_XXS, IQ3_S or IQ4_XS) over a [`Q8Act`]: slot `s` writes `y[s · rows_per_expert
+    /// Enqueue the raw-block down `_sel` of `ty` (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M,
+    /// IQ3_XXS, IQ3_S, IQ4_XS, Q1_0, Q2_K or Q2_0) over a [`Q8Act`]: slot `s` writes `y[s · rows_per_expert
     /// ..][..rows_per_expert]` as the rows of expert `sel[s]` dotted with
     /// column `s` of `a.act` (module doc for [`HOST`] and ids past the stack,
     /// which raise on `fault`). `a.act` may hold more columns than the slots
@@ -1666,18 +2031,23 @@ impl QuantSelKernels {
         let n_grp = n_sb.div_ceil(4);
         // The bodies divide thread rows in u32.
         launch_u32(what, "n_slots · rows_per_expert", n_slots * rpe)?;
-        let grid = launch_u32(what, "grid", (n_slots * rpe).div_ceil(ROWS_PER_BLOCK))?;
+        let (sbs, rows) = (
+            launch_u32(what, "n_sb", n_sb)?,
+            launch_u32(what, "rows_per_expert", rpe)?,
+        );
+        let block_rows = ROWS_PER_BLOCK * down_warp_rows(sbs, rows) as usize;
+        let grid = launch_u32(what, "grid", (n_slots * rpe).div_ceil(block_rows))?;
         let launch = RawDownLaunch {
             w: a.w.buf(),
             q: &a.act.q4,
             d8: &a.act.d8,
             sel: a.sel,
             n_experts: launch_u32(what, "n_experts", n_experts)?,
-            rows_per_expert: launch_u32(what, "rows_per_expert", rpe)?,
+            rows_per_expert: rows,
             n_slots: launch_u32(what, "n_slots", n_slots)?,
             m_cols: launch_u32(what, "m_cols", m)?,
             slots_per_col: launch_u32(what, "slots_per_col", spc)?,
-            n_sb: launch_u32(what, "n_sb", n_sb)?,
+            n_sb: sbs,
             n_grp: launch_u32(what, "n_grp", n_grp)?,
         };
         self.launch_raw_down(stream, ty, grid, &launch, fault, y)

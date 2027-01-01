@@ -28,7 +28,9 @@
 //!   columns — each row bit for bit what `q3k_gemv` computes for it on that
 //!   column alone; a Q5_K file's ([`DenseKernels::enqueue_q5k_heads`]) dots
 //!   its group's window of the f32 heads, each row bit for bit what the Q5_K
-//!   gemv computes for it on that window alone;
+//!   gemv computes for it on that window alone, and over a pass's tokens
+//!   ([`DenseKernels::enqueue_q5k_heads_groups`]) eight of them to a decoded
+//!   weight;
 //! - the shared expert's gate·up·SwiGLU
 //!   ([`DenseKernels::enqueue_shexp_gate_up_q3k`]): both Q3_K dots against the
 //!   one q8_1 column, then `experts::swiglu_clamp` — the routed experts'
@@ -208,25 +210,24 @@ unsafe fn q5k_col_step(acc: f32, v1: f32, v2: f32, x: &[f32], at: usize) -> f32 
 }
 
 /// Lane `lane`'s partial sums of Q5_K row `row` against `m` f32 columns of
-/// `256 · n_sb` values (column c at `x[c·k ..]`): each value decoded once
-/// and folded into every column's accumulator in [`q5k_lane_partial`]'s
-/// order, so column c is that function on column c alone. Columns past `m`
-/// stay 0.0.
+/// `256 · n_sb` values (column c at `x[c·k ..]`, `k` the columns' stride):
+/// each value decoded once and folded into every column's accumulator in
+/// [`q5k_lane_partial`]'s order, so column c is that function on column c
+/// alone. Columns past `m` stay 0.0.
 ///
 /// # Safety
 ///
-/// `w.len() >= (row + 1) · 44 · n_sb`, `x.len() >= m · 256 · n_sb`, `m` in
-/// 1..=8, `lane < 32`.
+/// `w.len() >= (row + 1) · 44 · n_sb`, `x.len() >= (m − 1) · k + 256 · n_sb`,
+/// `m` in 1..=8 and block-uniform, `lane < 32`.
 #[inline(always)]
 unsafe fn q5k_lane_partials(
     w: &[u32],
-    x: &[f32],
+    (x, k): (&[f32], usize),
     n_sb: usize,
     row: usize,
     m: usize,
     lane: usize,
 ) -> [f32; 8] {
-    let k = 256 * n_sb;
     let [
         mut a0,
         mut a1,
@@ -249,9 +250,9 @@ unsafe fn q5k_lane_partials(
             // SAFETY: the super-block is inside `w` (above), lane < 32, j < 4.
             let (v1, v2) = unsafe { q5k_values(w, base, j, lane, d, dmin, qh) };
             let at = 256 * sb + 64 * j + lane;
-            // SAFETY: every column c < m reads c·k + at + 32 < (c + 1)·k <=
-            // m·k <= x.len() by this function's contract; the guards are
-            // launch-uniform, so no warp diverges on them.
+            // SAFETY: every column c < m reads c·k + at + 32 < c·k + 256·n_sb
+            // <= x.len() by this function's contract; the guards are
+            // block-uniform, so no warp diverges on them.
             unsafe {
                 a0 = q5k_col_step(a0, v1, v2, x, at);
                 if m > 1 {
@@ -355,11 +356,11 @@ mod dense_kernels {
             return;
         }
         let lane = warp::lane_id() as usize;
-        let m = m_cols as usize;
+        let (m, n_sb) = (m_cols as usize, n_sb as usize);
         // SAFETY: row < n_rows puts the row's words inside w, x holds m
         // columns of 256·n_sb values and 1 <= m <= 8, by the launch
         // contract; lane < 32.
-        let f = unsafe { q5k_lane_partials(w, x, n_sb as usize, row, m, lane) };
+        let f = unsafe { q5k_lane_partials(w, (x, 256 * n_sb), n_sb, row, m, lane) };
         let s = col_sums(f, m);
         if lane == 0 {
             // SAFETY: slots row·m + c for c < m are inside y (y.len() >=
@@ -418,6 +419,80 @@ mod dense_kernels {
             // SAFETY: row < n_rows <= y.len(); lane 0 of the row's warp is
             // its only writer.
             unsafe { *y.get_unchecked_mut(row) = s };
+        }
+    }
+
+    /// [`ds41_q5k_gemv_heads`] over the token groups of a [`ColGroups`] in one
+    /// grid: block `b` runs token group `b % n_groups` ([`col_group_count`]) on
+    /// the eight rows from `8 · (b / n_groups)` — row `r` of head group `h = r
+    /// / rows_per_head` against the window at `(t0 + c)·x_col_stride +
+    /// h·x_head_stride` of `x` for each of the group's `m` tokens from `t0`,
+    /// a weight decoded once for the `m` — into the token-major `y[(t0 +
+    /// c)·n_rows + r]`: token t bit for bit the one-token launch on its row of
+    /// heads.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            w.len() >= n_rows * 44 * n_sb,
+            groups * rows_per_head >= n_rows,
+            groups >= 1,
+            x.len() + x_col_stride + x_head_stride
+                >= tokens * x_col_stride + groups * x_head_stride + 256 * n_sb,
+            y.len() >= tokens * n_rows,
+            lead >= 1,
+            lead <= 8,
+            lead <= tokens
+        )
+    )]
+    pub fn ds41_q5k_gemv_heads_groups(
+        w: &[u32],
+        x: &[f32],
+        n_rows: u32,
+        n_sb: u32,
+        rows_per_head: u32,
+        groups: u32,
+        x_head_stride: u32,
+        x_col_stride: u32,
+        lead: u32,
+        tokens: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let (lead, tokens) = (lead as usize, tokens as usize);
+        let n_groups = col_group_count(lead, tokens);
+        let b = thread::blockIdx_x() as usize;
+        let t = thread::threadIdx_x() as usize;
+        let row = (b / n_groups) * 8 + t / 32;
+        let (t0, m) = col_group(b % n_groups, lead, tokens);
+        let h = row / rows_per_head as usize;
+        // The first and the last are block-uniform or a row's warp's own; the
+        // second is the contract's.
+        if row >= n_rows as usize || h >= groups as usize || m == 0 {
+            return;
+        }
+        let lane = warp::lane_id() as usize;
+        let stride = x_col_stride as usize;
+        let at = t0 * stride + h * x_head_stride as usize;
+        // SAFETY: the last of the m windows ends at (t0 + m − 1)·stride +
+        // h·x_head_stride + 256·n_sb <= x.len() (t0 + m <= tokens, h < groups
+        // and the contract's x.len()); row < n_rows puts the row's words
+        // inside w; 1 <= m <= 8 and one value a block; lane < 32.
+        let f = unsafe {
+            let x = x.get_unchecked(at..);
+            q5k_lane_partials(w, (x, stride), n_sb as usize, row, m, lane)
+        };
+        let s = col_sums(f, m);
+        if lane == 0 {
+            // SAFETY: slots (t0 + c)·n_rows + row for c < m are inside y
+            // (y.len() >= tokens·n_rows, t0 + m <= tokens) and belong to this
+            // row's warp alone.
+            unsafe { store_cols(&mut y, t0 * n_rows as usize + row, n_rows as usize, m, s) };
         }
     }
 
@@ -1052,6 +1127,74 @@ impl DenseKernels {
         Ok(())
     }
 
+    /// Enqueue the block diagonal of Q5_K weight `a.w` over a prompt pass's
+    /// token groups in one launch ([`Q5kHeadsGroupsArgs`]): token t is
+    /// [`DenseKernels::enqueue_q5k_heads`] on its row of `a.x`, bit for bit,
+    /// token-major into `a.y` from the groups' first token. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_q5k_heads_groups(
+        &self,
+        stream: &CudaStream,
+        a: Q5kHeadsGroupsArgs<'_>,
+    ) -> Result<(), GpuError> {
+        let what = "DenseKernels::enqueue_q5k_heads_groups";
+        let refuse = |detail: String| Err(GpuError::Shape { what, detail });
+        let (n_rows, words, per) = (a.w.rows(), a.w.cols(), a.rows_per_head);
+        if words == 0 || !words.is_multiple_of(Q5K_WORDS) {
+            return refuse(format!(
+                "Q5_K rows of {words} words: not whole super-blocks of {Q5K_WORDS}"
+            ));
+        }
+        if per == 0 || n_rows == 0 || !n_rows.is_multiple_of(per) {
+            return refuse(format!("{n_rows} rows are not whole groups of {per}"));
+        }
+        let (n_sb, groups) = (words / Q5K_WORDS, n_rows / per);
+        let (col0, lead, tokens) = (a.tokens.col0(), a.tokens.lead(), a.tokens.cols());
+        if col0 != 0 {
+            return refuse(format!("the first token is row {col0} of x, not its first"));
+        }
+        let need_x = (tokens - 1) * a.x_col_stride + (groups - 1) * a.x_head_stride + 256 * n_sb;
+        if a.x.len() < need_x || a.y.len() < tokens * n_rows {
+            return refuse(format!(
+                "{tokens} tokens at stride {} of {groups} groups of {per} rows at stride {}: \
+                 x.len() {} < {need_x} or y.len() {} < {}",
+                a.x_col_stride,
+                a.x_head_stride,
+                a.x.len(),
+                a.y.len(),
+                tokens * n_rows
+            ));
+        }
+        let grid = launch_u32(what, "grid", a.tokens.count() * n_rows.div_ceil(8))?;
+        let n_rows = launch_u32(what, "n_rows", n_rows)?;
+        let n_sb = launch_u32(what, "n_sb", n_sb)?;
+        let per = launch_u32(what, "rows_per_head", per)?;
+        let groups = launch_u32(what, "groups", groups)?;
+        let x_head_stride = launch_u32(what, "x_head_stride", a.x_head_stride)?;
+        let x_col_stride = launch_u32(what, "x_col_stride", a.x_col_stride)?;
+        let lead = launch_u32(what, "lead", lead)?;
+        let tokens = launch_u32(what, "tokens", tokens)?;
+        let prep = self
+            .module
+            .prepare_ds41_q5k_gemv_heads_groups(LaunchConfig1D::new(grid, BLOCK, 0))?;
+        self.module.ds41_q5k_gemv_heads_groups(
+            stream,
+            &prep,
+            a.w.buf(),
+            a.x,
+            n_rows,
+            n_sb,
+            per,
+            groups,
+            x_head_stride,
+            x_col_stride,
+            lead,
+            tokens,
+            a.y,
+        )?;
+        Ok(())
+    }
+
     /// Enqueue the block diagonal of Q3_K weight `w` (`w.rows()` rows of
     /// `act.n_sb()` super-blocks): row `r` against column `r /
     /// rows_per_head` of `act`, which holds one column per group, the groups
@@ -1423,6 +1566,22 @@ pub struct Q3kHeadsGroupsArgs<'a> {
     pub y: &'a mut DeviceBuffer<f32>,
 }
 
+/// Arguments of [`DenseKernels::enqueue_q5k_heads_groups`].
+pub struct Q5kHeadsGroupsArgs<'a> {
+    /// The Q5_K block-diagonal weight, whole groups of `rows_per_head` rows.
+    pub w: &'a DeviceTensor<u32>,
+    /// The heads in f32: group `g`'s window of token `t` from `t ·
+    /// x_col_stride + g · x_head_stride`.
+    pub x: &'a DeviceBuffer<f32>,
+    pub rows_per_head: usize,
+    pub x_head_stride: usize,
+    pub x_col_stride: usize,
+    /// The tokens, the first of them the first of `x`, and their groups.
+    pub tokens: ColGroups,
+    /// `tokens.cols() · rows` outputs, token-major.
+    pub y: &'a mut DeviceBuffer<f32>,
+}
+
 /// Rows `r0 .. r0 + rows` of a projection of `total_rows` rows: a part of a
 /// joined launch's output.
 #[derive(Clone, Copy, Debug)]
@@ -1550,6 +1709,85 @@ mod tests {
                 bits(&yg, stream)[..],
                 "group {g}"
             );
+        }
+    }
+
+    /// Every token of a grouped launch is its one-token launch bit for bit, at
+    /// a short first group, whole groups and a short last one, and both are the
+    /// rows' dot in f64 within the f32 sums' own rounding.
+    #[test]
+    #[ignore = "needs a CUDA card"]
+    fn hw_q5k_heads_groups_are_the_one_token_launches() {
+        const GROUPS: usize = 3;
+        const ROWS_PER_HEAD: usize = 12;
+        const N_SB: usize = 2;
+        const K: usize = 256 * N_SB;
+        // Strides that are not the windows': a group or a token read at another
+        // stride reads other values.
+        const HEAD: usize = 600;
+        const TOKEN: usize = GROUPS * HEAD + 40;
+        let rows = GROUPS * ROWS_PER_HEAD;
+        let gpu = Gpu::new().expect("card");
+        let stream = gpu.stream();
+        let dense = DenseKernels::load(gpu.context()).expect("dense");
+        let words = q5k_words(rows, N_SB, 7);
+        let w = DeviceTensor::upload(stream, &words, rows, N_SB * Q5K_WORDS).expect("w");
+        let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut host = vec![0.0f32; rows * K];
+        for (src, dst) in bytes.chunks(N_SB * Q5K_BYTES).zip(host.chunks_mut(K)) {
+            gguf::quant::dequant_row(gguf::GgmlType::Q5_K, src, dst).expect("Q5_K row");
+        }
+        for (lead, tokens) in [(1, 1), (3, 3), (8, 8), (3, 21), (8, 13), (1, 17)] {
+            let x = f32s((tokens - 1) * TOKEN + (GROUPS - 1) * HEAD + K, 8);
+            let xd = DeviceBuffer::from_host(stream, &x).expect("x");
+            let mut y = DeviceBuffer::zeroed(stream, tokens * rows).expect("y");
+            dense
+                .enqueue_q5k_heads_groups(
+                    stream,
+                    Q5kHeadsGroupsArgs {
+                        w: &w,
+                        x: &xd,
+                        rows_per_head: ROWS_PER_HEAD,
+                        x_head_stride: HEAD,
+                        x_col_stride: TOKEN,
+                        tokens: ColGroups::new(0, lead, tokens).expect("groups"),
+                        y: &mut y,
+                    },
+                )
+                .expect("groups launch");
+            let got = bits(&y, stream);
+            for t in 0..tokens {
+                let xt = &x[t * TOKEN..][..(GROUPS - 1) * HEAD + K];
+                let xt_d = DeviceBuffer::from_host(stream, xt).expect("token");
+                let mut one = DeviceBuffer::zeroed(stream, rows).expect("one");
+                dense
+                    .enqueue_q5k_heads(stream, &w, &xt_d, (ROWS_PER_HEAD, HEAD), &mut one)
+                    .expect("one token");
+                let want = bits(&one, stream);
+                assert_eq!(
+                    got[t * rows..][..rows],
+                    want[..],
+                    "lead {lead} of {tokens}, token {t}: not its one-token launch"
+                );
+                for (r, &b) in want.iter().enumerate() {
+                    let window = &xt[(r / ROWS_PER_HEAD) * HEAD..][..K];
+                    let (dot, size) = host[r * K..][..K].iter().zip(window).fold(
+                        (0.0f64, 0.0f64),
+                        |(dot, size), (&q, &v)| {
+                            let p = f64::from(q) * f64::from(v);
+                            (dot + p, size + p.abs())
+                        },
+                    );
+                    // A lane folds K/32 products and the tree five sums.
+                    let bound = (K / 32 + 5) as f64 * f64::from(f32::EPSILON) * size;
+                    let off = (f64::from(f32::from_bits(b)) - dot).abs();
+                    assert!(
+                        off <= bound,
+                        "lead {lead} of {tokens}, token {t}, row {r}: {off:.3e} off the f64 dot, \
+                         at most {bound:.3e}"
+                    );
+                }
+            }
         }
     }
 

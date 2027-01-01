@@ -18,6 +18,7 @@
 //! [`SwapRule::call_pick`]: crate::swaprule::SwapRule::call_pick
 //! [`SwapRule::prior`]: crate::swaprule::SwapRule::prior
 
+use std::cmp::Reverse;
 use std::num::NonZeroU32;
 
 /// The rows of a call a pick counts, its last: the text after a prompt routes as its end does, not as the
@@ -73,6 +74,35 @@ impl Policy {
             let held = if on_card(id) { bar } else { 0.0 };
             // At most 1 + PAY of units, far inside the word.
             *count = ((worth + held) * UNIT).round() as u32;
+        }
+    }
+}
+
+/// Ready `counts`, what a layer's pick ranks by, for a pick that leaves the residents `stays` names where they
+/// are: their words, and those of the residents (`seated`) a pick of every seat keeps, go past any count, which a
+/// pick ranks first and never takes for a victim. Nothing changes where no resident stays.
+///
+/// Such a pick, then one with the same counts and nobody held, makes the moves one pick of every seat makes, but
+/// for which of two equal counts gets the seat: the first gives the seats it may use to the hottest that come in,
+/// the second gives the held ones to the rest of them, and neither moves an expert the other moved.
+pub fn hold(counts: &mut [u32], seated: impl Fn(u32) -> bool, stays: impl Fn(u32) -> bool) {
+    // (count, resident, id) in a pick's order: hottest first, then the lower id.
+    let mut ranked: Vec<(u32, bool, u32)> = (0u32..)
+        .zip(counts.iter())
+        .map(|(id, &c)| (c, seated(id), id))
+        .filter(|&(c, resident, _)| resident || c > 0)
+        .collect();
+    if !ranked
+        .iter()
+        .any(|&(_, resident, id)| resident && stays(id))
+    {
+        return;
+    }
+    let seats = ranked.iter().filter(|r| r.1).count();
+    ranked.sort_unstable_by_key(|&(c, _, id)| (Reverse(c), id));
+    for (rank, &(_, resident, id)) in ranked.iter().enumerate() {
+        if resident && (rank < seats || stays(id)) {
+            counts[id as usize] = u32::MAX;
         }
     }
 }
@@ -151,5 +181,69 @@ mod tests {
         assert!(!r.call_history(0));
         assert_eq!(r.prior(0), Ok(None));
         assert!(r.prior(1).is_err());
+    }
+
+    /// 96 experts, 40 of them on the card, over 200 draws of counts without ties: a pick with 12 residents
+    /// held moves none of those, and the pick after it with none held leaves the card one pick leaves, in as
+    /// many moves.
+    #[test]
+    fn a_pick_with_seats_held_then_one_without_is_one_pick() {
+        const EXPERTS: u32 = 96;
+        const CARD: u32 = 40;
+        let shape = Shape {
+            experts: EXPERTS as usize,
+            top_k: 2,
+            max_rows: 4,
+        };
+        let order: Vec<u32> = (0..EXPERTS).collect();
+        let fresh = || {
+            SwapRule::new(SwapParams::mid(1), shape, &[&order], &[CARD as usize]).expect("the rule")
+        };
+        let picked = |r: &mut SwapRule, counts: &[u32]| -> Vec<(u32, u32)> {
+            let mut flips = Vec::new();
+            r.call_pick(0, counts, usize::MAX, 1, &mut flips)
+                .expect("the pick");
+            r.settle(&flips).expect("the moves");
+            flips.iter().map(|f| (f.admit, f.evict)).collect()
+        };
+        let card = |r: &SwapRule| -> Vec<u32> {
+            let mut ids: Vec<u32> = r.live(0).expect("layer 0").collect();
+            ids.sort_unstable();
+            ids
+        };
+        let held = |id: u32| (28..CARD).contains(&id);
+        let mut seed = 0x2545_f491_u32;
+        let (mut first, mut second) = (0, 0);
+        for draw in 0..200 {
+            // A shuffle of 1 ..= 96: no two counts are equal.
+            let mut counts: Vec<u32> = (1..=EXPERTS).collect();
+            for i in (1..counts.len()).rev() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                counts.swap(i, (seed >> 8) as usize % (i + 1));
+            }
+            let (mut one, mut two) = (fresh(), fresh());
+            let whole = picked(&mut one, &counts);
+            let mut some = counts.clone();
+            let resident = card(&two);
+            hold(&mut some, |id| resident.contains(&id), held);
+            let under = picked(&mut two, &some);
+            assert!(
+                under.iter().all(|&(_, evict)| !held(evict)),
+                "draw {draw}: a held resident left: {under:?}"
+            );
+            let after = picked(&mut two, &counts);
+            assert!(
+                after.iter().all(|&(_, evict)| held(evict)),
+                "draw {draw}: the second pick moved a seat the first had filled: {after:?}"
+            );
+            assert_eq!(card(&two), card(&one), "draw {draw}");
+            assert_eq!(
+                under.len() + after.len(),
+                whole.len(),
+                "draw {draw}: {under:?} then {after:?} for {whole:?}"
+            );
+            (first, second) = (first + under.len(), second + after.len());
+        }
+        assert!(first > 0 && second > 0, "{first} and {second} moves");
     }
 }

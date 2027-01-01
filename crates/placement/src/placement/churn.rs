@@ -268,6 +268,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = Machine {
             cards: Vec::new(),
@@ -320,6 +321,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         // The machine's figure is 1000 B and the plan's host terms 300 B:
         // 700 B of headroom with no room named.
@@ -394,6 +396,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = Machine {
             cards: Vec::new(),
@@ -454,6 +457,7 @@ mod tests {
             experts: 256,
             experts_used: 6,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = Machine {
             cards: Vec::new(),

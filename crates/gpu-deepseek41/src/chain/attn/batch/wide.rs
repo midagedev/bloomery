@@ -11,22 +11,25 @@
 //! inverse rope, the heads' q8_1 form, wo_a — its groups the experts of a
 //! stack, a slot a token and group — its q8_1 form and wo_b.
 //!
-//! It takes the layers whose five projections are K-quant row streams
-//! ([`WideWeights::of`]); any other runs the default path. A layer that owns a
-//! compressor or runs an indexer keeps the default path's stage a chunk at a
-//! time, and the default launches of those projections alone, over the wide
-//! norm's rows a sub-block at a time ([`side`]).
+//! It takes the layers whose five projections are K-quant row streams, q_a and
+//! the latent projection each Q8_0 as well ([`WideWeights::of`], on the 32-value
+//! GEMM over the normed rows' q8 form); any other runs the default path. A
+//! layer that owns a compressor or runs an indexer keeps the default path's
+//! stage a chunk at a time, and the default launches of those projections
+//! alone, over the wide norm's rows a sub-block at a time ([`side`]).
 //!
 //! **Bits.** The norms, the q8_1 forms, the ropes and the position-ordered
 //! stage are the default path's. A projection's integer block sums are the
 //! default gemv's; their f32 sum runs over the blocks in ascending order
 //! (`bloomery_gpu::gemm`'s numeric contract) where the gemv folds partial
 //! sums. A Q5_K projection reads its input in q8_1, as the other K-quants do,
-//! where the gemv reads it in f32.
+//! and a Q8_0 one its q8 form, 32 values a scale, where their gemvs read it in
+//! f32.
 
 use crate::chain::glue::WideEngram;
 use bloomery_gpu::gemm::{
-    Gemm32Kernels, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmWeight,
+    Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels,
+    GemmRoute, GemmWeight,
 };
 use model::arch::deepseek41::batch::BulkFront;
 
@@ -63,6 +66,16 @@ impl<'w> Rows<'w> {
     }
 }
 
+/// A projection of the normed input: a K-quant row stream, or Q8_0 planes.
+#[derive(Clone, Copy)]
+enum NormedRows<'w> {
+    Stream(Rows<'w>),
+    Q8_0 {
+        qs: &'w DeviceTensor<u32>,
+        d: &'w DeviceTensor<u16>,
+    },
+}
+
 /// One of the indexer's projections: its rows of a Q3_K join, or a tensor in
 /// its own format.
 #[derive(Clone, Copy)]
@@ -71,10 +84,13 @@ enum IndexRows<'w> {
     Own(Dense<'w>),
 }
 
+/// Which of a layer's projections is in a format its GEMM here does not read.
+pub(super) type NotWide = fn(&Names) -> &str;
+
 /// A layer's projections as the GEMM decodes them.
 pub(super) struct WideWeights<'w> {
-    q_a: Rows<'w>,
-    kv: Rows<'w>,
+    q_a: NormedRows<'w>,
+    kv: NormedRows<'w>,
     q_b: Rows<'w>,
     out_a: Rows<'w>,
     out_b: Rows<'w>,
@@ -84,9 +100,14 @@ pub(super) struct WideWeights<'w> {
 }
 
 impl<'w> WideWeights<'w> {
-    /// The projections of the layer whose tensors are `t`; `None` when one of
-    /// the five is not a K-quant row stream.
-    pub(super) fn of(t: &LayerTensors<'w>, d: &Dims) -> Option<WideWeights<'w>> {
+    /// The projections of the layer whose tensors are `t`, or the first of the
+    /// five that is in a format its GEMM here does not read.
+    pub(super) fn of(t: &LayerTensors<'w>, d: &Dims) -> Result<WideWeights<'w>, NotWide> {
+        let q_a_miss: NotWide = |n| &n.q_a;
+        let kv_miss: NotWide = |n| &n.kv;
+        let q_b_miss: NotWide = |n| &n.q_b;
+        let out_a_miss: NotWide = |n| &n.out_a;
+        let out_b_miss: NotWide = |n| &n.out_b;
         let whole = |p: Dense<'w>| {
             p.grouped().map(|(ty, w)| Rows {
                 ty,
@@ -95,17 +116,25 @@ impl<'w> WideWeights<'w> {
                 rows: w.rows(),
             })
         };
+        let normed = |p: Dense<'w>| match p {
+            Dense::Q8_0 { qs, d } => Some(NormedRows::Q8_0 { qs, d }),
+            p => whole(p).map(NormedRows::Stream),
+        };
         let (own, q_rows) = (d.q_lora_rank + d.head_dim, d.n_head * d.head_dim);
         let (q_a, kv, index_w) = match t.qkv {
             Qkv::Joint(w) => {
                 let part = |r0, rows| Rows::of_join(w, d.n_embd, r0, rows);
                 (
-                    part(0, d.q_lora_rank),
-                    part(d.q_lora_rank, d.head_dim),
+                    NormedRows::Stream(part(0, d.q_lora_rank)),
+                    NormedRows::Stream(part(d.q_lora_rank, d.head_dim)),
                     (t.qkv_rows > own).then(|| IndexRows::Join(part(own, t.qkv_rows - own))),
                 )
             }
-            Qkv::Parts { q_a, kv } => (whole(q_a)?, whole(kv)?, t.index_w.map(IndexRows::Own)),
+            Qkv::Parts { q_a, kv } => (
+                normed(q_a).ok_or(q_a_miss)?,
+                normed(kv).ok_or(kv_miss)?,
+                t.index_w.map(IndexRows::Own),
+            ),
         };
         let (q_b, index_q) = match t.query {
             Query::Joint(w) => {
@@ -115,14 +144,16 @@ impl<'w> WideWeights<'w> {
                     Some(IndexRows::Join(part(q_rows, t.q_rows - q_rows))),
                 )
             }
-            Query::Parts { q_b, index_q } => (whole(q_b)?, index_q.map(IndexRows::Own)),
+            Query::Parts { q_b, index_q } => {
+                (whole(q_b).ok_or(q_b_miss)?, index_q.map(IndexRows::Own))
+            }
         };
-        Some(WideWeights {
+        Ok(WideWeights {
             q_a,
             kv,
             q_b,
-            out_a: whole(t.out_a)?,
-            out_b: whole(t.out_b)?,
+            out_a: whole(t.out_a).ok_or(out_a_miss)?,
+            out_b: whole(t.out_b).ok_or(out_b_miss)?,
             index: index_w.zip(index_q).map(|(w, q)| [w, q]),
         })
     }
@@ -134,8 +165,8 @@ impl<'w> WideWeights<'w> {
 pub struct WideProj {
     front: BulkFront,
     gemm: GemmKernels,
-    /// The 32-value GEMM of the engram step, where the model has a site.
-    g32: Option<Gemm32Kernels>,
+    /// The 32-value GEMM: a Q8_0 q_a and latent projection, and the engram step.
+    g32: Gemm32Kernels,
     /// The one-expert table, and wo_a's: slot `t·groups + g` on expert `g`.
     /// Beside each, the tokens it was last filled for.
     dense: GemmRoute,
@@ -151,6 +182,8 @@ pub struct WideProj {
 pub(super) struct WideRows {
     normed: DeviceBuffer<f32>,
     normed_act: GemmAct,
+    /// The normed rows' q8 form, which a Q8_0 projection of them reads.
+    normed_q8: GemmAct32,
     q_a: DeviceBuffer<f32>,
     q_a_normed: DeviceBuffer<f32>,
     q_a_act: GemmAct,
@@ -160,10 +193,10 @@ pub(super) struct WideRows {
     y_act: GemmAct,
     wo_a: DeviceBuffer<f32>,
     wo_a_act: GemmAct,
-    /// The engram step's, where the model has a site: the gathered rows' q8
-    /// form and the gates. Its other buffers are the projections', which no
+    /// The engram step's, where the model has a site: the gathered rows' q8 and
+    /// q8_1 forms, which a Q8_0 and a K-quant projection read, and the gates. Its other buffers are the projections', which no
     /// step holds across the engram's.
-    engram: Option<(GemmAct32, DeviceBuffer<f32>)>,
+    engram: Option<(GemmAct32, GemmAct, DeviceBuffer<f32>)>,
 }
 
 const NO_ROWS: GpuError = GpuError::State {
@@ -182,9 +215,7 @@ impl WideProj {
         Ok(WideProj {
             front: *front,
             gemm: GemmKernels::load(gpu.context())?,
-            g32: (front.engram > 0)
-                .then(|| Gemm32Kernels::load(gpu.context()))
-                .transpose()?,
+            g32: Gemm32Kernels::load(gpu.context())?,
             dense: GemmRoute::new(stream, t, 1)?,
             dense_n: 0,
             heads: GemmRoute::new(stream, t * g, g)?,
@@ -210,10 +241,12 @@ impl WideProj {
             q_a_act: GemmAct::cut(room, t, front.q_lora)?,
             y_act: GemmAct::cut(room, t * g, front.heads / g)?,
             wo_a_act: GemmAct::cut(room, t, g * front.o_lora)?,
+            normed_q8: GemmAct32::cut(room, t, front.n_embd)?,
             engram: (front.engram > 0)
                 .then(|| {
                     Ok::<_, GpuError>((
                         GemmAct32::cut(room, t, front.engram)?,
+                        GemmAct::cut(room, t, front.engram)?,
                         room.take(t * front.streams)?,
                     ))
                 })
@@ -249,7 +282,7 @@ impl WideProj {
     ) -> Result<(WideEngram<'_>, u64), GpuError> {
         let filled = self.fill_dense(stream, n, fault)?;
         let r = self.rows.as_mut().ok_or(NO_ROWS)?;
-        let (Some(g32), Some((act, gate))) = (self.g32.as_ref(), r.engram.as_mut()) else {
+        let Some((q8, q8_1, gate)) = r.engram.as_mut() else {
             return Err(GpuError::State {
                 what: WHAT_BATCH,
                 missing: "the engram step's buffers: the model names no site",
@@ -257,10 +290,12 @@ impl WideProj {
         };
         Ok((
             WideEngram {
-                g32,
+                g32: &self.g32,
+                gemm: &self.gemm,
                 route: &self.dense,
                 x: &mut r.wo_a,
-                act,
+                q8,
+                q8_1,
                 kv: &mut r.q,
                 kn: &mut r.y,
                 gate,
@@ -355,7 +390,11 @@ pub(super) fn pre(
     }
     p.fill(cx, n, ent)?;
     let WideProj {
-        gemm, dense, rows, ..
+        gemm,
+        g32,
+        dense,
+        rows,
+        ..
     } = p;
     let r = rows.as_mut().ok_or(NO_ROWS)?;
     let x = span(WHAT_BATCH, fold_in, ts * d.n_embd, n * d.n_embd)?;
@@ -363,11 +402,35 @@ pub(super) fn pre(
         gpu.elem()
             .enqueue_rms_norm(stream, &x, t.norm, d.eps, d.n_embd, n, &mut r.normed),
     )?;
-    ent.one(gpu.enqueue_quantize_gemm(&r.normed, n, &mut r.normed_act, cx.fault))?;
+    // The normed rows in each form one of the two projections reads.
+    let read = [w.q_a, w.kv];
+    if read.iter().any(|p| matches!(p, NormedRows::Stream(_))) {
+        ent.one(gpu.enqueue_quantize_gemm(&r.normed, n, &mut r.normed_act, cx.fault))?;
+    }
+    if read.iter().any(|p| matches!(p, NormedRows::Q8_0 { .. })) {
+        ent.one(g32.enqueue_quantize_gemm32(stream, &r.normed, n, &mut r.normed_q8, cx.fault))?;
+    }
     let by_token = (&*dense, TOKEN);
     let k = (&*gemm, stream);
-    project(k, w.q_a, &r.normed_act, by_token, &mut r.q_a, ent)?;
-    project(k, w.kv, &r.normed_act, by_token, &mut r.kv, ent)?;
+    for (p, rows, y) in [
+        (w.q_a, d.q_lora_rank, &mut r.q_a),
+        (w.kv, d.head_dim, &mut r.kv),
+    ] {
+        match p {
+            NormedRows::Stream(p) => project(k, p, &r.normed_act, by_token, y, ent)?,
+            NormedRows::Q8_0 { qs, d } => ent.one(g32.enqueue_gemm32(
+                stream,
+                Gemm32Args {
+                    w: Gemm32Weight::Q8_0Plane { qs, d },
+                    rows_per_expert: rows,
+                    act: &r.normed_q8,
+                    route: dense,
+                    input: TOKEN,
+                    y,
+                },
+            ))?,
+        }
+    }
     ent.one(gpu.elem().enqueue_rms_norm(
         stream,
         &r.q_a,

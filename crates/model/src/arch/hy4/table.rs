@@ -2,14 +2,15 @@
 //!
 //! A row is `embedding_length_per_layer_input` values (96) in the type the file writes: Tencent's
 //! files hold ggml's scale-less F8_E4M3 (96 B a row, every row in units the writer dropped),
-//! llama.cpp's converter IQ4_NL (three 32-value blocks, 54 B a row) in the table's own units. The
+//! llama.cpp's converter IQ4_NL (three 32-value blocks, 54 B a row) in the table's own units, and
+//! ISTA-DASLab's Hy4.1-flash set BF16 (192 B a row), in a file of its own beside the model. The
 //! engram delta norms a gathered row by its root mean square before anything else reads it
 //! (llama.cpp's `build_engram`: `ggml_rms_norm(rows, 1.1920929e-07)`), so a positive factor on a row
 //! leaves the delta's input as it was, but for the epsilon: a row of a real table has a mean square
 //! of 0.25 and up in its own units (10,334 rows read of the converted Hy4.1-flash file), 2e6 times
-//! the epsilon. Both forms take the one path.
+//! the epsilon. Every form takes the one path.
 //!
-//! The table is larger than most hosts' memory (35.6 GB to 63.4 GB): a row is read from the file's
+//! The table is larger than most hosts' memory (35.6 GB to 126.7 GB): a row is read from the file's
 //! mapping where the hash points, never copied whole.
 
 use gguf::arch::hy_v4_flash::allowed_types;
@@ -119,7 +120,7 @@ impl TableRows {
 mod tests {
     use super::TableRows;
     use crate::arch::hy4::names::ENGRAM_TABLE;
-    use gguf::GgmlType::{self, F8E4M3, F8E4M3_ROWS, IQ4_NL};
+    use gguf::GgmlType::{self, BF16, F8E4M3, F8E4M3_ROWS, IQ4_NL};
     use gguf::write::{Layout, TensorDecl};
     use gguf::{Split, Value};
 
@@ -188,7 +189,7 @@ mod tests {
     /// Every row of an IQ4_NL table is read at its own 54 bytes and every row of an F8_E4M3 one at
     /// its 96, the last included, as the values the file holds; the two differ by the factor the F8
     /// writer dropped, and after the delta's norm they are the same rows (to 1e-6, the epsilon's
-    /// share at a mean square of 0.14). Mutant: the row read at the width's bytes (`row * 96`), or
+    /// share at a mean square of 0.14). A BF16 table's rows are its values at 192 bytes each. Mutant: the row read at the width's bytes (`row * 96`), or
     /// the IQ4_NL table decoded as F8 bytes.
     #[test]
     fn a_table_in_real_units_norms_to_the_same_rows() {
@@ -196,6 +197,18 @@ mod tests {
         let of = |ty| TableRows::of(&table_file("both", ty, [96, 3]), W, 3).expect("a table");
         let (tn, t8) = (of(IQ4_NL), of(F8E4M3));
         assert_eq!((tn.row_bytes(), t8.row_bytes()), (54, 96));
+        // The same rows in BF16, two bytes a value: the values themselves.
+        let bf = of(BF16);
+        assert_eq!(bf.row_bytes(), 192);
+        let words: Vec<u8> = (0..ROWS)
+            .flat_map(|r| (0..W).map(move |i| pick(r, i).0))
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        for r in 0..ROWS {
+            let mut a = [0.0f32; W];
+            bf.read(&words, r, &mut a).expect("a BF16 row");
+            assert!((0..W).all(|i| a[i] == pick(r, i).0), "row {r}: {a:?}");
+        }
         assert_eq!((nl.len(), f8.len()), (54 * ROWS, 96 * ROWS));
         for r in 0..ROWS {
             let (mut a, mut b) = ([0.0f32; W], [0.0f32; W]);

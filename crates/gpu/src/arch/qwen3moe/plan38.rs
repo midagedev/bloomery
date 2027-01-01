@@ -27,6 +27,7 @@ use model::arch::models::{
     Act, DeltaKind, Extra, Ffn, GdnGate, Gqa, HcKind, KHeadMap as SpecMap, Mixer, ModelSpec,
     NgramRule, OutGate, PoolRule, Residual, RouterNorm, Score, Selector,
 };
+use model::placement::kernels::narrow::Beside;
 use runtime::hc_gated::Geometry;
 
 /// The activation of `z` that gates a delta layer's normed output: the
@@ -204,6 +205,46 @@ pub(super) struct QsaPlan {
     /// Whether one launch runs the five sites that read the mix's rows, at
     /// one row on the f32 arm ([`dense::join_fits`]).
     pub(super) joined: bool,
+    /// The BF16 sites over the mix's rows that share a launch wherever
+    /// [`QsaPlan::joined`] does not.
+    pub(super) wide: WideJoin,
+}
+
+/// The BF16 sites of a selecting layer that read the mix's rows in one launch
+/// ([`dense::join_wide_on`]), at every row count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WideJoin {
+    /// Each site its own launch.
+    #[default]
+    None,
+    /// The indexer's key and query.
+    Index,
+    /// k, v and the indexer's two.
+    All,
+}
+
+impl WideJoin {
+    /// The form `p`'s resident types allow.
+    fn of(w: &Weights, p: &QsaPlan) -> Result<WideJoin, GpuError> {
+        Ok(
+            if dense::join_wide_fits(w, &[&p.k, &p.v, &p.idx_k, &p.idx_q])? {
+                WideJoin::All
+            } else if dense::join_wide_fits(w, &[&p.idx_k, &p.idx_q])? {
+                WideJoin::Index
+            } else {
+                WideJoin::None
+            },
+        )
+    }
+
+    /// The launches the form goes without.
+    fn saves(self) -> usize {
+        match self {
+            WideJoin::None => 0,
+            WideJoin::Index => 1,
+            WideJoin::All => 3,
+        }
+    }
 }
 
 /// What a layer mixes its tokens with.
@@ -260,12 +301,9 @@ pub(super) struct PlePlan {
 
 /// The launches a layer's by-name projections ([`dense::ByName`]) add to the
 /// one launch an f32-row site makes, from the resident types of its sites
-/// ([`dense::by_name_extra`]): at one column and at more than one.
+/// ([`dense::by_name_extra`]): at each column count, one first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct ByLaunches {
-    pub(super) one: usize,
-    pub(super) rows: usize,
-}
+pub(super) struct ByLaunches([usize; dense::BY_NAME_COLS]);
 
 /// One layer's plan.
 pub(super) struct Layer38 {
@@ -345,7 +383,7 @@ impl Layer38 {
     /// The launches the layer's by-name projections add to a walk over `m`
     /// columns ([`ByLaunches`]).
     pub(super) fn by_extra(&self, m: usize) -> usize {
-        if m > 1 { self.by.rows } else { self.by.one }
+        self.by.0[m - 1]
     }
 
     /// The layer's mixes that enter in one launch ([`HcSite::enters`]).
@@ -353,13 +391,14 @@ impl Layer38 {
         usize::from(self.attn_hc.enters) + usize::from(self.ffn_hc.enters)
     }
 
-    /// The launches a walk goes without at one row on the f32 arm beside its
-    /// mixes' ([`Layer38::entries`]): a selecting mixer's whose sites that read
-    /// the mix's rows are one ([`QsaPlan::joined`]).
-    pub(super) fn one_row_saves(&self) -> usize {
+    /// The launches a walk goes without where a selecting mixer's sites that
+    /// read the mix's rows share one: all five at one row on the f32 arm
+    /// (`one`, [`QsaPlan::joined`]), else the BF16 ones ([`QsaPlan::wide`]).
+    pub(super) fn joined_saves(&self, one: bool) -> usize {
         match &self.mixer {
-            Mixer38::Qsa(p) if p.joined => p.input_sites().len() - 1,
-            _ => 0,
+            Mixer38::Qsa(p) if one && p.joined => p.input_sites().len() - 1,
+            Mixer38::Qsa(p) => p.wide.saves(),
+            Mixer38::Gdn(_) => 0,
         }
     }
 
@@ -694,12 +733,15 @@ fn gqa_fits(g: &Gqa) -> bool {
 /// β·α stack is of an f32 rows' family (`site::BY_NAME`). An HC matrix is one
 /// `HcMatrix::of` reads. The gains, the conv and the injects are F32 (the
 /// load widens a BF16 one, `ModelTensors::bf16_words`); the router is F32 or
-/// a BF16 one's words, which its kernels read either way.
+/// a BF16 one's words, which its kernels read either way. `beside` is
+/// [`crate::Gpu::beside`]'s, by which a by-name projection picks its launch
+/// ([`ByLaunches`]).
 pub(super) fn plans(
     w: &Weights,
     kinds: &[Kind38],
     ple: usize,
     g: Geo38,
+    beside: Beside,
 ) -> Result<Vec<Layer38>, GpuError> {
     use geo::{HEAD, IDX_DIM, IDX_HEADS, KV, STREAMS};
     let (hidden, rank, wide) = (g.hidden, g.rank, g.wide());
@@ -758,6 +800,7 @@ pub(super) fn plans(
                         idx_q_norm: model::arch::qwen35moe::names::indexer_q_norm(l),
                         narrow: NarrowIo::default(),
                         joined: false,
+                        wide: WideJoin::None,
                     };
                     projected_shape(w, &p.q, q_rows, hidden)?;
                     projected_shape(w, &p.k, KV, hidden)?;
@@ -771,6 +814,7 @@ pub(super) fn plans(
                     f32_len(w, &p.idx_q_norm, IDX_DIM)?;
                     p.narrow = NarrowIo::of(w, &p.input_sites(), &p.out)?;
                     p.joined = dense::join_fits(w, [&p.q, &p.k, &p.v], [&p.idx_k, &p.idx_q])?;
+                    p.wide = WideJoin::of(w, &p)?;
                     Mixer38::Qsa(p)
                 }
             };
@@ -826,7 +870,7 @@ pub(super) fn plans(
                 ple,
                 by: ByLaunches::default(),
             };
-            layer.by = by_launches(w, &layer)?;
+            layer.by = by_launches(w, &layer, beside)?;
             Ok(layer)
         })
         .collect::<Result<Vec<Layer38>, GpuError>>()?;
@@ -883,13 +927,20 @@ pub(super) fn q8_1_sites<'p>(w: &Weights, plans: &'p [Layer38]) -> Result<Vec<&'
 }
 
 /// The extra launches of `layer`'s by-name projections from its sites'
-/// resident types.
-fn by_launches(w: &Weights, layer: &Layer38) -> Result<ByLaunches, GpuError> {
+/// resident types, on a device of `beside` ([`dense::by_name_extra`]).
+fn by_launches(w: &Weights, layer: &Layer38, beside: Beside) -> Result<ByLaunches, GpuError> {
     let mut by = ByLaunches::default();
     for name in layer.projected() {
         let ty = dense::resident_type(w, WHAT, name)?;
-        by.one += dense::by_name_extra(ty, 1);
-        by.rows += dense::by_name_extra(ty, 2);
+        for (m, n) in (1..).zip(&mut by.0) {
+            *n += dense::by_name_extra(ty, m, beside);
+        }
+    }
+    // The gated norm of a delta layer quantizes its output projection's rows.
+    if let Mixer38::Gdn(p) = &layer.mixer
+        && dense::resident_type(w, WHAT, &p.ssm_out)?.reads() == dense::Form::Q8x128
+    {
+        by.0.iter_mut().for_each(|n| *n -= 1);
     }
     Ok(by)
 }
@@ -1019,6 +1070,8 @@ mod tests {
             dense::SiteTy::Q5K,
             dense::SiteTy::Q6K,
             dense::SiteTy::Iq4Xs,
+            dense::SiteTy::Iq3S,
+            dense::SiteTy::Q2_0,
             dense::SiteTy::Nvfp4,
         ];
         let f32_rows = [

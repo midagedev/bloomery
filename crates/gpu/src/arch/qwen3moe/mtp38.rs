@@ -21,6 +21,17 @@
 //!   (so a list's plan is the full head's): with a row list its first rows
 //!   are the list's ids, which the head reads in place from the target's
 //!   `output`; with the full head no walk reads it.
+//! - A list another leads ([`HeadSet::List`]'s `lead`) takes two spans of the
+//!   map, the leading list's first, each ended by a tail of the last ids the
+//!   sequences took and the list lacked ([`runtime::reach`]). A walk reads
+//!   one span: the leading one until the sequence's own last ids say the
+//!   text is the longer list's ([`Mtp38::key`]), so two sequences may score
+//!   different lists, and a round of several sequences' chains scores the
+//!   longest one any of its sequences asks for. Each list has its own
+//!   captures: the leading one's are the load's, the longer one's are made
+//!   at its first use, and where the card has no memory for them the draft
+//!   stays on the leading list ([`Mtp38::stay`]). The target verifies every
+//!   proposal, so a list moves only how many ids are kept.
 //!
 //! The program ([`Mtp38::run`]) is ik's MTP graph (`build_qwen4exp.cpp`,
 //! `is_mtp`) over `m` rows (1..=[`MTP_ROWS`]; captured at 1..=[`MTP_GRAPH_ROWS`]):
@@ -33,7 +44,9 @@
 //! row) or `q8_0_gemv_ids_mcol`, over a BF16 `output` `bf16_gemv_ids` (`bf16_gemv_ids_vec` at a
 //! hidden width a multiple of 256, the walk the full head takes), and
 //! over a Q6_K `output` its quantize and `q6k_gemv_ids` pair
-//! (`crate::q6k_ids`):
+//! (`crate::q6k_ids`), and over any other type of the kernel table's head entry (Q5_K, Q4_K,
+//! NVFP4, …) the same quantize and the dense matmul of its type (`site::kgemv_rows`), a listed
+//! head of one the row-list launches read its `_ids` entry (`crate::head_rows`):
 //! - the target's embedding rows (`embed_rows_q8_0` or `embed_rows_bf16`,
 //!   the borrowed `token_embd`), the input pack (`mtp_input`: `rms(e)·enorm` beside
 //!   `rms(h)·hnorm` over all four streams, a row's four `[e | h_s]`), and
@@ -62,7 +75,8 @@
 //!   `q8_0_gemv_ids_mcol` past one row; [`DraftHead::Rows`]); a Q6_K one
 //!   quantizes the head's input rows to q8_1 in the arena first (one launch
 //!   a Q8_0 walk has not), then reads its rows, full or listed, through
-//!   `q6k_gemv_ids`/`_mcol` — and
+//!   `q6k_gemv_ids`/`_mcol`; one of another type quantizes the walk's rows the same way and
+//!   reads every row, a list over it refused at open — and
 //!   `argmax_p_rows_fault`, which names each
 //!   row's token and the draft's largest probability among the head's rows;
 //! - the last row's token and streams copied beside the arena, where the
@@ -103,6 +117,10 @@
 //! rows, the three projections read q8 activations: the two stores agree to
 //! the error of that quantization and are not bit-equal.
 //!
+//! A window's chain ([`Mtp38::launch_chain`]) reads one row of each walk, the
+//! last: past the append of its rows' keys and values, a walk of a chain
+//! computes that row alone ([`RowsOut::Last`]).
+//!
 //! Launches of a walk at `m` rows: [`walk_launches`]. The arena is the
 //! program's, allocated once beside the body ([`Mtp38::arm`]) and counted
 //! apart from the plan's bytes ([`Mtp38::arena_bytes`]).
@@ -130,12 +148,12 @@ use crate::graph::Graph;
 use crate::hc_gated::{
     Before, HcMatrix, HcScratch, HcWideScratch, SiteWeights, Streams, WideMixArgs,
 };
+use crate::head_rows::{RowListArgs, RowListKernels};
 use crate::host::handoff::Places;
 use crate::kv_format::KvQ8;
 use crate::media::{CallRows, widen_bf16};
 use crate::model::lookup::{f32_gain, f32_tensor};
 use crate::mtp::{ArgmaxPArgs, MtpInputArgs};
-use crate::q6k_ids::{Q6kIdsArgs, Q6kIdsKernels};
 use crate::q8f32::{
     Bf16GemvIdsArgs, E4m3GemvArgs, E4m3Scales, E4m3Weight, GemvOut, Mxfp8GemvIdsArgs,
     Q8_0GemvIdsArgs, SelArgs,
@@ -143,11 +161,12 @@ use crate::q8f32::{
 use crate::q38::{EmbedArgs, EmbedRows, OutGateArgs, SharedAddArgs};
 use crate::room::{Given, Roomed, SharedPages};
 use crate::route_softmax::{RouterDims, RouterOut};
-use crate::site::{self, WideIn, WideKernels};
-use crate::tensor::{Q8Act, Window, WindowMut};
+use crate::site::{self, ByNameKernels, SiteTy, WideIn, WideKernels};
+use crate::tensor::{PinnedStage, Q8Act, Window, WindowMut};
 use crate::upload::pool_map;
 use crate::weights::{DevWeight, Weights};
 use crate::{DeviceTensor, Gpu, GpuError};
+use bloomery_device::round::Mark;
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use gguf::quant::{GgmlType, dequant_row};
@@ -156,6 +175,8 @@ use model::arch::qwen35moe::place::MtpTensor;
 use model::placement::Plan;
 use runtime::hc_gated::Geometry;
 use runtime::mtp::Backed;
+use runtime::reach::{Reach, Rows, TAIL, Text};
+use std::ops::Range;
 use std::sync::Arc;
 
 const WHAT: &str = "qwen4exp Mtp38";
@@ -172,13 +193,21 @@ pub struct BorrowedPlanes {
 
 /// The target's `output` read in place: its Q8_0 or MXFP8 planes, BF16
 /// words, or Q6_K word plane's device addresses, with the
-/// row width and rows the gemv reads.
+/// row width and rows the gemv reads, or the first plane's of any other type the
+/// kernel table's head entry names, which the dense matmul of its type reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BorrowedHead {
     Q8_0(BorrowedPlanes),
     Mxfp8(BorrowedPlanes),
     Bf16(BorrowedPlanes),
     Q6K {
+        name: String,
+        plane: u64,
+        k: usize,
+        rows: usize,
+    },
+    Site {
+        ty: SiteTy,
         name: String,
         plane: u64,
         k: usize,
@@ -204,16 +233,169 @@ pub enum HeadOut<'w> {
     Bf16 {
         w: &'w DeviceTensor<u32>,
     },
+    /// Every other type the head table names: the weight `site::kgemv_rows` reads by name.
+    Site {
+        ty: SiteTy,
+        weight: &'w DevWeight,
+    },
 }
 
 /// The head's row → vocabulary id map, one word a vocabulary id: with a row
-/// list its first `rows` words are the list's ids (each a row of the
+/// list the words of its span are the list's ids (each a row of the
 /// target's `output`) and the rest 0; with the full head every word is 0
 /// and no walk reads it.
 struct HeadMap {
     ids: DeviceBuffer<u32>,
-    /// The list's rows; `None` for the full head.
-    rows: Option<usize>,
+    /// Each list's words, in the order [`Rows::List`] counts them; none for
+    /// the full head.
+    spans: Vec<Range<usize>>,
+    /// The switch between the lists and their tails; `None` for a list
+    /// nothing leads, which is scored as it was given.
+    switch: Option<Switch>,
+}
+
+/// The switch of a head of two lists ([`runtime::reach`]): the rule over the
+/// live sequence's ids, and the tails as the host has them.
+struct Switch {
+    reach: Reach,
+    /// Every list's tail, [`TAIL`] words each, as the next copy carries them.
+    tails: PinnedStage<u32>,
+    /// The longest list a sequence of the round being staged asks for.
+    round: usize,
+    /// Whether the longer list's captures found no card memory: the leading
+    /// list stays until a sequence starts over.
+    stays: bool,
+}
+
+impl HeadMap {
+    /// The map of `vocab` words of a head of `set`'s rows.
+    fn open(stream: &CudaStream, vocab: usize, set: &HeadSet) -> Result<HeadMap, GpuError> {
+        let HeadSet::List { ids, lead, .. } = set else {
+            return Ok(HeadMap {
+                ids: DeviceBuffer::zeroed(stream, vocab)?,
+                spans: Vec::new(),
+                switch: None,
+            });
+        };
+        if let Some(&id) = ids.iter().find(|&&id| id as usize >= vocab) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("the head's list names id {id}, past the vocabulary's {vocab}"),
+            ));
+        }
+        if ids.is_empty() || ids.len() > vocab {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "the head's list holds {} rows; a list holds 1 to the vocabulary's {vocab}",
+                    ids.len()
+                ),
+            ));
+        }
+        let reach = match lead {
+            None => None,
+            Some(lead) => Some(Reach::nested(vocab, &[lead, ids]).ok_or_else(|| {
+                GpuError::shape(
+                    WHAT,
+                    format!(
+                        "a list of {} rows led by one of {}: the leading one is a part of the \
+                         other, and the vocabulary of {vocab} holds {TAIL} ids more than it",
+                        ids.len(),
+                        lead.len()
+                    ),
+                )
+            })?),
+        };
+        let lists: Vec<&[u32]> = match &reach {
+            Some(r) => r.lists().collect(),
+            None => vec![&ids[..]],
+        };
+        let rows: usize = lists.iter().map(|l| l.len()).sum();
+        if rows > vocab {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("lists of {rows} rows in all in a row map of {vocab} words"),
+            ));
+        }
+        let mut map = vec![0u32; vocab];
+        let mut spans = Vec::with_capacity(lists.len());
+        let mut at = 0;
+        for l in &lists {
+            let span = at..at + l.len();
+            map[span.clone()].copy_from_slice(l);
+            at = span.end;
+            spans.push(span);
+        }
+        let switch = match reach {
+            None => None,
+            Some(reach) => {
+                let mut tails = PinnedStage::new(stream.context(), spans.len() * TAIL)?;
+                let host = tails.host_mut()?;
+                for (tail, span) in host.as_chunks_mut::<TAIL>().0.iter_mut().zip(&spans) {
+                    tail.copy_from_slice(&map[span.end - TAIL..span.end]);
+                }
+                Some(Switch {
+                    reach,
+                    tails,
+                    round: 0,
+                    stays: false,
+                })
+            }
+        };
+        Ok(HeadMap {
+            ids: DeviceBuffer::from_host(stream, &map)?,
+            spans,
+            switch,
+        })
+    }
+
+    /// The rows a walk into `head` scores: the whole head, or the list the
+    /// live sequence's last ids pick.
+    fn rows(&self, head: DraftHead) -> Rows {
+        match (head, &self.switch) {
+            (DraftHead::Full, _) => Rows::Whole,
+            (DraftHead::Rows, Some(s)) if !s.stays => s.reach.pick(),
+            (DraftHead::Rows, _) => Rows::List(0),
+        }
+    }
+
+    /// The words of the map `rows` names, `None` for the whole head. Refused
+    /// by name on a load without that list.
+    fn span(&self, rows: Rows) -> Result<Option<Range<usize>>, GpuError> {
+        match rows {
+            Rows::Whole => Ok(None),
+            Rows::List(i) => match self.spans.get(i) {
+                Some(s) => Ok(Some(s.clone())),
+                None => Err(GpuError::state(WHAT, "a row list for the head")),
+            },
+        }
+    }
+
+    /// The tails the ids taken since the last call moved, copied to the card
+    /// ahead of a walk that reads them: one copy a list, on the walk's own
+    /// stream, behind every walk enqueued before. Never inside a capture.
+    fn copy_tails(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        let Some(s) = self.switch.as_mut() else {
+            return Ok(());
+        };
+        let moved = s.reach.writes();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let at = |list: usize| self.spans[list].len() - TAIL;
+        let host = s.tails.host_mut()?;
+        for w in &moved {
+            host[w.list * TAIL + w.row - at(w.list)] = w.id;
+        }
+        for (list, span) in self.spans.iter().enumerate() {
+            if moved.iter().any(|w| w.list == list) {
+                let to = span.end - TAIL;
+                s.tails
+                    .upload_range(stream, list * TAIL, &mut self.ids, to, TAIL)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The MTP layer on the target's card. See the module comment.
@@ -228,8 +410,9 @@ pub struct Mtp38 {
     /// `token_embd`, then `output` in the form its walk launches.
     embd: BorrowedPlanes,
     head_w: BorrowedHead,
-    /// The Q6_K head's row-map gemv, loaded with the body.
-    q6k_ids: Q6kIdsKernels,
+    /// The products of a head that reads q8_1 rows over the list's rows, a Q6_K
+    /// one's over all of them too; loaded with the body.
+    row_list: RowListKernels,
     /// The layer's `blk.` index in the draft file.
     index: u32,
     geo: Geo38,
@@ -237,11 +420,14 @@ pub struct Mtp38 {
     /// The program's arena, made once the body beside it is loaded
     /// ([`Mtp38::arm`]); outside the plan's bytes ([`Mtp38::arena_bytes`]).
     a: Option<MtpArena>,
-    /// The captured walks, by rows, feed and head.
+    /// The captured walks, by rows, feed, head and the rows computed.
     graphs: Vec<(MtpKey, Graph)>,
+    /// Positions of this sequence whose ids the head's switch took
+    /// ([`Mtp38::key`]): a row fed again is taken once.
+    taken: usize,
     /// The rows of the last walk, which the readbacks read; `None` before
     /// a walk of the sequence and after a store walk.
-    last: Option<(usize, DraftHead)>,
+    last: Option<Walked>,
     /// The next position of the own input in the shared arena; a slot exchange,
     /// cut, store walk or state adoption requires a Rows refresh before Own.
     own_at: Option<usize>,
@@ -266,8 +452,12 @@ pub struct Mtp38 {
 pub(super) struct DraftSeq38 {
     graphs: Vec<(MtpKey, Graph)>,
     store: Roomed<KvPlanes>,
-    last: Option<(usize, DraftHead)>,
+    last: Option<Walked>,
     held: usize,
+    /// What the sequence's last ids say of the head's lists, and the
+    /// positions they were taken to ([`Mtp38`]'s, parked).
+    text: Text,
+    taken: usize,
 }
 
 impl DraftSeq38 {
@@ -519,36 +709,18 @@ impl Mtp38 {
             format!("blk.{}.ffn_gate_inp_shexp.weight", d.index),
         );
         w.join_rows(stream, &[&gate, &shared], router(d.index as usize))?;
-        let head = match &d.head_rows {
-            HeadSet::Full => HeadMap {
-                ids: DeviceBuffer::zeroed(stream, vocab)?,
-                rows: None,
-            },
-            HeadSet::List { ids, .. } => {
-                if let Some(&id) = ids.iter().find(|&&id| id as usize >= vocab) {
-                    return Err(GpuError::shape(
-                        WHAT,
-                        format!("the head's list names id {id}, past the vocabulary's {vocab}"),
-                    ));
-                }
-                if ids.is_empty() || ids.len() > vocab {
-                    return Err(GpuError::shape(
-                        WHAT,
-                        format!(
-                            "the head's list holds {} rows; a list holds 1 to the vocabulary's \
-                             {vocab}",
-                            ids.len()
-                        ),
-                    ));
-                }
-                let mut map = vec![0u32; vocab];
-                map[..ids.len()].copy_from_slice(ids);
-                HeadMap {
-                    ids: DeviceBuffer::from_host(stream, &map)?,
-                    rows: Some(ids.len()),
-                }
-            }
-        };
+        if let (HeadSet::List { .. }, BorrowedHead::Site { ty, name, .. }) = (&d.head_rows, &head_w)
+            && !model::placement::kernels::head_rows(ty.ggml())
+        {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a row list over the target's {name}, {}, which no row-list launch reads",
+                    ty.ggml()
+                ),
+            ));
+        }
+        let head = HeadMap::open(stream, vocab, &d.head_rows)?;
         // The draft's store in the target's cache format (the plan's), its
         // rows backed as the walks reach them ([`Mtp38::run_walk`]).
         let kv = KvQ8::from_pair(mtp.kv_pair());
@@ -567,12 +739,13 @@ impl Mtp38 {
             head,
             embd,
             head_w,
-            q6k_ids: Q6kIdsKernels::load(gpu.context())?,
+            row_list: RowListKernels::load(gpu.context())?,
             index: d.index,
             geo,
             ctx,
             a: None,
             graphs: Vec::new(),
+            taken: 0,
             last: None,
             own_at: None,
             store_cap: None,
@@ -613,15 +786,17 @@ impl Mtp38 {
 
     /// The target's matrices the draft reads, with the device addresses
     /// each holds at open: `token_embd`'s and a Q8_0 head's two planes, a
-    /// Q6_K head's word plane and a zero.
+    /// K-quant or NVFP4 head's first plane and a zero.
     #[must_use]
     pub fn borrowed_planes(&self) -> [BorrowedPlanes; 2] {
         let head = match &self.head_w {
             BorrowedHead::Q8_0(b) | BorrowedHead::Mxfp8(b) | BorrowedHead::Bf16(b) => b.clone(),
-            BorrowedHead::Q6K { name, plane, .. } => BorrowedPlanes {
-                name: name.clone(),
-                planes: [*plane, 0],
-            },
+            BorrowedHead::Q6K { name, plane, .. } | BorrowedHead::Site { name, plane, .. } => {
+                BorrowedPlanes {
+                    name: name.clone(),
+                    planes: [*plane, 0],
+                }
+            }
         };
         [self.embd.clone(), head]
     }
@@ -676,6 +851,34 @@ impl Mtp38 {
                     ));
                 }
             },
+            BorrowedHead::Site {
+                ty,
+                name,
+                plane,
+                k,
+                rows,
+            } => match target.get(name) {
+                Some(dw)
+                    if site::of_resident(dw) == Some(*ty)
+                        && (dw.k(), dw.rows()) == (*k, *rows)
+                        && site_plane(dw) == Some(*plane) =>
+                {
+                    HeadOut::Site {
+                        ty: *ty,
+                        weight: dw,
+                    }
+                }
+                _ => {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!(
+                            "{name} is not the {} matrix of {rows} rows of {k} values at \
+                             {plane:#x} the draft was opened beside",
+                            ty.ggml()
+                        ),
+                    ));
+                }
+            },
         };
         Ok((embd, head))
     }
@@ -687,11 +890,51 @@ impl Mtp38 {
         &self.w
     }
 
-    /// The row → vocabulary id map (one word a vocabulary id) and the list's
-    /// rows, its first words; `None` for the full head.
+    /// The row → vocabulary id map (one word a vocabulary id) and the rows
+    /// of its first list, its first words: the only list's, or the leading
+    /// one's with its tail; `None` for the full head.
     #[must_use]
     pub fn head_map(&self) -> Option<(&DeviceBuffer<u32>, usize)> {
-        self.head.rows.map(|n| (&self.head.ids, n))
+        self.head.spans.first().map(|s| (&self.head.ids, s.len()))
+    }
+
+    /// Each list's words of the map ([`Mtp38::head_map`]), the leading one
+    /// first; none for the full head.
+    #[must_use]
+    pub fn head_spans(&self) -> &[Range<usize>] {
+        &self.head.spans
+    }
+
+    /// The opened head as a load line names it: `full`, or `rows=` and each
+    /// list's rows, its tail among them, the leading one's first.
+    #[must_use]
+    pub fn head_word(&self) -> String {
+        if self.head.spans.is_empty() {
+            return "full".to_string();
+        }
+        let rows: Vec<String> = self
+            .head
+            .spans
+            .iter()
+            .map(|s| s.len().to_string())
+            .collect();
+        format!("rows={}", rows.join("/"))
+    }
+
+    /// The rows the next walk into the opened head scores: the whole head,
+    /// or the list the live sequence's last ids pick.
+    #[must_use]
+    pub fn head_now(&self) -> Rows {
+        self.head.rows(self.opened())
+    }
+
+    /// The head this load opened.
+    fn opened(&self) -> DraftHead {
+        if self.head.spans.is_empty() {
+            DraftHead::Full
+        } else {
+            DraftHead::Rows
+        }
     }
 
     /// The layer's `blk.` index in the draft file.
@@ -805,7 +1048,18 @@ impl Mtp38 {
         }
         self.held = n;
         self.own_at = None;
+        self.new_text(n);
         Ok(())
+    }
+
+    /// The sequence's ids below `taken` are none the head's switch saw: its
+    /// text starts there, on the leading list.
+    fn new_text(&mut self, taken: usize) {
+        self.taken = taken;
+        if let Some(s) = self.head.switch.as_mut() {
+            s.reach.restart();
+            s.stays = false;
+        }
     }
 
     /// A new sequence's side of the draft ([`Body38`]'s
@@ -830,6 +1084,8 @@ impl Mtp38 {
             },
             last: None,
             held: 0,
+            text: Text::default(),
+            taken: 0,
         })
     }
 
@@ -912,6 +1168,10 @@ impl Mtp38 {
         std::mem::swap(&mut self.graphs, &mut seq.graphs);
         std::mem::swap(&mut self.last, &mut seq.last);
         std::mem::swap(&mut self.held, &mut seq.held);
+        std::mem::swap(&mut self.taken, &mut seq.taken);
+        if let Some(s) = self.head.switch.as_mut() {
+            s.reach.swap(&mut seq.text);
+        }
         self.own_at = None;
     }
 
@@ -989,9 +1249,31 @@ fn borrowed_planes(
     }
 }
 
+/// The address of the plane [`site::kgemv_rows`] reads of a K-quant or NVFP4 matrix, `None` for a
+/// weight of another form.
+fn site_plane(dw: &DevWeight) -> Option<u64> {
+    match dw {
+        DevWeight::KQuant { w, .. } => Some(w.buf().cu_deviceptr()),
+        DevWeight::Nvfp4 { qs, .. } => Some(qs.buf().cu_deviceptr()),
+        _ => None,
+    }
+}
+
+/// The family whose dense matmul projects the draft's head from `dw`: a type the kernel table's
+/// head entry names, resident in the form [`site::kgemv`] reads, over q8_1 rows. The plan's half
+/// is `mtp::output_form`.
+fn site_head(dw: &DevWeight) -> Option<SiteTy> {
+    let ty = site::of_resident(dw)?;
+    let reads = model::placement::kernels::head(ty.ggml()).is_some()
+        && site::kgemv_order(ty).is_some()
+        && site::reads_at(ty, dw.k()) == site::Form::Q8x128;
+    reads.then_some(ty)
+}
+
 /// `name` of the target's weights `w`, resident as the head's read form over
 /// a `[hidden, vocab]` matrix: its Q8_0 or MXFP8 planes, BF16 words, or Q6_K
-/// word plane with the row width and rows the gemv reads.
+/// word plane with the row width and rows the gemv reads, or another type the
+/// kernel table's head entry names ([`site_head`]).
 fn borrowed_head(
     w: &Weights,
     name: String,
@@ -1023,14 +1305,23 @@ fn borrowed_head(
         }),
         _ => {
             let (k, rows) = (dw.k(), dw.rows());
-            Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "the target's {name} is {rows} rows of {k} values in another format than \
-                     Q8_0, MXFP8, Q6_K or BF16; the draft reads a [{hidden}, {vocab}] matrix of one of \
-                     them"
-                ),
-            ))
+            match (site_head(dw), site_plane(dw)) {
+                (Some(ty), Some(plane)) if (k, rows) == (hidden, vocab) => Ok(BorrowedHead::Site {
+                    ty,
+                    name,
+                    plane,
+                    k,
+                    rows,
+                }),
+                _ => Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "the target's {name} is {rows} rows of {k} values in a form the draft's \
+                         head does not read; it reads a [{hidden}, {vocab}] matrix of MXFP8, {}",
+                        model::arch::qwen35moe::mtp::output_types()
+                    ),
+                )),
+            }
         }
     }
 }
@@ -1273,16 +1564,17 @@ const EH_COLS: usize = 8;
 /// two, the gate and the output projection; the feed-forward site's mix
 /// (3), the router and the places, the routed gate, up, SwiGLU and down,
 /// the slots' sum, the shared expert's four and its gated sum; the head
-/// site's mix (3), the projection — a Q6_K head's quantize launch before
-/// it, `q6k_head` — and the argmax; the two copies of the last row. A Q6_K
-/// walk holds one launch more than a Q8_0 one.
+/// site's mix (3), the projection's `head` launches and the argmax; the two
+/// copies of the last row. `head` is 1 for a head that reads the f32 rows, 2 for one
+/// that quantizes them first, and 3 for one of those whose matmul writes a column
+/// after the other (`site::kgemv_order`) past one row, the copy into rows its third; a walk
+/// that computes its last row alone past the append ([`RowsOut::Last`]) has the head's of one row.
 #[must_use]
-pub fn walk_launches(m: usize, q6k_head: bool) -> usize {
+pub fn walk_launches(m: usize, head: usize) -> usize {
     2 + (4 * m).div_ceil(EH_COLS)
         + (3 + 3 + 1 + 2 + 1 + 1)
         + (3 + 2 + 4 + 1 + 4 + 1)
-        + (3 + 1 + 1)
-        + usize::from(q6k_head)
+        + (3 + head + 1)
         + 2
 }
 
@@ -1463,6 +1755,14 @@ fn copy_hidden(
     Ok(())
 }
 
+/// A chain whose walks and readback's copy are queued
+/// ([`Mtp38::launch_chain`]): its ids are [`Mtp38::read_chain`]'s.
+#[must_use = "the chain's ids and its fault are read by Mtp38::read_chain"]
+pub(super) struct ChainQueued {
+    /// The walks it ran, one id each.
+    walks: usize,
+}
+
 /// A walk's rows as [`Mtp38::checked`] passed them: their count and first
 /// position, the call's rows (`None` for the draft's own row) and the
 /// target's streams their hidden rows copy from, with the row they start at.
@@ -1473,13 +1773,55 @@ struct Checked<'f, 't> {
     src: Option<(&'t DeviceBuffer<f32>, usize)>,
 }
 
-/// A captured walk's key: its rows, whether it reads its own last row, its
-/// head.
+/// A captured walk's key: its rows, whether it reads its own last row, the
+/// rows its head scores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MtpKey {
-    pub(super) m: usize,
-    pub(super) own: bool,
-    pub(super) head: DraftHead,
+    m: usize,
+    own: bool,
+    head: Rows,
+    out: RowsOut,
+}
+
+impl MtpKey {
+    /// The walk of `m` rows, `own` for the draft's own row, that computes `out` of them into `head`. At one row the
+    /// last is every one: one key.
+    fn of(m: usize, own: bool, head: Rows, out: RowsOut) -> MtpKey {
+        let out = if m > 1 { out } else { RowsOut::All };
+        MtpKey { m, own, head, out }
+    }
+
+    /// Whether the walk scores a list past the leading one, whose captures no
+    /// load made.
+    pub(super) fn past_lead(self) -> bool {
+        matches!(self.head, Rows::List(i) if i > 0)
+    }
+
+    /// The first row the walk computes past the append.
+    fn first_out(self) -> usize {
+        match self.out {
+            RowsOut::All => 0,
+            RowsOut::Last => self.m - 1,
+        }
+    }
+}
+
+/// The rows a walk computes once every row's keys and values are in the store: the flash, the feed-forward and the
+/// head. Each is its own inputs' alone, so the last row's bits are the same either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowsOut {
+    /// Every row, for a walk whose rows are read back.
+    All,
+    /// The last row alone: what a chain reads of a walk, its token, its probability and its streams.
+    Last,
+}
+
+/// The rows of the last walk that the readbacks read: `m` of them, from row `from` of the streams, into `head`.
+#[derive(Clone, Copy, Debug)]
+struct Walked {
+    from: usize,
+    m: usize,
+    head: Rows,
 }
 
 /// One sequence's rows of a walk ([`Mtp38::walk_in`]): arena rows `at .. at
@@ -1767,10 +2109,12 @@ struct MtpArena {
     sh_h: DeviceBuffer<f32>,
     sh_y: DeviceBuffer<f32>,
     head_x: DeviceBuffer<f32>,
-    /// The head's input rows quantized to q8_1: a Q6_K head's projection
+    /// The head's input rows quantized to q8_1: a K-quant or NVFP4 head's projection
     /// reads them ([`MTP_ROWS`] columns of the hidden width); `None` for a
-    /// Q8_0 head, whose projection reads the f32 rows.
+    /// Q8_0, MXFP8 or BF16 head, whose projection reads the f32 rows.
     head_act: Option<Q8Act>,
+    /// A full [`BorrowedHead::Site`] head's matmul.
+    head_site: Option<HeadSite>,
     /// The head's logits, `[row][m]` as the gemv writes them, for the full
     /// vocabulary.
     logits: DeviceBuffer<f32>,
@@ -1781,7 +2125,7 @@ struct MtpArena {
     no_map: DeviceBuffer<u32>,
     /// A window chain's readback: each walk's last row's id and probability
     /// bits (two words a walk), then the last walk's fault word and site
-    /// mask — read once a window ([`Mtp38::run_chain`]).
+    /// mask — read once a window ([`Mtp38::read_chain`]).
     chain: DeviceBuffer<u32>,
     /// Reusable pinned host readback buffers for `out`, `chain`, and `read_chains`.
     out_read: std::sync::Mutex<crate::tensor::PinnedRead<u32>>,
@@ -1792,15 +2136,49 @@ struct MtpArena {
     vocab: usize,
 }
 
+/// What a full [`BorrowedHead::Site`] head's projection holds beside its activation: the dense
+/// matmuls, and the logits as a token-major one writes them past one row, `MTP_ROWS · vocab`.
+struct HeadSite {
+    k: ByNameKernels,
+    cols: DeviceBuffer<f32>,
+}
+
+/// The buffers a head's projection asks of the arena beside its input rows and logits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadNeeds {
+    /// It reads the f32 rows.
+    Rows,
+    /// It reads them quantized to q8_1.
+    Act,
+    /// It reads them quantized to q8_1, through [`HeadSite`].
+    Site,
+}
+
+impl HeadNeeds {
+    /// What `head` asks for over the whole matrix, or `listed`, over a list's rows, whose launch
+    /// writes the logits as they are read.
+    fn of(head: &BorrowedHead, listed: bool) -> HeadNeeds {
+        match head {
+            BorrowedHead::Q8_0(_) | BorrowedHead::Mxfp8(_) | BorrowedHead::Bf16(_) => {
+                HeadNeeds::Rows
+            }
+            BorrowedHead::Q6K { .. } => HeadNeeds::Act,
+            BorrowedHead::Site { .. } if listed => HeadNeeds::Act,
+            BorrowedHead::Site { .. } => HeadNeeds::Site,
+        }
+    }
+}
+
 impl MtpArena {
     fn new(
-        stream: &CudaStream,
+        gpu: &Gpu,
         g: Geo38,
         dims: RouterDims,
         vocab: usize,
-        head_act: bool,
+        head: HeadNeeds,
         store_rows: usize,
     ) -> Result<MtpArena, GpuError> {
+        let stream = gpu.stream();
         let r = MTP_ROWS;
         let f = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n);
         let u = |n: usize| DeviceBuffer::<u32>::zeroed(stream, n);
@@ -1848,7 +2226,17 @@ impl MtpArena {
             sh_h: f(r * g.ff)?,
             sh_y: f(r * h)?,
             head_x: f(r * h)?,
-            head_act: head_act.then(|| Q8Act::with_k(stream, r, h)).transpose()?,
+            head_act: match head {
+                HeadNeeds::Rows => None,
+                HeadNeeds::Act | HeadNeeds::Site => Some(Q8Act::with_k(stream, r, h)?),
+            },
+            head_site: match head {
+                HeadNeeds::Rows | HeadNeeds::Act => None,
+                HeadNeeds::Site => Some(HeadSite {
+                    k: ByNameKernels::load(gpu)?,
+                    cols: f(r * vocab)?,
+                }),
+            },
             logits: f(r * vocab)?,
             out: u(2 * r + 2)?,
             done: u(1)?,
@@ -1908,6 +2296,10 @@ impl MtpArena {
             &self.logits,
         ];
         let act = self.head_act.as_ref().map_or(0, Q8Act::device_bytes);
+        let site = self
+            .head_site
+            .as_ref()
+            .map_or(0, |s| s.k.device_bytes() + s.cols.num_bytes());
         let u32s = [
             &self.own_id,
             &self.pos,
@@ -1922,6 +2314,7 @@ impl MtpArena {
         f32s.iter().map(|b| b.num_bytes()).sum::<usize>()
             + u32s.iter().map(|b| b.num_bytes()).sum::<usize>()
             + act
+            + site
             + self.inbox.bytes()
             + self.route.bytes()
             + self.st.bytes()
@@ -2026,13 +2419,12 @@ impl Mtp38 {
     /// cover the store's positions, with a store walk of `store_rows` rows
     /// (the plan's, [`MtpPlan::store`](model::arch::qwen35moe::place::MtpPlan)),
     /// held to `arena` device bytes — the plan's count
-    /// ([`model::arch::qwen35moe::place::mtp_arena_bytes`] and, for a
-    /// Q6_K head,
-    /// [`model::arch::qwen35moe::place::mtp_head_act_bytes`]). Load-time
+    /// ([`model::arch::qwen35moe::place::mtp_arena_bytes`] and the head's own,
+    /// [`model::arch::qwen35moe::place::mtp_head_bytes`]). Load-time
     /// only.
     pub(super) fn arm(
         &mut self,
-        stream: &CudaStream,
+        gpu: &Gpu,
         dims: RouterDims,
         (vocab, rope_rows): (usize, usize),
         (store_rows, arena): (usize, u64),
@@ -2073,8 +2465,8 @@ impl Mtp38 {
                 ));
             }
         }
-        let q6k = matches!(self.head_w, BorrowedHead::Q6K { .. });
-        let a = MtpArena::new(stream, self.geo, dims, vocab, q6k, store_rows)?;
+        let needs = HeadNeeds::of(&self.head_w, self.head_map().is_some());
+        let a = MtpArena::new(gpu, self.geo, dims, vocab, needs, store_rows)?;
         let got = a.bytes() as u64;
         if got != arena {
             return Err(GpuError::shape(
@@ -2083,7 +2475,7 @@ impl Mtp38 {
             ));
         }
         self.a = Some(a);
-        stream.synchronize()?;
+        gpu.stream().synchronize()?;
         Ok(())
     }
 
@@ -2125,6 +2517,10 @@ impl Mtp38 {
             &mut a.route.weights,
         ] {
             b.copy_from_host(stream, &vec![f32::NAN; b.len()])?;
+        }
+        if let Some(site) = a.head_site.as_mut() {
+            let nan = vec![f32::NAN; site.cols.len()];
+            site.cols.copy_from_host(stream, &nan)?;
         }
         for b in [
             &mut a.pos,
@@ -2189,6 +2585,7 @@ impl Mtp38 {
         self.last = None;
         self.own_at = None;
         self.held = 0;
+        self.new_text(0);
     }
 
     /// A cut of the target to `pos`: the store holds no position past it —
@@ -2196,7 +2593,50 @@ impl Mtp38 {
     /// writes its own rows' keys before its attention reads them.
     pub(super) fn cut(&mut self, pos: u32) {
         self.held = self.held.min(pos as usize);
+        self.taken = self.taken.min(pos as usize);
         self.own_at = None;
+    }
+
+    /// The key of a walk of `feed`'s rows into `head` that computes `out` of
+    /// them. The call's ids, which the sequence took, count towards the list
+    /// first, each position once however often its row is fed; the draft's
+    /// own rows are no id of the text, so a chain's walks are all of one
+    /// list. Rows [`Mtp38::checked`] would refuse for the positions before
+    /// them count for nothing.
+    pub(super) fn key(
+        &mut self,
+        feed: &DraftFeed<'_, TargetRows>,
+        head: DraftHead,
+        out: RowsOut,
+    ) -> MtpKey {
+        if let DraftFeed::Rows(f) = feed {
+            self.took(f.tokens, f.pos0 as usize);
+        }
+        let own = matches!(feed, DraftFeed::Own { .. });
+        MtpKey::of(feed.count(), own, self.head.rows(head), out)
+    }
+
+    /// The sequence took `ids` at positions `pos0 ..` ([`Mtp38::key`]).
+    fn took(&mut self, ids: &[u32], pos0: usize) {
+        let Some(s) = self.head.switch.as_mut().filter(|_| pos0 <= self.held) else {
+            return;
+        };
+        let again = self.taken.saturating_sub(pos0).min(ids.len());
+        s.reach.took(&ids[again..]);
+        self.taken = self.taken.max(pos0 + ids.len());
+    }
+
+    /// The longer list's captures found no card memory: the draft stays on
+    /// the leading list, whose captures the load made, until a sequence
+    /// starts over, and says so.
+    pub(super) fn stay(&mut self, why: &GpuError) {
+        if let Some(s) = self.head.switch.as_mut() {
+            s.stays = true;
+            eprintln!(
+                "mtp head: no card memory to capture the longer list's walks ({why}); the draft \
+                 scores the leading list until a sequence starts over"
+            );
+        }
     }
 
     /// Positions of the current sequence the store holds: a walk may start
@@ -2219,30 +2659,20 @@ impl Mtp38 {
     }
 
     /// The keys captured on this sequence for a window's chain: a refresh of
-    /// 1 to [`MTP_GRAPH_ROWS`] rows and the own walk, into the opened head.
+    /// 1 to [`MTP_GRAPH_ROWS`] rows and the own walk, into the opened head,
+    /// of two lists the leading one.
     /// Refused by name with the taps armed, as a captured walk is.
     pub(super) fn walk_keys(&self) -> Result<Vec<MtpKey>, GpuError> {
         if self.arena_ref()?.taps.is_some() {
             return Err(GpuError::state(WHAT, "the taps off for a captured walk"));
         }
-        let head = if self.head.rows.is_some() {
-            DraftHead::Rows
-        } else {
-            DraftHead::Full
+        let head = match self.opened() {
+            DraftHead::Full => Rows::Whole,
+            DraftHead::Rows => Rows::List(0),
         };
-        let mut keys: Vec<MtpKey> = (1..=MTP_GRAPH_ROWS)
-            .map(|m| MtpKey {
-                m,
-                own: false,
-                head,
-            })
-            .collect();
-        keys.push(MtpKey {
-            m: 1,
-            own: true,
-            head,
-        });
-        Ok(keys)
+        let chain = |m, own| MtpKey::of(m, own, head, RowsOut::Last);
+        let refresh = (1..=MTP_GRAPH_ROWS).map(|m| chain(m, false));
+        Ok(refresh.chain([chain(1, true)]).collect())
     }
 
     /// Capture `key` on this sequence if not already cached, returning
@@ -2257,7 +2687,7 @@ impl Mtp38 {
         if key.m == 0 || key.m > MTP_GRAPH_ROWS || (key.own && key.m != 1) {
             return Ok(false);
         }
-        if key.head == DraftHead::Rows && self.head.rows.is_none() {
+        if self.head.span(key.head).is_err() {
             return Ok(false);
         }
         if self.graphs.iter().any(|(k, _)| *k == key) {
@@ -2268,12 +2698,18 @@ impl Mtp38 {
         Ok(true)
     }
 
-    /// The captured walks' node counts, by rows, feed and head.
+    /// The captured walks' node counts, by rows, feed, head and the rows computed.
     #[must_use]
-    pub fn graph_nodes(&self) -> Vec<(usize, bool, DraftHead, usize)> {
+    pub fn graph_nodes(&self) -> Vec<(usize, bool, DraftHead, RowsOut, usize)> {
         self.graphs
             .iter()
-            .map(|(k, g)| (k.m, k.own, k.head, g.node_count()))
+            .map(|(k, g)| {
+                let head = match k.head {
+                    Rows::Whole => DraftHead::Full,
+                    Rows::List(_) => DraftHead::Rows,
+                };
+                (k.m, k.own, head, k.out, g.node_count())
+            })
             .collect()
     }
 
@@ -2302,7 +2738,7 @@ impl Mtp38 {
             mode,
             "a walk with a head to read back (WalkMode::Store writes the store alone)",
         )?;
-        let m = self.run_walk(c, target, feed, head, mode)?;
+        let m = self.run_walk(c, target, feed, head, mode, RowsOut::All)?;
         let a = self.arena_ref()?;
         read_draft(a, stream, m)
     }
@@ -2310,8 +2746,9 @@ impl Mtp38 {
     /// One walk of the program over `feed`'s rows into `head`, eager,
     /// replayed from its capture or through the store's append alone
     /// ([`WalkMode::Store`]), with no readback: [`Mtp38::run`]'s checks and
-    /// launches, the arena's last-walk bookkeeping moved and the walk's rows
-    /// returned. A store walk leaves no last walk: an own row after it, and
+    /// launches, the arena's last-walk bookkeeping moved and the rows it
+    /// computed returned: every one, or the last alone where `out` says so
+    /// and no tap is armed. A store walk leaves no last walk: an own row after it, and
     /// the readbacks of its rows, are refused by name. A fault the walk
     /// raised stays on the fault word, which the next readback names
     /// ([`read_draft`], a chain's).
@@ -2322,15 +2759,19 @@ impl Mtp38 {
         feed: DraftFeed<'_, TargetRows>,
         head: DraftHead,
         mode: WalkMode,
+        out: RowsOut,
     ) -> Result<usize, GpuError> {
         let stream = c.gpu.stream();
-        head.check_opened(WHAT, self.head.rows.is_some())?;
+        head.check_opened(WHAT, !self.head.spans.is_empty())?;
         let taps_on = self.arena_ref()?.taps.is_some();
         if mode == WalkMode::Graph && taps_on {
             return Err(GpuError::state(WHAT, "the taps off for a captured walk"));
         }
         let w = self.checked(target, feed, mode)?;
         let (m, pos0) = (w.m, w.pos0);
+        if let Some(f) = w.rows {
+            self.took(f.tokens, f.pos0 as usize);
+        }
         self.own_at = None;
         grow(
             &mut self.store,
@@ -2351,7 +2792,6 @@ impl Mtp38 {
             self.append_store(c, b)?;
             return Ok(m);
         }
-        let own = w.rows.is_none();
         let wide = self.geo.wide();
         let a = self.arena()?;
         match w.rows {
@@ -2366,7 +2806,9 @@ impl Mtp38 {
                 a.inbox.upload(stream, IN_IDS)?;
             }
         }
-        let key = MtpKey { m, own, head };
+        // The taps are of every row.
+        let key = self.key(&feed, head, if taps_on { RowsOut::All } else { out });
+        self.head.copy_tails(stream)?;
         if mode == WalkMode::Graph {
             let mut graphs = std::mem::take(&mut self.graphs);
             let found = graphs.iter().position(|(k, _)| *k == key);
@@ -2383,10 +2825,16 @@ impl Mtp38 {
         } else {
             self.walk(c, key)?;
         }
-        self.last = Some((m, head));
+        let from = key.first_out();
+        let walked = Walked {
+            from,
+            m: m - from,
+            head: key.head,
+        };
+        self.last = Some(walked);
         self.held = pos0 as usize + m;
         self.own_at = Some(self.held);
-        Ok(m)
+        Ok(walked.m)
     }
 
     /// `feed`'s rows checked for a walk in `mode` on this sequence, before
@@ -2492,8 +2940,9 @@ impl Mtp38 {
         head: DraftHead,
         at: usize,
     ) -> Result<StoreBlock<'f>, GpuError> {
-        head.check_opened(WHAT, self.head.rows.is_some())?;
+        head.check_opened(WHAT, !self.head.spans.is_empty())?;
         let w = self.checked(target, DraftFeed::Rows(feed), WalkMode::Store)?;
+        self.took(feed.tokens, feed.pos0 as usize);
         grow(
             &mut self.store,
             self.store_cap,
@@ -2539,7 +2988,9 @@ impl Mtp38 {
     /// walk's fault word with it: the tokens are the proposal's ids in
     /// order (1 + `own` of them). Refused as [`Mtp38::run`] refuses each
     /// walk, before the first one moves anything the chain's feeds name.
-    pub(super) fn run_chain(
+    /// Returns with the walks and the readback's copy queued: the ids are
+    /// [`Mtp38::read_chain`]'s, which the caller takes before another walk.
+    pub(super) fn launch_chain(
         &mut self,
         c: &MtpCtx<'_>,
         target: Option<Target38<'_>>,
@@ -2547,7 +2998,7 @@ impl Mtp38 {
         own: usize,
         head: DraftHead,
         mode: WalkMode,
-    ) -> Result<Proposal, GpuError> {
+    ) -> Result<ChainQueued, GpuError> {
         let stream = c.gpu.stream();
         refuse_store(
             mode,
@@ -2572,10 +3023,11 @@ impl Mtp38 {
             }))
             .collect();
         let mut walks = Vec::with_capacity(feeds.len());
+        c.gpu.round_mark(Mark::Walks)?;
         for (i, feed) in feeds.iter().enumerate() {
-            let m = self.run_walk(c, target, *feed, head, mode)?;
+            let m = self.run_walk(c, target, *feed, head, mode, RowsOut::Last)?;
             let a = self.arena_ref()?;
-            // SAFETY: words m − 1 (the last row's id) and 2m − 1 (its
+            // SAFETY: of the m rows the walk computed, words m − 1 (the last row's id) and 2m − 1 (its
             // probability's bits) of the readback's 2·MTP_ROWS + 2 words,
             // and words 2i and 2i + 1 of the chain's 2·MTP_GRAPH_ROWS + 2
             // (i + 1 <= MTP_GRAPH_ROWS walks); the windows live for these
@@ -2595,6 +3047,7 @@ impl Mtp38 {
             };
             id.copy_from_device_raw(&w_id, stream)?;
             p.copy_from_device_raw(&w_p, stream)?;
+            c.gpu.round_mark(Mark::Walk)?;
             walks.push(m);
         }
         // The own rows are the proposal's, and no later walk reads them: the
@@ -2624,12 +3077,25 @@ impl Mtp38 {
         };
         word.copy_from_device_raw(&w_word, stream)?;
         sites.copy_from_device_raw(&w_sites, stream)?;
+        a.chain_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start(stream, &a.chain)?;
+        Ok(ChainQueued { walks: walks.len() })
+    }
+
+    /// The proposal of the chain [`Mtp38::launch_chain`] queued: waits for
+    /// its one readback. A fault any walk of the chain raised is
+    /// [`GpuError::Fault`].
+    pub(super) fn read_chain(&self, gpu: &Gpu, chain: ChainQueued) -> Result<Proposal, GpuError> {
+        let a = self.arena_ref()?;
         let mut rd = a
             .chain_read
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let out = rd.read_all(stream, &a.chain)?;
-        let n = walks.len();
+        let out = rd.landed()?;
+        gpu.round_mark(Mark::Drafted)?;
+        let n = chain.walks;
         let (Some(&word), Some(&sites)) =
             (out.get(2 * MTP_GRAPH_ROWS), out.get(2 * MTP_GRAPH_ROWS + 1))
         else {
@@ -2682,7 +3148,7 @@ impl Mtp38 {
     /// and staged on this sequence, the live one, as the round's block
     /// `block` at arena rows `at ..`, its readback pairs from `pair`:
     /// `refresh`'s rows — the target's kept rows with its hidden rows, as
-    /// [`Mtp38::run_chain`] takes them — then `own` own walks into `head`.
+    /// [`Mtp38::launch_chain`] takes them — then `own` own walks into `head`.
     /// Each walk of the round runs over every block it reaches
     /// ([`Mtp38::chain_in`], [`Mtp38::attend`], [`Mtp38::chain_out`]),
     /// launch by launch whatever `mode` names: its launches address every
@@ -2702,8 +3168,13 @@ impl Mtp38 {
             mode,
             "a chain's walks with a head (WalkMode::Store writes the store alone)",
         )?;
-        head.check_opened(WHAT, self.head.rows.is_some())?;
+        head.check_opened(WHAT, !self.head.spans.is_empty())?;
         let w = self.checked(target, DraftFeed::Rows(refresh), mode)?;
+        self.took(refresh.tokens, refresh.pos0 as usize);
+        let rows = self.head.rows(head);
+        if let (Some(s), Rows::List(i)) = (self.head.switch.as_mut(), rows) {
+            s.round = if block == 0 { i } else { s.round.max(i) };
+        }
         let (m, pos0) = (w.m, w.pos0);
         let end = self.chain_end(pos0, m, own)?;
         if block >= MTP_ROWS || at + m > MTP_ROWS || pair + 1 + own > CHAIN_PAIRS {
@@ -2746,8 +3217,9 @@ impl Mtp38 {
 
     /// The round's inbox words, every block's ids and every walk's
     /// positions ([`Mtp38::stage_chain`]), copied to the card ahead of its
-    /// walks.
+    /// walks, and the lists' tails with them.
     pub(super) fn upload_chains(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        self.head.copy_tails(stream)?;
         self.arena()?
             .inbox
             .upload(stream, CHAIN_POS + MTP_GRAPH_ROWS * MTP_ROWS)
@@ -2780,7 +3252,12 @@ impl Mtp38 {
     ) -> Result<(), GpuError> {
         let rows: Vec<(ChainBlock, WalkRows)> = walk_rows(blocks, j).collect();
         let m = rows.last().map_or(0, |(_, r)| r.at + r.m);
-        self.walk_out(c, m, head)?;
+        let list = self.head.switch.as_ref().map_or(0, |s| s.round);
+        let scored = match head {
+            DraftHead::Full => Rows::Whole,
+            DraftHead::Rows => Rows::List(list),
+        };
+        self.walk_out(c, 0, m, scored)?;
         let stream = c.gpu.stream();
         let wide = self.geo.wide();
         let a = self.arena()?;
@@ -2819,7 +3296,7 @@ impl Mtp38 {
 
     /// A round of several sequences' chains ended for `b`'s sequence, the
     /// live one: its store holds the sequence through the refresh, as
-    /// [`Mtp38::run_chain`] leaves it. The arena's rows are the round's, so
+    /// [`Mtp38::launch_chain`] leaves it. The arena's rows are the round's, so
     /// no walk of the sequence is read back and an own row needs a Rows
     /// refresh first.
     pub(super) fn end_chain(&mut self, b: &ChainBlock) {
@@ -2876,10 +3353,12 @@ impl Mtp38 {
     /// the card's stream (what a capture records): the rows' launches up to
     /// k and v ([`Mtp38::walk_in`]), the attention over this sequence's
     /// store ([`Mtp38::attend`]) and the rest through the argmax
-    /// ([`Mtp38::walk_out`]), then the last row's token and streams copied
-    /// beside the arena, where the next own walk reads them.
+    /// ([`Mtp38::walk_out`]), these two over the rows the key names, then
+    /// the last row's token and streams copied beside the arena, where the
+    /// next own walk reads them.
     fn walk(&mut self, c: &MtpCtx<'_>, key: MtpKey) -> Result<(), GpuError> {
-        let MtpKey { m, own, head } = key;
+        let MtpKey { m, own, head, .. } = key;
+        let from = key.first_out();
         let rows = WalkRows {
             at: 0,
             m,
@@ -2891,17 +3370,17 @@ impl Mtp38 {
             pos0: IN_POS0,
         };
         self.walk_in(c, &[rows], own)?;
-        self.attend(c, 0, m)?;
-        self.walk_out(c, m, head)?;
+        self.attend(c, 0, m, from)?;
+        self.walk_out(c, from, m - from, head)?;
         let stream = c.gpu.stream();
         let wide = self.geo.wide();
         let a = self.arena()?;
-        // SAFETY: word m − 1 of the readback's 2·MTP_ROWS + 2 and row m − 1
-        // of the streams' MTP_ROWS rows (1 <= m <= MTP_ROWS); the windows
-        // live for the two copies.
+        // SAFETY: word m − from − 1 of the readback's 2·MTP_ROWS + 2 and row
+        // m − 1 of the streams' MTP_ROWS rows (from < m <= MTP_ROWS); the
+        // windows live for the two copies.
         let (id, row) = unsafe {
             (
-                param_view::<u32>(&a.out, m - 1, 1),
+                param_view::<u32>(&a.out, m - from - 1, 1),
                 cells_view(&a.res, (m - 1) * wide, wide),
             )
         };
@@ -3074,9 +3553,16 @@ impl Mtp38 {
 
     /// The attention of arena rows `at .. at + m`, one sequence's rows of
     /// the walk [`Mtp38::walk_in`] enqueued, over this sequence's store (the
-    /// live one's): the q/k norm, turn and append at their positions, then
-    /// the flash over every stored position below each row's.
-    pub(super) fn attend(&mut self, c: &MtpCtx<'_>, at: usize, m: usize) -> Result<(), GpuError> {
+    /// live one's): the q/k norm, turn and append at their positions, then,
+    /// for the rows from the `from`th on, the flash over every stored
+    /// position below each row's.
+    pub(super) fn attend(
+        &mut self,
+        c: &MtpCtx<'_>,
+        at: usize,
+        m: usize,
+        from: usize,
+    ) -> Result<(), GpuError> {
         let Mtp38 {
             w,
             store,
@@ -3099,8 +3585,6 @@ impl Mtp38 {
         let mut kw = WindowMut::<f32>::of_mut(&mut a.k, at * geo::KV * f, m * geo::KV)?;
         let v = Window::<f32>::of(&a.v, at * geo::KV * f, m * geo::KV)?;
         let pos = Window::<u32>::of(&a.pos, at * word, m)?;
-        let n_keys = Window::<u32>::of(&a.n_keys, at * word, m)?;
-        let mut y = WindowMut::<f32>::of_mut(&mut a.flash, at * geo.attn() * f, m * geo.attn())?;
         // SAFETY: the per-sequence embedding supplies distinct cache-valid positions.
         unsafe {
             store.append_256(
@@ -3124,6 +3608,11 @@ impl Mtp38 {
                 },
             )
         }?;
+        drop(q);
+        let (at, m, attn) = (at + from, m - from, geo.attn());
+        let q = Window::<f32>::of(&a.q, at * attn * f, m * attn)?;
+        let n_keys = Window::<u32>::of(&a.n_keys, at * word, m)?;
+        let mut y = WindowMut::<f32>::of_mut(&mut a.flash, at * attn * f, m * attn)?;
         store.flash_256(
             &k.flash,
             stream,
@@ -3145,10 +3634,20 @@ impl Mtp38 {
         )
     }
 
-    /// A walk's launches after its attention, over its `m` rows: the gate
-    /// and the output projection, the feed-forward site, the head site's mix,
-    /// the projection into `head` and the argmax.
-    fn walk_out(&mut self, c: &MtpCtx<'_>, m: usize, head: DraftHead) -> Result<(), GpuError> {
+    /// A walk's launches after its attention, over the `m` rows from row
+    /// `from` on: the gate and the output projection, the feed-forward site,
+    /// the head site's mix, the projection into `head` and the argmax. The
+    /// flash, the query's gates, the streams and the attention mix's combine
+    /// weights are read at those rows, the streams written there; every other
+    /// buffer holds the `m` rows from its start, the readback's words with
+    /// them.
+    fn walk_out(
+        &mut self,
+        c: &MtpCtx<'_>,
+        from: usize,
+        m: usize,
+        head: Rows,
+    ) -> Result<(), GpuError> {
         let (_, head_out) = self.borrowed(c.tw)?;
         let Mtp38 {
             w,
@@ -3157,7 +3656,7 @@ impl Mtp38 {
             geo,
             ctx,
             a,
-            q6k_ids,
+            row_list,
             ..
         } = self;
         let a = a
@@ -3178,12 +3677,16 @@ impl Mtp38 {
         };
         let capturing = crate::capturing(stream)?;
         let (h, ff, used) = (geo.hidden, geo.ff, geo.n_used);
+        let (f, wide) = (size_of::<f32>(), geo.wide());
+        let flash = Window::<f32>::of(&a.flash, from * geo.attn() * f, m * geo.attn())?;
+        let qg = Window::<f32>::of(&a.qg, from * geo.q_rows() * f, m * geo.q_rows())?;
+        let mut res = WindowMut::<f32>::of_mut(&mut a.res, from * wide * f, m * wide)?;
 
         k.q38.enqueue_out_gate(
             stream,
             OutGateArgs {
-                attn: &a.flash,
-                qg: &a.qg,
+                attn: &flash,
+                qg: &qg,
                 n_head: geo.n_head,
                 m,
                 fault: sink,
@@ -3200,8 +3703,8 @@ impl Mtp38 {
         // expert.
         cx.mix(
             &n.ffn_site,
-            &mut a.res,
-            Before::Combine { y: &a.y },
+            &mut res,
+            Before::CombineFrom { y: &a.y, row: from },
             m,
             sink,
             &mut a.hc,
@@ -3209,7 +3712,7 @@ impl Mtp38 {
             &mut a.ffn_x,
         )?;
         if let (Some(t), false) = (a.taps.as_mut(), capturing) {
-            t.node(stream, MtpNode::AttnCombined, &a.res, m)?;
+            t.node(stream, MtpNode::AttnCombined, &res, m)?;
             t.node(stream, MtpNode::FfnIn, &a.ffn_x, m)?;
         }
         k.router.enqueue_fused(
@@ -3314,7 +3817,7 @@ impl Mtp38 {
         // projection and the argmax.
         cx.mix(
             &n.head_site,
-            &mut a.res,
+            &mut res,
             Before::Combine { y: &a.y },
             m,
             sink,
@@ -3329,15 +3832,16 @@ impl Mtp38 {
             HeadOut::Q8_0 { d, .. } => d.rows(),
             HeadOut::Mxfp8 { qs, .. } => qs.rows(),
             HeadOut::Q6K { w } | HeadOut::Bf16 { w } => w.rows(),
+            HeadOut::Site { weight, .. } => weight.rows(),
         };
-        let (rows, map) = match head {
-            DraftHead::Full => (full_rows, None),
-            DraftHead::Rows => (
-                hm.rows
-                    .ok_or(GpuError::state(WHAT, "a row list for the head"))?,
-                Some(&hm.ids),
-            ),
-        };
+        let span = hm.span(head)?;
+        // SAFETY: a span lies inside the map (made with it, [`HeadMap::open`]); the map is the
+        // draft's for as long as a capture of this walk is, and the walks only read it.
+        let ids = span
+            .as_ref()
+            .map(|s| unsafe { param_view::<u32>(&hm.ids, s.start, s.len()) });
+        let map: Option<&DeviceBuffer<u32>> = ids.as_deref();
+        let rows = span.map_or(full_rows, |s| s.len());
         // SAFETY: the logits hold MTP_ROWS · vocab values and rows <= vocab
         // (the full head's, or a list no longer than the vocabulary, refused
         // at open otherwise), m <= MTP_ROWS; the window lives for the
@@ -3416,9 +3920,10 @@ impl Mtp38 {
                     GpuError::state(WHAT, "the head's q8_1 activation (a Q6_K head's arena)")
                 })?;
                 gpu.enqueue_quantize_q8_1_head(&a.head_x, act)?;
-                q6k_ids.enqueue_gemv_q6k_ids(
+                row_list.enqueue(
                     stream,
-                    Q6kIdsArgs {
+                    GgmlType::Q6_K,
+                    RowListArgs {
                         w: out_w,
                         act,
                         map,
@@ -3429,6 +3934,50 @@ impl Mtp38 {
                         fault: sink,
                     },
                 )?;
+            }
+            HeadOut::Site { ty, weight } => {
+                let act = a.head_act.as_mut().ok_or_else(|| {
+                    GpuError::state(WHAT, "the head's q8_1 activation (Mtp38::arm)")
+                })?;
+                act.take_cols(m)?;
+                gpu.enqueue_quantize_q8_1_head(&a.head_x, act)?;
+                match (map, weight) {
+                    (None, _) => {
+                        let site = a.head_site.as_mut().ok_or_else(|| {
+                            GpuError::state(WHAT, "the full head's matmul (Mtp38::arm)")
+                        })?;
+                        let name = model::arch::qwen35moe::names::output();
+                        site::kgemv_rows(
+                            gpu,
+                            &site.k,
+                            (ty, c.tw, &name),
+                            act,
+                            sink,
+                            &mut site.cols,
+                            &mut lg,
+                        )?;
+                    }
+                    (Some(_), DevWeight::KQuant { w: out_w, .. }) => row_list.enqueue(
+                        stream,
+                        ty.ggml(),
+                        RowListArgs {
+                            w: out_w,
+                            act,
+                            map,
+                            no_map: &a.no_map,
+                            rows,
+                            m,
+                            y: &mut lg,
+                            fault: sink,
+                        },
+                    )?,
+                    (Some(_), _) => {
+                        return Err(GpuError::state(
+                            WHAT,
+                            "a full head (no list is read of this form)",
+                        ));
+                    }
+                }
             }
         }
         k.mtp.enqueue_argmax_p_rows_fault(
@@ -3693,25 +4242,22 @@ impl Mtp38 {
         Ok(())
     }
 
-    /// The streams of the last walk's rows: the layer's output, `l_out`.
+    /// The streams of the rows the last walk computed: the layer's output, `l_out`.
     /// Blocking; gate use.
     pub fn l_out(&self, stream: &CudaStream) -> Result<Vec<f32>, GpuError> {
         let a = self.arena_ref()?;
-        let (m, _) = self.last.ok_or(GpuError::state(WHAT, "a walk to read"))?;
-        let mut v = a.res.to_host_vec(stream)?;
-        v.truncate(m * self.geo.wide());
-        Ok(v)
+        let w = self.last.ok_or(GpuError::state(WHAT, "a walk to read"))?;
+        let wide = self.geo.wide();
+        let v = a.res.to_host_vec(stream)?;
+        Ok(v[w.from * wide..(w.from + w.m) * wide].to_vec())
     }
 
     /// The last walk's head logits, `[row][m]` as the gemv writes them, and
     /// the head's rows. Blocking; gate use.
     pub fn logits(&self, stream: &CudaStream) -> Result<(Vec<f32>, usize), GpuError> {
         let a = self.arena_ref()?;
-        let (m, head) = self.last.ok_or(GpuError::state(WHAT, "a walk to read"))?;
-        let rows = match (head, self.head.rows) {
-            (DraftHead::Rows, Some(n)) => n,
-            _ => a.vocab,
-        };
+        let Walked { m, head, .. } = self.last.ok_or(GpuError::state(WHAT, "a walk to read"))?;
+        let rows = self.head.span(head)?.map_or(a.vocab, |s| s.len());
         let mut v = a.logits.to_host_vec(stream)?;
         v.truncate(rows * m);
         Ok((v, rows))
@@ -3722,7 +4268,7 @@ impl Mtp38 {
     pub fn taps(&self, stream: &CudaStream) -> Result<MtpTaps, GpuError> {
         let g = self.geo;
         let a = self.arena_ref()?;
-        let (m, _) = self.last.ok_or(GpuError::state(WHAT, "a walk to read"))?;
+        let Walked { m, .. } = self.last.ok_or(GpuError::state(WHAT, "a walk to read"))?;
         let t = a
             .taps
             .as_ref()

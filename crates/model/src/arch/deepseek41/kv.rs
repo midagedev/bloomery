@@ -284,6 +284,7 @@ mod tests {
                 experts: 64,
                 experts_used: 2,
                 bf16_words: |_| false,
+                dense_slab: None,
             },
             spec: ModelSpec {
                 arch: Arch::Deepseek4,

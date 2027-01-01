@@ -1,13 +1,14 @@
 //! Writing a plan's files: into a temporary directory, each synced, renamed
 //! into place once every file is complete.
 
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gguf::write::{Layout, Writer};
-use gguf::{GgmlType, Split};
+use gguf::write::{Layout, TensorDecl, Writer};
+use gguf::{GgmlType, Split, Value};
 
 use super::plan::{FilePlan, plan};
 use super::sidecar::{self, SidecarStat};
@@ -235,4 +236,48 @@ fn write_files(
         }
     }
     Ok(done)
+}
+
+/// The file of `keys` and `tensors` at `path`, written beside it and renamed when its last byte is on
+/// disk; `true` when it stood there already.
+pub(crate) fn write_whole(
+    path: &Path,
+    keys: &[(String, Value)],
+    tensors: &[(TensorDecl, Cow<[u8]>)],
+) -> Result<bool, FixtureError> {
+    let io = |op| {
+        let path = path.to_owned();
+        move |source| FixtureError::Io { path, op, source }
+    };
+    let write = |source| FixtureError::Write {
+        path: path.to_owned(),
+        source,
+    };
+    let decls = tensors.iter().map(|(t, _)| t.clone()).collect();
+    let layout = Layout::new(keys, decls).map_err(write)?;
+    if path.try_exists().map_err(io("look for"))? {
+        let mut file = File::open(path).map_err(io("open"))?;
+        let mut header = vec![0; layout.header_bytes().len()];
+        let whole = file.metadata().map_err(io("stat"))?.len() == layout.file_len();
+        if whole {
+            file.read_exact(&mut header).map_err(io("read"))?;
+        }
+        if !whole || header != layout.header_bytes() {
+            return Err(FixtureError::Exists {
+                path: path.to_owned(),
+            });
+        }
+        return Ok(true);
+    }
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let file = File::create(&part).map_err(io("create"))?;
+    let mut w = Writer::new(BufWriter::new(file), layout).map_err(write)?;
+    for (t, bytes) in tensors {
+        w.tensor(&t.name, bytes).map_err(write)?;
+    }
+    let file = w.finish().map_err(write)?;
+    file.get_ref().sync_all().map_err(io("sync"))?;
+    std::fs::rename(&part, path).map_err(io("rename"))?;
+    Ok(false)
 }

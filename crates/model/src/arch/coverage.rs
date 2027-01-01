@@ -23,8 +23,8 @@ use bloomery_placement::accepts::{
 };
 pub use bloomery_placement::accepts::{Program, program_of, qwen35_down, qwen35_gate_up};
 use bloomery_placement::accepts::{prompt_leg_down, prompt_leg_gate_up};
-use bloomery_placement::kernels::relu2_leg_runs;
 pub use bloomery_placement::kernels::{DownEntry, GateUpEntry, SiteEntry};
+use bloomery_placement::kernels::{relu2_clamped_runs, relu2_leg_runs};
 use gguf::GgmlType;
 use models::shape::{RouterBody, gqa_row, gqa_row_v, select_router};
 use models::{
@@ -1226,16 +1226,24 @@ const TYPE_PINS: &[TypePin] = &[
         programs: &[Program::Qwen35Body],
         role: Role::Attention,
         matrices: true,
-        names: None,
-        what: "attention and delta-rule matrices (the body reads q3_K, q4_K, q5_K, q6_K, q8_0 and fp8_b128)",
+        names: Some(|n| !is_rate(n)),
+        what: "attention and delta-rule matrices (the body reads the K-quants, the i-quants, q2_0, q8_0 and fp8_b128)",
         reads: Q35_PROJ,
+    },
+    TypePin {
+        programs: &[Program::Qwen35Body],
+        role: Role::Attention,
+        matrices: true,
+        names: Some(is_rate),
+        what: "delta-rule beta and alpha (the body reads q3_K, q4_K, q5_K, q6_K, q8_0 and bf16)",
+        reads: Q35_RATES,
     },
     TypePin {
         programs: &[Program::Qwen35Body],
         role: Role::DenseFfn,
         matrices: true,
         names: None,
-        what: "dense FFN (the body reads q3_K, q4_K, q5_K, q6_K, q8_0 and nvfp4)",
+        what: "dense FFN (the body reads the K-quants, the i-quants, q2_0, q8_0 and nvfp4)",
         reads: Q35_DENSE_FFN,
     },
     TypePin {
@@ -1243,10 +1251,14 @@ const TYPE_PINS: &[TypePin] = &[
         role: Role::Head,
         matrices: true,
         names: None,
-        what: "output head (the head reads q6_K, q4_K, q8_0 and nvfp4)",
+        what: "output head (the head reads q3_K, q4_K, q5_K, q6_K, iq3_s, iq4_xs, q8_0 and nvfp4)",
         reads: &[
-            GgmlType::Q6_K,
+            GgmlType::Q3_K,
             GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::IQ3_S,
+            GgmlType::IQ4_XS,
             GgmlType::Q8_0,
             GgmlType::NVFP4,
         ],
@@ -1256,12 +1268,16 @@ const TYPE_PINS: &[TypePin] = &[
         role: Role::TokenEmbedding,
         matrices: true,
         names: None,
-        what: "token embedding (the card reads q3_K, q4_K, q5_K and q6_K rows and q8_0 planes)",
+        what: "token embedding (the card reads q3_K, q4_K, q5_K, q6_K, iq1_m, iq2_s, iq3_s and iq4_xs rows and q8_0 planes)",
         reads: &[
             GgmlType::Q3_K,
             GgmlType::Q4_K,
             GgmlType::Q5_K,
             GgmlType::Q6_K,
+            GgmlType::IQ1_M,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_S,
+            GgmlType::IQ4_XS,
             GgmlType::Q8_0,
         ],
     },
@@ -1307,6 +1323,23 @@ const TYPE_PINS: &[TypePin] = &[
         what: "hyper-connection fn (the chain reads q3_K and f32)",
         reads: &[GgmlType::Q3_K],
     },
+    // `gpu/src/arch/inkling2/body.rs` `DENSE_TYPES`: every site of a mixer and the loop's controllers,
+    // f32 beside these.
+    TypePin {
+        programs: &[Program::Inkling2Body],
+        role: Role::Attention,
+        matrices: true,
+        names: None,
+        what: "attention matrices (the body's dense sites: q4_K, q5_K, q6_K, iq4_xs, q8_0 and bf16)",
+        reads: &[
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::IQ4_XS,
+            GgmlType::Q8_0,
+            GgmlType::BF16,
+        ],
+    },
     // The absorbed pair is the one mixer site with no common dense entry: a
     // per-head gemv over the weight's heads, which only q8_0 planes have.
     TypePin {
@@ -1338,14 +1371,14 @@ const TYPE_PINS: &[TypePin] = &[
         reads: &[GgmlType::BF16],
     },
     // PIN(2026-10-26): widened from `[Q8_0]` with the f32 hyper-connection fn
-    // (`HcFn::F32`, `ds41_hc_pre_f32`): a BF16 fn loads widened to f32 values,
+    // (`HcFn::F32`, `hc_pre_f32`): a BF16 fn loads widened to f32 values,
     // which that launch reads beside the q8_0 planes `hc_pre_q8_0` reads.
     TypePin {
         programs: &[Program::Glm5nextBody],
         role: Role::HyperConnection,
         matrices: true,
         names: None,
-        what: "hyper-connection fn (hc_pre_q8_0 reads q8_0, ds41_hc_pre_f32 f32 values: bf16 widened)",
+        what: "hyper-connection fn (hc_pre_q8_0 reads q8_0, hc_pre_f32 f32 values: bf16 widened)",
         reads: &[GgmlType::Q8_0, GgmlType::BF16],
     },
     TypePin {
@@ -1858,13 +1891,25 @@ const ROW_PINS: &[RowPin] = &[
         what: "attention matrices (the types dense_projected names)",
         row: |ty| dense_projected(ty).is_some(),
     },
+    // A type whose values a q8_0 block holds exactly loads as Q8_0 planes where no by-name entry reads it
+    // (`ModelTensors::card_format`, `placement::widens_to_q8_0`): q4_0 and iq4_nl at any width, q5_0 and q2_0 at a
+    // row that is not whole super-blocks of 256, as the shared down's 640. A q5_0 gate or up is whole super-blocks
+    // of the hidden width, so its pin leaves q5_0 out; a q5_0 down of whole super-blocks is refused by the load.
     RowPin {
         programs: &[Program::Qwen38Body],
         role: Role::SharedExpert,
         matrices: true,
-        names: None,
-        what: "shared expert (the types dense_projected names)",
-        row: |ty| dense_projected(ty).is_some(),
+        names: Some(|n| !is_shared_down(n)),
+        what: "shared expert gate and up (the types dense_projected names, and q4_0 and iq4_nl in q8_0 planes)",
+        row: |ty| dense_projected(ty).is_some() || matches!(ty, GgmlType::Q4_0 | GgmlType::IQ4_NL),
+    },
+    RowPin {
+        programs: &[Program::Qwen38Body],
+        role: Role::SharedExpert,
+        matrices: true,
+        names: Some(is_shared_down),
+        what: "shared expert down (the types dense_projected names, and those q8_0 planes hold exactly)",
+        row: |ty| dense_projected(ty).is_some() || gguf::requant::q8_0_exact(ty),
     },
     // PIN(2026-10-26): the latent body's mixer dense sites read the common dense
     // entries by name (`site::ByName`) in every type but Q5_0, where they read
@@ -1886,6 +1931,14 @@ const ROW_PINS: &[RowPin] = &[
     // (`ModelTensors::bf16_words`), which the head and the embedding rows
     // read, so these two rows keep BF16 where the qwen3moe body's
     // (`head_of_widened`, `embed_of_widened`) do not.
+    RowPin {
+        programs: &[Program::Hy4Body, Program::Inkling2Body],
+        role: Role::Head,
+        matrices: true,
+        names: None,
+        what: "output head (the types the card kernel table's head rows name)",
+        row: |ty| crate::placement::kernels::head(ty).is_some(),
+    },
     RowPin {
         programs: &[Program::Qwen38Body],
         role: Role::Head,
@@ -1971,7 +2024,7 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::RoutedExperts,
         matrices: true,
         names: Some(routed_gate_up),
-        what: "routed experts gate and up (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m and q8_0)",
+        what: "routed experts gate and up (the body reads q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q2_0 and q8_0)",
         row: prompt_leg_gate_up,
     },
     RowPin {
@@ -1979,7 +2032,7 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::RoutedExperts,
         matrices: true,
         names: Some(routed_down),
-        what: "routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
+        what: "routed experts down (the body reads q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q5_1, q8_0, iq4_nl and q2_0)",
         row: prompt_leg_down,
     },
     RowPin {
@@ -1995,7 +2048,7 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::RoutedExperts,
         matrices: true,
         names: Some(routed_gate_up),
-        what: "routed experts gate and up (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m and q8_0)",
+        what: "routed experts gate and up (the body reads q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q2_0 and q8_0)",
         row: prompt_leg_gate_up,
     },
     RowPin {
@@ -2003,7 +2056,7 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::RoutedExperts,
         matrices: true,
         names: Some(routed_down),
-        what: "routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
+        what: "routed experts down (the body reads q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q5_1, q8_0, iq4_nl and q2_0)",
         row: prompt_leg_down,
     },
     RowPin {
@@ -2057,8 +2110,9 @@ const ROW_PINS: &[RowPin] = &[
     },
     // The Muse Glimmer body's sites (`crates/gpu-glimmer`): the head128 binding's projections, the
     // dense block by name (`site::ByName`, [`dense_projected`]'s types), the card's embedding
-    // lookup (`Q38Kernels::enqueue_embed_lookup`: the K-quant rows, Q8_0, NVFP4 planes with the
-    // tensor's scale) and the common output head ([`head_of_widened`]: NVFP4 among its rows).
+    // lookup (`Q38Kernels::enqueue_embed_lookup`: every row of the card kernel table's embedding
+    // rows, BF16 among them, whose words this load keeps: `ModelTensors::bf16_words` names the
+    // tensor) and the common output head ([`head_of_widened`]: NVFP4 among its rows).
     RowPin {
         programs: &[Program::GlimmerBody],
         role: Role::Attention,
@@ -2080,8 +2134,8 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::TokenEmbedding,
         matrices: true,
         names: None,
-        what: "token embedding (the card's lookup: the types embed_of_widened names)",
-        row: |ty| embed_of_widened(ty).is_some(),
+        what: "token embedding (the types the card kernel table's embedding rows name)",
+        row: |ty| crate::placement::kernels::embed(ty).is_some(),
     },
     RowPin {
         programs: &[Program::GlimmerBody],
@@ -2099,6 +2153,9 @@ const ROW_PINS: &[RowPin] = &[
 // the forms `Scratch::planned_bytes` counts) and the planes with the tensor's scale; a tensor
 // the file spells as the fused q|k|v stack of NVFP4 is refused by name at load
 // (`Weights::split_rows` cuts no NVFP4 stack).
+// PIN(2026-12-31): widened with the i-quants, Q2_K and Q2_0; derivation: each is a `SiteTy` in the
+// binding's list, its step the type's `_sel` down over the matrix as one expert (`site::kgemv_on`)
+// and its pass the grouped GEMM of one group (`site::gemm`; Q2_0's over the q8 blocks of 32).
 fn h128_projection(ty: GgmlType) -> bool {
     matches!(
         ty,
@@ -2114,6 +2171,15 @@ fn h128_projection(ty: GgmlType) -> bool {
             | GgmlType::FP8_B128
             | GgmlType::BF16
             | GgmlType::NVFP4
+            | GgmlType::IQ1_S
+            | GgmlType::IQ1_M
+            | GgmlType::IQ2_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ3_S
+            | GgmlType::Q2_K
+            | GgmlType::Q2_0
     )
 }
 
@@ -2134,6 +2200,9 @@ fn gated_block_site(ty: GgmlType) -> bool {
 // PIN(2026-12-17): widened with FP8_B128; derivation: an FP8 projection launches `site::gemv` over
 // the f32 rows on the gemv arm and `site::gemm_into`'s FP8 tile on the wide arm, over the MXFP8
 // form where the build has the native product, over the f32 rows where it has none.
+// PIN(2026-12-31): widened with the i-quants, Q2_K and Q2_0, and β and α left it for a list of their own
+// (`Q35_RATES`); derivation: each new type's projection launches `site::kgemv_on` over the q8_1 rows on the
+// gemv arm and the grouped GEMM (Q2_0: the 32-value one) on the wide arm, by the type of the tensor.
 pub const Q35_PROJ: &[GgmlType] = &[
     GgmlType::Q3_K,
     GgmlType::Q4_K,
@@ -2141,7 +2210,40 @@ pub const Q35_PROJ: &[GgmlType] = &[
     GgmlType::Q6_K,
     GgmlType::Q8_0,
     GgmlType::FP8_B128,
+    GgmlType::IQ4_XS,
+    GgmlType::IQ1_S,
+    GgmlType::IQ1_M,
+    GgmlType::IQ2_XXS,
+    GgmlType::IQ2_XS,
+    GgmlType::IQ2_S,
+    GgmlType::IQ3_XXS,
+    GgmlType::IQ3_S,
+    GgmlType::Q2_K,
+    GgmlType::Q2_0,
 ];
+
+/// The types of a delta layer's β and α in `Body35` (`Sites35::CARD.rates`, pinned to this list by
+/// the chain's test): the K-quants, Q8_0, F32 and BF16, whose words the load keeps
+/// (`ModelTensors::bf16_words`) and `site::gemv` reads over the f32 rows.
+pub const Q35_RATES: &[GgmlType] = &[
+    GgmlType::Q3_K,
+    GgmlType::Q4_K,
+    GgmlType::Q5_K,
+    GgmlType::Q6_K,
+    GgmlType::Q8_0,
+    GgmlType::F32,
+    GgmlType::BF16,
+];
+
+/// A shared expert's down projection (`ffn_down_shexp.weight`).
+fn is_shared_down(name: &str) -> bool {
+    name.ends_with(".ffn_down_shexp.weight")
+}
+
+/// A delta layer's β or α projection (`ssm_beta.weight`, `ssm_alpha.weight`).
+fn is_rate(name: &str) -> bool {
+    name.ends_with(".ssm_beta.weight") || name.ends_with(".ssm_alpha.weight")
+}
 
 /// `Body35`'s dense FFN types (`Sites35::CARD.dense`, pinned to this list by the chain's test):
 /// The projection types but FP8_B128, and NVFP4.
@@ -2149,6 +2251,7 @@ pub const Q35_PROJ: &[GgmlType] = &[
 // `site::kgemv`'s `nvfp4_gemv` on the gemv arm and `site::gated`'s `gemm_nvfp4p` on the wide arm
 // (`dispatch::slots_down`, `wide::slots_gemm`); an NVFP4 attention or delta-rule matrix still
 // reads no launch, so the mixers keep the projection list.
+// PIN(2026-12-31): widened with the i-quants, Q2_K and Q2_0, as `Q35_PROJ`.
 pub const Q35_DENSE_FFN: &[GgmlType] = &[
     GgmlType::Q3_K,
     GgmlType::Q4_K,
@@ -2156,6 +2259,16 @@ pub const Q35_DENSE_FFN: &[GgmlType] = &[
     GgmlType::Q6_K,
     GgmlType::Q8_0,
     GgmlType::NVFP4,
+    GgmlType::IQ4_XS,
+    GgmlType::IQ1_S,
+    GgmlType::IQ1_M,
+    GgmlType::IQ2_XXS,
+    GgmlType::IQ2_XS,
+    GgmlType::IQ2_S,
+    GgmlType::IQ3_XXS,
+    GgmlType::IQ3_S,
+    GgmlType::Q2_K,
+    GgmlType::Q2_0,
 ];
 
 /// The dense site `Body35` runs a part of a shared expert of `ty` with when
@@ -2500,7 +2613,7 @@ fn check_for(
                 // A whole-card program launches every stack itself, at its
                 // pins' types: a part of another type is one of their items,
                 // by name and part (the default expert rule's card formats
-                // would pass q3_K and q6_K gate·up to the load's refusal).
+                // would pass an mxfp4 gate·up to the load's refusal).
                 Some(Program::Qwen3moeBody | Program::Qwen35Body | Program::Raon1Body) => {}
                 Some(Program::KimiK3Body) => {}
                 // These bodies are dense: a routed stack is an item.
@@ -2527,8 +2640,15 @@ fn check_for(
                 // The Ergo body's rule, the same cut over the common leg's relu² form
                 // ([`relu2_leg_runs`]: MXFP4 in the file's blocks among its types): a layer with a
                 // stack the leg does not read keeps every expert on the host.
-                Some(Program::ErgoBody | Program::Mistral5Body) => {
+                Some(Program::ErgoBody) => {
                     if routed_unrun(t, relu2_leg_runs) {
+                        at(t.layer, Need::RoutedFormat(t.ty));
+                    }
+                }
+                // The Mistral 5 body's rule, the same cut over the leg's clamped run
+                // ([`relu2_clamped_runs`]: the i-quants over the 128-value activation besides).
+                Some(Program::Mistral5Body) => {
+                    if routed_unrun(t, relu2_clamped_runs) {
                         at(t.layer, Need::RoutedFormat(t.ty));
                     }
                 }
@@ -2983,15 +3103,22 @@ mod tests {
             );
         }
         // The routed stacks are the placed card leg's rows (`prompt_leg_gate_up`,
-        // `prompt_leg_down`): a Q3_K gate·up is refused by name, a Q6_K gate·up
-        // and a Q5_K down run.
+        // `prompt_leg_down`): an MXFP4 gate·up, which has no prompt GEMM, is refused by
+        // name, a Q3_K and a Q6_K gate·up and a Q5_K down run.
+        // PIN(2026-12-31): the refused type was Q3_K, which gained a gate·up entry
+        // (`q3k_gate_up_sel`).
+        check(
+            "routed gate mxfp4".into(),
+            matrix("ffn_gate_exps.weight", Role::RoutedExperts, GgmlType::MXFP4),
+            &[
+                "mxfp4 routed experts gate and up (the body reads q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q2_0 and q8_0)"
+                    .to_string(),
+            ],
+        );
         check(
             "routed gate q3_K".into(),
             matrix("ffn_gate_exps.weight", Role::RoutedExperts, GgmlType::Q3_K),
-            &[
-                "q3_K routed experts gate and up (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m and q8_0)"
-                    .to_string(),
-            ],
+            &none,
         );
         check(
             "routed gate q6_K".into(),
@@ -3096,26 +3223,30 @@ mod tests {
     // gemm rows; an mxfp4 gate and up stand for the refused types.
     // PIN(2026-12-24): both bodies' down gains q3_K, which the common leg launches
     // (`q3k_down_sel`) beside its prompt GEMM; red on the tree before the move by that type.
+    // PIN(2026-12-31): both parts gain q1_0 (`q1_0_gate_up_sel`, `q1_0_gemv_sel`, `gemm_q1_0`)
+    // and q2_K (`q2_k_gate_up_sel`, `q2_k_gemv_sel`, `gemm_q2k`), and the gate and up q3_K
+    // (`q3k_gate_up_sel`) and q2_0 (`q2_0_gate_up_sel`), whose downs ran: q3_K left the refused types.
     #[test]
     fn the_qwen3moe_bodies_read_routed_stacks_by_part() {
         use GgmlType::{
-            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q2_0, Q3_K, Q4_K,
-            Q5_1, Q5_K, Q6_K, Q8_0,
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q1_0, Q2_0, Q2_K,
+            Q3_K, Q4_K, Q5_1, Q5_K, Q6_K, Q8_0,
         };
         type Parts = (&'static str, &'static [GgmlType], &'static [GgmlType]);
         let rows: (Parts, Parts) = (
             (
-                "q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m and q8_0",
+                "q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q2_0 and q8_0",
                 &[
-                    Q4_K, Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q8_0,
+                    Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS,
+                    IQ1_M, Q1_0, Q2_0, Q8_0,
                 ],
-                &[Q3_K, MXFP4],
+                &[MXFP4],
             ),
             (
-                "q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0",
+                "q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q5_1, q8_0, iq4_nl and q2_0",
                 &[
-                    Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M,
-                    Q5_1, Q8_0, IQ4_NL, Q2_0,
+                    Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS,
+                    IQ1_M, Q1_0, Q5_1, Q8_0, IQ4_NL, Q2_0,
                 ],
                 &[MXFP4],
             ),
@@ -3348,13 +3479,13 @@ mod tests {
                 "ffn_gate_exps.weight",
                 Role::RoutedExperts,
                 GgmlType::MXFP4,
-                "mxfp4 routed experts gate and up (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m and q8_0)",
+                "mxfp4 routed experts gate and up (the body reads q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q2_0 and q8_0)",
             ),
             (
                 "ffn_down_exps.weight",
                 Role::RoutedExperts,
                 GgmlType::MXFP4,
-                "mxfp4 routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
+                "mxfp4 routed experts down (the body reads q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q1_0, q5_1, q8_0, iq4_nl and q2_0)",
             ),
             (
                 "ffn_gate_shexp.weight",
@@ -3383,7 +3514,7 @@ mod tests {
                 &matrix("attn_qkv.weight", Role::Attention, bf16)
             ),
             [
-                "bf16 attention and delta-rule matrices (the body reads q3_K, q4_K, q5_K, q6_K, q8_0 and fp8_b128)"
+                "bf16 attention and delta-rule matrices (the body reads the K-quants, the i-quants, q2_0, q8_0 and fp8_b128)"
             ]
         );
         assert_eq!(
@@ -3391,7 +3522,7 @@ mod tests {
                 Program::Qwen35Body,
                 &matrix("ffn_up.weight", Role::DenseFfn, bf16)
             ),
-            ["bf16 dense FFN (the body reads q3_K, q4_K, q5_K, q6_K, q8_0 and nvfp4)"]
+            ["bf16 dense FFN (the body reads the K-quants, the i-quants, q2_0, q8_0 and nvfp4)"]
         );
     }
 
@@ -3414,7 +3545,7 @@ mod tests {
             (
                 "attn_qkv.weight",
                 Role::Attention,
-                "nvfp4 attention and delta-rule matrices (the body reads q3_K, q4_K, q5_K, q6_K, q8_0 and fp8_b128)",
+                "nvfp4 attention and delta-rule matrices (the body reads the K-quants, the i-quants, q2_0, q8_0 and fp8_b128)",
             ),
             (
                 "ffn_gate_shexp.weight",
@@ -3424,7 +3555,7 @@ mod tests {
             (
                 "token_embd.weight",
                 Role::TokenEmbedding,
-                "nvfp4 token embedding (the card reads q3_K, q4_K, q5_K and q6_K rows and q8_0 planes)",
+                "nvfp4 token embedding (the card reads q3_K, q4_K, q5_K, q6_K, iq1_m, iq2_s, iq3_s and iq4_xs rows and q8_0 planes)",
             ),
         ] {
             assert_eq!(body(name, role), [want], "{name}");
@@ -3454,6 +3585,9 @@ mod tests {
         };
         // The card's: the K-quants and the i-quants at the file's widths.
         for (ty, k) in [
+            (GgmlType::Q2_K, 2560),
+            (GgmlType::Q3_K, 2560),
+            (GgmlType::Q2_0, 2560),
             (GgmlType::Q4_K, 2560),
             (GgmlType::Q5_K, 2560),
             (GgmlType::Q5_1, 640),
@@ -3473,13 +3607,11 @@ mod tests {
             !super::routed_unrun(&routed(GgmlType::Q4_K, 100), super::qwen38_card_routed),
             "q4_K at a width only the card takes"
         );
-        // The host's alone: q6_K, q3_K and q2_0 stacks are host-served.
-        for ty in [GgmlType::Q6_K, GgmlType::Q3_K, GgmlType::Q2_0] {
-            assert!(
-                !super::routed_unrun(&routed(ty, 2560), super::qwen38_card_routed),
-                "{ty}"
-            );
-        }
+        // The host's alone: a q6_K gate and up.
+        assert!(
+            !super::routed_unrun(&routed(GgmlType::Q6_K, 2560), super::qwen38_card_routed),
+            "q6_K"
+        );
         // No side: a type no card expert kernel reads and no fused qdot
         // kernel serves.
         // PIN(2026-10-25): IQ2_S left this list when qdot's generic host dot began to serve it; q4_0 has neither side.
@@ -3610,6 +3742,7 @@ mod tests {
             experts: 288,
             experts_used: 8,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         super::check(&spec, &model)
             .into_iter()
@@ -3778,12 +3911,15 @@ mod tests {
         let cases = [
             // The chain's card leg: q3_K gate and up with a q4_K down.
             (GgmlType::Q3_K, GgmlType::Q4_K, none.clone()),
-            // A card format the chain's leg does not read: the layer stays on the host.
+            // The common leg's.
             (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS, none.clone()),
             (GgmlType::IQ1_M, GgmlType::IQ1_M, none.clone()),
-            // The host's alone: no card format, a fused kernel.
+            (GgmlType::Q1_0, GgmlType::Q1_0, none.clone()),
             (GgmlType::Q2_K, GgmlType::IQ2_XXS, none.clone()),
-            (GgmlType::Q2_K, GgmlType::Q2_K, none),
+            (GgmlType::Q2_K, GgmlType::Q2_K, none.clone()),
+            (GgmlType::Q3_K, GgmlType::Q2_K, none.clone()),
+            // The host's alone: a gate and up the chain's prompt pass has no form for.
+            (GgmlType::Q2_0, GgmlType::Q2_K, none),
             // No side: q4_0 has no card format and no fused kernel.
             (GgmlType::Q4_0, GgmlType::Q4_K, item(GgmlType::Q4_0)),
         ];
@@ -3796,6 +3932,23 @@ mod tests {
             wrong.is_empty(),
             "(gate and up, down, want, got) of the cases off the rule: {wrong:#?}"
         );
+        // Every pair the routed stacks of ISTA-DASLab's DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S hold
+        // (gate and up: 14 layers IQ1_S, 2 IQ2_XS, 24 Q1_0; down: 4 IQ1_M, 26 IQ1_S, 4 IQ2_XS,
+        // 2 IQ2_XXS, 4 Q1_0) is no item. The rule takes either side, so the mutant takes both:
+        // Q1_0's row of `QROWS` sized alone and Q1_0 out of `qdot`'s kernels (the items are `q1_0
+        // routed experts on a card`, a layer each). `placement`'s
+        // `the_published_gsq_rco_routed_layers_run_on_a_card` holds the card's side alone.
+        for gate_up in [GgmlType::IQ1_S, GgmlType::IQ2_XS, GgmlType::Q1_0] {
+            for down in [
+                GgmlType::IQ1_M,
+                GgmlType::IQ1_S,
+                GgmlType::IQ2_XS,
+                GgmlType::IQ2_XXS,
+                GgmlType::Q1_0,
+            ] {
+                assert_eq!(routed(gate_up, down), [], "{gate_up} {down}");
+            }
+        }
     }
 
     /// The items of the model-level tensor `name` of role `role` and type
@@ -3848,12 +4001,10 @@ mod tests {
             // The card's gate and up with a down only the host reads: the
             // layer's experts stay on the host.
             (GgmlType::Q4_K, GgmlType::Q6_K, none.clone()),
-            // The host's alone: the i-quants of a layer no card expert reads.
+            // The card's: the i-quants and q3_K.
             (GgmlType::IQ3_XXS, GgmlType::IQ4_XS, none.clone()),
-            // The host's alone too, and no change: `CardFormat::of` takes
-            // q3_K, so this passed before the card-or-host rule as well.
             (GgmlType::Q3_K, GgmlType::Q4_K, none.clone()),
-            // The host's alone: UD-Q2_K_XL's trunk (iq2_xs gate and up, iq3_xxs
+            // UD-Q2_K_XL's trunk (iq2_xs gate and up, iq3_xxs
             // down) and its NextN layer (q2_K gate and up, q3_K down).
             (GgmlType::IQ2_XS, GgmlType::IQ3_XXS, none.clone()),
             (GgmlType::Q2_K, GgmlType::Q3_K, none.clone()),
@@ -3944,6 +4095,7 @@ mod tests {
                 experts: 0,
                 experts_used: 0,
                 bf16_words: |_| false,
+                dense_slab: None,
             };
             super::check(&spec, &model)
                 .into_iter()
@@ -4035,6 +4187,7 @@ mod tests {
                 experts: 0,
                 experts_used: 0,
                 bf16_words: |_| false,
+                dense_slab: None,
             };
             super::check(&spec, &model)
                 .into_iter()
@@ -4141,6 +4294,8 @@ mod tests {
     // PIN(2026-10-26): the mixer pin widened from `[Q8_0]`; derivation: each
     // type is a launch of `site::ByName::gemv`, whose arms `gate_glm5next_e2e`
     // runs on the fixture variants that retype the mixers.
+    // PIN(2026-12-31): Q2_K and IQ3_S moved from refused to read: each is a dense entry now, the `_sel`
+    // down over the matrix as one expert (`site::kgemv_on`), as IQ4_XS's.
     #[test]
     fn the_glm5next_mixer_pins_read_the_dense_entries_by_name() {
         let of = |name: &str, role: Role, ty: GgmlType| {
@@ -4152,6 +4307,8 @@ mod tests {
             GgmlType::Q4_K,
             GgmlType::Q5_K,
             GgmlType::Q6_K,
+            GgmlType::Q2_K,
+            GgmlType::IQ3_S,
             GgmlType::BF16,
         ] {
             for name in ["attn_q.weight", "attn_output.weight", "ssm_f_a.weight"] {
@@ -4162,13 +4319,7 @@ mod tests {
                 );
             }
         }
-        for ty in [
-            GgmlType::Q5_0,
-            GgmlType::Q2_K,
-            GgmlType::IQ3_S,
-            GgmlType::IQ4_NL,
-            GgmlType::Q4_0,
-        ] {
+        for ty in [GgmlType::Q5_0, GgmlType::IQ4_NL, GgmlType::Q4_0] {
             assert_eq!(
                 of("attn_q.weight", Role::Attention, ty),
                 [format!(
@@ -4397,13 +4548,15 @@ mod tests {
                 GgmlType::IQ2_S,
                 GgmlType::IQ1_S,
                 GgmlType::IQ1_M,
+                GgmlType::Q1_0,
             ] {
                 assert_eq!(embed(program, ty), Vec::<String>::new(), "{program:?} {ty}");
             }
             // PIN(2026-10-16): IQ2_XXS joined the embedding's set when `dequant_row` began to decode it.
             // PIN(2026-10-25): IQ1_S left the refused list and IQ2_S, IQ1_S and IQ1_M joined the embedding's set for the
-            // same reason; q4_0 is a type `dequant_row` still refuses.
-            for ty in [GgmlType::Q4_0, GgmlType::I8, GgmlType::NVFP4] {
+            // same reason.
+            // PIN(2026-12-31): Q4_0 left the refused list for the same reason; Q4_1 is a type `dequant_row` refuses.
+            for ty in [GgmlType::Q4_1, GgmlType::I8, GgmlType::NVFP4] {
                 assert_eq!(
                     embed(program, ty),
                     [format!(
@@ -4489,6 +4642,7 @@ mod tests {
     // and the shared down still refuses it because its K = 640 is not whole super-blocks.
     // PIN(2026-12-20): the shared down reads the q8_1 types here too: whether its K is whole super-blocks is the
     // load's shape check, which reads the file's K (Qwen3.8's 640 refuses them, Qwen4-35B-A3B's 512 takes them).
+    // PIN(2026-12-31): the other i-quants, Q2_K and Q2_0 joined the q8_1 types, each by IQ4_XS's one-expert dispatch.
     #[test]
     fn the_qwen38_dense_pins_read_the_projected_sites() {
         let q8_1 = [
@@ -4497,6 +4651,15 @@ mod tests {
             GgmlType::Q5_K,
             GgmlType::Q6_K,
             GgmlType::IQ4_XS,
+            GgmlType::IQ1_S,
+            GgmlType::IQ1_M,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+            GgmlType::Q2_K,
+            GgmlType::Q2_0,
         ];
         let f32_rows = [
             GgmlType::Q8_0,
@@ -4505,20 +4668,12 @@ mod tests {
             GgmlType::FP8_B128,
             GgmlType::F32,
         ];
-        let refused = [
-            GgmlType::Q5_0,
-            GgmlType::Q2_K,
-            GgmlType::IQ3_S,
-            GgmlType::IQ4_NL,
-            GgmlType::Q4_0,
-        ];
+        let refused = [GgmlType::Q5_0, GgmlType::IQ4_NL, GgmlType::Q4_0];
         for (name, role) in [
             ("attn_q.weight", Role::Attention),
             ("ssm_out.weight", Role::Attention),
             ("indexer.q_proj.weight", Role::Attention),
             ("indexer.k_proj.weight", Role::Attention),
-            ("ffn_gate_shexp.weight", Role::SharedExpert),
-            ("ffn_up_shexp.weight", Role::SharedExpert),
         ] {
             for ty in q8_1.into_iter().chain(f32_rows) {
                 let got = items(Program::Qwen38Body, &matrix(name, role, ty));
@@ -4529,24 +4684,113 @@ mod tests {
                 assert_eq!(got.len(), 1, "{name} {ty}: {got:?}");
             }
         }
+        // The shared expert's gate and up read q4_0 and iq4_nl in q8_0 planes too, and its down q5_0.
+        // PIN(2026-12-31): the three left the shared expert's refused set; derivation: each block is i8 codes times
+        // one f16 scale, which a q8_0 block holds exactly (`gguf::requant::q8_0_exact`), and the load widens them
+        // (`placement::widens_to_q8_0`).
+        for name in ["ffn_gate_shexp.weight", "ffn_up_shexp.weight"] {
+            for ty in q8_1
+                .into_iter()
+                .chain(f32_rows)
+                .chain([GgmlType::Q4_0, GgmlType::IQ4_NL])
+            {
+                let got = items(Program::Qwen38Body, &matrix(name, Role::SharedExpert, ty));
+                assert!(got.is_empty(), "{name} {ty}: {got:?}");
+            }
+            for ty in [GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q4_1] {
+                let got = items(Program::Qwen38Body, &matrix(name, Role::SharedExpert, ty));
+                assert_eq!(got.len(), 1, "{name} {ty}: {got:?}");
+            }
+        }
         // The shared expert's down reads the same types; a type no dense entry
         // reads is refused by the one pin.
         let down = "ffn_down_shexp.weight";
-        for ty in q8_1.into_iter().chain(f32_rows) {
+        for ty in q8_1.into_iter().chain(f32_rows).chain(refused) {
             let got = items(Program::Qwen38Body, &matrix(down, Role::SharedExpert, ty));
             assert!(got.is_empty(), "{down} {ty}: {got:?}");
         }
-        for ty in refused {
+        for ty in [GgmlType::Q5_1, GgmlType::Q4_1] {
             let got = items(Program::Qwen38Body, &matrix(down, Role::SharedExpert, ty));
             assert_eq!(got.len(), 1, "{down} {ty}: {got:?}");
         }
     }
 
+    /// The types of each weight stem of ISTA-DASLab's published GSQ-RCO files of Qwen3.8-27B, all four
+    /// with their MTP layer, and of Qwen3.8-Flash-Next: every one is a type its body reads, so no file has
+    /// a refused weight. The routed gate, up and down stacks are the leg's own tests' subject.
+    /// Mutant: any of the ten raw-block types out of `Q35_PROJ` or `Q35_DENSE_FFN`, BF16 out of `Q35_RATES`,
+    /// IQ1_M or IQ2_S out of the Qwen3.5 embedding pin, IQ4_XS out of its head pin, `q8_0_exact` out of the
+    /// shared down's pin.
+    #[test]
+    fn the_published_low_bit_qwen38_files_have_no_refused_weight_type() {
+        use GgmlType::{
+            BF16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, Q2_K,
+            Q3_K, Q4_0, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0,
+        };
+        // The union over the four files of each stem's types.
+        const RAW: &[GgmlType] = &[
+            IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q2_K, Q4_K, Q6_K,
+        ];
+        let q27: &[(&str, Role, &[GgmlType])] = &[
+            ("attn_q.weight", Role::Attention, RAW),
+            ("attn_k.weight", Role::Attention, RAW),
+            ("attn_v.weight", Role::Attention, RAW),
+            ("attn_output.weight", Role::Attention, RAW),
+            ("attn_qkv.weight", Role::Attention, RAW),
+            ("attn_gate.weight", Role::Attention, RAW),
+            ("ssm_out.weight", Role::Attention, RAW),
+            ("ssm_alpha.weight", Role::Attention, &[BF16]),
+            ("ssm_beta.weight", Role::Attention, &[BF16]),
+            ("ffn_gate.weight", Role::DenseFfn, RAW),
+            ("ffn_up.weight", Role::DenseFfn, RAW),
+            ("ffn_down.weight", Role::DenseFfn, RAW),
+            ("token_embd.weight", Role::TokenEmbedding, &[IQ1_M, IQ2_S]),
+            ("output.weight", Role::Head, &[IQ4_XS, Q4_K]),
+        ];
+        const DENSE: &[GgmlType] = &[Q2_0, Q3_K, IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K];
+        let next: &[(&str, Role, &[GgmlType])] = &[
+            ("attn_q.weight", Role::Attention, DENSE),
+            ("attn_k.weight", Role::Attention, DENSE),
+            ("attn_v.weight", Role::Attention, DENSE),
+            ("attn_output.weight", Role::Attention, DENSE),
+            ("attn_qkv.weight", Role::Attention, DENSE),
+            ("attn_gate.weight", Role::Attention, DENSE),
+            ("ssm_out.weight", Role::Attention, DENSE),
+            ("indexer.q_proj.weight", Role::Attention, &[BF16]),
+            ("indexer.k_proj.weight", Role::Attention, &[BF16]),
+            ("ffn_gate_shexp.weight", Role::SharedExpert, DENSE),
+            ("ffn_up_shexp.weight", Role::SharedExpert, DENSE),
+            (
+                "ffn_down_shexp.weight",
+                Role::SharedExpert,
+                &[IQ4_NL, Q8_0, Q4_0, Q2_0, Q5_0],
+            ),
+            ("ple_key.weight", Role::EngramDense, &[BF16, Q2_0]),
+            ("ple_value.weight", Role::EngramDense, &[BF16]),
+            ("per_layer_token_embd.weight", Role::EngramTable, &[IQ4_NL]),
+            (
+                "token_embd.weight",
+                Role::TokenEmbedding,
+                &[IQ4_XS, IQ3_S, Q3_K],
+            ),
+            ("output.weight", Role::Head, &[IQ4_XS, Q6_K, Q5_K]),
+        ];
+        for (program, stems) in [(Program::Qwen35Body, q27), (Program::Qwen38Body, next)] {
+            for &(name, role, types) in stems {
+                for &ty in types {
+                    let got = items(program, &matrix(name, role, ty));
+                    assert!(got.is_empty(), "{program:?} {name} {ty}: {got:?}");
+                }
+            }
+        }
+    }
+
     /// The qwen4exp head and embedding read the card kernel table's rows
     /// ([`super::ROW_PINS`], `kernels::head` and `kernels::embed`, BF16's
-    /// among them: that load keeps BF16 in its words): `output` of Q8_0, Q6_K,
-    /// Q5_K, Q4_K or BF16 and a `token_embd` of Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS,
-    /// Q8_0 or BF16 are no item; another type is one that names the row.
+    /// among them: that load keeps BF16 in its words): `output` of Q8_0, Q3_K to
+    /// Q6_K, IQ3_S, IQ4_XS or BF16 and a `token_embd` of Q3_K to Q6_K, IQ1_M,
+    /// IQ2_S, IQ3_S, IQ4_XS, Q8_0 or BF16 are no item; another type is one that
+    /// names the row.
     // PIN(2026-10-06): q6_K (and q4_K, which the same gemv reads) joined the
     // head's set so the UD-Q3_K_XL file's q6_K output loads.
     // PIN(2026-10-20): bf16 joined the head's and the embedding's sets with
@@ -4566,6 +4810,9 @@ mod tests {
     // carry an IQ4_XS `token_embd`). Derivation: `enqueue_embed_lookup` hands
     // every table row the kernel table names to `enqueue_embed_rows_kquant`,
     // which gained the IQ4_XS arm; the gate pins it bit for bit.
+    // PIN(2026-12-31): Q3_K, IQ3_S and IQ4_XS joined the head's set (`q3k_gemv`, and the `_sel` downs
+    // over the matrix as one expert, as Q5_K's: `Head::with_gain`), and IQ1_M, IQ2_S and IQ3_S the
+    // embedding's (`embed_rows_iq1m`, `embed_rows_iq2s`, `embed_rows_iq3s`).
     #[test]
     fn the_qwen38_head_and_embedding_read_the_kernel_tables_rows() {
         let mut bad = Vec::<String>::new();
@@ -4581,6 +4828,9 @@ mod tests {
             GgmlType::Q6_K,
             GgmlType::Q5_K,
             GgmlType::Q4_K,
+            GgmlType::Q3_K,
+            GgmlType::IQ3_S,
+            GgmlType::IQ4_XS,
             GgmlType::BF16,
         ] {
             check(
@@ -4589,7 +4839,7 @@ mod tests {
                 &none,
             );
         }
-        for ty in [GgmlType::Q3_K, GgmlType::IQ4_XS, GgmlType::Q5_0] {
+        for ty in [GgmlType::Q2_K, GgmlType::IQ2_S, GgmlType::Q5_0] {
             check(
                 format!("head {ty}"),
                 global("output.weight", Role::Head, ty),
@@ -4603,6 +4853,9 @@ mod tests {
             GgmlType::Q4_K,
             GgmlType::Q5_K,
             GgmlType::Q6_K,
+            GgmlType::IQ1_M,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_S,
             GgmlType::IQ4_XS,
             GgmlType::Q8_0,
             GgmlType::BF16,
@@ -4850,6 +5103,7 @@ mod tests {
             experts: 256,
             experts_used: 8,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let chat = models::ChatSpec {
             pre: "qwen2".to_string(),

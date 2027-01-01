@@ -510,20 +510,27 @@ impl RowValues for Bf16Words<'_> {
     }
 }
 
+/// Columns whose chunks a trip of [`f32_lane_partials_view`] holds at once.
+const VIEW_COLS: usize = 4;
+
 /// [`f32_lane_partials`]' walk on a strided view of `M` columns: row `row`
 /// of `k` values of `w`, column `c` of `x` the `k` values at `x0 + c·x_col`;
 /// `Σ_it fma(w[row·k + 32·it + lane], x[x0 + c·x_col + 32·it + lane])`,
 /// accumulated sequentially in `it`. Columns past `M` stay 0.0.
 ///
+/// A trip takes [`LANE_UNROLL`] chunks of the row and of the first
+/// [`VIEW_COLS`] columns, every load before the first multiply-add, so a
+/// lane waits for the row once a trip instead of once a chunk. The columns
+/// past those load theirs behind the first ones' sums, against the row's
+/// chunks the trip still holds: eight columns at once would hold 64 values of
+/// `x`, and every launch of an entry takes the registers of its widest arm.
+///
 /// # Safety
 ///
 /// `w` holds at least `(row + 1) * k` values, `x.len() >= x0 + (M − 1)·x_col
-/// + k`, `k` a positive multiple of 32, `M` in 1..=8, `lane < 32`.
+/// + k`, `k` a positive multiple of `32 * LANE_UNROLL` (the walk has no
+/// tail), `M` in 1..=8, `lane < 32`.
 #[inline(always)]
-#[allow(
-    clippy::needless_range_loop,
-    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
-)]
 pub(crate) unsafe fn f32_lane_partials_view<W: RowValues, const M: usize>(
     w: W,
     x: &[f32],
@@ -531,21 +538,70 @@ pub(crate) unsafe fn f32_lane_partials_view<W: RowValues, const M: usize>(
     (x0, x_col): (usize, usize),
     lane: usize,
 ) -> [f32; 8] {
-    let mut f = [0.0f32; 8];
+    let (mut a, mut b) = ([0.0f32; VIEW_COLS], [0.0f32; VIEW_COLS]);
     let w_row = row * k;
     let mut kk = lane;
     while kk < k {
-        // SAFETY: w_row + kk < (row + 1)·k, inside w by the contract.
-        let wv = unsafe { w.at(w_row + kk) };
-        for c in 0..M {
-            thread::__unroll_config::<0>();
-            // SAFETY: x0 + c·x_col + kk < x0 + (M − 1)·x_col + k <= x.len().
-            let xv = unsafe { *x.get_unchecked(x0 + c * x_col + kk) };
-            f[c] = f32::mul_add(wv, xv, f[c]);
+        // The columns' loads stand before the row's: a BF16 word is widened
+        // as soon as it is asked for, and a load written behind the widening
+        // would wait for the word with it.
+        // SAFETY: kk + 224 < k, a multiple of 256 (# Safety), so column c < M
+        // reads below x0 + (M − 1)·x_col + k <= x.len().
+        let xs = unsafe { view_chunks::<M, 0>(x, x0 + kk, x_col) };
+        // SAFETY: w_row + kk + 224 < (row + 1)·k, inside w by the contract.
+        let wv = unsafe { w.chunks8(w_row + kk) };
+        a = view_fold::<M, 0>(a, &wv, &xs);
+        if M > VIEW_COLS {
+            // SAFETY: as the first columns'.
+            let xs = unsafe { view_chunks::<M, VIEW_COLS>(x, x0 + kk, x_col) };
+            b = view_fold::<M, VIEW_COLS>(b, &wv, &xs);
         }
-        kk += 32;
+        kk += 32 * LANE_UNROLL;
     }
-    f
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+}
+
+/// The [`LANE_UNROLL`] chunks at `at` of each of the columns `C0..C0 +
+/// VIEW_COLS` of a view, column `c`'s at `at + c·x_col`; a column past `M`
+/// loads nothing and reads 0.0.
+///
+/// # Safety
+///
+/// `at + c·x_col + 224 < x.len()` for every column `c < M` of the group.
+#[inline(always)]
+unsafe fn view_chunks<const M: usize, const C0: usize>(
+    x: &[f32],
+    at: usize,
+    x_col: usize,
+) -> [[f32; LANE_UNROLL]; VIEW_COLS] {
+    let col = |c: usize| {
+        if C0 + c < M {
+            // SAFETY: column C0 + c < M, this fn's contract.
+            unsafe { x.chunks8(at + (C0 + c) * x_col) }
+        } else {
+            [0.0; LANE_UNROLL]
+        }
+    };
+    [col(0), col(1), col(2), col(3)]
+}
+
+/// The sums `f` of the columns `C0..C0 + VIEW_COLS` with a trip's products
+/// added, each column's in increasing chunk order; a column past `M` keeps
+/// its sum.
+#[inline(always)]
+fn view_fold<const M: usize, const C0: usize>(
+    f: [f32; VIEW_COLS],
+    w: &[f32; LANE_UNROLL],
+    x: &[[f32; LANE_UNROLL]; VIEW_COLS],
+) -> [f32; VIEW_COLS] {
+    let col = |c: usize| {
+        if C0 + c < M {
+            f32_fold_values(f[c], |i| w[i], &x[c])
+        } else {
+            f[c]
+        }
+    };
+    [col(0), col(1), col(2), col(3)]
 }
 
 /// Lane `lane`'s partial sums for one F32 row: `Σ_it fma(w[row·k + 32·it +
@@ -1196,6 +1252,10 @@ pub unsafe fn q8_0_lane_partials_mcol<const M: usize>(
 /// (`docs/perf-tried.md`).
 const ASK: usize = 2048;
 
+/// The code bytes of a row `q8_0_gemv_pair` asks for: a pair is matrices of few rows, whose rows
+/// asked for at once fit L2, so a row of up to this many values is asked for whole.
+const PAIR_ASK: usize = 8192;
+
 /// The bytes a Q8_0 row's walk reads in each plane, `[(byte0, bytes); 2]` for
 /// the codes `qs` and then the scales `d`: row `row` of `k` values holds `k`
 /// code bytes from byte `row * k` of `qs` and `k / 32` scales (two bytes each)
@@ -1728,12 +1788,12 @@ pub(crate) fn bf16_vec_walk(k: usize, w_addr: u64, x_addr: u64) -> bool {
 }
 
 #[inline(always)]
-fn bf16_lo(word: u32) -> f32 {
+pub(crate) fn bf16_lo(word: u32) -> f32 {
     f32::from_bits(word << 16)
 }
 
 #[inline(always)]
-fn bf16_hi(word: u32) -> f32 {
+pub(crate) fn bf16_hi(word: u32) -> f32 {
     f32::from_bits(word & 0xffff_0000)
 }
 
@@ -2298,9 +2358,9 @@ fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
 /// tensor core's: `[ra·c(2t), ra·c(2t + 1), rb·c(2t), rb·c(2t + 1)]` of its columns' eight.
 /// `LOOK` steps' loads are issued before the first of their products, so the warp waits for
 /// memory once `LOOK` steps; the products' order, and so the sums' bits, do not depend on it.
-/// The lane waits for the grids its own depends on between the first steps' weights and their
+/// With `WAIT` the lane waits for the grids its own depends on between the first steps' weights and their
 /// activations ([`crate::cores::wait_for_last`]): a launch that starts while the one before it still
-/// runs has its weights on the way when the activations are there.
+/// runs has its weights on the way when the activations are there. An entry that never starts so takes it without.
 ///
 /// # Safety
 /// Every lane of the warp calls it with its own `(ra, rb)`, `(c0, c1)` and `t`: `ra`, `rb` rows
@@ -2312,7 +2372,7 @@ fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize>(
+pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize, const WAIT: bool>(
     (qv, d, xv): (&[U32x4], &[u16], &[U32x4]),
     (ra, rb): (usize, usize),
     (c0, c1): (usize, usize),
@@ -2347,7 +2407,7 @@ pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize>(
                 }
             }
         }
-        if s == s0 {
+        if WAIT && s == s0 {
             // The loads above are of weights, which no launch writes.
             crate::cores::wait_for_last();
         }
@@ -2419,6 +2479,19 @@ pub(crate) struct Held<const LOOK: usize> {
     vb: [[[u32; 4]; 2]; LOOK],
 }
 
+impl<const LOOK: usize> Held<LOOK> {
+    /// What a warp that walks no row holds.
+    #[inline(always)]
+    pub(crate) fn none() -> Held<LOOK> {
+        Held {
+            da: [0; LOOK],
+            db: [0; LOOK],
+            va: [[[0; 4]; 2]; LOOK],
+            vb: [[[0; 4]; 2]; LOOK],
+        }
+    }
+}
+
 /// Issues the loads of [`Held`]: [`w8a16_walk`]'s arguments of the same names.
 ///
 /// # Safety
@@ -2461,6 +2534,10 @@ pub(crate) unsafe fn w8a16_hold<const LOOK: usize>(
     }
     h
 }
+
+/// The most rows of a launch whose warps ask L2 for their rows first (`f32_gemv_mcol`): a fraction of the
+/// warps a card holds at once.
+const ASKED_ROWS: u32 = 512;
 
 /// [`w8a16_walk`]'s products over held weights: the row's steps are the `LOOK` held ones at most.
 ///
@@ -2580,7 +2657,10 @@ mod q8f32_kernels {
     /// 8 rows per 256-thread block, [`f32_lane_partials`]' lane walk and
     /// `gemv_lane_sums`' butterfly: every output bit for bit `f32_gemv`'s on its
     /// row and column, so the F32 tile's (`f32_tile_gemm`) too. `k` a positive
-    /// multiple of 32 (host-checked).
+    /// multiple of 32 (host-checked). A warp of a launch of at most
+    /// [`ASKED_ROWS`] rows asks L2 for its whole row first (`l2_prefetch`): so
+    /// few warps leave the card's memory idle between one pass of their walk and
+    /// the next, where more keep it busy themselves.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(
@@ -2612,6 +2692,12 @@ mod q8f32_kernels {
             return;
         }
         let lane = warp::lane_id() as usize;
+        if n_rows <= ASKED_ROWS {
+            // The walk below waits for a trip to DRAM a pass; behind this one,
+            // for the first alone.
+            let row_bytes = k as usize * size_of::<f32>();
+            l2_prefetch(w, row * row_bytes, row_bytes, lane);
+        }
         // SAFETY: row < n_rows, so w.len() >= n_rows·k >= (row + 1)·k, and
         // x.len() >= m_cols·k, by the launch contract; the launcher passes k a
         // positive multiple of 32 and m_cols in 1..=8 (`check_gemv_geometry`);
@@ -3146,6 +3232,70 @@ mod q8f32_kernels {
         }
     }
 
+    /// Two Q8_0 projections of few rows (a grouped-query layer's K and V) over one f32 activation
+    /// vector `x` in one launch, two rows per 64-thread block: bit for bit two `q8_0_gemv` calls.
+    /// The rows are too few to hold the memory busy, so a warp's walk waits on its own loads: its
+    /// row is asked of L2 first ([`q8_0_row_spans`]), up to [`PAIR_ASK`] code bytes and its scales.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: two projections' planes, row counts and outputs (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            4 * qs0.len() >= n0 * k,
+            32 * d0.len() >= n0 * k,
+            4 * qs1.len() >= n1 * k,
+            32 * d1.len() >= n1 * k,
+            x.len() >= k,
+            y0.len() >= n0,
+            y1.len() >= n1
+        )
+    )]
+    pub fn q8_0_gemv_pair(
+        qs0: &[u32],
+        d0: &[u16],
+        n0: u32,
+        qs1: &[u32],
+        d1: &[u16],
+        n1: u32,
+        x: &[f32],
+        k: u32,
+        mut y0: DisjointSlice<f32>,
+        mut y1: DisjointSlice<f32>,
+    ) {
+        let at = thread::index_1d().get() / 32;
+        let (n0, n1) = (n0 as usize, n1 as usize);
+        let first = at < n0;
+        let row = if first { at } else { at - n0 };
+        if !first && row >= n1 {
+            return;
+        }
+        let (qs, d) = if first { (qs0, d0) } else { (qs1, d1) };
+        let lane = warp::lane_id() as usize;
+        let [(q0, qn), (s0, sn)] = q8_0_row_spans(row, k as usize);
+        l2_prefetch(qs, q0, qn.min(PAIR_ASK), lane);
+        l2_prefetch(d, s0, sn, lane);
+        // SAFETY: row is below the picked matrix's row count (n0 where `first`, else n1), which
+        // bounds its planes by the launch contract, and x.len() >= k is the one column read.
+        let f = unsafe { q8_0_lane_partial_1col(qs, d, x, k, row, 0, lane) };
+        let s = warp::reduce_sum_f32(f);
+        if lane == 0 {
+            // SAFETY: row < n0 <= y0.len() where `first`, else row < n1 <= y1.len(), by the launch
+            // contract; lane 0 of the row's warp is the slot's sole writer.
+            unsafe {
+                if first {
+                    *y0.get_unchecked_mut(row) = s;
+                } else {
+                    *y1.get_unchecked_mut(row) = s;
+                }
+            }
+        }
+    }
+
     /// `y[r] = res[r] + (W · x)[r]` for a Q8_0 weight at one column, two rows
     /// per 64-thread block: bit for bit `q8_0_gemv` followed by `elem::add`.
     #[kernel]
@@ -3220,6 +3370,7 @@ mod q8f32_kernels {
         static mut PART: SharedArray<f32, W8_PART> = SharedArray::UNINIT;
 
         crate::cores::next_may_start();
+        crate::cores::still_written(xb);
         // SAFETY: PART is this block's own shared array of W8_PART floats.
         let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
         // SAFETY: u32 and f32 have identical size and alignment and every bit pattern is a u32.
@@ -3244,9 +3395,9 @@ mod q8f32_kernels {
         let (acc0, acc1) = unsafe {
             let (planes, at) = ((qv, d, xv), (n_blk, t));
             if tiles > 1 {
-                w8a16_walk::<true, 2>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
+                w8a16_walk::<true, 2, true>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
             } else {
-                w8a16_walk::<false, 2>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
+                w8a16_walk::<false, 2, true>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
             }
         };
         // SAFETY: PART holds W8_PART = 2048 floats; warp w, tile nt, lane and value index a
@@ -3493,6 +3644,7 @@ mod q8f32_kernels {
         mut y: DisjointSlice<f32>,
     ) {
         crate::cores::next_may_start();
+        crate::cores::still_written(x);
         let tid = thread::threadIdx_x() as usize;
         let row = thread::blockIdx_x() as usize * 4 + (tid >> 5);
         if row >= n_rows as usize {
@@ -4940,6 +5092,47 @@ impl Q8F32Kernels {
             y0,
             y1,
             y2,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue two Q8_0 one-column gemvs sharing `x` in one launch (`q8_0_gemv_pair`): bit for bit
+    /// two `enqueue_q8_0_gemv(..., 1, ...)` calls, for projections of few rows. Weights of two
+    /// widths are refused by name. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_q8_0_gemv_pair(
+        &self,
+        stream: &CudaStream,
+        w: [(&DeviceTensor<u32>, &DeviceTensor<u16>); 2],
+        x: &DeviceBuffer<f32>,
+        ys: [&mut DeviceBuffer<f32>; 2],
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_q8_0_gemv_pair";
+        let [y0, y1] = ys;
+        let (n0, k0) = q8_0_launch_dims(what, w[0].0, w[0].1, x.len(), 1, y0.len())?;
+        let (n1, k1) = q8_0_launch_dims(what, w[1].0, w[1].1, x.len(), 1, y1.len())?;
+        if k0 != k1 {
+            return Err(GpuError::shape(
+                what,
+                format!("pair widths differ: {k0}, {k1}"),
+            ));
+        }
+        let grid = launch_u32(what, "grid", (n0 as usize + n1 as usize).div_ceil(2))?;
+        let prep = self
+            .module
+            .prepare_q8_0_gemv_pair(LaunchConfig1D::new(grid, 64, 0))?;
+        self.module.q8_0_gemv_pair(
+            stream,
+            &prep,
+            w[0].0.buf(),
+            w[0].1.buf(),
+            n0,
+            w[1].0.buf(),
+            w[1].1.buf(),
+            n1,
+            x,
+            k0,
+            y0,
+            y1,
         )?;
         Ok(())
     }
@@ -6393,10 +6586,10 @@ pub(crate) fn bf16_mxfp8_planes(
 #[cfg(test)]
 mod tests {
     use super::{
-        ByteBlocks, DeviceBuffer, E4m3Scales, FaultSite, Fp8B128Bytes, LAYER_NONE, LaunchConfig1D,
-        Mxfp8Bytes, Window, bf16_mxfp8_planes, bf16_vec_walk, check_gemv_geometry, e4m3_planes,
-        f32_lane_partial_1col_w32, f32_lane_partials, q8_0_lane_partial_1col,
-        q8_0_lane_partials_mcol, q8_0_row_spans,
+        Bf16Words, ByteBlocks, DeviceBuffer, E4m3Scales, FaultSite, Fp8B128Bytes, LAYER_NONE,
+        LaunchConfig1D, Mxfp8Bytes, Window, bf16_mxfp8_planes, bf16_vec_walk, check_gemv_geometry,
+        e4m3_planes, f32_lane_partial_1col_w32, f32_lane_partials, f32_lane_partials_view,
+        q8_0_lane_partial_1col, q8_0_lane_partials_mcol, q8_0_row_spans,
     };
     use gguf::quant::{GgmlType, dequant_row};
 
@@ -6437,6 +6630,90 @@ mod tests {
         for x_addr in [1, 2, 4, 8, 12, 20, 24, 40, 52] {
             assert!(!bf16_vec_walk(256, 0, x_addr), "x={x_addr}");
             assert!(!bf16_vec_walk(2560, 16, x_addr), "x={x_addr}");
+        }
+    }
+
+    /// Every lane of [`f32_lane_partials_view`] at `M` columns against the plain loop, one chunk
+    /// of 32 values at a time in increasing order: row `row` of `k` values, the columns `x_col`
+    /// apart from `x0`. The F32 row and its BF16 words both, bit for bit, and 0.0 past column `M`.
+    fn view_walk_is_the_plain_loop<const M: usize>(
+        (bits, x): (&[u16], &[f32]),
+        (k, row): (usize, usize),
+        (x0, x_col): (usize, usize),
+    ) {
+        let values: Vec<f32> = bits
+            .iter()
+            .map(|&b| f32::from_bits(u32::from(b) << 16))
+            .collect();
+        let words: Vec<u32> = bits
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[low, high]| u32::from(low) | u32::from(high) << 16)
+            .collect();
+        assert!(values.len() >= (row + 1) * k && x.len() >= x0 + (M - 1) * x_col + k);
+        for lane in 0..32 {
+            let mut want = [0.0f32; 8];
+            for (c, f) in want.iter_mut().enumerate().take(M) {
+                for i in (lane..k).step_by(32) {
+                    *f = values[row * k + i].mul_add(x[x0 + c * x_col + i], *f);
+                }
+            }
+            // SAFETY: the spans are asserted above, and the callers' k is a multiple of 256.
+            let (f32s, bf16) = unsafe {
+                (
+                    f32_lane_partials_view::<_, M>(&values[..], x, (k, row), (x0, x_col), lane),
+                    f32_lane_partials_view::<_, M>(
+                        Bf16Words(&words),
+                        x,
+                        (k, row),
+                        (x0, x_col),
+                        lane,
+                    ),
+                )
+            };
+            for (name, got) in [("f32", f32s), ("bf16", bf16)] {
+                assert_eq!(
+                    got.map(f32::to_bits),
+                    want.map(f32::to_bits),
+                    "{name} k={k} row={row} m={M} lane={lane}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_view_walk_adds_a_columns_chunks_in_order() {
+        // Values over five binades of both signs, so a sum taken in another order rounds
+        // differently.
+        let mut state = 0x9e37_79b9u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        for k in [256, 768, 2560] {
+            let bits: Vec<u16> = (0..3 * k)
+                .map(|_| {
+                    let r = next();
+                    ((r & 1) << 15 | (125 + (r >> 1) % 5) << 7 | (r >> 8) & 127) as u16
+                })
+                .collect();
+            let (x0, x_col) = (k, 2 * k);
+            let x: Vec<f32> = (0..x0 + 8 * x_col)
+                .map(|_| {
+                    let r = next();
+                    f32::from_bits((r & 1) << 31 | (125 + (r >> 1) % 5) << 23 | next() >> 1)
+                })
+                .collect();
+            let (w, r, at) = ((&bits[..], &x[..]), (k, 2), (x0, x_col));
+            view_walk_is_the_plain_loop::<1>(w, r, at);
+            view_walk_is_the_plain_loop::<2>(w, r, at);
+            view_walk_is_the_plain_loop::<3>(w, r, at);
+            view_walk_is_the_plain_loop::<4>(w, r, at);
+            view_walk_is_the_plain_loop::<5>(w, r, at);
+            view_walk_is_the_plain_loop::<6>(w, r, at);
+            view_walk_is_the_plain_loop::<7>(w, r, at);
+            view_walk_is_the_plain_loop::<8>(w, r, at);
         }
     }
 
@@ -7202,5 +7479,58 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    /// `q8_0_gemv_pair` is `q8_0_gemv` over each of its two matrices bit for bit, on odd row counts (a
+    /// block of a row from each, a last block of one row), a second matrix of other rows than the
+    /// first and widths past the bytes a row asks L2 for. The outputs start as a sentinel, so a row
+    /// the pair skips shows. Mutant: the second matrix's row not taken from its own start.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
+    fn hw_q8_0_gemv_pair_is_two_gemvs_bit_for_bit() {
+        use crate::Gpu;
+        use crate::span_test::Lcg;
+        let gpu = Gpu::new().expect("card");
+        let (stream, q) = (gpu.stream(), gpu.q8f32());
+        let mut rng = Lcg(0x5eed_0003);
+        for (k, rows) in [
+            (32usize, [1usize, 1usize]),
+            (288, [21, 8]),
+            (6656, [256, 256]),
+            (super::PAIR_ASK + 1024, [13, 64]),
+        ] {
+            let x: Vec<f32> = (0..k).map(|_| rng.half_to_one_and_a_half() - 1.0).collect();
+            let x = DeviceBuffer::from_host(stream, &x).expect("x");
+            let w = rows.map(|n| {
+                let qs: Vec<u32> = (0..n * k / 4).map(|_| rng.next_u32()).collect();
+                let d: Vec<u16> = (0..n * k / 32).map(|_| rng.f16_scale_bits()).collect();
+                (
+                    crate::DeviceTensor::upload(stream, &qs, n, k / 4).expect("qs"),
+                    crate::DeviceTensor::upload(stream, &d, n, k / 32).expect("d"),
+                )
+            });
+            let sentinel = |n: usize| DeviceBuffer::from_host(stream, &vec![7.5f32; n]).expect("y");
+            let (mut y0, mut y1) = (sentinel(rows[0]), sentinel(rows[1]));
+            q.enqueue_q8_0_gemv_pair(
+                stream,
+                [(&w[0].0, &w[0].1), (&w[1].0, &w[1].1)],
+                &x,
+                [&mut y0, &mut y1],
+            )
+            .expect("the pair");
+            for (i, (got, (qs, d))) in [y0, y1].iter().zip(&w).enumerate() {
+                let mut y = sentinel(rows[i]);
+                q.enqueue_q8_0_gemv(stream, qs, d, &x, 1, &mut y)
+                    .expect("one");
+                stream.synchronize().expect("sync");
+                let bits = |b: &DeviceBuffer<f32>| -> Vec<u32> {
+                    let v = b.to_host_vec(stream).expect("outputs");
+                    v.into_iter().map(f32::to_bits).collect()
+                };
+                let (got, want) = (bits(got), bits(&y));
+                assert!(want.iter().all(|&b| b != 7.5f32.to_bits()));
+                assert_eq!(got, want, "k={k} rows={rows:?}: matrix {i}");
+            }
+        }
     }
 }

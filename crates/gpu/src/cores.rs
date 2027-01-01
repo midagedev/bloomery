@@ -37,7 +37,7 @@ use cuda_device::ptx_asm;
 /// others. A site where the payload could carry meaning keeps the software
 /// path.
 #[inline(always)]
-pub(crate) fn half_to_f32(bits: u16) -> f32 {
+pub fn half_to_f32(bits: u16) -> f32 {
     let sign = ((bits >> 15) as u32) << 31;
     let exp = ((bits >> 10) & 0x1f) as u32;
     let mant = (bits & 0x3ff) as u32;
@@ -141,7 +141,9 @@ pub(crate) fn next_may_start() {
 
 /// Hold this thread until the grids this one depends on have ended and their writes are there. An entry that calls it is
 /// launched early (`crate::overlap`), so the call stands before the first read of anything a launch writes and before
-/// the first write, on every path that has one; ahead of it stand loads of weights alone.
+/// the first write, on every path that has one; ahead of it stand loads of weights, and of what names them where the
+/// launch that writes that has ended before any grid this one depends on starts. It orders only the loads of slices
+/// handed to [`still_written`].
 #[inline(always)]
 pub(crate) fn wait_for_last() {
     // SAFETY: the instruction waits and orders memory; it has no operand and no effect behind an ordinary edge.
@@ -151,13 +153,33 @@ pub(crate) fn wait_for_last() {
     };
 }
 
+/// Take `x` as memory that grids write while this one already runs: an early entry (`crate::overlap`) hands it every slice
+/// one of the grids it waits for may write, ahead of its loads. A slice of a kernel's arguments that the kernel only
+/// reads is compiled as memory nothing writes for as long as the kernel runs, to `ld.global.nc`. The memory model leaves
+/// that load out (PTX ISA, 8.1), and the assembler lifts it over `griddepcontrol.wait`: a whole first pass then reads
+/// what the grid before is still writing, whatever the order in the source. The address given to an opaque instruction
+/// withdraws the promise, the loads are plain `ld.global`, and the wait holds them. It is a comment in the PTX and no
+/// instruction.
+#[inline(always)]
+pub(crate) fn still_written<T>(x: &[T]) {
+    #[cfg(bloomery_grid_wait)]
+    // SAFETY: the text is a comment: nothing is read, written or executed.
+    unsafe {
+        ptx_asm!("// %0 is written while this grid runs", in("l") x.as_ptr())
+    };
+    #[cfg(not(bloomery_grid_wait))]
+    let _ = x;
+}
+
 /// Ask L2 for the 128-byte lines that hold the `bytes` bytes of `w` from byte
 /// `byte0` on, one line per lane per pass of the warp. A gemv warp walks its
 /// row with few loads in flight per lane; issuing the row's lines first lets
 /// the walk's loads hit L2. A hint only: it reads nothing into registers and
-/// changes no value. Only entries an integrated device launches call it: the
-/// `_prefetch` gemvs ([`crate::row_prefetch`]) and the fused HC up and mix,
-/// which asks for the normed streams its mix reads while its MMA runs.
+/// changes no value. It pays where a launch leaves the memory idle between its
+/// passes: the entries an integrated device launches (the `_prefetch` gemvs,
+/// [`crate::row_prefetch`], and the fused HC up and mix, which asks for the
+/// normed streams its mix reads while its MMA runs), and `f32_gemv_mcol` of a
+/// few rows.
 ///
 /// The caller keeps the range inside `w`. The first line can start before
 /// `byte0`, and before `w` itself when `w` is a window into a larger buffer;
@@ -2000,4 +2022,13 @@ pub(crate) fn q6k_chain(vi: &[u32; 4], q: &[u32; 4]) -> i32 {
     let a = dp4a_s32(vi[1], q[1], a);
     let a = dp4a_s32(vi[2], q[2], a);
     dp4a_s32(vi[3], q[3], a)
+}
+
+/// One step of a Q6_K row walk's accumulator: `fma(e·d·sc, a, f)`, the scale product rounded from the
+/// left, for the chain `a` against the q8_1 block scale `e`, the super-block scale `d` and the
+/// sub-block's `sc`. Each operation is spelled; `q6k_gemv`'s walk writes the same as one expression,
+/// which the compiler contracts to these.
+#[inline(always)]
+pub(crate) fn q6k_acc(f: f32, a: i32, e: f32, (d, sc): (f32, i32)) -> f32 {
+    fma_rn_f32(mul_rn_f32(mul_rn_f32(e, d), sc as f32), a as f32, f)
 }

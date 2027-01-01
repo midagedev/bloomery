@@ -49,6 +49,54 @@ pub const MAX_COLS: usize = 8;
 /// stream across eight warps of whole 32-value lane chunks.
 pub const HIDDEN_ALIGN: u32 = 256;
 
+/// The launches of one site's mix over up to [`MAX_COLS`] columns. Both forms
+/// give the same bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixForm {
+    /// The down and the up start once the norm has ended.
+    Behind,
+    /// The norm lets the down and the up start under it, and each has its
+    /// weights on their way before the launch ahead of it has ended.
+    Ahead,
+}
+
+/// Columns from which a mix runs [`MixForm::Ahead`]. Microseconds a mix on an
+/// RTX 5090, its weights in memory (`bench_picks --arm hcmix`), behind and
+/// ahead: BF16 `4x320` over streams of 2,560 values 17.3 and 15.1 at two
+/// columns, 18.1 and 15.3 at three, 22.9 and 17.5 at four, 35.9 and 24.0 at
+/// eight; Q8_0 `4x256` over 2,048 values 9.4 and 7.6, 9.7 and 7.5, 10.1 and
+/// 7.7, 11.6 and 9.5. One column is not timed.
+pub const AHEAD_FROM: usize = 2;
+
+/// The form of a mix over `m` columns; `ahead` says whether the card and the
+/// site take [`MixForm::Ahead`] at all.
+#[must_use]
+pub const fn mix_form(ahead: bool, m: usize) -> MixForm {
+    if ahead && m >= AHEAD_FROM {
+        MixForm::Ahead
+    } else {
+        MixForm::Behind
+    }
+}
+
+/// Whether the mixes of a load may go [`MixForm::Ahead`]: as `asked`, and unasked on a card with memory of its own, the
+/// only kind the form is timed on. `early` says whether the build's launches can start before the one ahead of them has
+/// ended; without that the form has nothing to run under, so a load that asks for it there is refused.
+///
+/// # Errors
+/// [`HcRefused::NotEarly`].
+pub const fn may_go_ahead(
+    asked: Option<bool>,
+    early: bool,
+    own_memory: bool,
+) -> Result<bool, HcRefused> {
+    match asked {
+        Some(true) if !early => Err(HcRefused::NotEarly),
+        Some(on) => Ok(on),
+        None => Ok(early && own_memory),
+    }
+}
+
 /// A shape or a launch the host rules refuse, by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HcRefused {
@@ -58,6 +106,9 @@ pub enum HcRefused {
     Hidden { hidden: u32 },
     /// A launch of `m` columns, outside `1..=MAX_COLS`.
     Cols { m: usize },
+    /// [`MixForm::Ahead`] asked for on a build whose launches cannot start
+    /// before the one ahead of them has ended.
+    NotEarly,
 }
 
 impl fmt::Display for HcRefused {
@@ -81,6 +132,12 @@ impl fmt::Display for HcRefused {
             HcRefused::Cols { m } => write!(
                 f,
                 "gated-residual hyper-connections: a launch of {m} columns, not 1..={MAX_COLS}"
+            ),
+            HcRefused::NotEarly => write!(
+                f,
+                "BLOOMERY_HC_AHEAD=on: this build is for an arch below sm_90, whose launches \
+                 cannot start before the one ahead of them has ended; unset or `off` runs the \
+                 mixes that wait"
             ),
         }
     }
@@ -626,6 +683,33 @@ mod tests {
 
     fn q38() -> Geometry {
         Geometry::new(4, 320, 2560).expect("Qwen3.8's shape")
+    }
+
+    /// One column keeps the launches that start behind their norm, and so does every column count where the card or the
+    /// site does not take the others. Mutants: `AHEAD_FROM` 1 or 3; `mix_form` without its `ahead`.
+    #[test]
+    fn a_mix_goes_ahead_from_two_columns_where_it_may() {
+        let forms = |ahead| (1..=MAX_COLS).map(move |m| mix_form(ahead, m));
+        assert_eq!(forms(true).next(), Some(MixForm::Behind));
+        assert!(forms(true).skip(1).all(|f| f == MixForm::Ahead));
+        assert!(forms(false).all(|f| f == MixForm::Behind));
+    }
+
+    /// Unasked, a load's mixes go ahead on a card with its own memory and a build that can; asked, as asked, but for `on` where
+    /// the build cannot, which is refused by the lever's name. Mutants: that refusal as `Ok(false)`; `early` or
+    /// `own_memory` left out of the unasked case.
+    #[test]
+    fn a_build_that_cannot_go_ahead_refuses_to_be_asked() {
+        for own in [true, false] {
+            assert_eq!(may_go_ahead(None, true, own), Ok(own));
+            assert_eq!(may_go_ahead(None, false, own), Ok(false));
+            for on in [true, false] {
+                assert_eq!(may_go_ahead(Some(on), true, own), Ok(on));
+            }
+            assert_eq!(may_go_ahead(Some(false), false, own), Ok(false));
+            let e = may_go_ahead(Some(true), false, own).expect_err("a build below sm_90");
+            assert!(e.to_string().starts_with("BLOOMERY_HC_AHEAD=on: "), "{e}");
+        }
     }
 
     #[test]

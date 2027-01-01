@@ -2,7 +2,7 @@
 //!
 //! Reads a DFlash2 GGUF file (`model::arch::dflash2`) or an NVFP4 assistant folder (ModelOpt's
 //! W4A16_NVFP4: `config.json` and `model.safetensors`, [`FolderDraft`]), borrows the target
-//! model's resident output matrix in place (`Q6_K`, `Q8_0`, or `BF16`), and reads the target's
+//! model's resident output matrix in place or makes its own copy ([`reads_in_place`]), and reads the target's
 //! embedding rows either directly from a GGUF `Split` (`EmbedSource::Target`) or from the
 //! target's resident BF16 `token_embd.weight` (`EmbedSource::OwnHost`, for checkpoint folders
 //! like `Folder38`). A folder's projections and fc run as W4A16 products
@@ -18,8 +18,7 @@ use bloomery_gpu::dspark::head::{Head, HeadTail, HeadWeights};
 use bloomery_gpu::dspark::selector::SelectorTail;
 use bloomery_gpu::dspark::w4a16::{self, Nv4Matrix, Nv4Rows};
 use bloomery_gpu::dspark::{
-    DsparkBody, EmbedSource, Fc4Weights, FcWeights, HeadSource, HostEmbed, InPlace, Q8Rows,
-    TargetHead,
+    DsparkBody, EmbedSource, Fc4Weights, FcWeights, HeadSource, HostEmbed, Q8Rows, TargetHead,
 };
 use bloomery_gpu::model::{ChainBody, Rollback, Rows};
 use bloomery_gpu::mxfp4::{NV_BLOCK_VALUES, ue4m3_half};
@@ -30,9 +29,11 @@ use bloomery_gpu_gates::GateError;
 use gguf::quant::KVALUES_MXFP4;
 use gguf::{GgmlType, Split};
 use model::arch::dflash2::{self, Hparams, names};
+use model::arch::dspark::head_matrix;
 use model::arch::models::headpick::HeadSet;
 use model::arch::names as arch_names;
 use model::embed::EmbedTable;
+use runtime::dspark::HeadMatrix;
 use safetensors::{Dtype, Folder, Safetensors};
 
 pub type Layers = DenseLayers;
@@ -302,9 +303,46 @@ pub fn reserve(draft: &Split, hp: &Hparams, target_is_dir: bool) -> Result<u64, 
         };
     }
     let layers = Layers::dflash2_card_bytes_for(hp, hp.window, !target_is_dir)?;
+    let wide = Layers::dflash2_wide_rows(hp, hp.window)?;
     let working =
-        DsparkBody::<Layers>::working_bytes(&dflash2::shape(hp), hp.n_embd, target_is_dir);
+        DsparkBody::<Layers>::working_bytes(&dflash2::shape(hp), hp.n_embd, target_is_dir, wide);
     Ok(layers + weights + working + HEAD_SCRATCH + TAP_SLACK)
+}
+
+/// Whether a draft's head of `head_rows` rows reads a target's output matrix of type `ty`, rows of
+/// `n_embd` values, in place: the one table the load ([`owner_weights`]) and its reserve
+/// ([`own_head_bytes`]) read. Every type [`head_matrix`] names; a low-bit one, whose launch reads each
+/// weight once however many rows it takes, only under a head of more than [`Head::NARROW_ROWS`] rows
+/// (Muse Glimmer's IQ4_XS output: 0.76 GB read once a block); and a checkpoint folder's NVFP4 rows,
+/// which stand on the card as NVFP4's planes. Of any other type the draft makes a Q8_0 copy.
+fn reads_in_place(ty: GgmlType, n_embd: usize, head_rows: usize) -> bool {
+    match head_matrix(ty) {
+        Some(HeadMatrix::LowBit) => {
+            head_rows > Head::NARROW_ROWS && TargetHead::reads_low_bit(ty, n_embd)
+        }
+        Some(_) => true,
+        None => ty == GgmlType::NVFP4_ROWS,
+    }
+}
+
+/// Card bytes of the Q8_0 copy a draft of up to [`Head::NARROW_ROWS`] head rows makes of the GGUF
+/// `target`'s output matrix ([`owner_weights`]), which [`reserve`] does not count: 0 where the head
+/// reads the matrix in place ([`reads_in_place`]).
+#[allow(
+    dead_code,
+    reason = "a shared module: the Qwen3.8 seat's targets come in types the head reads no row of"
+)]
+pub fn own_head_bytes(target: &Split, hp: &Hparams) -> Result<u64, GateError> {
+    let name = bloomery_gpu::weights::head_tensor(target);
+    let (_, t) = target
+        .find(name)
+        .ok_or_else(|| format!("{WHAT}: no tensor {name} in the target file"))?;
+    let in_place = reads_in_place(t.ty, hp.n_embd, Head::NARROW_ROWS);
+    Ok(if in_place {
+        0
+    } else {
+        (hp.n_vocab * (hp.n_embd + hp.n_embd / 16)) as u64
+    })
 }
 
 /// Card bytes a plan should reserve for a DFlash2 draft at `path` (either a GGUF file or an NVFP4
@@ -321,8 +359,12 @@ pub fn reserve_path(path: &Path, target_is_dir: bool) -> Result<(Hparams, u64), 
                 + q8(rank, h)
                 + 2 * q8(vocab, rank);
             let layers = Layers::dflash2_nv4_card_bytes(&hp, hp.window, !target_is_dir)?;
-            let working =
-                DsparkBody::<Layers>::working_bytes(&dflash2::shape(&hp), hp.n_embd, target_is_dir);
+            let working = DsparkBody::<Layers>::working_bytes(
+                &dflash2::shape(&hp),
+                hp.n_embd,
+                target_is_dir,
+                0,
+            );
             layers + weights + working + HEAD_SCRATCH + TAP_SLACK
         }
     };
@@ -417,10 +459,14 @@ where
         };
 
         // The target verifies its MAX_ROWS rows, so a proposal holds one id fewer: the head
-        // reads the block's rows up to that proposal's last.
-        let widest = shape.width(<B as Rows>::MAX_ROWS);
-        let head_rows = shape.first_row() + widest;
-        let (fc, head) = owner_weights(&gpu, &draft, &hp, m, (target_file.as_deref(), head_rows))?;
+        // reads the block's rows up to that proposal's last, or as many as it takes of the
+        // target's matrix, and the proposals stop there.
+        let first = shape.first_row();
+        let verified = <B as Rows>::MAX_ROWS;
+        let of = (target_file.as_deref(), first + shape.width(verified));
+        let (fc, head) = owner_weights(&gpu, &draft, &hp, m, of)?;
+        let most = (verified - 1).min(Head::most_rows(&head.source) - first);
+        let widest = shape.width(most + 1);
         let body = match fc {
             Fc::Q8(fc) => {
                 DsparkBody::new_proposing(&gpu, &shape, layers, fc, head, embed_src, widest)?
@@ -431,12 +477,14 @@ where
         };
         let (left, _) = gpu.mem_info()?;
         let rows = target_file.as_deref().and_then(|t| other_rows(t, &hp));
-        Ok::<_, GateError>((hp, shape, body, free.saturating_sub(left), rows))
+        let taken = free.saturating_sub(left);
+        Ok::<_, GateError>((hp, shape, (body, most), taken, rows))
     })();
     target_ctx.bind_to_thread().map_err(GpuError::from)?;
-    let (hp, shape, body, taken, rows) = loaded?;
+    let (hp, shape, (body, most), taken, rows) = loaded?;
     let held = body.layers().held(&body.own_held());
-    let mut spark = CardDspark::new::<B>(body, gpu, target_ctx, card, shape, held, taken)?;
+    let at = (card, most);
+    let mut spark = CardDspark::new_proposing::<B>(body, gpu, target_ctx, at, shape, held, taken)?;
     if let Some(ids) = rows {
         spark = spark.with_row_list(&ids)?;
     }
@@ -452,7 +500,7 @@ where
 /// (`model::arch::qwen35moe::head_list`); a target of another tokenizer has none, and its line says so.
 fn other_rows(target: &Split, hp: &Hparams) -> Option<Arc<[u32]>> {
     let vocab = u32::try_from(hp.n_vocab).ok()?;
-    match model::arch::qwen35moe::head_list::head_rows_of(None, target, vocab) {
+    match model::arch::qwen35moe::head_list::tokenizer_rows(target, vocab) {
         Ok(pick) => match pick.rows {
             HeadSet::List { ids, .. } => Some(ids),
             HeadSet::Full => {
@@ -475,7 +523,7 @@ fn host_embed_from_model<B: ChainBody>(
     let name = arch_names::token_embd();
     match m.weights().get(&name) {
         Some(DevWeight::Bf16 { w, k }) if *k == n_embd && w.rows() == n_vocab => {
-            let words = to_host(m.gpu().stream(), w.buf())?;
+            let words = m.weights().to_host(m.gpu().stream(), w.buf())?;
             let mut bf16 = Vec::with_capacity(words.len() * 2);
             for word in words {
                 bf16.push(word as u16);
@@ -488,8 +536,8 @@ fn host_embed_from_model<B: ChainBody>(
             })
         }
         Some(DevWeight::Q8_0 { qs, d, k }) if *k == n_embd && d.rows() == n_vocab => {
-            let q_words = to_host(m.gpu().stream(), qs.buf())?;
-            let d_bits = to_host(m.gpu().stream(), d.buf())?;
+            let q_words = m.weights().to_host(m.gpu().stream(), qs.buf())?;
+            let d_bits = m.weights().to_host(m.gpu().stream(), d.buf())?;
             let mut bf16 = Vec::with_capacity(n_vocab * n_embd);
             for (bi, &scale_bits) in d_bits.iter().enumerate() {
                 let scale = gguf::quant::half_to_f32(scale_bits);
@@ -510,8 +558,8 @@ fn host_embed_from_model<B: ChainBody>(
         Some(DevWeight::Nvfp4 { qs, e, k, scale, .. })
             if *k == n_embd && qs.rows() == n_vocab && n_embd.is_multiple_of(NV_BLOCK_VALUES) =>
         {
-            let q_words = to_host(m.gpu().stream(), qs.buf())?;
-            let e_words = to_host(m.gpu().stream(), e.buf())?;
+            let q_words = m.weights().to_host(m.gpu().stream(), qs.buf())?;
+            let e_words = m.weights().to_host(m.gpu().stream(), e.buf())?;
             Ok(HostEmbed {
                 rows: n_vocab,
                 cols: n_embd,
@@ -626,11 +674,6 @@ fn nvfp4_rows_bf16(q_words: &[u32], e_words: &[u32], k: usize, scale: f32) -> Ve
     out
 }
 
-/// The draft's fc and head. The head's projection is the target's output read in place where the
-/// target holds it as a type the draft head reads (Q6_K, Q8_0, BF16, MXFP8, and Q4_K or NVFP4 for a
-/// head of up to [`Head::NARROW_ROWS`] rows `head_rows`: Muse Glimmer's 0.76 GB); a target file
-/// whose output is another type the GGUF reader decodes, or a Q4_K output under a wider head,
-/// gives the draft its own Q8_0 copy of that output, quantized at load (`Q8Rows::from_gguf`).
 /// The draft's fc: a GGUF file's as Q8_0 rows, a folder's NVFP4 as stored.
 enum Fc {
     Q8(FcWeights),
@@ -699,6 +742,11 @@ fn owned_weights(gpu: &Gpu, draft: &DraftFile, hp: &Hparams) -> Result<Owned, Ga
     }
 }
 
+/// The draft's fc and head. The head's projection is the target's output read in place
+/// ([`TargetHead::in_place`]) where [`reads_in_place`] says a head of `head_rows` rows takes its type.
+/// A K-quant it does not say so of, and a low-bit one under a narrow head, whose row lists read a part
+/// of the matrix, gives the draft its own Q8_0 copy of that output, quantized at load
+/// (`Q8Rows::from_gguf`) from the target's file.
 fn owner_weights<B: ChainBody>(
     gpu: &Gpu,
     draft: &DraftFile,
@@ -720,66 +768,28 @@ fn owner_weights<B: ChainBody>(
     } else {
         "token_embd.weight"
     };
-    let projection = match m.weights().get(out) {
-        Some(DevWeight::KQuant {
-            ty: GgmlType::Q6_K,
-            w,
-            k,
-        }) if *k == n_embd => {
-            // SAFETY: `w` lives in `m` on this card for the session's lifetime.
-            TargetHead::Q6KInPlace(unsafe { InPlace::new(w, gpu.context()) })
-        }
-        Some(DevWeight::KQuant {
-            ty: GgmlType::Q4_K,
-            w,
-            k,
-        }) if *k == n_embd && head_rows <= Head::NARROW_ROWS => {
-            // SAFETY: `w` lives in `m` on this card for the session's lifetime.
-            TargetHead::Q4KInPlace(unsafe { InPlace::new(w, gpu.context()) })
-        }
-        Some(DevWeight::KQuant { ty, k, .. }) if *k == n_embd && target_file.is_some() => {
-            let file = target_file.ok_or_else(|| format!("{WHAT}: the target file"))?;
+    let source = match m.weights().get(out) {
+        Some(DevWeight::KQuant { ty, k, .. })
+            if *k == n_embd && !reads_in_place(*ty, n_embd, head_rows) =>
+        {
+            let file = target_file.ok_or_else(|| {
+                format!(
+                    "{WHAT}: a head of {head_rows} rows reads the target's {ty} {out} as its own Q8_0 \
+                     copy, which is made from a GGUF file, and this target is a folder"
+                )
+            })?;
             let rows = Q8Rows::from_gguf(gpu, file, out, vocab, n_embd)
                 .map_err(|e| format!("{WHAT}: the target's {ty} {out} as the draft's Q8_0: {e}"))?;
-            return Ok((fc, head_weights(hp, norm, selector, HeadSource::Own(rows))));
+            HeadSource::Own(rows)
         }
-        Some(DevWeight::Nvfp4 {
-            qs, e, k, scale, ..
-        }) if *k == n_embd && head_rows <= Head::NARROW_ROWS => TargetHead::Nvfp4InPlace {
-            // SAFETY: `qs` lives in `m` on this card for the session's lifetime.
-            qs: unsafe { InPlace::new(qs, gpu.context()) },
-            // SAFETY: `e` lives in `m` on this card for the session's lifetime.
-            e: unsafe { InPlace::new(e, gpu.context()) },
-            scale: *scale,
-        },
-        Some(DevWeight::Q8_0 { qs, d, k }) if *k == n_embd => TargetHead::Q8_0InPlace {
-            // SAFETY: `qs` lives in `m` on this card for the session's lifetime.
-            qs: unsafe { InPlace::new(qs, gpu.context()) },
-            // SAFETY: `d` lives in `m` on this card for the session's lifetime.
-            d: unsafe { InPlace::new(d, gpu.context()) },
-        },
-        Some(DevWeight::Bf16 { w, k }) if *k == n_embd => {
-            // SAFETY: `w` lives in `m` on this card for the session's lifetime.
-            TargetHead::Bf16InPlace(unsafe { InPlace::new(w, gpu.context()) })
-        }
-        Some(DevWeight::Mxfp8 { qs, e, k }) if *k == n_embd => TargetHead::Mxfp8InPlace {
-            // SAFETY: `qs` lives in `m` on this card for the session's lifetime.
-            qs: unsafe { InPlace::new(qs, gpu.context()) },
-            // SAFETY: `e` lives in `m` on this card for the session's lifetime.
-            e: unsafe { InPlace::new(e, gpu.context()) },
-        },
-        other => {
-            return Err(format!(
-                "{WHAT}: the target's {out} is not a supported in-place head (Q6_K, Q8_0, BF16, \
-                 MXFP8, or Q4_K or NVFP4 under a head of up to {} rows, with k={n_embd}; this \
-                 head reads {head_rows}); got {}",
-                Head::NARROW_ROWS,
-                other.map_or("absent", |_| "unsupported type or width")
-            )
-            .into());
-        }
+        // SAFETY: the matrix lives in `m`, on the card context the draft opened in (checked above), for
+        // the session's lifetime: the draft is held beside the model's session and launches inside its
+        // calls, so its buffers stay allocated and in place while the draft reads them.
+        _ => HeadSource::Target(unsafe {
+            TargetHead::in_place(m.weights(), (out, n_embd), gpu.context())
+        }?),
     };
-    let head = head_weights(hp, norm, selector, HeadSource::Target(projection));
+    let head = head_weights(hp, norm, selector, source);
     Ok((fc, head))
 }
 

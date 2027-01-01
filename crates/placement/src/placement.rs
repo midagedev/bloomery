@@ -61,6 +61,7 @@ mod rank;
 mod refusal;
 mod room;
 mod rule;
+mod slab;
 mod table;
 
 #[cfg(test)]
@@ -91,6 +92,7 @@ pub use rule::{
     ExpertPart, HostOnly, LegPair, MixedGateUp, RoutedFormat, RoutedRule, per_expert, routed_row,
     routed_row_on, whole_on_card,
 };
+pub use slab::{DenseSlab, SLAB_ALIGN, SlabPlace, SlabRule};
 pub use table::{CardTotals, HeadSite, HostTotals, Plan, Row, Segment, Span, union_plan};
 
 use machine::NoKv;

@@ -55,6 +55,18 @@ pub struct DsparkShape {
     pub head: HeadKind,
 }
 
+/// Context rows the next append of a prompt call takes of `rest` still to come: a wide append's, at most
+/// `room` (what is left to the draft's ring's end, 0 for layers with no wide append), where both pass the
+/// rows of a captured `group`; else a group's at most.
+#[must_use]
+pub fn append_cut(rest: usize, group: usize, room: usize) -> usize {
+    if rest > group && room > group {
+        rest.min(room)
+    } else {
+        rest.min(group)
+    }
+}
+
 /// What follows the head's projection: how a block's rows become ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadKind {
@@ -178,11 +190,16 @@ pub enum TapRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadMatrix {
     Q6K,
+    Q5K,
     Q4K,
     Q8_0,
     Bf16,
     Mxfp8,
+    Mxfp6,
+    Fp8B128,
     Nvfp4,
+    /// Q3_K, Q2_K, Q2_0 or an I-quant, in the file's own blocks.
+    LowBit,
 }
 
 /// Where a draft's head reads the target's output matrix.
@@ -206,36 +223,31 @@ pub struct BaseHead {
 
 impl BaseHead {
     /// The head planned for `matrix` at `place`: a Q6_K matrix copied or in
-    /// place, a Q4_K, Q8_0, BF16, MXFP8 or NVFP4 matrix in place. A copy of any of
-    /// those is refused by name: the matrix is read where the target holds it, and
-    /// a copy would only take the draft's card its bytes.
+    /// place, a matrix of any other type in place. A copy of any of those is
+    /// refused by name: the matrix is read where it stands, and a copy of the
+    /// head's own would only take the draft's card its bytes.
     pub fn plan(matrix: HeadMatrix, place: HeadPlace) -> Result<BaseHead, DsparkError> {
         match (matrix, place) {
             (HeadMatrix::Q6K, _) | (_, HeadPlace::InPlace) => Ok(BaseHead { matrix, place }),
-            (
-                HeadMatrix::Q4K
-                | HeadMatrix::Q8_0
-                | HeadMatrix::Bf16
-                | HeadMatrix::Mxfp8
-                | HeadMatrix::Nvfp4,
-                HeadPlace::Copy,
-            ) => Err(DsparkError::HeadCopy(matrix)),
+            (_, HeadPlace::Copy) => Err(DsparkError::HeadCopy(matrix)),
         }
     }
 
     /// The draft's own card bytes for a matrix of `rows` rows of `cols`
     /// values: none in place, the matrix's bytes for a copy (Q6_K: 210 bytes a
-    /// 256 values).
+    /// 256 values; a low-bit type has no one size and [`BaseHead::plan`] plans no copy of it).
     #[must_use]
     pub fn own_bytes(&self, rows: usize, cols: usize) -> u64 {
         let values = rows as u64 * cols as u64;
         match (self.place, self.matrix) {
-            (HeadPlace::InPlace, _) => 0,
+            (HeadPlace::InPlace, _) | (HeadPlace::Copy, HeadMatrix::LowBit) => 0,
             (HeadPlace::Copy, HeadMatrix::Q6K) => values / 256 * 210,
+            (HeadPlace::Copy, HeadMatrix::Q5K) => values / 256 * 176,
             (HeadPlace::Copy, HeadMatrix::Q4K) => values / 256 * 144,
             (HeadPlace::Copy, HeadMatrix::Q8_0) => values / 32 * 34,
             (HeadPlace::Copy, HeadMatrix::Bf16) => values * 2,
-            (HeadPlace::Copy, HeadMatrix::Mxfp8) => values + values / 32,
+            (HeadPlace::Copy, HeadMatrix::Mxfp8 | HeadMatrix::Fp8B128) => values + values / 32,
+            (HeadPlace::Copy, HeadMatrix::Mxfp6) => values / 4 * 3 + values / 32,
             (HeadPlace::Copy, HeadMatrix::Nvfp4) => values / 2 + values / 16,
         }
     }
@@ -605,7 +617,7 @@ mod tests {
 
     use super::{
         BaseHead, Context, DraftVocab, DsparkError, DsparkShape, Fold, HeadKind, HeadMatrix,
-        HeadPlace, RnnCap, RnnOut, RnnRow, RnnStart, TapRow,
+        HeadPlace, RnnCap, RnnOut, RnnRow, RnnStart, TapRow, append_cut,
     };
 
     /// Mistral Large 4's recurrent row: row 0 drafts, no context row, the cap
@@ -950,18 +962,24 @@ mod tests {
         );
     }
 
-    /// The target's Q8_0 or BF16 output matrix is planned in place, none of its
-    /// bytes the draft's, and a copy of either is refused by name. The anchor
+    /// An output matrix of any type is planned in place, none of its bytes the
+    /// draft's, and a copy of one other than Q6_K is refused by name. The anchor
     /// head's correction folds into a Q8_0 W2 of a row a scored id and an f32
     /// constant a scored id; a head on its own `markov_w2` folds nothing.
     #[test]
     fn the_target_head_is_planned_in_place_and_folded() {
-        for matrix in [
-            HeadMatrix::Q6K,
+        let others = [
+            HeadMatrix::Q5K,
             HeadMatrix::Q4K,
             HeadMatrix::Q8_0,
             HeadMatrix::Bf16,
-        ] {
+            HeadMatrix::Mxfp8,
+            HeadMatrix::Mxfp6,
+            HeadMatrix::Fp8B128,
+            HeadMatrix::Nvfp4,
+            HeadMatrix::LowBit,
+        ];
+        for matrix in others.into_iter().chain([HeadMatrix::Q6K]) {
             let base = BaseHead::plan(matrix, HeadPlace::InPlace);
             assert_eq!(
                 base,
@@ -976,12 +994,7 @@ mod tests {
             BaseHead::plan(HeadMatrix::Q6K, HeadPlace::Copy).map(|b| b.own_bytes(256, 4)),
             Ok(840)
         );
-        for matrix in [
-            HeadMatrix::Q4K,
-            HeadMatrix::Q8_0,
-            HeadMatrix::Bf16,
-            HeadMatrix::Nvfp4,
-        ] {
+        for matrix in others {
             assert_eq!(
                 BaseHead::plan(matrix, HeadPlace::Copy),
                 Err(DsparkError::HeadCopy(matrix))
@@ -1013,5 +1026,56 @@ mod tests {
             row: ANCHOR,
         };
         assert!(matches!(own.check(), Err(DsparkError::Rnn(_))));
+    }
+
+    /// The rows of a wide append: a prompt batch's.
+    const WIDE: usize = crate::stores::PROMPT_BATCH as usize;
+
+    /// The appends a prompt call of `rows` rows makes on a ring of `cap` slots with `count` rows behind it.
+    fn appends(rows: usize, (group, most, cap): (usize, usize, usize), count: usize) -> Vec<usize> {
+        let (mut at, mut out) = (count, Vec::new());
+        while at < count + rows {
+            let n = append_cut(count + rows - at, group, most.min(cap - at % cap));
+            assert!(n > 0, "an append of no rows at {at}");
+            if n > group {
+                assert!(
+                    at % cap + n <= cap,
+                    "a wide append of {n} at {at} runs past {cap}"
+                );
+            }
+            out.push(n);
+            at += n;
+        }
+        assert_eq!(at, count + rows, "every row is appended once");
+        out
+    }
+
+    /// Every row is appended once and in order, and no wide append runs past the ring's end: 2,560 rows into
+    /// the ring of a window of 2,048 behind blocks of 16 are six appends.
+    #[test]
+    fn a_prompts_rows_are_cut_at_the_rings_end() {
+        for cap in [9usize, 31, 39, 520, 2063] {
+            for count in (0..2 * cap).step_by(7) {
+                for rows in [1usize, 8, 9, 17, 512, 513, 2560] {
+                    appends(rows, (8, WIDE.min(cap), cap), count);
+                }
+            }
+        }
+        assert_eq!(
+            appends(2560, (8, WIDE, 2063), 0),
+            [512, 512, 512, 512, 15, 497]
+        );
+        // Few rows left to the ring's end go in a group, which may wrap.
+        assert_eq!(appends(600, (8, WIDE, 2063), 2060), [8, 512, 80]);
+        // No room says the layers have no wide append.
+        assert!(appends(100, (8, 0, 2063), 0).iter().all(|&n| n <= 8));
+    }
+
+    #[test]
+    fn a_step_stays_on_the_captured_graphs() {
+        for rest in 1..=8 {
+            assert_eq!(append_cut(rest, 8, WIDE), rest);
+        }
+        assert_eq!(append_cut(9, 8, WIDE), 9);
     }
 }

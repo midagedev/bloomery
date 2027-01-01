@@ -380,7 +380,8 @@ fn first_ids(path: &std::path::Path, text: &str, n: usize) -> Result<Vec<u32>, G
 /// bloomery's own value types sized ([`Gguf::open_split_shard`]), so a file that carries one (the
 /// F8 engram table of a Hy4-flash file) opens here as it loads.
 pub fn open_model() -> Result<Gguf, GateError> {
-    Ok(Gguf::open_split_shard(ref_model_path()?)?)
+    let path = ref_model_path()?;
+    Ok(Gguf::open_split_shard(&path).map_err(|e| format!("open {}: {e}", path.display()))?)
 }
 
 /// The model file ([`ref_model_path`]) as a split, proven to be of

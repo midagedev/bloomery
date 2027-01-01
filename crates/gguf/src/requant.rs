@@ -17,6 +17,10 @@
 //! dequantization reads its own bytes alone, so each block's values and codes are those of the
 //! whole span's dequantization: the bytes, the maxima and every refusal (its block or value
 //! counted from the tensor's start) are that span's.
+//!
+//! A type whose block is integer codes in i8 times one f16 scale ([`q8_0_exact`]: Q4_0, Q5_0, Q2_0,
+//! IQ4_NL) is widened, not quantized: a Q8_0 block of the same scale and the same codes holds the
+//! same f32 values, so its error is 0.
 
 use crate::quant::{GgmlType, Q8Block, QuantError, dequant_blocks, dequant_row};
 use std::time::Duration;
@@ -45,6 +49,59 @@ const fn gcd(mut a: usize, mut b: usize) -> usize {
 #[must_use]
 pub fn q8_0_admits(ty: GgmlType, k: usize) -> bool {
     k > 0 && k.is_multiple_of(BLOCK) && ty.has_dequant() && !ty.reads_scale()
+}
+
+/// Whether a Q8_0 block holds `ty`'s values exactly: a block of `ty` is whole 32-value groups of
+/// integer codes that fit i8, times the one f16 scale at the block's first two bytes.
+#[must_use]
+pub const fn q8_0_exact(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q2_0 | GgmlType::IQ4_NL
+    )
+}
+
+/// The bytes of the largest [`q8_0_exact`] block, Q5_0's.
+const EXACT_BYTES: usize = 22;
+
+/// The values of the largest [`q8_0_exact`] block, Q2_0's.
+const EXACT_VALUES: usize = 64;
+
+/// The bits of 1.0 in f16.
+const F16_ONE: [u8; 2] = 0x3c00_u16.to_le_bytes();
+
+/// `blocks` whole blocks of the [`q8_0_exact`] type `ty`, `tsz` bytes and `blck` values each, as
+/// Q8_0 blocks of the same scale and codes appended to `out`. The codes are the type's own
+/// dequantization of the block under the scale 1.0 ([`dequant_row`]), so the block's bit layout has
+/// one owner. Returns the largest |value|, or the first Q8_0 block whose scale is not finite.
+fn widen(
+    ty: GgmlType,
+    src: &[u8],
+    (blck, tsz): (usize, usize),
+    out: &mut Vec<u8>,
+) -> Result<Result<f32, usize>, QuantError> {
+    let mut block = [0u8; EXACT_BYTES];
+    let mut codes = [0.0f32; EXACT_VALUES];
+    let (block, codes) = (&mut block[..tsz], &mut codes[..blck]);
+    let mut max_abs = 0.0f32;
+    for (b, of) in src.chunks_exact(tsz).enumerate() {
+        let d = u16::from_le_bytes([of[0], of[1]]);
+        let scale = crate::quant::half_to_f32(d);
+        if !scale.is_finite() {
+            return Ok(Err(b * (blck / BLOCK)));
+        }
+        block.copy_from_slice(of);
+        block[..2].copy_from_slice(&F16_ONE);
+        dequant_row(ty, block, codes)?;
+        for c in codes.as_chunks::<BLOCK>().0 {
+            let q = c.map(|c| c as i8);
+            for &c in c {
+                max_abs = max_abs.max((c * scale).abs());
+            }
+            out.extend_from_slice(&Q8Block { d, q }.to_bytes());
+        }
+    }
+    Ok(Ok(max_abs))
 }
 
 /// A requantization's refusals, each named by the tensor's type and shape.
@@ -81,7 +138,8 @@ pub struct Q8_0Rows {
     pub max_abs_err: f32,
 }
 
-/// `rows` rows of `k` values of file type `ty` in `src`, as Q8_0 ([`Q8_0Rows`]). Refused by name,
+/// `rows` rows of `k` values of file type `ty` in `src`, as Q8_0 ([`Q8_0Rows`]): the same values for
+/// a [`q8_0_exact`] type, the nearest codes of the reference rule for any other. Refused by name,
 /// before any byte is returned: a type without an f32 dequantization, a `src` shorter than the
 /// rows' bytes, a `k` or a row count that does not give whole 32-value blocks, and a block that
 /// cannot be quantized ([`RequantError::Block`]).
@@ -102,6 +160,17 @@ pub fn q8_0_of_rows(
     }
     let dequant = |source: QuantError| RequantError::Dequant { ty, source };
     let (blck, tsz) = dequant_blocks(ty, src, values).map_err(dequant)?;
+    if q8_0_exact(ty) {
+        let mut bytes = Vec::with_capacity(values / BLOCK * Q8_BYTES);
+        let max_abs = widen(ty, &src[..values / blck * tsz], (blck, tsz), &mut bytes)
+            .map_err(dequant)?
+            .map_err(|block| RequantError::Block { ty, block })?;
+        return Ok(Q8_0Rows {
+            bytes,
+            max_abs,
+            max_abs_err: 0.0,
+        });
+    }
     // `values` is whole source blocks and whole Q8_0 blocks, so a multiple of their least common
     // multiple `step`, and so is every tile: no tile cuts a block of either.
     let step = blck / gcd(blck, BLOCK) * BLOCK;
@@ -373,15 +442,73 @@ mod tests {
         assert_eq!(got.max_abs_err, 0.0, "no error against its own values");
     }
 
+    /// Rows of 640 values, not whole 256-value blocks, of each type whose block is i8 codes times one
+    /// f16 scale widen to Q8_0 rows that dequantize to the same f32 values bit for bit, a zero and a
+    /// negative scale among them, and report no error. The nearest-code rule is not exact on them: its
+    /// scale is `amax / 127`. A scale that is not finite is refused at its Q8_0 block. Mutant:
+    /// `q8_0_exact` false for the type (the values differ); `widen` keeping the block's own scale
+    /// while it reads the codes (each value is `code * d`, cut to an integer).
+    #[test]
+    fn code_times_scale_blocks_widen_to_the_same_values() {
+        use crate::quant::{f32_to_f16_bits, half_to_f32};
+        let (rows, k) = (3usize, 640usize);
+        for ty in [
+            GgmlType::Q4_0,
+            GgmlType::Q5_0,
+            GgmlType::Q2_0,
+            GgmlType::IQ4_NL,
+        ] {
+            assert!(q8_0_exact(ty), "{ty}");
+            let (blck, tsz) = (
+                ty.blck_size().unwrap() as usize,
+                ty.type_size().unwrap() as usize,
+            );
+            let mut state = 0x9e37_79b9_u32;
+            let mut src = Vec::new();
+            for b in 0..rows * k / blck {
+                let d = [0.013f32, -0.4, 0.0, 3.1e-5][b % 4];
+                src.extend_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+                for _ in 2..tsz {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    src.push((state >> 24) as u8);
+                }
+            }
+            let got = q8_0_of_rows(ty, &src, rows, k).unwrap_or_else(|e| panic!("{ty}: {e}"));
+            assert_eq!(got.bytes.len(), rows * (k / 32) * 34, "{ty}");
+            let (mut want, mut back) = (vec![0.0f32; rows * k], vec![0.0f32; rows * k]);
+            dequant_row(ty, &src, &mut want).unwrap();
+            dequant_row(GgmlType::Q8_0, &got.bytes, &mut back).unwrap();
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&back), bits(&want), "{ty}");
+            assert_eq!(got.max_abs_err, 0.0, "{ty}");
+            let amax = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert_eq!(got.max_abs, amax, "{ty}");
+            assert!(half_to_f32(f32_to_f16_bits(0.4)) <= amax, "{ty}: {amax}");
+            // The fifth block's scale is an infinity.
+            src[4 * tsz..4 * tsz + 2].copy_from_slice(&0x7c00_u16.to_le_bytes());
+            assert_eq!(
+                q8_0_of_rows(ty, &src, rows, k),
+                Err(RequantError::Block {
+                    ty,
+                    block: 4 * (blck / 32)
+                }),
+                "{ty}"
+            );
+        }
+        for ty in [GgmlType::Q6_K, GgmlType::Q5_1, GgmlType::IQ4_XS] {
+            assert!(!q8_0_exact(ty), "{ty}");
+        }
+    }
+
     /// Every refusal is named: no dequantization, a short source, a row off the block, an empty
     /// shape, and a block whose values are not finite.
     #[test]
     fn refusals_are_named() {
         let src = q6_k_rows(2);
         assert!(matches!(
-            q8_0_of_rows(GgmlType::Q4_0, &src, 2, 256),
+            q8_0_of_rows(GgmlType::Q4_1, &src, 2, 256),
             Err(RequantError::Dequant {
-                ty: GgmlType::Q4_0,
+                ty: GgmlType::Q4_1,
                 ..
             })
         ));

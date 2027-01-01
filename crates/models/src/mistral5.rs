@@ -51,6 +51,18 @@ pub fn owns_template(source: &str) -> bool {
     source == CHAT_TEMPLATE
 }
 
+/// llama.cpp's own template of the model (`models/templates/mistralai-NemoChonk.jinja`), which its converter writes into every
+/// `nemochonk` file, since the checkpoint folder ships none.
+const LLAMA_CPP_TEMPLATE: &str = include_str!("mistral5-llama-cpp-template.jinja");
+
+/// Whether `source` is the template llama.cpp's converter writes into a file of the model, its last newline there or not. It is
+/// no choice of the file's author: a server renders [`CHAT_TEMPLATE`] for it, as for a folder, and says so. The two part on the
+/// chats `tests/mistral5_chat.rs` lists.
+#[must_use]
+pub fn is_llama_cpp_template(source: &str) -> bool {
+    source.trim_end_matches('\n') == LLAMA_CPP_TEMPLATE.trim_end_matches('\n')
+}
+
 /// The efforts a prompt can carry, in `model_settings_builder`'s order.
 pub const REASONING_EFFORTS: [&str; 3] = ["low", "high", "max"];
 

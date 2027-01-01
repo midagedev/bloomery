@@ -74,17 +74,27 @@ const ANY: &[SiteTy] = &[
     SiteTy::Mxfp6,
     SiteTy::Fp8B128,
     SiteTy::Bf16,
+    SiteTy::Iq1S,
+    SiteTy::Iq1M,
+    SiteTy::Iq2Xxs,
+    SiteTy::Iq2Xs,
+    SiteTy::Iq2S,
+    SiteTy::Iq3Xxs,
+    SiteTy::Iq3S,
+    SiteTy::Q2K,
+    SiteTy::Q2_0,
     SiteTy::MlxA4,
     SiteTy::MlxA8,
     SiteTy::MlxA4h,
     SiteTy::MlxA8h,
 ];
 
-/// [`ANY`] as the reader's six lists.
+/// [`ANY`] as the reader's seven lists.
 const WIDEST: Sites35 = Sites35 {
     proj: ANY,
     dense: ANY,
     stacks: ANY,
+    rates: ANY,
     gate_up: ANY,
     down: ANY,
     shared: ANY,

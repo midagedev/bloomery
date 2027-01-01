@@ -22,7 +22,7 @@ use model::placement::{CardFormat, Device, ExpertList, Format, ModelTensor, Plan
 
 use crate::GpuError;
 use crate::upload::UploadRing;
-use crate::weights::{CardOf, StackRooms, TensorPart, Weights, part_format_as};
+use crate::weights::{CardOf, HostTable, Slab, StackRooms, TensorPart, Weights, part_format_as};
 
 /// What the errors name.
 const WHAT: &str = "parts::load";
@@ -42,7 +42,7 @@ pub fn load<S: Source + Sync, E: std::fmt::Display>(
 ) -> Result<Weights, GpuError> {
     let reading = host_available_for_load().map_err(refused)?;
     let plan = LoadPlan::new(source, rule, &card, reading.0)?;
-    Ok(load_plan(stream, source, &plan, card, release, &reading, None)?.0)
+    Ok(load_plan(stream, source, &plan, card, release, &reading, (None, None))?.0)
 }
 
 /// What a part source's load read: the wall from its first part's read to its last's, and the
@@ -53,6 +53,8 @@ pub struct PartsRead {
     pub peak: u64,
 }
 
+/// `plan`'s parts on `stream`'s card ([`load`]): the stacks `rooms` names held as rooms, and the
+/// dense tensors of a placement plan's card in the slab it counts for them ([`Slab::of_card`]).
 fn load_plan<S: Source + Sync>(
     stream: &CudaStream,
     source: &S,
@@ -60,7 +62,7 @@ fn load_plan<S: Source + Sync>(
     card: impl Fn(&TensorInfo) -> Option<CardFormat>,
     release: bool,
     room: &(u64, HostRead),
-    rooms: Option<&StackRooms>,
+    (rooms, placed): (Option<&StackRooms>, Option<(&Plan<'_>, usize)>),
 ) -> Result<(Weights, PartsRead), GpuError> {
     plan.check(room)?;
     for p in plan.parts.iter() {
@@ -69,9 +71,17 @@ fn load_plan<S: Source + Sync>(
         }
     }
     stream.context().bind_to_thread()?;
-    let mut weights = Weights::staging(rooms);
+    let (slab, table) = match placed {
+        Some((plan, card)) => (
+            Slab::of_card(stream, plan.model, &plan.rows, card)?,
+            HostTable::of_card(stream, plan.model, &plan.rows, card)?,
+        ),
+        None => (None, None),
+    };
+    let mut weights = Weights::staging(rooms, slab, table);
     // Dropped before the staged device buffers: draining the ring protects refused loads.
     let mut ring = UploadRing::new(stream, plan.upload_bytes)?;
+    ring.writes_on_host(weights.host_page());
     ring.report_load(plan.upload_bytes);
     let live = || host_available_read().map_err(refused);
     let read = read_staged(source, plan, live, release, |_, part| {
@@ -351,7 +361,7 @@ impl<S: Source + Send + Sync> crate::model::PartsLoad for PlacedSource<S> {
             |t| on.format(t),
             release,
             &(available.min(room), reading),
-            rooms,
+            (rooms, Some((plan, card))),
         )?;
         on.check(&w)?;
         Ok((w, read))
@@ -558,6 +568,8 @@ impl InPlace {
                 .filter_map(|(_, t)| {
                     let held = match header.place(&t.name)? {
                         Place::File { .. } => Held::File,
+                        // The part source reads the runs; no host reader takes one matrix of them.
+                        Place::Runs { .. } => return None,
                         Place::Stack { codes_at, .. } => Held::Stack(codes_at.len()),
                         Place::Made => return None,
                     };
@@ -656,7 +668,14 @@ impl OnCard {
             model
                 .tensors
                 .get(row.tensor)
-                .map(|t| (t, row.segments.as_slice(), model.experts_of(t)))
+                .map(|t| {
+                    // A table a stage's card reads on the host is that card's load's alone.
+                    let segments = match row.segments.as_slice() {
+                        [s] if s.read_in_place() && row.stage != card => &[],
+                        segments => segments,
+                    };
+                    (t, segments, model.experts_of(t))
+                })
                 .ok_or_else(|| refused(format!("a placement row names tensor {}", row.tensor)))
         });
         OnCard::of_rows(rows, card, in_place)
@@ -685,7 +704,7 @@ impl OnCard {
                 [] => {
                     skipped.insert(t.name.clone());
                 }
-                [s] if s.device == Device::Card(card) => {
+                [s] if s.device == Device::Card(card) || s.read_in_place() => {
                     let Format::Card(format) = s.format else {
                         return Err(refused(format!(
                             "{} is on the card as {}",
@@ -1150,10 +1169,18 @@ mod tests {
         assert_eq!(plan.host_bytes, (192 + 3 * 32) << 20);
         let gpu = crate::Gpu::with_device(0).unwrap();
         let room = (128 << 20, HostRead::MemAvailable);
-        let error = load_plan(gpu.stream(), &Owned, &plan, |_| None, false, &room, None)
-            .err()
-            .expect("a short host must refuse the load")
-            .to_string();
+        let error = load_plan(
+            gpu.stream(),
+            &Owned,
+            &plan,
+            |_| None,
+            false,
+            &room,
+            (None, None),
+        )
+        .err()
+        .expect("a short host must refuse the load")
+        .to_string();
         assert!(
             error.contains("part read-ahead needs 301989888 B"),
             "{error}"
@@ -1213,8 +1240,16 @@ mod tests {
         .unwrap();
         let gpu = crate::Gpu::with_device(0).unwrap();
         for (release, want) in [(false, vec![]), (true, vec!["a.weight", "b.weight"])] {
-            let (w, _) =
-                load_plan(gpu.stream(), &source, &plan, |_| None, release, &room, None).unwrap();
+            let (w, _) = load_plan(
+                gpu.stream(),
+                &source,
+                &plan,
+                |_| None,
+                release,
+                &room,
+                (None, None),
+            )
+            .unwrap();
             assert_eq!(w.names().collect::<Vec<_>>(), ["a.weight", "b.weight"]);
             let mut released = std::mem::take(&mut *source.0.lock().unwrap());
             released.sort_unstable();
@@ -1616,6 +1651,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let model = model_of(16);
         let larger = model_of(32);
@@ -1690,6 +1726,7 @@ mod tests {
             experts,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = workstation::plan_on(workstation::A6000, layers);
         let mut plan =
@@ -1793,6 +1830,7 @@ mod tests {
             experts,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         struct Head(TensorInfo);
         impl Source for Head {

@@ -1865,7 +1865,7 @@ impl Worker {
             Ok(kept) => match self.interleaves(n + job.lead_len(), kept.cache_n) {
                 Some(pace) => job
                     .plan(
-                        &self.slot,
+                        &mut self.slot,
                         held.ids.clone(),
                         media,
                         kept,

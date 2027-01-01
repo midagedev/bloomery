@@ -290,6 +290,7 @@ mod tests {
                     worker_parks: 0,
                     dispatch_waits: 0,
                     dispatch_wait_ns: 0,
+                    unstarted: 0,
                 },
             )
         };

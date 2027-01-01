@@ -1,0 +1,27 @@
+# What the routed FP4 product (gemm_nvfp4_mma) pays L2 for its scales. The probe is its own body with the scale planes regrouped, so that a 16-byte copy brings
+# eight rows' words of one 64-value half, two copies to a 32-byte sector, in place of 4-byte copies of one row's (crates/gpu/src/gemm/nvfp4mma/scale_groups.rs,
+# test builds only): the same words to the same shared places, the same copy instructions a warp, every load, MMA and store the same, the same bits.
+# Decomposition, a step of a 128 by 64 block of 128 values of K: 12,288 bytes of codes and 1,536 of scales, 384 and 48 sectors. The 4-byte copies cost 48 sectors
+#   if the L1 keeps a row's sector for its next three steps, 192 if every step pays one a row, 384 if they pay one a (source, destination) sector pair, as a
+#   16-byte cp.async does [measured on the A6000, docs/cards/q3flash-srcpage.card]: a row's two halves land 768 bytes apart. The probe pays 48 under all three.
+#   So today's step is 13.8, 18.4 or 24.6 KB against the probe's 13.8. The model of one SM (2.41 GHz) at 18 bytes a clock from L2 gives today's kernel 519, 413 or
+#   311 TMAC/s; the third is the measured 306, and the same 18 gives CUTLASS's tile 669 to 722 (measured 713), where 413 needs 13 a clock and CUTLASS 560.
+#   So the third is expected: 519 over 311 = 1.67; the second would read 1.26 to 1.33, the first 1.00.
+# What rests on it: the wide block (fp4_dense.rs) moves 30.7 KB a step for four times the products and its own chain holds it at about 620 TMAC/s while L2 gives an SM
+#   12 bytes a clock or more, as both sector rules say it does. If the L1 keeps the sectors, today's 306 is 10 bytes a clock and the wide block stops near 540.
+# Resources: the card's SMs and L2 for 36 graphs of 16 launches of 0.5 to 0.9 ms, under a second; the test's planes and compares 10 to 20 s of host; no NVMe.
+# Run, on the box: the build, then the test binary itself under the lease (a gate waits a held lease out, so tools/gate.sh cannot be the leased command).
+#   BLOOMERY_BOX_ENV='BLOOMERY_LEASE_CARD=docs/cards/fp4-scale-sectors.card' ./tools/box.sh 'set -o pipefail; cargo oxide test --arch $BLOOMERY_ARCH -- -p bloomery-gpu --release --lib --no-run 2>&1
+#     | tee target/scale-groups.build && T=$(sed -n "s|.*(target/release/\(deps/bloomery_gpu-[0-9a-f]*\)).*|\1|p" target/scale-groups.build | tail -n 1) && RUST_TEST_THREADS=1 bash
+#     tools/ref/time-gate.sh "$T" --include-ignored scale_copies_of_sixteen --nocapture'
+kind: profile
+question: do the routed FP4 product's 4-byte scale copies cost a 32-byte L2 sector each time, and one or two a row?
+term: `ratio` of the scale_groups line (word_copies_ms over group_copies_ms, medians of 16 graphs of 16 launches an arm, in turn), 19,968 x 6,656 at 2,048
+  columns, RTX 5090 sm_120a
+unit: ratio
+predict: 1.25..1.80
+condition: the lease held with this card and no other compute process; the test binary built before the lease; the line ends bits_equal=true
+decide-in: the sectors are paid and the wide block's prediction stands (docs/cards/fp4dense-kernel.card). Near 1.3 it is one a row, 1.5 or more one a pair: then the
+  routed tile's own stage should hold a row's two halves in one sector, a gain for the routed experts' products too, by a layout alone
+decide-below: the L1 keeps the sectors: L2 gives an SM about 10 bytes a clock at this load; read the wide block's rate against 540, not 620
+decide-above: the regrouping saved more than sectors: ncu's L2 sectors of both entries (112 M a launch of the probe, 112, 150 or 199 M of today's) before any conclusion

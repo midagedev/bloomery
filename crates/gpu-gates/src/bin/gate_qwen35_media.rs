@@ -318,6 +318,7 @@ mod gate {
             ubatch: UBATCH,
             kv: KvQ8::F16,
             media,
+            weights: bloomery_levers::PassWeights::File,
         };
         let file = Split::open(&seat.path).map_err(|e| format!("open {}: {e}", seat.path))?;
         match q3place::unplaced_qwen35(&file, &o)? {

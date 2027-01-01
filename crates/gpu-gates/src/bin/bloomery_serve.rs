@@ -2831,17 +2831,18 @@ models (the --model word is optional with a model file: the file's architecture 
             assert!(bad.is_empty(), "{}", bad.join("\n"));
         }
 
-        /// The V4.1 seat alone keeps its row tables in a file a flag names: it takes `--ple`, and
-        /// every other seat refuses it by name.
+        /// The seats whose models may keep their row tables in a file of their own, V4.1 and Hy4, take
+        /// `--ple`, and every other seat refuses it by name.
         #[test]
-        fn the_engram_file_flag_is_the_v41_seats() {
+        fn the_engram_file_flag_is_the_seats_with_row_tables() {
+            const TAKE: [&str; 2] = ["ds41", "hy4"];
             let args = line("--ple tables.gguf");
             for seat in SEATS {
                 let got = (seat.check)(&args, false, false).map_err(|e| e.to_string());
                 match got {
-                    Ok(_) => assert_eq!(seat.word, "ds41", "{} took --ple", seat.word),
+                    Ok(_) => assert!(TAKE.contains(&seat.word), "{} took --ple", seat.word),
                     Err(e) => {
-                        assert_ne!(seat.word, "ds41", "{e}");
+                        assert!(!TAKE.contains(&seat.word), "{e}");
                         assert!(e.contains("--ple"), "{}: {e}", seat.word);
                     }
                 }

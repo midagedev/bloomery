@@ -149,15 +149,15 @@ impl Graph {
         F: FnOnce(&CudaStream) -> Result<(), GpuError>,
     {
         // An integrated device's step runs work behind its chain ([`Branch::behind`]), so its replay
-        // keeps each node's own priority; on every other device the replay takes the launch
-        // stream's, the plain instantiation.
-        let flags = if crate::row_prefetch(stream.context())? {
-            sys::CUgraphInstantiate_flags_enum_CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
-        } else {
-            0
-        };
+        // keeps each node's own priority, as every replay does whose graph holds a kernel set behind
+        // the path beside it ([`crate::behind`]); any other takes the launch stream's, the plain
+        // instantiation.
+        let ctx = stream.context();
+        let own = crate::row_prefetch(ctx)?;
         let graph = capture_template(stream, body)?;
-        let overlapped = match crate::overlap::overlap(graph) {
+        let set = crate::overlap::overlap(graph)
+            .and_then(|early| Ok((early, crate::behind::behind(ctx, graph)?)));
+        let (overlapped, behind) = match set {
             Ok(n) => n,
             Err(e) => {
                 // SAFETY: graph is a valid handle returned by end_capture.
@@ -175,6 +175,11 @@ impl Graph {
             return Err(e);
         }
 
+        let flags = if own || behind > 0 {
+            sys::CUgraphInstantiate_flags_enum_CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+        } else {
+            0
+        };
         let mut exec: sys::CUgraphExec = ptr::null_mut();
         // SAFETY: graph is valid; the flags are 0 or one of cuda.h's own. cuda.h
         // 12+ maps `cuGraphInstantiate` to this 3-argument entry point, which
@@ -282,15 +287,22 @@ impl Graph {
 
     /// The template's node handles, in the order `cuGraphGetNodes` returns them.
     fn handles(&self) -> Result<Vec<sys::CUgraphNode>, GpuError> {
-        let mut handles: Vec<sys::CUgraphNode> = vec![ptr::null_mut(); self.nodes];
-        let mut n = self.nodes;
-        // SAFETY: the array holds `n` slots, the count the driver reported
-        // for this template at capture; it writes at most `n` handles.
-        let rc = unsafe { sys::cuGraphGetNodes(self.graph, handles.as_mut_ptr(), &mut n) };
-        cu(rc, "cuGraphGetNodes")?;
-        handles.truncate(n);
-        Ok(handles)
+        template_nodes(self.graph)
     }
+}
+
+/// The node handles of the live template `graph`, in the order `cuGraphGetNodes` returns them.
+pub(crate) fn template_nodes(graph: sys::CUgraph) -> Result<Vec<sys::CUgraphNode>, GpuError> {
+    let mut n = 0usize;
+    // SAFETY: a null node array asks only for the count.
+    let rc = unsafe { sys::cuGraphGetNodes(graph, ptr::null_mut(), &mut n) };
+    cu(rc, "cuGraphGetNodes")?;
+    let mut handles: Vec<sys::CUgraphNode> = vec![ptr::null_mut(); n];
+    // SAFETY: the array holds the `n` slots the driver just reported; it writes at most `n` handles.
+    let rc = unsafe { sys::cuGraphGetNodes(graph, handles.as_mut_ptr(), &mut n) };
+    cu(rc, "cuGraphGetNodes")?;
+    handles.truncate(n);
+    Ok(handles)
 }
 
 /// What the driver reports of `node`: its type, a host node's sync mode, and
@@ -344,12 +356,8 @@ pub unsafe fn node_info(node: sys::CUgraphNode) -> Result<NodeInfo, GpuError> {
 /// `node` is a kernel node of a live graph template.
 unsafe fn kernel_node(node: sys::CUgraphNode) -> Result<KernelNode, GpuError> {
     const WHAT: &str = "Graph::nodes";
-    // SAFETY: all-zero is a valid value of this plain C struct (integers and
-    // nullable pointers), which the call then fills.
-    let mut p: sys::CUDA_KERNEL_NODE_PARAMS = unsafe { std::mem::zeroed() };
-    // SAFETY: `node` is a live kernel node and `p` the struct the call fills.
-    let rc = unsafe { sys::cuGraphKernelNodeGetParams_v2(node, &mut p) };
-    cu(rc, "cuGraphKernelNodeGetParams_v2")?;
+    // SAFETY: a kernel node of a live template (the caller's contract).
+    let p = unsafe { kernel_params(node)? };
     let mut name: *const std::ffi::c_char = ptr::null();
     if p.func.is_null() {
         if p.kern.is_null() {
@@ -385,6 +393,52 @@ unsafe fn kernel_node(node: sys::CUgraphNode) -> Result<KernelNode, GpuError> {
     })
 }
 
+/// The launch of a kernel node as the driver holds it.
+///
+/// # Safety
+///
+/// `node` is a kernel node of a live graph template.
+unsafe fn kernel_params(node: sys::CUgraphNode) -> Result<sys::CUDA_KERNEL_NODE_PARAMS, GpuError> {
+    // SAFETY: all-zero is a valid value of this plain C struct (integers and
+    // nullable pointers), which the call then fills.
+    let mut p: sys::CUDA_KERNEL_NODE_PARAMS = unsafe { std::mem::zeroed() };
+    // SAFETY: `node` is a live kernel node and `p` the struct the call fills.
+    let rc = unsafe { sys::cuGraphKernelNodeGetParams_v2(node, &mut p) };
+    cu(rc, "cuGraphKernelNodeGetParams_v2")?;
+    Ok(p)
+}
+
+/// The slices a kernel node's launch hands its entry, in the signature's
+/// order ([`slices_in`]).
+///
+/// # Safety
+///
+/// `node` is a kernel node of a live graph template.
+pub(crate) unsafe fn slices(node: sys::CUgraphNode) -> Result<Vec<(u64, u64)>, GpuError> {
+    // SAFETY: the caller's contract.
+    let p = unsafe { kernel_params(node)? };
+    Ok(slices_in(&params(&p)?))
+}
+
+/// The slices among `params`, each as its address and its elements: the entry
+/// takes one as two parameters of 8 bytes, and no scalar of it is as wide. A
+/// record by value (a fault sink) is wider and is none.
+pub(crate) fn slices_in(params: &[Param]) -> Vec<(u64, u64)> {
+    let mut wide = params.iter().map(|(bytes, words)| match words[..] {
+        [w] if *bytes == 8 => Some(w),
+        _ => None,
+    });
+    let mut slices = Vec::new();
+    while let Some(at) = wide.next() {
+        if let Some(at) = at
+            && let Some(Some(n)) = wide.next()
+        {
+            slices.push((at, n));
+        }
+    }
+    slices
+}
+
 /// The most parameters a kernel node's function is read to have, far past
 /// any entry this engine launches: past it the node is refused by name, as a
 /// function whose parameter list the driver never ends.
@@ -393,17 +447,28 @@ const MOST_PARAMS: usize = 1024;
 /// of a launch.
 const WIDEST_PARAM: usize = 4096;
 
-/// The pointer-sized words of kernel node `p`'s parameters: every 8 bytes at
-/// the 8-byte-aligned offsets of each parameter's value, once each and
-/// ascending. Where a launch's device and mapped host addresses are to be
-/// found ([`ReplayScratch::of`]): an argument that is an address, and one
-/// inside an argument passed by value (a sink's word, a slice's data, a
-/// launch record's pointers), is one of these words. A node launched through
-/// `extra`, a parameter the node holds no value for and a function past
-/// [`MOST_PARAMS`] parameters are refused by name.
+/// The pointer-sized words of kernel node `p`'s parameters ([`params`]), once
+/// each and ascending. Where a launch's device and mapped host addresses are
+/// to be found ([`ReplayScratch::of`]): an argument that is an address, and
+/// one inside an argument passed by value (a sink's word, a slice's data, a
+/// launch record's pointers), is one of these words.
 fn param_words(p: &sys::CUDA_KERNEL_NODE_PARAMS) -> Result<Vec<u64>, GpuError> {
+    let mut words: Vec<u64> = params(p)?.into_iter().flat_map(|(_, w)| w).collect();
+    words.sort_unstable();
+    words.dedup();
+    Ok(words)
+}
+
+/// A parameter's size in bytes, and every whole 8 bytes of its value at the
+/// 8-byte-aligned offsets.
+pub(crate) type Param = (usize, Vec<u64>);
+
+/// Kernel node `p`'s parameters in the order of its signature. A node
+/// launched through `extra`, a parameter the node holds no value for and a
+/// function past [`MOST_PARAMS`] parameters are refused by name.
+fn params(p: &sys::CUDA_KERNEL_NODE_PARAMS) -> Result<Vec<Param>, GpuError> {
     const WHAT: &str = "Graph::nodes";
-    let mut words: Vec<u64> = Vec::new();
+    let mut params: Vec<Param> = Vec::new();
     for i in 0..MOST_PARAMS {
         let mut bytes = 0usize;
         // SAFETY: the node is live and `func` (or, it null, `kern`) is the
@@ -418,7 +483,7 @@ fn param_words(p: &sys::CUDA_KERNEL_NODE_PARAMS) -> Result<Vec<u64>, GpuError> {
             }
         };
         if rc == sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE {
-            return Ok(words);
+            return Ok(params);
         }
         cu(rc, "cuFuncGetParamInfo")?;
         if bytes == 0 {
@@ -449,7 +514,8 @@ fn param_words(p: &sys::CUDA_KERNEL_NODE_PARAMS) -> Result<Vec<u64>, GpuError> {
         // `[u8; 8]` needs no alignment, the slice reads whole 8-byte groups
         // inside them and is dropped here.
         let groups = unsafe { std::slice::from_raw_parts(value.cast::<[u8; 8]>(), bytes / 8) };
-        words.extend(groups.iter().map(|g| u64::from_ne_bytes(*g)));
+        let words = groups.iter().map(|g| u64::from_ne_bytes(*g)).collect();
+        params.push((bytes, words));
     }
     Err(GpuError::shape(
         WHAT,
@@ -1442,10 +1508,11 @@ pub struct KernelNode {
 /// The shape-chosen and device-chosen variants of one computation, each with the entry it equals bit
 /// for bit: `enqueue_rms_norm` takes `rms_norm_narrow` for a narrow row, `enqueue_gated_join`
 /// `gated_join_narrow`, `Nvfp4Kernels::enqueue_gemv` `nvfp4_gemv1` at one column, and
-/// `enqueue_q8_0_gemv` / `enqueue_gemv_q5_0` their two-warp-per-block variants at mid-size rows. The
+/// `enqueue_q8_0_gemv` / `enqueue_gemv_q5_0` their two-warp-per-block variants at mid-size rows; a one-matrix
+/// FP4 product of many columns runs `gemm_nvfp4_dense` and its kin in the routed tiles' place. The
 /// `_prefetch` entries here are the ones an integrated device launches in their plain entry's place
 /// ([`Gpu::row_prefetch`](crate::Gpu::row_prefetch)); the K-quant gemvs' keep names of their own.
-pub const KERNEL_VARIANTS: [(&str, &str); 11] = [
+pub const KERNEL_VARIANTS: [(&str, &str); 17] = [
     ("rms_norm_narrow", "rms_norm"),
     ("gated_join_narrow", "gated_join"),
     ("nvfp4_gemv1", "nvfp4_gemv"),
@@ -1457,6 +1524,12 @@ pub const KERNEL_VARIANTS: [(&str, &str); 11] = [
     ("kq_gate_up_act_q5k_prefetch", "kq_gate_up_act_q5k"),
     ("kq_gate_up_act_q8_0_prefetch", "kq_gate_up_act_q8_0"),
     ("hc_ident_pre_prefetch", "hc_ident_pre"),
+    ("gemm_nvfp4_dense", "gemm_nvfp4_mma"),
+    ("gemm_nvfp4_dense_bf16", "gemm_nvfp4_mma_bf16"),
+    ("gate_up_nvfp4_dense", "gate_up_nvfp4_mma_dense"),
+    ("gemm_nvfp4_dense_c128", "gemm_nvfp4_mma"),
+    ("gemm_nvfp4_dense_bf16_c128", "gemm_nvfp4_mma_bf16"),
+    ("gate_up_nvfp4_dense_c128", "gate_up_nvfp4_mma_dense"),
 ];
 
 impl KernelNode {
@@ -1664,6 +1737,34 @@ mod tests {
         ] {
             assert_eq!(node(name).family(), family, "{name}");
         }
+    }
+
+    /// A signature's slices are its pairs of 8-byte parameters: a 4-byte scalar and a fault sink between them are none.
+    /// Mutant: the size left out of the match (the sink's first word is then a slice's address).
+    #[test]
+    fn a_slice_is_two_parameters() {
+        let (word, slice) = (|w: u64| (8, vec![w]), |p: &[(u64, u64)]| p.to_vec());
+        let scalar = (4, Vec::new());
+        let sink = (16, vec![0xa0, 7]);
+        let p = [
+            word(0x1000),
+            word(64),
+            word(0x2000),
+            word(0),
+            scalar.clone(),
+            sink,
+            word(0x3000),
+            word(5),
+            scalar,
+        ];
+        assert_eq!(
+            super::slices_in(&p),
+            slice(&[(0x1000, 64), (0x2000, 0), (0x3000, 5)])
+        );
+        assert_eq!(
+            super::slices_in(&[(12, vec![1]), word(2), word(3)]),
+            [(2, 3)]
+        );
     }
 
     /// A kernel node of entry `name` over `grid_x` blocks.

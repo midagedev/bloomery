@@ -32,14 +32,15 @@ pub use body::{
 pub use host::{HostHead, HostSeq, HostShape, attach as attach_host};
 pub use pass::{
     PASS_ROWS, PASS_ROWS_MAX, PassShape, attach_shaped as attach_pass_shaped, dense_fallback,
-    pass_bytes_of, prompt_tapped, unit_rows,
+    pass_bytes_of, prompt_on_card, prompt_tapped, unit_rows,
 };
 pub use prefill::{
     PrefillMode, pass_shape, prefill_inputs_shaped, prefill_mode, prompt, prompt_steps,
 };
 pub use rows::{VERIFY_ROWS, draft_tap_width, draft_taps, set_draft_taps};
 pub use seq::{
-    GlimmerSeq, seq_bytes, seq_mark, seq_prompt_end, seq_resume, seq_resume_prefix, seq_save,
+    GlimmerSeq, SavedAsync, seq_bytes, seq_lane, seq_mark, seq_prompt_end, seq_resume,
+    seq_resume_prefix, seq_save, seq_save_async, seq_save_bytes,
 };
 pub use slots::{pass_graphs, price_slots};
 pub use stream::{STREAM_ROWS, attach as attach_stream, stream_bytes};

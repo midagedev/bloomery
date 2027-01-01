@@ -119,8 +119,8 @@ use super::image::{
     MediaCarrier, MediaRows, imrope_sections, media_call, section_order, window_spans,
 };
 use super::mtp38::{
-    CHAIN_PAIRS, DraftRows38, DraftSeq38, Mtp38, MtpCtx, MtpKey, MtpTaps, StoreBlock, Target38,
-    TargetRows, check_target_rows,
+    CHAIN_PAIRS, ChainQueued, DraftRows38, DraftSeq38, Mtp38, MtpCtx, MtpKey, MtpTaps, RowsOut,
+    StoreBlock, Target38, TargetRows, check_target_rows,
 };
 use super::narrow_tap::{NarrowSite, NarrowTaps38};
 use super::plan::beta_alpha;
@@ -131,8 +131,8 @@ use super::program38::{
 };
 use super::scratch::{Io, KvPlanes, LANE, LaneWord, PassRecord, RecStore, RopeRows, StepParams};
 use super::scratch38::{
-    Arena38, KvLevers, LANES, PASS_ROWS, Ple38, Store38, Taps38, VERIFY_ROWS, WideRecord, dims,
-    final_res, no_carry, store_rule_bytes_rows,
+    Arena38, KvLevers, LANES, PASS_ROWS, Ple38, Store38, Taps38, VERIFY_ROWS, WalkRoom38,
+    WideRecord, dims, final_res, no_carry, store_rule_bytes_rows,
 };
 use super::slot_pass::SlotIn;
 use super::swap38::{self, DEADLINE, LIVE_DELAY, Qwen38Stacks};
@@ -153,7 +153,7 @@ use crate::checkpoint::{self, Checkpoints};
 use crate::draft::{
     ChainBlock, DraftFeed, DraftHead, Feed, Held, Hidden, Proposal, SlotDraft, WalkMode,
 };
-use crate::draft_taps::{DraftTaps, TapRowsSink};
+use crate::draft_taps::{CardTapsSink, DraftTaps, TapRowsSink};
 use crate::folder::{Folder, Model};
 use crate::head::{Head, HeadNorm};
 use crate::host::costs::ExpertShape;
@@ -184,6 +184,8 @@ use crate::prompt_timing::{PromptStats, PromptTiming, nanos};
 use crate::room::Given;
 use crate::room::kv_stage::{RoomStage, pays_moving};
 use crate::rope_table::{RopeSpec, RopeTable};
+use crate::route_dial::RouteDials;
+use crate::route_steer::Steer;
 use crate::rows::{Laid, RowFormat, RowKernels, RowRead};
 use crate::site::ByName;
 use crate::tensor::{WindowMut, to_host};
@@ -194,13 +196,14 @@ use crate::{
     GiveBackState, GivePhases, HostGrowBook, HostGrowStats, HostYieldMove, HostYielder, KvGiveback,
     KvRoomBody, fit_rooms, free_for_card, give_back_at_reset, take_fill_first,
 };
-use bloomery_levers::{ChurnHosting, HostCfg, KvHost};
+use bloomery_levers::{BonusPick, ChurnHosting, HostCfg, KvHost};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, sys};
 use engram::Hash;
 use engram::hash::{History, Window};
 use gguf::{GgmlType, Split, TensorInfo};
 use model::arch::Arch;
 use model::arch::dflash2::FeatureTap;
+use model::arch::qwen35moe::place::WalkRoute;
 use model::part::StoredRows;
 use model::placement::{Device, Plan};
 use runtime::hostread::{CardCopy, PromptRead};
@@ -1499,6 +1502,8 @@ pub struct Body38 {
     wr: WideRecord,
     wide_hsum: DeviceBuffer<f32>,
     wide: Wide38,
+    /// The room the sets of `wa` and `wide` are cut from, dropped after both.
+    walk_room: WalkRoom38,
     /// The ubatch walk's dense sites by weight type and tile ([`WideForms::tiles`]).
     prompt_tiles: String,
     /// The ubatch walk's timing, when a caller armed it
@@ -1598,6 +1603,9 @@ pub struct Body38 {
     /// A pass of several slots' input records, on a load planned for more
     /// than one sequence.
     slot_in: Option<SlotIn>,
+    /// The resident bonus on the picks of a step's and a verify's rows
+    /// ([`GpuModel::set_route_dials`]); `None` where they are the router's.
+    steer: Option<Steer>,
     /// The arena the last planned call walked (a step's, a pass's or a
     /// verify's the step arena or the pass arena, a ubatch's its own): where
     /// its rows' final streams sit for a caller that reads them back
@@ -2205,7 +2213,7 @@ impl Body38 {
                     let rows = body.rope.table.len() / body.rope.width;
                     let store = mtp.map_or(0, |(_, _, p)| p.store.rows());
                     d.arm(
-                        gpu.stream(),
+                        gpu,
                         body.s.route.dims(),
                         (body.vocab, rows),
                         (
@@ -2329,7 +2337,7 @@ impl Body38 {
             ple: ple_layer,
         } = shape;
         let (g, router_dims, base) = (*g, *router_dims, *base);
-        let plans = plan38::plans(w, kinds, *ple_layer, g)?;
+        let plans = plan38::plans(w, kinds, *ple_layer, g, gpu.beside())?;
         gpu.context().bind_to_thread()?;
         let stream = gpu.stream();
         let d = dims(router_dims, ctx, g);
@@ -2407,16 +2415,6 @@ impl Body38 {
         )?;
         let rp = PassRecord::new(stream)?;
         let pass_hsum = DeviceBuffer::zeroed(stream, PASS_ROWS * g.hidden)?;
-        // The ubatch walk runs every dense site on its wide GEMM: its arena
-        // holds no by-name state.
-        let wa = Arena38::wide(
-            stream,
-            g,
-            router_dims,
-            (ub, UBATCH_MOST, final_res(&plans)),
-            ctx,
-            (by_none()?, by_none()?),
-        )?;
         let wr = WideRecord::new(stream, ub)?;
         let wide_hsum = DeviceBuffer::zeroed(stream, ub * g.hidden)?;
         let host_cols = usize::try_from(runtime::stores::reader_columns(ub as u64))
@@ -2473,9 +2471,37 @@ impl Body38 {
                 .map_err(|e| GpuError::shape(WHAT, e.to_string()))
         })?;
         let wide_forms = WideForms::of(gpu, w, &plans, forms > 0)?;
-        let mut wide = Wide38::new(stream, g, ub, route_run, &card, tier.is_some(), &wide_forms)?;
+        let mut walk_room = WalkRoom38::new(
+            stream,
+            ub,
+            (card.card_layers() > 0).then_some(WalkRoute {
+                run: route_run as u64,
+                form: inputs.route_form(crate::NATIVE_FP4),
+                tiered: tier.is_some(),
+            }),
+        )?;
+        // SAFETY: the body drops `wa` and `wide` before `walk_room`, which this fn declares before
+        // them and `Body38` behind them; the walk runs a layer's parts in turn on the engine stream.
+        let (wa, mut wide) = unsafe {
+            // The ubatch walk runs every dense site on its wide GEMM: its arena
+            // holds no by-name state.
+            let wa = Arena38::wide(
+                stream,
+                g,
+                router_dims,
+                (ub, UBATCH_MOST, final_res(&plans)),
+                &mut walk_room,
+                ctx,
+                (by_none()?, by_none()?),
+            )?;
+            let tiered = tier.is_some();
+            let room = &mut walk_room;
+            let wide = Wide38::new(stream, room, g, ub, route_run, &card, tiered, &wide_forms)?;
+            (wa, wide)
+        };
         let prompt_tiles = wide_forms.tiles(gpu, w, &plans);
-        let wide_bytes = (wa.bytes() + wr.bytes() + wide_hsum.num_bytes() + wide.bytes()) as u64;
+        let wide_bytes =
+            (walk_room.with(wa.bytes() + wide.bytes()) + wr.bytes() + wide_hsum.num_bytes()) as u64;
         let counted = counted + forms;
         if wide_bytes > counted {
             return Err(GpuError::shape(
@@ -2640,6 +2666,7 @@ impl Body38 {
             wr,
             wide_hsum,
             wide,
+            walk_room,
             prompt_tiles,
             wide_timing: None,
             stream: PromptStream::default(),
@@ -2700,6 +2727,7 @@ impl Body38 {
             close: false,
             keep_last: false,
             end_mark: None,
+            steer: None,
             marker: None,
             who,
             // A plan that keeps host experts to yield to its K/V's growth reads that growth in
@@ -2768,7 +2796,8 @@ impl Body38 {
                 self.head,
                 (self.s.packed.on, self.taps.is_some()),
             ) + sites * PLE_ARRIVAL_NODES
-                + dt,
+                + dt
+                + self.steered(),
             STEP_MEMOPS * served + sites,
             sites + dt_copies,
         )
@@ -2976,12 +3005,8 @@ impl Body38 {
         head: DraftHead,
         mode: WalkMode,
     ) -> Result<usize, GpuError> {
-        if mode == WalkMode::Graph && self.mtp.is_some() {
-            let (m, own) = match feed {
-                DraftFeed::Rows(f) => (f.tokens.len(), false),
-                DraftFeed::Own { .. } => (1, true),
-            };
-            self.ensure_mtp_key(gpu, w, MtpKey { m, own, head })?;
+        if mode == WalkMode::Graph {
+            self.ensure_mtp_walk(gpu, w, &feed, head, RowsOut::All)?;
         }
         let Body38 {
             mtp,
@@ -3007,7 +3032,42 @@ impl Body38 {
             feed,
             head,
             mode,
+            RowsOut::All,
         )
+    }
+
+    /// Capture the walk of `feed` into `head` on the live sequence's MTP
+    /// draft if not cached yet ([`Body38::ensure_mtp_key`]), by the list its
+    /// ids pick. The longer of two lists is worth a few ids in a hundred: a
+    /// card without the memory for its captures keeps the leading list
+    /// ([`Mtp38::stay`]) and is asked for none. Nothing on a load without a
+    /// draft, which the walk refuses by name.
+    fn ensure_mtp_walk(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        feed: &DraftFeed<'_, TargetRows>,
+        head: DraftHead,
+        out: RowsOut,
+    ) -> Result<(), GpuError> {
+        let Some(key) = self.mtp.as_mut().map(|d| d.key(feed, head, out)) else {
+            return Ok(());
+        };
+        if !key.past_lead() {
+            self.ensure_mtp_key(gpu, w, key)?;
+            return Ok(());
+        }
+        match self.mtp_with(gpu, w, |d, c| d.capture_key(c, key)) {
+            Ok(_) => Ok(()),
+            Err(e) if crate::room::elastic::is_driver_oom(&e) => {
+                let d = self.draft_mut()?;
+                d.stay(&e);
+                let key = d.key(feed, head, out);
+                self.ensure_mtp_key(gpu, w, key)?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Capture `key` on the live sequence's MTP draft if not cached yet; on
@@ -3074,9 +3134,10 @@ impl Body38 {
         )
     }
 
-    /// One window's chain of the draft's program ([`Mtp38::run_chain`])
-    /// beside this body: `refresh`'s walk then `own` own walks, one readback.
-    fn mtp_run_chain(
+    /// One window's chain of the draft's program ([`Mtp38::launch_chain`])
+    /// beside this body, queued: `refresh`'s walk then `own` own walks and
+    /// the copy of their one readback.
+    fn mtp_launch_chain(
         &mut self,
         gpu: &Gpu,
         w: &Weights,
@@ -3084,29 +3145,14 @@ impl Body38 {
         own: usize,
         head: DraftHead,
         mode: WalkMode,
-    ) -> Result<Proposal, GpuError> {
-        if mode == WalkMode::Graph && self.mtp.is_some() {
-            if let DraftFeed::Rows(f) = refresh {
-                self.ensure_mtp_key(
-                    gpu,
-                    w,
-                    MtpKey {
-                        m: f.tokens.len(),
-                        own: false,
-                        head,
-                    },
-                )?;
+    ) -> Result<ChainQueued, GpuError> {
+        if mode == WalkMode::Graph {
+            if let DraftFeed::Rows(_) = refresh {
+                self.ensure_mtp_walk(gpu, w, &refresh, head, RowsOut::Last)?;
             }
             if own > 0 {
-                self.ensure_mtp_key(
-                    gpu,
-                    w,
-                    MtpKey {
-                        m: 1,
-                        own: true,
-                        head,
-                    },
-                )?;
+                let own = DraftFeed::Own { pos0: 0 };
+                self.ensure_mtp_walk(gpu, w, &own, head, RowsOut::Last)?;
             }
         }
         let Body38 {
@@ -3127,7 +3173,7 @@ impl Body38 {
             "an MTP draft (Body38::open_placed_mtp)",
         ))?;
         let target = mtp_target(plans, [s, a, wa], wrote, refresh);
-        d.run_chain(
+        d.launch_chain(
             &mtp_ctx(gpu, w, k, *eps, rope_table(rope, seq_rope.as_ref())),
             target,
             refresh,
@@ -3655,6 +3701,13 @@ impl Body38 {
             self.a.packed.on,
         ) + sites * PLE_ARRIVAL_NODES
             + dt
+            + self.steered()
+    }
+
+    /// The layers whose picks a step and a verify make again under the
+    /// resident bonus, a launch each; 0 without one.
+    fn steered(&self) -> usize {
+        self.steer.as_ref().map_or(0, Steer::layers)
     }
 
     /// Refused by name unless the stores hold `pos` positions: a call from
@@ -3715,6 +3768,12 @@ impl Body38 {
     /// serve seat turns it on. Off drops none taken.
     pub fn set_checkpoints(&mut self, on: bool) {
         self.marks = on;
+    }
+
+    /// Whether a layer of the load runs experts on the host, where a pass's every row brings its own.
+    #[must_use]
+    pub fn has_host_leg(&self) -> bool {
+        !self.card.all_hostless()
     }
 
     /// Whether a prompt call takes checkpoints ([`Body38::set_checkpoints`]).
@@ -4332,6 +4391,7 @@ impl Body38 {
             let streams = Streams {
                 lane,
                 engine: stream,
+                front: None,
             };
             SeqState::save_async(streams, who, pos, lent, current, points, ckpt)
         })?;
@@ -5278,6 +5338,7 @@ impl Body38 {
                 taps: None,
                 draft_taps: draft_taps.as_mut(),
                 slots,
+                steer: None,
                 card,
                 tier: None,
                 each: false,
@@ -6657,6 +6718,57 @@ impl GpuModel<Body38> {
         Ok(())
     }
 
+    /// Take the router dials of the load: a set resident bonus on the picks of a step's rows, a
+    /// verify's and a pass's of several slots, in every layer that has experts on the card and a host
+    /// leg ([`Steer`]); the prompt's ubatches and passes keep the router's picks, and the draft layer,
+    /// whose experts are all on the card, has nothing to steer. Returns the bonus and the layers it
+    /// steers. The text is then the steered model's, and hangs on what the card holds: a drafted
+    /// run's can part from the plain one's.
+    ///
+    /// Refused by name: a cut of the picks (`BLOOMERY_ROUTE_TOPK`), and a bonus on a router of
+    /// another width than 512 experts or past [`runtime::routedial::LOGIT_BONUS_MAX`]. An unset bonus is
+    /// none. Captured graphs are dropped first. Load-time only.
+    pub fn set_route_dials(&mut self, dials: &RouteDials) -> Result<(BonusPick, usize), GpuError> {
+        const WHAT_R: &str = "qwen4exp::set_route_dials";
+        if let Some(k) = dials.topk() {
+            return Err(GpuError::shape(
+                WHAT_R,
+                format!("BLOOMERY_ROUTE_TOPK={k}: a qwen4exp step runs every pick of its router"),
+            ));
+        }
+        let pick = dials.pick_set_bonus();
+        if pick.lambda.is_none() && self.body(WHAT_R)?.steer.is_none() {
+            return Ok((pick, 0));
+        }
+        self.drop_captures();
+        let (gpu, _, body) = self.body_parts(WHAT_R)?;
+        body.steer = None;
+        if pick.lambda.is_none() {
+            return Ok((pick, 0));
+        }
+        let wide = crate::route_steer::EXPERTS;
+        if body.geo.experts != wide {
+            return Err(GpuError::shape(
+                WHAT_R,
+                format!(
+                    "BLOOMERY_ROUTE_RESIDENT_BONUS on a router of {} experts: the bonus's launch \
+                     picks among {wide}",
+                    body.geo.experts
+                ),
+            ));
+        }
+        let n = body.plans.len();
+        let lambda: Vec<Option<f32>> = (0..n)
+            .map(|l| {
+                (body.card.has(l) && !body.card.hostless(l))
+                    .then(|| pick.at_layer(l, n))
+                    .flatten()
+            })
+            .collect();
+        body.steer = Some(Steer::load(gpu.context(), &lambda)?);
+        Ok((pick, body.steered()))
+    }
+
     /// Arm (or disarm) the record of the narrow arm's launches: each step
     /// copies what every narrow dense site read and wrote into it, which
     /// [`Body38::narrow_taps`] reads back.
@@ -6754,22 +6866,52 @@ impl GpuModel<Body38> {
         sink: &mut TapRowsSink<'_>,
     ) -> Result<u32, GpuError> {
         const WHAT_P: &str = "qwen4exp::prefill_tapped";
+        self.prefill_window(WHAT_P, (tokens, path, window), |m, first, skip, rows| {
+            let rows = m.draft_tap_rows(skip, rows - skip)?;
+            sink(first, rows)
+        })
+    }
+
+    /// [`GpuModel::prefill_tapped`] with a unit's rows handed over in one piece where they lie on the card, behind the
+    /// unit's walk and with no wait for it: the host reads none of them.
+    pub fn prefill_tapped_on_card(
+        &mut self,
+        tokens: &[u32],
+        path: Prompt38,
+        window: usize,
+        sink: &mut CardTapsSink<'_>,
+    ) -> Result<u32, GpuError> {
+        const WHAT_P: &str = "qwen4exp::prefill_tapped_on_card";
+        self.prefill_window(WHAT_P, (tokens, path, window), |m, first, skip, rows| {
+            let (gpu, _, body) = m.body_parts(WHAT_P)?;
+            let taps = (body.draft_taps.as_mut())
+                .ok_or(GpuError::state(WHAT_P, "taps set (set_draft_taps)"))?;
+            sink(first, taps.on_card(gpu.stream(), rows)?.past(skip)?)
+        })
+    }
+
+    /// [`GpuModel::prompt38_with`] with `unit` called after each unit that holds any of the call's last `window` positions:
+    /// the first of them it holds, the unit's rows before that one and all its rows. Refused by name with no taps set.
+    fn prefill_window(
+        &mut self,
+        what: &'static str,
+        (tokens, path, window): (&[u32], Prompt38, usize),
+        mut unit: impl FnMut(&mut Self, u32, usize, usize) -> Result<(), GpuError>,
+    ) -> Result<u32, GpuError> {
         if self.draft_tap_width() == 0 {
-            return Err(GpuError::state(WHAT_P, "taps set (set_draft_taps)"));
+            return Err(GpuError::state(what, "taps set (set_draft_taps)"));
         }
-        let end = self.pos() + launch_u32(WHAT_P, "tokens", tokens.len())?;
-        let held = end - launch_u32(WHAT_P, "window", window.min(tokens.len()))?;
-        let mut unit = |m: &mut GpuModel<Body38>, _walk: TargetRows, first: u32, rows: usize| {
-            let past = first + launch_u32(WHAT_P, "rows", rows)?;
+        let end = self.pos() + launch_u32(what, "tokens", tokens.len())?;
+        let held = end - launch_u32(what, "window", window.min(tokens.len()))?;
+        let mut each = |m: &mut GpuModel<Body38>, _walk: TargetRows, first: u32, rows: usize| {
+            let past = first + launch_u32(what, "rows", rows)?;
             if past <= held {
                 return Ok(());
             }
             let from = first.max(held);
-            let skip = (from - first) as usize;
-            let rows = m.draft_tap_rows(skip, rows - skip)?;
-            sink(from, rows)
+            unit(m, from, (from - first) as usize, rows)
         };
-        self.prompt38_with(tokens, path, Some(&mut unit))
+        self.prompt38_with(tokens, path, Some(&mut each))
     }
 }
 
@@ -6829,8 +6971,12 @@ impl GpuModel<Body38> {
     /// [`DraftFeed::Rows`] feed — walked, then `own` own walks, each reading
     /// the walk before it on the card, into `head`, eager or captured, and
     /// the proposal's ids (1 + `own` of them) and their probabilities read
-    /// back once. A poisoned model is refused; a fault any walk of the chain
-    /// raised is its error and poisons the model as the target's would.
+    /// back once. The next pass's residency boundary is made between the
+    /// two, when one is due ([`GpuModel::boundary_under_draft`]): the chain
+    /// reads the draft's own expert stacks, never a seat the boundary moves.
+    /// A poisoned model is refused; a fault any walk of the chain raised is
+    /// its error and poisons the model as the target's would. A boundary that
+    /// fails is the call's error once the chain is read.
     pub fn mtp_chain(
         &mut self,
         refresh: DraftFeed<'_, TargetRows>,
@@ -6841,10 +6987,15 @@ impl GpuModel<Body38> {
         const WHAT_D: &str = "qwen4exp mtp_chain";
         self.refuse_if_poisoned(WHAT_D)?;
         let (gpu, w, body) = self.body_parts(WHAT_D)?;
-        let r = body.mtp_run_chain(gpu, w, refresh, own, head, mode);
+        let r = body.mtp_launch_chain(gpu, w, refresh, own, head, mode);
         // A fault a walk of the chain raised poisons the model as the
         // target's would.
-        self.note_fault(WHAT_D, r)
+        let chain = self.note_fault(WHAT_D, r)?;
+        let made = self.boundary_under_draft();
+        let (gpu, _, body) = self.body_parts(WHAT_D)?;
+        let r = body.draft_ref().and_then(|d| d.read_chain(gpu, chain));
+        let out = self.note_fault(WHAT_D, r)?;
+        made.map(|()| out)
     }
 
     /// The last draft walk's taps ([`Mtp38::taps`]). Blocking.
@@ -7663,6 +7814,16 @@ impl ChainBody for Body38 {
         }
     }
 
+    fn prompt_on_card(
+        m: &mut GpuModel<Self>,
+        ids: &[u32],
+        window: usize,
+        sink: &mut CardTapsSink<'_>,
+    ) -> Result<Option<u32>, GpuError> {
+        m.prefill_tapped_on_card(ids, Prompt38::Auto, window, sink)
+            .map(Some)
+    }
+
     fn arch() -> Arch {
         Arch::Qwen35moe
     }
@@ -7813,6 +7974,7 @@ impl ChainBody for Body38 {
             k,
             branch,
             slots,
+            steer,
             card,
             tier,
             taps,
@@ -7847,6 +8009,7 @@ impl ChainBody for Body38 {
                 taps: taps.as_mut(),
                 draft_taps: draft_taps.as_mut(),
                 slots,
+                steer: steer.as_ref(),
                 card,
                 tier: tier.as_mut(),
                 each: false,
@@ -8001,11 +8164,10 @@ impl ChainBody for Body38 {
             + self.a.by_bytes()
             + self.rp.bytes()
             + self.pass_hsum.num_bytes()
-            + self.wa.bytes()
+            + self.walk_room.with(self.wa.bytes() + self.wide.bytes())
             + self.wa.by_bytes()
             + self.wr.bytes()
             + self.wide_hsum.num_bytes()
-            + self.wide.bytes()
             + self.wide.taps.as_ref().map_or(0, WideTaps::bytes)
             + self.slots.buf().num_bytes()
             + self.card.bytes()
@@ -8283,7 +8445,7 @@ impl SlotDraft<TargetRows> for Body38 {
         _: &ChainBlock,
         (at, m): (usize, usize),
     ) -> Result<(), GpuError> {
-        self.mtp_with(gpu, w, |d, c| d.attend(c, at, m))
+        self.mtp_with(gpu, w, |d, c| d.attend(c, at, m, 0))
     }
 
     fn chain_out(
@@ -8529,6 +8691,7 @@ impl Body38 {
             k,
             branch,
             slots,
+            steer,
             card,
             tier,
             eps,
@@ -8561,6 +8724,7 @@ impl Body38 {
                 taps: None,
                 draft_taps: draft_taps.as_mut(),
                 slots,
+                steer: steer.as_ref(),
                 card,
                 tier: tier.as_mut(),
                 each: true,
@@ -9046,6 +9210,7 @@ impl Body38 {
             k,
             branch,
             slots,
+            steer,
             card,
             tier,
             eps,
@@ -9127,6 +9292,7 @@ impl Body38 {
                 taps: None,
                 draft_taps: None,
                 slots,
+                steer: steer.as_ref(),
                 card,
                 tier: tier.as_mut(),
                 each: !kept_whole(rows),
@@ -9173,6 +9339,7 @@ impl Body38 {
             self.a.packed.on,
         ) + key.len().saturating_sub(1) * seq_launches(&self.plans, self.kv_format())
             + key.iter().filter(|&&(slot, _)| slot != 0).count()
+            + self.steered()
             - usize::from(stand_in)
     }
 }

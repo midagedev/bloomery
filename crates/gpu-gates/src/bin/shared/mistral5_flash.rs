@@ -18,6 +18,9 @@
 //! - `draft`: a load with half the experts on the host and the next-token block armed: its greedy windows' ids are the plain
 //!   walk's and the step after them bit for bit (the block loads and runs without the shortcut; `gate_mistral5_block` holds its
 //!   routed input);
+//! - `draft_replay`: on that load the draft's captured pass of 1 to 4 rows against the same rows launch by launch, over the
+//!   prompt's last rows and behind a pass of other ids: the id, its probability, the output row and every value row of the
+//!   draft's cache bit for bit (mutant: the captured pass of one row fewer, which leaves the last row to the pass before);
 //! - `singles`: one-id prompts on that load, each first on the card's own routes, its picks of the `E` blocks held to the
 //!   host's on the rows above the noise, in block order up to the first set that differs (mutant: the router launched before
 //!   the boundary that writes its row); then with the host's routes forced: what each `E` sublayer wrote and the logits in the
@@ -37,7 +40,7 @@ use bloomery_gpu::folder::Folder;
 use bloomery_gpu::{Gpu, GpuModel};
 use bloomery_gpu_gates::GateError;
 use bloomery_gpu_mistral5::body::Body;
-use bloomery_gpu_mistral5::body::draft::draft_source;
+use bloomery_gpu_mistral5::body::draft::{Mutant, draft_source};
 use bloomery_gpu_mistral5::moe::N_USED;
 use model::arch::mistral5::forward::{
     Capture, ForwardError, Model, Options, Out, RouterTap, SourceTensors, Taps, Tensors,
@@ -769,8 +772,92 @@ fn mutants<'s>(
     Ok(())
 }
 
+/// What a pass of the draft leaves: its id and the id's probability, its output row and its cache's value rows.
+struct DraftPass {
+    id: u32,
+    p: Option<u32>,
+    out: Vec<f32>,
+    values: Vec<f32>,
+}
+
+/// One draft pass over the rows of positions `at ..`, row `i` reading the id `next[i]`.
+fn draft_pass(model: &mut GpuModel<Body>, at: usize, next: &[u32]) -> Result<DraftPass, GateError> {
+    let (ids, p) = Body::draft_while(model, at as u32, next, 1, |_| true)?;
+    let (gpu, _, body) = model.body_parts(NAME)?;
+    let draft = body.draft_mut()?;
+    Ok(DraftPass {
+        id: ids[0],
+        p: p[0].map(f32::to_bits),
+        out: draft.read_last(gpu)?.0,
+        values: draft.value_rows(gpu, at + next.len())?,
+    })
+}
+
+/// `draft_replay`: the captured passes of 1 to [`DRAFT_K`] + 1 rows against the launches over the last rows of the prompt
+/// `ids`, whose greedy next id is `first`. Between the two a pass of other ids goes over the same rows, so a row the
+/// captured pass does not write holds none of the launches' values.
+fn draft_replays(
+    ck: &mut Checks,
+    model: &mut GpuModel<Body>,
+    ids: &[u32],
+    first: u32,
+) -> Result<(), GateError> {
+    let captured = model.body_parts(NAME)?.2.draft_mut()?.captured_rows();
+    let set = |model: &mut GpuModel<Body>, eager: bool, mutant: Option<Mutant>| {
+        model.body_parts(NAME).and_then(|(_, _, b)| {
+            let draft = b.draft_mut()?;
+            draft.set_eager(eager);
+            draft.set_mutant(mutant);
+            Ok(())
+        })
+    };
+    for m in 1..=DRAFT_K + 1 {
+        let at = ids.len() - m;
+        let mut next = ids[at + 1..].to_vec();
+        next.push(first);
+        let other: Vec<u32> = next.iter().map(|id| id ^ 1).collect();
+        let mut arm = |mutant: Option<Mutant>| -> Result<(DraftPass, DraftPass), GateError> {
+            set(model, true, None)?;
+            let launches = draft_pass(model, at, &next)?;
+            draft_pass(model, at, &other)?;
+            set(model, false, mutant)?;
+            let replay = draft_pass(model, at, &next);
+            set(model, false, None)?;
+            Ok((launches, replay?))
+        };
+        let same = |(a, b): &(DraftPass, DraftPass)| {
+            let (out, d_out) = bits(&b.out, &a.out);
+            let (values, d_values) = bits(&b.values, &a.values);
+            let ok = (b.id, b.p) == (a.id, a.p) && out && values;
+            (ok, d_out, d_values)
+        };
+        let (ok, out, values) = same(&arm(None)?);
+        ck.line(
+            &format!("draft_replay_{m}_bits"),
+            ok && captured >= m,
+            &format!(
+                "a captured pass of {m} rows ({captured} captured) against its launches: output row max |delta| \
+                 {out:.2e}, value rows {values:.2e}"
+            ),
+        );
+        if m > 1 {
+            let (ok, out, values) = same(&arm(Some(Mutant::ShortReplay))?);
+            ck.line(
+                &format!("failfirst_draft_replay_{m}_short"),
+                !ok,
+                &format!(
+                    "the captured pass of {} rows in its place: output row max |delta| {out:.2e}, value rows \
+                     {values:.2e} red",
+                    m - 1
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A load with half the experts on the host that drafts with the folder's next-token block: its greedy windows against
-/// its plain walk, then its one-id steps against the host's (`singles`).
+/// its plain walk, its captured draft passes against their launches, then its one-id steps against the host's (`singles`).
 fn placed(ck: &mut Checks, dir: &Path, ids: &[u32], singles: &[One]) -> Result<(), GateError> {
     let block =
         draft_source(dir, Ask::default())?.ok_or("the Flash fixture holds no next-token block")?;
@@ -823,6 +910,8 @@ fn placed(ck: &mut Checks, dir: &Path, ids: &[u32], singles: &[One]) -> Result<(
         same,
         &format!("the step after the walk bit for bit (max |delta| {d:.2e})"),
     );
+    let first = start(&mut model)?;
+    draft_replays(ck, &mut model, ids, first)?;
     // The taps stay armed and hold one row, so no pass of more rows comes after them.
     ones(ck, &hp, &mut model, singles)
 }

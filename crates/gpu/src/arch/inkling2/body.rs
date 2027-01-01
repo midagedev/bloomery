@@ -194,13 +194,15 @@ const MIX_EPS: f32 = 1e-6;
 const HEAD: usize = 128;
 /// The query heads a key head the rel-bias entries take: the Mini's three or the Small's six.
 const GROUPS: [usize; 2] = [3, 6];
-/// The types the dense sites launch: the files' Q8_0 projections, the K-quant ones of the dynamic
-/// mixes (Q4_K, Q5_K, Q6_K) and their f32 and BF16 ones.
+/// The types the dense sites launch: the files' Q8_0 projections, the K-quant and IQ4_XS ones of the
+/// dynamic mixes and their f32 and BF16 ones (`model::arch::coverage` pins the attention matrices to
+/// them).
 pub(super) const DENSE_TYPES: &[SiteTy] = &[
     SiteTy::Q8_0,
     SiteTy::Q4K,
     SiteTy::Q5K,
     SiteTy::Q6K,
+    SiteTy::Iq4Xs,
     SiteTy::F32,
     SiteTy::Bf16,
 ];
@@ -255,7 +257,7 @@ const MSG_V: usize = 3;
 const MSG_ATTN: [usize; MAX_MODULES] = [MSG_Q, MSG_K, MSG_V];
 
 /// A core layer's message controllers: each module's down, gain and forget rows (q, k, v, ffn),
-/// and the four message queries of the layer's rows of the two model tables, staged at load in
+/// and the layer's four message queries, staged at load in
 /// the order [`MSG_Q`], [`MSG_FFN`], [`MSG_K`], [`MSG_V`].
 struct Controls {
     w: [[String; 3]; 4],
@@ -1217,32 +1219,33 @@ fn bias_table(
     Ok(DeviceBuffer::from_host(stream, &t)?)
 }
 
-/// Core layer `l`'s controllers (the unsloth dialect's stems) and its four message queries,
-/// staged from rows `2·(l − core_start)` and the next of the two model tables.
+/// Core layer `l`'s controllers and its four message queries, by the names and the rows the file's
+/// dialect holds them in ([`Dialect::controller`], [`Dialect::query`]).
 fn controls(
     stream: &CudaStream,
     w: &Weights,
+    dialect: Dialect,
     (l, lp, n): (usize, Loop, usize),
 ) -> Result<Controls, GpuError> {
     let module = |c: Ctrl| -> Result<[String; 3], GpuError> {
-        let [d, g, f] = [CtrlPart::Down, CtrlPart::Gain, CtrlPart::Forget]
-            .map(|p| names::loop_ctrl_pr(l, c, p));
+        let [d, g, f] =
+            [CtrlPart::Down, CtrlPart::Gain, CtrlPart::Forget].map(|p| dialect.controller(l, c, p));
         Ok([
             vector(w, d, lp.gate_rank * 2 * n)?,
             vector(w, g, n * lp.gate_rank)?,
             vector(w, f, n * lp.gate_rank)?,
         ])
     };
-    let core = lp.core_end - lp.core_start;
-    let res = vector(w, names::LOOP_RES_QUERY.to_owned(), 2 * core * n)?;
-    let kv = vector(w, names::LOOP_KV_RES_QUERY.to_owned(), 2 * core * n)?;
-    let row = 2 * (l - lp.core_start);
     let mut queries = DeviceBuffer::<f32>::zeroed(stream, MAX_NQ * n)?;
-    for (at, (table, r)) in [(&res, row), (&res, row + 1), (&kv, row), (&kv, row + 1)]
-        .into_iter()
-        .enumerate()
-    {
-        let src = Window::<f32>::of(w.f32_buf(WHAT, table)?, r * n * 4, n)?;
+    for (at, module) in [
+        (MSG_Q, Ctrl::Attn),
+        (MSG_FFN, Ctrl::Ffn),
+        (MSG_K, Ctrl::K),
+        (MSG_V, Ctrl::V),
+    ] {
+        let q = dialect.query(l, lp, module);
+        let table = vector(w, q.tensor, q.rows * n)?;
+        let src = Window::<f32>::of(w.f32_buf(WHAT, &table)?, q.row * n * 4, n)?;
         let mut dst = WindowMut::<f32>::of_mut(&mut queries, at * n * 4, n)?;
         copy_row(stream, &src, &mut dst, n)?;
     }
@@ -1334,13 +1337,6 @@ impl Body {
     ) -> Result<Body, GpuError> {
         let stream = gpu.stream();
         let pass = window.map_or(runtime::stores::PASS_ROWS, place::WideVerify::rows);
-        if hp.dialect != Dialect::Unsloth {
-            return Err(GpuError::shape(
-                WHAT,
-                "a file of llama.cpp master's inkling2_loop dialect: the body reads the unsloth \
-                 files' stems (blk.N.loop_{attn,k,v,mlp}_*)",
-            ));
-        }
         let n = hp.n_embd;
         let (n_head, n_kv) = (hp.n_head[0], hp.n_head_kv[0]);
         let same = |v: &[usize]| v.iter().all(|x| *x == v[0]);
@@ -1445,7 +1441,7 @@ impl Body {
             };
             let ctrl = core
                 .filter(|lp| (lp.core_start..lp.core_end).contains(&l))
-                .map(|lp| controls(stream, w, (l, lp, n)))
+                .map(|lp| controls(stream, w, hp.dialect, (l, lp, n)))
                 .transpose()?;
             let mut layer = Layer {
                 windowed,

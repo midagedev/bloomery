@@ -161,6 +161,12 @@ impl GemmAct32 {
         ))
     }
 
+    /// The bytes [`GemmAct32::cut`] takes of a room at `cols` columns of `k` values.
+    pub fn room_bytes(cols: usize, k: usize) -> Result<usize, GpuError> {
+        let steps = Self::steps_of(cols, k)?;
+        Ok(Rooms::taken::<u32>(16 * steps) + 2 * Rooms::taken::<u32>(2 * steps))
+    }
+
     /// The 64-value steps of `cols` columns of `k` values, the shapes the family does not take
     /// refused by name.
     fn steps_of(cols: usize, k: usize) -> Result<usize, GpuError> {
@@ -341,6 +347,27 @@ impl GemmAct32 {
         Ok(act)
     }
 
+    /// [`GemmAct32::new_routed_for`]'s scratch as views of `room`, whose bytes the quantizer writes
+    /// before a product reads them.
+    pub(crate) fn cut_routed_for(
+        room: &mut Rooms,
+        cols: usize,
+        k: usize,
+        types: impl IntoIterator<Item = GgmlType>,
+    ) -> Result<Self, GpuError> {
+        let act = Self::cut(room, cols, k)?;
+        #[cfg(bloomery_nvfp4_mma)]
+        if k.is_multiple_of(64) && types.into_iter().any(|ty| ty == GgmlType::NVFP4) {
+            return Ok(Self {
+                native: Some(super::nvfp4mma::Act::cut(room, cols, k)?),
+                ..act
+            });
+        }
+        #[cfg(not(bloomery_nvfp4_mma))]
+        let _ = types;
+        Ok(act)
+    }
+
     /// Scratch for the resident routed formats. Other formats keep only their Q8 representation.
     pub fn new_routed_for(
         stream: &CudaStream,
@@ -373,6 +400,25 @@ impl GemmAct32 {
         Self::new(stream, cols, k)
     }
 
+    /// [`GemmAct32::new_native_input`]'s scratch as views of `room`, whose bytes a launch writes
+    /// before a product reads them.
+    pub(crate) fn cut_native_input(
+        stream: &CudaStream,
+        room: &mut Rooms,
+        cols: usize,
+        k: usize,
+    ) -> Result<Self, GpuError> {
+        #[cfg(bloomery_nvfp4_mma)]
+        if k.is_multiple_of(64) {
+            let mut act = Self::with_planes(stream, cols, k, false)?;
+            act.native = Some(super::nvfp4mma::Act::cut(room, cols, k)?);
+            return Ok(act);
+        }
+        #[cfg(not(bloomery_nvfp4_mma))]
+        let _ = stream;
+        Self::cut(room, cols, k)
+    }
+
     /// The down's input columns the fused NVFP4 gate and up launch writes
     /// (`Gemm32Kernels::enqueue_gate_up_sel32`): [`GemmAct32::new_native_input`]'s
     /// scratch, with the frames the launch keeps beside the native FP4 form
@@ -382,13 +428,33 @@ impl GemmAct32 {
         cols: usize,
         k: usize,
     ) -> Result<Self, GpuError> {
-        let act = Self::new_native_input(stream, cols, k)?;
+        Self::new_native_input(stream, cols, k)?.for_gate_up(stream)
+    }
+
+    /// [`GemmAct32::new_gate_up_output`]'s scratch as views of `room`, but for the frames and the
+    /// arrivals, which the launch counts up from zero.
+    pub(crate) fn cut_gate_up_output(
+        stream: &CudaStream,
+        room: &mut Rooms,
+        cols: usize,
+        k: usize,
+    ) -> Result<Self, GpuError> {
+        Self::cut_native_input(stream, room, cols, k)?.for_gate_up(stream)
+    }
+
+    /// This scratch with the frames the fused gate and up launch keeps, where it has the native FP4
+    /// form.
+    fn for_gate_up(self, stream: &CudaStream) -> Result<Self, GpuError> {
         #[cfg(bloomery_nvfp4_mma)]
-        let act = Self {
-            native: act.native.map(|n| n.for_gate_up(stream)).transpose()?,
-            ..act
-        };
-        Ok(act)
+        return Ok(Self {
+            native: self.native.map(|n| n.for_gate_up(stream)).transpose()?,
+            ..self
+        });
+        #[cfg(not(bloomery_nvfp4_mma))]
+        {
+            let _ = stream;
+            Ok(self)
+        }
     }
 
     /// The native FP4 form's codes (`k / 8` words a column), block scale

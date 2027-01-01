@@ -1,0 +1,21 @@
+# The DFlash 2 draft's context load at a prompt call: up to 512 tapped rows appended by GEMMs where they lie
+# on the card, against eight rows a batch through the host.
+# Derived, a tapped 512-row unit: before, the 68 MB host read 14.8 ms and 64 batches of 727 us, 63.9 ms with
+# the gaps (nsys of g1); after, fc 0.65-1.0, the ten K/V products 0.65-1.0, copy, quantize and small launches
+# 0.3-0.4, about 2.0-2.4 ms (band 1.6-3.2). The kept rows are 2,560, five units: -305 ms a prompt of 2,560 ids
+# or more.
+# 8,400 ids at g1's 2,500 tok/s are 3.36 s: 3.05 s after, -9.1 %. A faster prompt pass under both arms makes
+# the share larger, not the milliseconds.
+kind: ab
+question: does the wide append on the card take the derived 305 ms from Glimmer's 8.4k prompt?
+term: seconds to read the 8.4k-id prompt @ Glimmer IQ3_XXS with dflash, RTX 5090, one slot, the build of this
+  tree against its base e40666c36
+unit: %
+predict: -10.5..-7.5
+rounds: 4
+condition: both builds in one lease, a fresh prompt with no cached prefix each round, the draft and the target
+  on the one card; the tokens drafted and accepted printed for both arms
+decide-in: land it, then take the prompt taps of the other bodies to the card
+decide-below: check that the base arm's host read was not slowed by another process before believing it
+decide-above: nsys of one tapped unit: host reads left mean the card path was not taken (contexts differ),
+  else read the launch times of fc and the K/V products against 1.0 ms each

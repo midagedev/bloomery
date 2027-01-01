@@ -2,7 +2,8 @@
 //! the hyper-connection gates compare the device kernels with: one token's
 //! sigmoid pre/post and Sinkhorn-normalised comb from its mixes. Also our
 //! Q8_0 chain (`hc_pre_q8_0`: RMS + split-K Q8_0 gemv), transcribed lane for
-//! lane, and the seeded fixture its gate clause and digest read. Host-only;
+//! lane, the seeded fixture its gate clause and digest read, and the F32 chain
+//! (`hc_pre_f32`: the same split over F32 rows). Host-only;
 //! the gate binaries bring the device crate and assert that its `HC_STREAMS`,
 //! `HC_MIX` and `HC_PIECE` equal the ones here.
 
@@ -197,6 +198,43 @@ pub fn hc_chain_q8_0(
                 a += part[(p * t + tt) * HC_MIX + r];
             }
             mixes[tt * HC_MIX + r] = a * scale;
+        }
+    }
+    mixes
+}
+
+/// Our F32 chain (`bloomery_gpu::hc_f32_pieces`' `hc_pre_f32` rule) for `t` tokens
+/// of raw streams `x` (`k` values a token, `k` a multiple of [`HC_PIECE`]) and the
+/// [`HC_MIX`] weight rows `w`: the scaled mixes, [`HC_MIX`] per token. Lane `l`'s
+/// partial of a row over a piece is `fma(w, x, f)` from 0 over the sixteen values
+/// [`q8_0_lane_values`] names, in its order; the lanes combined by [`butterfly`],
+/// the squares the same over the token's values, both summed over the pieces in
+/// ascending order from piece 0's value.
+pub fn hc_chain_f32(w: &[f32], x: &[f32], k: usize, t: usize, rms_eps: f32) -> Vec<f32> {
+    let np = k / HC_PIECE;
+    let mut mixes = Vec::with_capacity(t * HC_MIX);
+    for tt in 0..t {
+        let lanes = |v: &[f32], row: usize, p: usize| -> [[f32; 16]; 32] {
+            std::array::from_fn(|lane| q8_0_lane_values(v, k, row, p, lane))
+        };
+        let xs: Vec<[[f32; 16]; 32]> = (0..np).map(|p| lanes(x, tt, p)).collect();
+        let total = |part: &dyn Fn(usize, usize) -> f32| {
+            (0..np)
+                .map(|p| butterfly(std::array::from_fn(|lane| part(p, lane))))
+                .reduce(|a, b| a + b)
+                .unwrap_or(0.0)
+        };
+        let squares =
+            total(&|p, lane| xs[p][lane].iter().fold(0.0f32, |acc, &v| v.mul_add(v, acc)));
+        let scale = 1.0 / (squares / k as f32 + rms_eps).sqrt();
+        for r in 0..HC_MIX {
+            let raw = total(&|p, lane| {
+                q8_0_lane_values(w, k, r, p, lane)
+                    .iter()
+                    .zip(&xs[p][lane])
+                    .fold(0.0f32, |f, (&w, &x)| w.mul_add(x, f))
+            });
+            mixes.push(raw * scale);
         }
     }
     mixes

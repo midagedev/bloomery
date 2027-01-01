@@ -282,6 +282,7 @@ impl HcGatedKernels {
         let geo = a.scratch.geo;
         let (y, init) = match a.before {
             Before::Combine { y } => (y, 0u32),
+            Before::CombineFrom { row, .. } => return Err(super::from_row(what, row)),
             Before::Init { y } => (y, 1),
             Before::Plain => {
                 return Err(GpuError::shape(what, "a mix with nothing before it"));

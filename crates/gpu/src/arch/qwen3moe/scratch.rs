@@ -15,11 +15,12 @@
 //! live key count.
 
 use super::image::MediaRows;
-use super::plan::Flash;
+use super::plan::{Flash, SiteTy};
 use super::wide::{GEMV_COLS, Wide};
 use crate::DeviceBufferRaw;
 use crate::GpuError;
 use crate::checkpoint::saved::{Plane, Spans};
+use crate::cols4::{COLS, Q8Cols};
 use crate::fault::FaultSink;
 use crate::flash_gqa::{
     CachePlanes, FlashGqaKernels, GROUP, GqaArgs, GqaQ8Args, GqaRowsArgs, HEAD, HEAD_256, KvSeq,
@@ -27,10 +28,11 @@ use crate::flash_gqa::{
 };
 use crate::flash_gqa_prefill::{FlashGqaPrefill, GqaPrefillArgs, GqaPrefillQ8Args, QueryNorm};
 use crate::gemm::GEMM_MAX_SLOTS;
+use crate::graph::Branch;
 use crate::kv_format::KvQ8;
 use crate::linear::{self, LinearShape};
 use crate::route_softmax::{MAX_TOKENS, RouterDims, RouterOut};
-use crate::site::WideForms;
+use crate::site::{self, WideForms};
 use chain::arch::qwen3moe::router::ubatch_at;
 
 pub(super) use crate::recur::RecStore;
@@ -45,6 +47,7 @@ use crate::weights::q8_0_planes;
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::quant::f32_to_f16_bits;
 use model::arch::kv_quant::KvPair;
+use model::placement::kernels::narrow::{self, Act, Reads};
 use model::quant::quantize_q8_0;
 use std::ops::Range;
 use std::sync::Arc;
@@ -1230,7 +1233,7 @@ impl KvPlanes {
     }
 
     /// The head-256 decode flash of `s`'s rows over these planes, the pass
-    /// `flash` names (the pairs' pass scalar only), the f16 launches or, on
+    /// `flash` names (the pairs' tensor-core pass is the group of six's), the f16 launches or, on
     /// the eight-head or quad layout's tensor-core pass, its q8_0 twin's; any other
     /// pass on a q8_0 cache is refused by name.
     pub(super) fn flash_256(
@@ -1292,7 +1295,24 @@ impl KvPlanes {
                 n_head,
                 mma,
             ),
-            // The pairs' pass is scalar: the load refuses the tensor-core one.
+            (KvPlanes::F16 { k: kc, v: vc }, Flash::Pairs) if mma => k.enqueue_pass_256_r2(
+                stream,
+                GqaArgs {
+                    q,
+                    kc,
+                    vc,
+                    n_keys,
+                    scale,
+                    n_kv,
+                    ctx,
+                    m,
+                    part_v,
+                    part_ms,
+                    fault,
+                    y,
+                },
+                n_head,
+            ),
             (KvPlanes::F16 { k: kc, v: vc }, Flash::Pairs) => k.enqueue_pass_256_p2(
                 stream,
                 GqaArgs {
@@ -1971,6 +1991,8 @@ pub(super) struct Forms {
     pub(super) cols: usize,
     pub(super) apart: Option<ApartForms>,
     pub(super) out_gate: bool,
+    /// The native FP4 columns the fused gate·up launch of a dense FFN's NVFP4 twin writes, on the wide arm.
+    pub(super) fused: bool,
 }
 
 /// What a chain whose layer keeps its shared expert apart from its routed
@@ -1996,6 +2018,7 @@ impl Forms {
         cols: 0,
         apart: None,
         out_gate: false,
+        fused: false,
     };
 }
 
@@ -2128,6 +2151,15 @@ pub(super) struct Arena {
     /// more than one row (`Forms::cols` values a column); `None` on a
     /// one-row arena.
     pub(super) cols: Option<DeviceBuffer<f32>>,
+    /// The second stream the gemv arm's sites launched alone run on beside the main one
+    /// (`dispatch::beside`); `None` on an arena whose walk stays on one stream.
+    pub(super) beside: Option<Beside>,
+    /// The BF16 tile the gemv arm's low-bit sites run on in a pass of enough rows; `None` where
+    /// every pass runs their gemvs.
+    pub(super) tile: Option<Tile>,
+    /// The rows a dense block's products read side by side in a pass of a few; `None` where no pass
+    /// reads them so.
+    pub(super) side: Option<SideRows>,
     /// The gemv arm's buffers of a layer that keeps its shared expert apart
     /// (`Forms::apart`); `None` on a chain whose every layer joins it.
     pub(super) apart: Option<ApartRows>,
@@ -2637,7 +2669,185 @@ pub(super) unsafe fn cells_view<T>(
     unsafe { WindowMut::from_raw(ptr, len, parent.context()) }
 }
 
+/// A second stream of the gemv arm, with the scratch its launches may not share with the main
+/// stream's (`dispatch::beside`).
+pub(super) struct Beside {
+    pub(super) branch: Branch,
+    /// [`Arena::cols`] of the branch's own sites.
+    pub(super) cols: Option<DeviceBuffer<f32>>,
+}
+
+/// Which sites a pass runs on the BF16 tile: of a pass of at least `from` rows, those launched
+/// alone whose type `site::a16_beside` reads over their input rows, but for a dense block's products
+/// that read the rows side by side ([`PassForms`]). The launches and their count
+/// (`dispatch::pass_launches_on`) both ask this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TileAt {
+    pub(super) from: usize,
+}
+
+impl TileAt {
+    /// Whether a pass of `m` rows runs one of the sites `tys`, which read the same rows of `k`
+    /// values, on the tile.
+    pub(super) fn takes(self, m: usize, tys: &[SiteTy], k: usize) -> bool {
+        m >= self.from && tys.iter().any(|&t| site::a16_fits(t, k))
+    }
+}
+
+/// The gemv arm's BF16 tile ([`TileAt`]) and the one stage its input rows are packed into: each
+/// group of sites reads the rows packed last, and the next group's are packed once those launches
+/// have joined the main stream.
+pub(super) struct Tile {
+    pub(super) at: TileAt,
+    pub(super) pairs: DeviceBuffer<f32>,
+}
+
+/// A pass's rows of `k` values as the BF16 pairs a [`Tile`] holds.
+#[derive(Clone, Copy)]
+pub(super) struct TileRows<'a> {
+    pub(super) xb: &'a DeviceBuffer<f32>,
+    pub(super) k: usize,
+}
+
+impl Tile {
+    /// The rows packed last, as a pass of `m` rows hands them to the sites `tys` over `k` values;
+    /// `None` where none of those runs on the tile, and then nothing was packed.
+    pub(super) fn rows(&self, m: usize, tys: &[SiteTy], k: usize) -> Option<TileRows<'_>> {
+        self.at
+            .takes(m, tys, k)
+            .then_some(TileRows { xb: &self.pairs, k })
+    }
+}
+
+/// A dense block's input rows side by side, for the products that read them so over at most
+/// [`COLS`] rows ([`PassForms::stands`]): the normed rows its gate and its up read, and the SwiGLU's
+/// rows its down reads, each where a block of the chain has a product that does.
+pub(super) struct SideRows {
+    on: narrow::Beside,
+    pub(super) normed: Option<Q8Cols>,
+    pub(super) h: Option<Q8Cols>,
+}
+
+impl SideRows {
+    /// Device bytes.
+    fn bytes(&self) -> usize {
+        let forms = [&self.normed, &self.h];
+        forms.into_iter().flatten().map(Q8Cols::device_bytes).sum()
+    }
+}
+
+/// What the sites launched alone read in a pass of several rows beside their own gemvs' rows. The
+/// launches and their count (`dispatch::pass_launches_on`) both ask this.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PassForms {
+    /// What runs on the BF16 tile.
+    pub(super) tile: Option<TileAt>,
+    /// How far past one row a dense block's products read their rows side by side.
+    pub(super) beside: narrow::Beside,
+}
+
+impl PassForms {
+    /// Every site on its gemv at every row count.
+    pub(super) const GEMV: PassForms = PassForms {
+        tile: None,
+        beside: narrow::Beside::Never,
+    };
+
+    /// What a dense block's product of type `ty` reads over `m` rows of `k` values
+    /// ([`narrow::by_name_or_tile`]).
+    fn dense(self, ty: SiteTy, m: usize, k: usize) -> Option<Reads> {
+        let tile = self.tile.filter(|_| site::a16_fits(ty, k)).map(|t| t.from);
+        narrow::by_name_or_tile(ty.ggml(), m, self.beside, tile)
+    }
+
+    /// Whether one of a dense block's products `tys`, which read the same `m` rows of `k` values, runs
+    /// on the tile.
+    pub(super) fn tiles(self, m: usize, tys: &[SiteTy], k: usize) -> bool {
+        (tys.iter()).any(|&ty| self.dense(ty, m, k) == Some(Reads::Pairs))
+    }
+
+    /// Whether one of them reads the rows side by side.
+    pub(super) fn stands(self, m: usize, tys: &[SiteTy], k: usize) -> bool {
+        let reads = |&ty: &SiteTy| self.dense(ty, m, k);
+        tys.iter()
+            .any(|ty| matches!(reads(ty), Some(Reads::Act(Act::Interleaved(_)))))
+    }
+}
+
 impl Arena {
+    /// Let a dense block's products read a pass's rows side by side as far as `on` says, over the forms
+    /// of the normed rows and of the SwiGLU's where `reads` says a product reads them so
+    /// (`dispatch::side_sites`). Load-time only.
+    pub(super) fn set_beside(
+        &mut self,
+        stream: &CudaStream,
+        on: narrow::Beside,
+        reads: [bool; 2],
+    ) -> Result<(), GpuError> {
+        let widths = [self.dims.hidden, self.dims.ff];
+        let form =
+            |(read, k): (bool, usize)| read.then(|| Q8Cols::new(stream, k, COLS)).transpose();
+        let [normed, h] = [(reads[0], widths[0]), (reads[1], widths[1])].map(form);
+        self.side = (reads != [false; 2]).then_some(SideRows {
+            on,
+            normed: normed?,
+            h: h?,
+        });
+        Ok(())
+    }
+
+    /// Run the sites `at` names on the BF16 tile from the next walk on, or every site on its gemv
+    /// (`None`). The f32 rows a gated head-256 layer's tile reads are allocated where the sites'
+    /// own types held none. Load-time only.
+    pub(super) fn set_tile(
+        &mut self,
+        stream: &CudaStream,
+        at: Option<TileAt>,
+    ) -> Result<(), GpuError> {
+        let d = self.dims;
+        let mixer = d.lin.map_or(0, |l| l.n_v * linear::HEAD).max(d.attn_len());
+        let widest = d.hidden.max(mixer).max(d.slots() * d.ff);
+        let rows = self.rows.min(GEMV_COLS);
+        self.tile = at
+            .map(|at| {
+                let pairs = DeviceBuffer::zeroed(stream, rows * widest.div_ceil(2))?;
+                Ok::<_, GpuError>(Tile { at, pairs })
+            })
+            .transpose()?;
+        if at.is_some() && self.q_out.is_some() && self.gated_rows.is_none() {
+            self.gated_rows = Some(DeviceBuffer::zeroed(stream, self.rows * d.attn_len())?);
+        }
+        Ok(())
+    }
+
+    /// What a pass's sites read, as its launches and their count take it.
+    pub(super) fn forms(&self) -> PassForms {
+        PassForms {
+            tile: self.tile.as_ref().map(|t| t.at),
+            beside: self.side.as_ref().map_or(narrow::Beside::Never, |s| s.on),
+        }
+    }
+
+    /// Whether a pass of `m` rows runs the site of type `ty` over rows of `k` values on the BF16
+    /// tile.
+    pub(super) fn tiles(&self, m: usize, ty: SiteTy, k: usize) -> bool {
+        self.tile.as_ref().is_some_and(|t| t.at.takes(m, &[ty], k))
+    }
+
+    /// Give the arena its second stream, a branch of `gpu`'s. Load-time only.
+    pub(super) fn fork(&mut self, gpu: &crate::Gpu) -> Result<(), GpuError> {
+        let cols = self
+            .cols
+            .as_ref()
+            .map(|c| DeviceBuffer::zeroed(gpu.stream(), c.len()))
+            .transpose()?;
+        self.beside = Some(Beside {
+            branch: Branch::new(gpu.stream_handle())?,
+            cols,
+        });
+        Ok(())
+    }
+
     /// Allocate the arena of a chain of fused K-quant sites for `d` and up
     /// to `rows` tokens ([`Forms::KQUANT`]). Load-time only.
     pub(super) fn new(stream: &CudaStream, d: Dims, rows: usize) -> Result<Arena, GpuError> {
@@ -2742,6 +2952,9 @@ impl Arena {
                 .apart
                 .map(|_| ApartRows::new(stream, &d, narrow))
                 .transpose()?,
+            beside: None,
+            tile: None,
+            side: None,
             media: None,
             dims: d,
             rows,
@@ -2832,6 +3045,13 @@ impl Arena {
                 .as_ref()
                 .map_or(0, |g| g.g.num_bytes() + g.u.num_bytes())
             + self.cols.as_ref().map_or(0, DeviceBuffer::num_bytes)
+            + self
+                .beside
+                .as_ref()
+                .and_then(|b| b.cols.as_ref())
+                .map_or(0, DeviceBuffer::num_bytes)
+            + self.tile.as_ref().map_or(0, |t| t.pairs.num_bytes())
+            + self.side.as_ref().map_or(0, SideRows::bytes)
             + self.apart.as_ref().map_or(0, ApartRows::bytes)
             + self.route.bytes()
             + acts.map(Q8Act::device_bytes).sum::<usize>()

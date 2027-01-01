@@ -1,0 +1,26 @@
+# gsqm5c (2026-12-31): Mistral 5 Nano's published IQ3_XXS file with its experts on the card's clamped relu² leg, the bulk
+# prompt over i-quants and one launch a joined matrix of several types. Nothing of it has run on a card.
+# [derived] a plain step: 2.05 ms of weight bytes (3.28 GB a token at 1.6 TB/s: 2.64 GB dense, 280 experts of 2.28 MB)
+# + 1.9 ms the checkpoint folder's step spends off its bytes (its 4.4 ms less 4.04 GB) + 0.25 ms of ~137 small launches
+# the folder's MXFP8 sites do not make (a quantization a site, the attention's parts) = 4.2 ms, 238 tok/s. The plan holds
+# 12,600 to 12,760 of 14,336 experts; a step misses about one, under the card's shadow.
+# Without the one-launch joined matrices (crates/gpu/src/joined_gemv.rs) the same sum is 4.6 ms, 215 tok/s.
+# [derived] the drafted rate: 0.4.16 on the folder read 290, 451 and 289 tok/s drafted beside 228.8, 243.7 and 230.4 plain,
+# 1.25 to 1.85 times; 1.25 times 225 to 265 is 280 to 330 for a text that drafts as its two slower ones did.
+# llama.cpp on the same file: 156 to 166 tok/s plain, 167 to 173 with its draft, prompt 3,510 tok/s at 8.4k ids.
+kind: baseline
+question: does the published IQ3_XXS file decode over llama.cpp's 166 tok/s on one RTX 5090, and is the step the bytes and
+  launches the derivation counts?
+term: decode tok/s of a plain step (the draft off), bloomery-serve on NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf at
+  --ctx-size 32768 with every other setting unset, 256 ids after a prompt of about 300, RTX 5090
+unit: tok/s
+predict: 205..265
+condition: no compute process of another round on the card at the arm's start and end; the start log's plan line holds 12,000
+  card experts or more and its bulk line reads `bulk_prompt=on`
+reason: the one term the paper cannot fix is what a row of an i-quant costs the SMs beside its bytes, in the experts' `_sel`
+  pair and in the joined gemv; the prompt's 8.4k rows and the drafted rate follow in the same load
+decide-in: take the drafted rate (280 to 330) and the prompt of 8,400 ids (3,300 to 6,500) in the same sitting, and write the
+  rows beside llama.cpp's
+decide-below: read the step by nsys before another lever, the joined gemv's span against 0.018 ms of bytes a GDP block (28 MB)
+  and the leg's up and down against 0.014 ms a block (23 MB); a span over twice its bytes' time is decode in the SMs, not memory
+decide-above: check the ids of the run against the small prompt's host forward before the row goes out

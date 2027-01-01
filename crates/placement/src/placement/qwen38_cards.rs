@@ -22,8 +22,8 @@ use super::workstation::{
 };
 use super::{
     ARENA_ALIGN, ARENA_LANE_SLOTS, ArenaDial, ArenaFloor, Card, Device, KvBytes, Machine,
-    ModelTensor, ModelTensors, Node, PlacementError, Plan, PlanLevers, Role, UnifiedPool,
-    arena_part_bytes, arena_window_bytes, nvme_arena_of, plan_routed_reserving,
+    ModelTensor, ModelTensors, Node, PlacementError, Plan, PlanLevers, Role, SlabPlace,
+    UnifiedPool, arena_part_bytes, arena_window_bytes, nvme_arena_of, plan_routed_reserving,
 };
 use crate::accepts::{Program, routed_rule};
 use crate::slots::{SeqTerms, Stores};
@@ -193,6 +193,37 @@ pub(super) fn model(q3: bool) -> ModelTensors {
         experts: EXPERTS,
         experts_used: 10,
         bf16_words: indexer_projection,
+        dense_slab: Some(packed),
+    }
+}
+
+/// What the body makes of each dense tensor (`qwen35moe::roles`'s `exp_dense`): the router rows
+/// and the shared gate's row one stack, β and α one stack, a merged tensor freed, and the token
+/// embedding on the host where the card's experts do not all fit.
+fn packed(t: &ModelTensor) -> SlabPlace {
+    if t.role == Role::TokenEmbedding {
+        return SlabPlace::Yields;
+    }
+    packed_table_on_card(t)
+}
+
+/// [`packed`] with the token embedding kept on its card (`qwen35moe::roles`'s `exp_dense_tied`).
+fn packed_table_on_card(t: &ModelTensor) -> SlabPlace {
+    let part = |joint, at| SlabPlace::Part { joint, at };
+    match t
+        .name
+        .split_once('.')
+        .and_then(|(_, n)| n.split_once('.'))
+        .map_or("", |(_, stem)| stem)
+    {
+        "ffn_gate_inp.weight" => part(0, 0),
+        "ffn_gate_inp_shexp.weight" => part(0, 1),
+        "ssm_beta.weight" => part(1, 0),
+        "ssm_alpha.weight" => part(1, 1),
+        "attn_qkv_gate.weight" | "hc_attn_down_inject.weight" | "hc_ffn_down_inject.weight" => {
+            SlabPlace::Freed
+        }
+        _ => SlabPlace::Resident,
     }
 }
 
@@ -288,7 +319,10 @@ fn stage(spec: CardSpec) -> Card {
         // PIN(2026-10-30): 2,942,128,128 B: the PLE site's NVFP4 planes add 1,440 B and the ubatch
         // arena's BF16 stream buffer takes 20,480 B per ubatch position [derived: 4,096 · (1,440 −
         // 20,480) = −77,987,840].
-        scratch_bytes: 2_942_128_128,
+        // PIN(2027-01-01): 1,386,467,328 B: a layer's parts cut their intermediates from one room in
+        // turn, the card route's run among them (`place::walk_room_bytes`) [derived: the box gate's
+        // row].
+        scratch_bytes: 1_386_467_328,
         margin_bytes: spec.margin(),
         granule_bytes: spec.granule_bytes,
         free_bytes: spec.free_bytes,
@@ -315,12 +349,14 @@ fn machine_a(spec: CardSpec) -> Machine {
 
 /// `--place bp` (`qwen35moe::place::machine_bp_on` at 4,096 positions, no
 /// draft): the stage with the ubatch walk's tier join in its scratch,
-/// 210,124,800 B; the tier card with its prompt batch reserved — the
+/// 419,840,000 B; the tier card with its prompt batch reserved — the
 /// staging, and the block route's 348,980,248 B (the box gate's `BP_PLAIN`
 /// derivation) — and the host the batch's rows.
 fn machine_bp(stage_spec: CardSpec, tier: CardSpec) -> Machine {
     let mut s = stage(stage_spec);
-    s.scratch_bytes += 210_124_800;
+    // PIN(2027-01-01): 419,840,000 B (was 210,124,800): a tiered load's run keeps its down rows out of
+    // the walk's room, 2,048 · 102,400 B more [derived: `place::card_tier_join_bytes`].
+    s.scratch_bytes += 419_840_000;
     let mut h = host();
     h.reserves.push((
         TIER_BATCH_HOST_RESERVE.to_string(),
@@ -506,6 +542,10 @@ fn residency(plan: &Plan<'_>) -> (Residency38Pick, u64) {
 /// what the box gate pins as `HOST_EXPERTS` and `HOST_TABLES`.
 const Q4_ROUTED: u64 = 77_017_907_200;
 const PLE_TABLE: u64 = 28_800_138_240;
+
+/// The token embedding's file bytes, which the host holds where a card's experts do not all fit
+/// ([`packed`]) [derived: Q8_0 rows, 248,320 · 2,560 / 32 · 34].
+const TOKEN_TABLE: u64 = 248_320 * 2_560 / 32 * 34;
 // PIN(2026-10-07): the PLE table's row room on the NVMe tier, which a plan
 // sets aside in place of the 4 GiB engram row cache (was ROW_CACHE,
 // 4,294,967,296, the reserve of every machine's host): a call of
@@ -567,16 +607,23 @@ fn q4_on_one_96gb_card_holds_every_routed_expert() {
     // (`Kv38`, 4,388,500 B, was 13,530,784 B of four lanes), and the stage's scratch is the box
     // gate's CARD_ROUTE_SCRATCH row (`stage`), 407,110,064 B more room in all, which the spread
     // fills with experts and their granules [derived: this plan].
-    let want: Vec<u64> = (0..LAYERS)
-        .map(|l| if l < 28 { 267 } else { 266 })
-        .collect();
+    // PIN(2027-01-01): 269 on the first 40 layers and 268 on the rest, 40,438,886,400 B and
+    // 188,678,656 B of rounding, the box gate's CARD_PLANS row; was 267 on the first 28,
+    // 40,100,659,200 B and 524,808,704 B. The dense tensors lie in one allocation (`packed`), 190
+    // granules (398,458,880 B) fewer, which the spread fills with experts and their granules
+    // [derived: this plan].
+    // PIN(2027-01-01): 285 on the first 8 layers and 284 on the rest, 42,746,880,000 B and
+    // 110,105,088 B of rounding, the box gate's CARD_PLANS row; was 269 on the first 40,
+    // 40,438,886,400 B and 188,678,656 B. The host reads the token embedding (`packed`) and the
+    // stage's walk cuts its sets from one room (`stage`) [derived: this plan].
+    let want: Vec<u64> = (0..LAYERS).map(|l| if l < 8 { 285 } else { 284 }).collect();
     assert_eq!(
         (
             &a6000.n_l,
             a6000.cards[0].expert_bytes,
             a6000.cards[0].rounding_bytes
         ),
-        (&want, 40_100_659_200, 524_808_704)
+        (&want, 42_746_880_000, 110_105_088)
     );
 
     let one = picked("a", &census_96(1))[0];
@@ -690,7 +737,7 @@ fn q3_routes_onto_cards_like_the_q4_file() {
             host.host.table_bytes,
             host.host.row_reserve_bytes
         ),
-        (Some(Device::Host), 0, PLE_TABLE, 0)
+        (Some(Device::Host), 0, PLE_TABLE + TOKEN_TABLE, 0)
     );
     let nvme = at(SCOPE_61G);
     let nvme_need = HostNeed::of(&nvme, 0).bytes();
@@ -701,7 +748,7 @@ fn q3_routes_onto_cards_like_the_q4_file() {
             nvme.host.table_bytes,
             nvme.host.row_reserve_bytes
         ),
-        (Some(Device::Nvme), PLE_TABLE, 0, ROW_ROOM)
+        (Some(Device::Nvme), PLE_TABLE, TOKEN_TABLE, ROW_ROOM)
     );
     // The host experts are the routed share less the 13,912,089,600 B the
     // 3090 holds; the host arm adds the table to them, the NVMe arm the row
@@ -731,9 +778,17 @@ fn q3_routes_onto_cards_like_the_q4_file() {
     // verify record (`Kv38`) and the box gate's stage scratch (`stage`) leave 407,110,064 B of the
     // card at 8,192, which the spread fills with experts and their granules [derived: the same
     // spread].
+    // PIN(2027-01-01): 425,241,600 B more experts on the card, off the host and both needs; was
+    // 41,283,404,800, 70,083,543,040 and 41,820,275,712 B. The dense tensors lie in one allocation
+    // (`packed`), 190 granules (398,458,880 B) fewer, which the spread fills with experts and their
+    // granules [derived: the same spread].
+    // PIN(2027-01-01): 2,213,248,000 B more experts on the card, off the host, whose needs take the
+    // token embedding, 675,430,400 B (`packed`); was 40,858,163,200, 69,658,301,440 and
+    // 41,395,034,112 B. The stage's walk cuts its sets from one room (`stage`) [derived: the same
+    // spread, 2,213,248,000 − 675,430,400 = 1,537,817,600 off both needs].
     assert_eq!(
         (host.host.expert_bytes, host_need, nvme_need),
-        (41_283_404_800, 70_083_543_040, 41_820_275_712)
+        (38_644_915_200, 68_120_483_840, 39_857_216_512)
     );
     assert_eq!(nvme_need + PLE_TABLE, host_need + ROW_ROOM);
     assert!(nvme_need <= SCOPE_61G && SCOPE_61G < host_need);
@@ -830,11 +885,11 @@ fn two_slots_at_4096_hold_every_routed_expert() {
     assert_eq!((bytes, n_l, host), (Q4_ROUTED, vec![EXPERTS; LAYERS], 0));
 }
 
-/// 300,032 positions a slot on one such card, two sequences and no draft,
+/// 351,744 positions a slot on one such card, two sequences and no draft,
 /// is the last step of 256 whose plan holds at most the plan's margin fewer
 /// card expert bytes than the plan at 4,096
 /// ([`two_slots_at_4096_hold_every_routed_expert`]: every routed byte); the
-/// next step passes it. There 505 experts a layer stay on the card and 336
+/// next step passes it. There 504 or 505 experts a layer stay on the card and 337
 /// go to the host.
 // PIN(2026-10-21): 252,928 positions (was 252,416), 505 or 506 experts a layer with one at 506 and
 // 335 on the host (was 504 or 505 with 47 at 505 and 337). The card keeps the 24 indexer
@@ -873,11 +928,20 @@ fn two_slots_at_4096_hold_every_routed_expert() {
 // CARD_ROUTE_SCRATCH row (`stage`, 77,987,840 B less): 736,232,288 B of room, 14,451 positions of
 // 50,944 B, and the boundary moved 56 steps of 256 [derived: the plan's own boundary, 300,032 −
 // 285,696 = 14,336].
+// PIN(2027-01-01): 307,968 positions (was 300,032), 504 or 505 experts a layer with 46 at 505 and
+// 338 on the host (was 505 on every layer and 336). The dense tensors lie in one allocation
+// (`packed`), 398,458,880 B of room, 7,821 positions of 50,944 B, and the boundary moved 31 steps of
+// 256 within the granules [derived: the plan's own boundary, 307,968 − 300,032 = 7,936].
+// PIN(2027-01-01): 351,744 positions (was 307,968), 504 or 505 experts a layer with 47 at 505 and
+// 337 on the host (was 46 at 505 and 338). The host reads the token embedding (`packed`, 675,282,944
+// B) and the stage's walk cuts its sets from one room (`stage`, 1,555,660,800 B): 2,230,943,744 B of
+// room, 43,792 positions of 50,944 B, and the boundary moved 171 steps of 256 [derived: the plan's
+// own boundary, 351,744 − 307,968 = 43,776].
 #[test]
-fn two_slots_at_300032_stay_within_the_margin() {
-    let (at, n_l, host) = two_slots(300_032);
+fn two_slots_at_351744_stay_within_the_margin() {
+    let (at, n_l, host) = two_slots(351_744);
     assert!(Q4_ROUTED - at <= MARGIN);
-    let (next, _, _) = two_slots(300_032 + 256);
+    let (next, _, _) = two_slots(351_744 + 256);
     assert!(Q4_ROUTED - next > MARGIN);
     let (lo, hi) = (
         *n_l.iter().min().expect("layers"),
@@ -885,7 +949,7 @@ fn two_slots_at_300032_stay_within_the_margin() {
     );
     assert_eq!(
         (lo, hi, n_l.iter().filter(|&&n| n == hi).count(), host),
-        (505, 505, 48, 336)
+        (504, 505, 47, 337)
     );
 }
 
@@ -953,6 +1017,13 @@ fn dial_of(twin: &Plan<'_>, room: u64) -> ArenaDial {
     }
 }
 
+/// The wide room of the split tests: over half the gate plan's host leg, so the dial keeps the
+/// split without an arena, and under its need, so there is an overflow to split.
+// PIN(2027-01-01): 56 GiB (was 58): the gate plan needs 61,150,810,112 B with the PLE table on the
+// NVMe tier, which 58 GiB (62,277,025,792 B) holds whole, since the stage's smaller scratch moved
+// 507 more experts onto the card [derived: the box plan's need; the box gate's CARD_PLANS row].
+const WIDE_ROOM: u64 = 56 << 30;
+
 /// What the tests derive of a plan on the gate card beside a room: the plan
 /// with the NVMe expert tier, its unsplit twin at the same room, and the
 /// numbers of the table.
@@ -988,7 +1059,7 @@ fn nvme_arm(room: u64) -> NvmeArm {
 
     // The PLE table first: on the NVMe tier, the row room set aside.
     assert_eq!(split.row_tier().expect("one tier"), Some(Device::Nvme));
-    assert_eq!(split.host.table_bytes, 0);
+    assert_eq!(split.host.table_bytes, TOKEN_TABLE);
     assert_eq!(split.host.row_reserve_bytes, ROW_ROOM);
 
     // The split dial's own terms, from the unsplit plan's bytes: the floor,
@@ -1153,7 +1224,7 @@ fn a_27_gib_room_puts_the_overflow_on_the_nvme_tier() {
 #[test]
 fn a_split_plans_pool_fits_the_room_past_the_arena() {
     let (q4, gate) = (model(false), machine_a(RTX_3090));
-    for room in [27u64 << 30, 58 << 30] {
+    for room in [27u64 << 30, WIDE_ROOM] {
         let split = plan_at(&q4, &gate, 4096, 1, room).expect("the split plan");
         let need = HostNeed::of(&split, 0).plan_bytes();
         let arena = split.host.nvme_arena_bytes;
@@ -1219,7 +1290,7 @@ fn a_paged_plans_load_check_counts_the_arena() {
     }
     assert_eq!(need.check(&(need.bytes(), HostRead::MemAvailable)), Ok(()));
     // A plan with no arena checks exactly as before: the two sums are one.
-    let wide = plan_at(&q4, &gate, 4096, 1, 58 << 30).expect("the wide split plan");
+    let wide = plan_at(&q4, &gate, 4096, 1, WIDE_ROOM).expect("the wide split plan");
     let need = HostNeed::of(&wide, 0);
     assert_eq!(need.arena, 0, "the wide room's dial gives no arena");
     assert_eq!(need.bytes(), need.plan_bytes());
@@ -1274,12 +1345,15 @@ fn an_unpaged_plan_at_the_plan_room_ends_a_margin_under_the_reading() {
     // reported it.
     const SHORT: u64 = 162_668_544;
     // A room under the PLE table and over the experts: the table is on the
-    // NVMe tier already, as in the reporter's plan (tables 0), and no
+    // NVMe tier already, as in the reporter's plan, and no
     // expert is.
     const WHOLE: u64 = 70 << 30;
     let (q4, gate) = (model(false), machine_a(RTX_3090));
     let whole = plan_given(&q4, &gate, 4096, 1, WHOLE, Some(None)).expect("the plan at 4096");
-    assert_eq!(whole.host.table_bytes, 0, "the table is off the host");
+    assert_eq!(
+        whole.host.table_bytes, TOKEN_TABLE,
+        "the PLE table is off the host"
+    );
     assert_eq!(whole.host.nvme_expert_bytes, 0, "the room pages no expert");
     let need = HostNeed::of(&whole, 0).bytes();
     assert!(need < WHOLE, "the room holds the experts whole");
@@ -1351,7 +1425,7 @@ fn a_plan_names_the_room_it_was_made_at() {
 #[test]
 fn the_seats_cache_budget_counts_the_arena_once() {
     let (q4, gate) = (model(false), machine_a(RTX_3090));
-    for room in [27u64 << 30, 58 << 30] {
+    for room in [27u64 << 30, WIDE_ROOM] {
         let split = plan_at(&q4, &gate, 4096, 1, room).expect("the split plan");
         let need = HostNeed::of(&split, 0);
         assert_eq!(
@@ -1362,14 +1436,14 @@ fn the_seats_cache_budget_counts_the_arena_once() {
     }
 }
 
-/// File-mapping splits (`arena == 0`, 58 GiB) reserve the prompt run-ahead's
+/// File-mapping splits (`arena == 0`, [`WIDE_ROOM`]) reserve the prompt run-ahead's
 /// `2 W` page-cache window, while direct-IO arena splits (`arena > 0`, 27 GiB)
 /// reserve no window and put those `2 W` bytes into the arena instead; at the
 /// largest arena (27 GiB) the host still keeps at most `1 W` of experts.
 #[test]
 fn a_split_leaves_the_run_ahead_window() {
     let (q4, gate) = (model(false), machine_a(RTX_3090));
-    for room in [27u64 << 30, 58 << 30] {
+    for room in [27u64 << 30, WIDE_ROOM] {
         let split = plan_at(&q4, &gate, 4096, 1, room).expect("the split plan");
         let twin = plan_with(&q4, &gate, 4096, 1, room, false).expect("the unsplit plan");
         let w = (0..LAYERS)
@@ -1402,12 +1476,12 @@ fn a_split_leaves_the_run_ahead_window() {
 /// pages and the pool at P 0 is empty, while the unsplit twin keeps its whole
 /// pool. The unset rule resolves `mid-p0-s1` over that empty pool on both:
 /// the plan that pages through an arena (27 GiB) and the one whose tier has
-/// none, the mapping path (58 GiB). No plan clause precedes the family's own
+/// none, the mapping path ([`WIDE_ROOM`]). No plan clause precedes the family's own
 /// rule, since a promotion reads the arena's slots, not the file mapping.
 #[test]
 fn a_paged_stack_adds_nothing_to_the_churn_pool() {
     let (q4, gate) = (model(false), machine_a(RTX_3090));
-    for (room, arena) in [(27u64 << 30, true), (58 << 30, false)] {
+    for (room, arena) in [(27u64 << 30, true), (WIDE_ROOM, false)] {
         let split = plan_at(&q4, &gate, 4096, 1, room).expect("the split plan");
         let twin = plan_with(&q4, &gate, 4096, 1, room, false).expect("the unsplit plan");
         assert!(
@@ -1438,11 +1512,15 @@ fn a_paged_stack_adds_nothing_to_the_churn_pool() {
             // this plan].
             // PIN(2026-10-30): 95 (was 93): the delta layers' one state lane and verify record
             // (`Kv38`) and the box gate's stage scratch (`stage`) [derived: this plan].
+            // PIN(2027-01-01): 98 (was 95): the dense tensors lie in one allocation (`packed`), 190
+            // granules fewer [derived: this plan, the box gate's CARD_PLANS row of the 3090].
+            // PIN(2027-01-01): 113 (was 98): the host reads the token embedding (`packed`) and the
+            // stage's walk cuts its sets from one room (`stage`) [derived: as above].
             assert_eq!(
                 pick,
                 Residency38Pick {
                     pinned: Some(0),
-                    why: Residency38Why::PlanA { fewest: 95 },
+                    why: Residency38Why::PlanA { fewest: 113 },
                 },
                 "room {room}: the unset rule on the plan that pages through an arena"
             );
@@ -1517,12 +1595,12 @@ fn the_arena_floor_counts_the_plans_slots() {
     }
 }
 
-/// A host of 58 GiB (a 64 GB machine's room): the room covers over half the
+/// A host of [`WIDE_ROOM`]: the room covers over half the
 /// host leg, so the dial keeps R1's split — no arena — and the overflow is
 /// the smaller one.
 #[test]
-fn a_58_gib_room_puts_the_overflow_on_the_nvme_tier() {
-    let big = nvme_arm(58 << 30);
+fn a_56_gib_room_puts_the_overflow_on_the_nvme_tier() {
+    let big = nvme_arm(WIDE_ROOM);
     let small = nvme_arm(27 << 30);
     assert_eq!(big.arena, 0, "the dial keeps R1's split on a wide room");
     assert!(small.arena > 0);
@@ -1831,10 +1909,11 @@ fn the_dials_one_step_is_at_half_the_host_leg() {
 /// bytes: the gate plan at host room `R`, and the same machine on a unified
 /// pool at `R` plus the cards' share of it, take one arena at 4,096
 /// positions for one slot and for two, the deep side's at 27 GiB and none
-/// at 40 GiB.
+/// at 40 GiB. The token embedding stays on both cards, as a unified plan keeps it.
 #[test]
 fn a_unified_card_reads_the_host_room_past_its_share() {
-    let q4 = model(false);
+    let mut q4 = model(false);
+    q4.dense_slab = Some(packed_table_on_card);
     let discrete = machine_a(RTX_3090);
     let mut unified = machine_a(RTX_3090);
     *unified.unified_mut() = Some(UnifiedPool { bytes: 1 << 40 });

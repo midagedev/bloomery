@@ -680,7 +680,7 @@ fn draft_bytes(target: &Split) -> DraftCardBytes {
     });
     println!("DSpark draft: {path}");
     let draft = Split::open(&path).unwrap_or_else(|e| panic!("open {path}: {e}"));
-    dspark::card_bytes(&draft, target, workstation::GRANULE)
+    dspark::card_bytes(&draft, target, dspark::HeadAt::Own, workstation::GRANULE)
         .unwrap_or_else(|e| panic!("the draft's card bytes of {path}: {e}"))
 }
 
@@ -1186,43 +1186,46 @@ fn synthetic_model(mut layer: Vec<ModelTensor>) -> ModelTensors {
         experts: 8,
         experts_used: 2,
         bf16_words: |_| false,
+        dense_slab: None,
     }
 }
 
-/// A required card tensor without a card format (q2_K) is refused with its
+/// A required card tensor without a card format (q4_0) is refused with its
 /// name, type and role; a routed stack of a type no card expert kernel reads
 /// is not refused — the plan keeps every expert of it on the host — whether
-/// its type has no card format at all (q2_K) or only a dense one (q5_K).
+/// its type has no card format at all (mxfp4) or only a dense one (q5_K).
+// PIN(2026-12-31): the type without a card format is q4_0; q2_K, which stood here, is a dense site's
+// (`q2_k_gemv_sel`) and keeps its file blocks on a card.
 #[test]
 fn card_tensor_without_card_format_is_refused_by_name() {
     let machine = workstation::plan_a(1);
-    let q2k_attn = synthetic_model(vec![synthetic(
+    let q4_0_attn = synthetic_model(vec![synthetic(
         "blk.0.attn_q_b.weight",
         Some(0),
         Role::Attention,
-        GgmlType::Q2_K,
+        GgmlType::Q4_0,
         &[4],
     )]);
-    match placement::plan_with(&q2k_attn, &machine, 4096, &NoKv, None) {
+    match placement::plan_with(&q4_0_attn, &machine, 4096, &NoKv, None) {
         Err(e @ PlacementError::NoCardFormat { .. }) => {
             let PlacementError::NoCardFormat { name, ty, role } = &e else {
                 unreachable!()
             };
             assert_eq!(
                 (name.as_str(), *ty, *role),
-                ("blk.0.attn_q_b.weight", GgmlType::Q2_K, Role::Attention)
+                ("blk.0.attn_q_b.weight", GgmlType::Q4_0, Role::Attention)
             );
             let text = e.to_string();
             assert!(
-                text.contains("blk.0.attn_q_b.weight") && text.contains("q2_K"),
+                text.contains("blk.0.attn_q_b.weight") && text.contains("q4_0"),
                 "{text}"
             );
         }
         Err(e) => panic!("refused with the wrong error: {e}"),
-        Ok(_) => panic!("a q2_K attention tensor was placed on a card"),
+        Ok(_) => panic!("a q4_0 attention tensor was placed on a card"),
     }
 
-    for ty in [GgmlType::Q2_K, GgmlType::Q5_K] {
+    for ty in [GgmlType::MXFP4, GgmlType::Q5_K] {
         let stack = synthetic_model(vec![synthetic(
             "blk.0.ffn_down_exps.weight",
             Some(0),
@@ -1372,6 +1375,7 @@ fn layered_model(layers: usize) -> ModelTensors {
         experts: 8,
         experts_used: 2,
         bf16_words: |_| false,
+        dense_slab: None,
     }
 }
 

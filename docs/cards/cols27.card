@@ -1,0 +1,24 @@
+# A Qwen3.8-27B's verify of 3 or 4 rows runs its low-bit products on the BF16 tile, at the tile's price whatever the rows: 9.86
+# ms of them at 4 rows, where a step's take 7.17 [derived from the tile's rate, and measured with nsys]. Its feed-forward
+# products are 186 of the 381 and 84 % of what the form side by side can take off.
+# [derived] at 4 rows, the three products of the 62 low-bit layers: 6.75 ms on the tile, 5.18 side by side at 1.11 of a step's
+# 4.67 (4.95 to 5.88 at 1.06 to 1.26, the bench's band with the second quantizer in). One launch more a layer, 0.1 ms in all.
+# So the verify goes from about 11.2 to 9.7 ms and a round of 4 rows from 13.2 to 11.7 (11.5 to 12.4): +6 to +15 %. At 2 rows
+# the base reads a row after another and the verify goes from 10.2 to 9.6 ms.
+# The attention stays on the tile at 3 and 4 rows, so the two arms' texts may part from the plain one and from each other.
+kind: ab
+question: does a Qwen3.8-27B with its own draft layer write faster when the feed-forward products of a verify of 2 to 4 rows
+  read them side by side (BLOOMERY_COLS8 unset) and not on the BF16 tile (none), one binary?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, the code prompt, bloomery-serve on Qwen3.8-27B GSQ-RCO IQ3_XXS with
+  its draft layer, BLOOMERY_MTP_WIDTH=fixed, 32,768 positions, RTX 5090
+unit: %
+predict: 6..15
+rounds: 4
+condition: one lease, the 5090 alone, every weight on the card; both arms' loads print `load tile_from=3 tile_sites=<n>` with one
+  n, the changed arm's `load side_by_side rows=2..4 sites=192` and the base's `load side_by_side=off`; the ids kept a round
+  are read beside the rate, for the texts may part
+decide-in: the lever keeps its unset value, on; the default width on the four prompts and the IQ2_XS file follow in the same
+  lease, and the attention's projections take the same form next, after which a verify of 2 to 4 rows is the steps' bit for bit
+decide-below: one nsys window of the changed arm: the `_cols4` launches of the three products against the bench's times; where
+  they hold, what grew is the wait between launches, and where a type misses it goes back to the tile by the shared rule
+decide-above: the tile's launches cost more in the round than its rate says: the attention takes the same form at once

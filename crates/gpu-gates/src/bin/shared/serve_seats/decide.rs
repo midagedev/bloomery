@@ -48,8 +48,8 @@
 //! through [`Backbone::hidden`] (from a reset). `/props` carries the
 //! server's `engine` object, as every seat's (its version names the build's
 //! commit), and names the model and head file names, the quant (the GGUF's
-//! `general.file_type`, or the census of its tensor types when the file
-//! names none), the row and its routes. An unknown flag or a missing value
+//! `general.file_type` by llama.cpp's name for the number, or the census of
+//! its tensor types when the file names none), the row and its routes. An unknown flag or a missing value
 //! is refused by name; any other flag given twice takes its last value.
 //!
 //! Image input is a row's own (`Decision::takes_images`: Clef's) and needs an
@@ -512,7 +512,8 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
     Ok(a)
 }
 
-/// `llama_ftype`'s names for the values `general.file_type` takes.
+/// llama.cpp's names for the numbers `general.file_type` takes (`llama_ftype` in its `include/llama.h`,
+/// `LLAMA_FTYPE_MOSTLY_` left off).
 fn ftype_name(v: u64) -> Option<&'static str> {
     Some(match v {
         0 => "F32",
@@ -531,22 +532,51 @@ fn ftype_name(v: u64) -> Option<&'static str> {
         16 => "Q5_K_S",
         17 => "Q5_K_M",
         18 => "Q6_K",
+        19 => "IQ2_XXS",
+        20 => "IQ2_XS",
+        21 => "Q2_K_S",
+        22 => "IQ3_XS",
+        23 => "IQ3_XXS",
+        24 => "IQ1_S",
+        25 => "IQ4_NL",
+        26 => "IQ3_S",
+        27 => "IQ3_M",
+        28 => "IQ2_S",
+        29 => "IQ2_M",
         30 => "IQ4_XS",
+        31 => "IQ1_M",
         32 => "BF16",
+        36 => "TQ1_0",
+        37 => "TQ2_0",
+        38 => "MXFP4_MOE",
         39 => "NVFP4",
+        40 => "Q1_0",
+        41 => "Q2_0",
+        42 => "F8_E4M3",
         _ => return None,
     })
 }
 
-/// The quant word `/props` gives: `general.file_type`'s name (a value with
-/// no name is given as `file_type <n>`), else the census of the tensor
-/// types, `<type>×<count>` by type.
+/// What `/props` says of a file whose `general.file_type` is `v`: llama.cpp's name for the number, and
+/// `file_type <v>` for one it has none for. At 19 to 29 the number stands beside the name: a file mixed by
+/// another tool carries one of these for the type it is nearest to, so the name is the number's and
+/// can differ from the one the file goes by.
+fn file_type_word(v: u64) -> String {
+    match ftype_name(v) {
+        Some(name) if (19..=29).contains(&v) => format!("file_type {v} (llama.cpp's {name})"),
+        Some(name) => name.to_owned(),
+        None => format!("file_type {v}"),
+    }
+}
+
+/// The quant word `/props` gives: [`file_type_word`] of `general.file_type`, else the census of the
+/// tensor types, `<type>×<count>` by type.
 fn quant(split: &Split) -> String {
     if let Some(v) = split
         .value("general.file_type")
         .and_then(gguf::Value::as_unsigned)
     {
-        return ftype_name(v).map_or_else(|| format!("file_type {v}"), str::to_owned);
+        return file_type_word(v);
     }
     let mut census = BTreeMap::new();
     for (_, t) in split.iter_tensors() {
@@ -914,6 +944,34 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    /// A file type of 19 to 29 is told as the number with llama.cpp's name for it, a plain one by its
+    /// name, one without a name by the number. Mutants: the name alone at 19 (an IQ2_XS mix that
+    /// carries 19 reads as an IQ2_XXS file); 23 and 26 swapped; 40 and 41 swapped.
+    #[test]
+    fn a_file_type_is_llama_cpps_name_for_the_number() {
+        for (v, want) in [
+            (15, "Q4_K_M"),
+            (18, "Q6_K"),
+            (19, "file_type 19 (llama.cpp's IQ2_XXS)"),
+            (20, "file_type 20 (llama.cpp's IQ2_XS)"),
+            (23, "file_type 23 (llama.cpp's IQ3_XXS)"),
+            (26, "file_type 26 (llama.cpp's IQ3_S)"),
+            (29, "file_type 29 (llama.cpp's IQ2_M)"),
+            (30, "IQ4_XS"),
+            (31, "IQ1_M"),
+            (33, "file_type 33"),
+            (36, "TQ1_0"),
+            (37, "TQ2_0"),
+            (38, "MXFP4_MOE"),
+            (40, "Q1_0"),
+            (41, "Q2_0"),
+            (42, "F8_E4M3"),
+            (43, "file_type 43"),
+        ] {
+            assert_eq!(file_type_word(v), want);
+        }
+    }
 
     /// A model that notes when it is dropped.
     struct Witness(Arc<AtomicBool>);

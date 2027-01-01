@@ -8,7 +8,7 @@
 //! The card is sized so the fill leaves no slack: the Q8_0-head plan on a
 //! wide card fills part of the routed experts, and the card shrunk by its
 //! slack past the margin keeps that fill with exactly the margin left. A
-//! Q6_K head's walk adds its activation (`mtp_head_act_bytes`) beside the
+//! Q6_K head's walk adds its activation (`mtp_head_bytes`) beside the
 //! arena; on that card the fill must give an expert back for it.
 //!
 //! On one pool (GB10) the drafted plan counts the draft once on each side:
@@ -31,7 +31,7 @@ use model::arch::models::{
 use model::arch::qwen35moe::mtp::BorrowedHead;
 use model::arch::qwen35moe::place::{
     Experts, FileTensor, KvLayout, MtpInputs, PlanInputs, StoreRows, UBATCH_PLANNED,
-    mtp_head_act_bytes, mtp_tensors,
+    mtp_head_bytes, mtp_tensors,
 };
 use model::placement::workstation::{CONTEXT, GRANULE, MARGIN, SCRATCH};
 use model::placement::{
@@ -220,6 +220,7 @@ fn inputs() -> PlanInputs {
             experts: EXPERTS,
             experts_used: 10,
             bf16_words: |_| false,
+            dense_slab: None,
         },
         spec,
         kv,
@@ -383,7 +384,9 @@ fn a_drafted_card_plan_keeps_its_bound_at_any_slack() {
     let inputs = inputs();
     let levers = PlanLevers::default();
     let (q8, q6) = (mtp(BorrowedHead::Q8_0), mtp(BorrowedHead::Q6K));
-    assert_eq!(mtp_head_act_bytes(BorrowedHead::Q6K, 2560), 68_736);
+    let full = |head| mtp_head_bytes(head, &HeadSet::Full, (2560, 248_320));
+    assert_eq!(full(BorrowedHead::Q6K), 68_736);
+    assert_eq!(full(BorrowedHead::Q8_0), 0);
     for slots in [1, 2] {
         let wide = machine(WIDE);
         let at = inputs

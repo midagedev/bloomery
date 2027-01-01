@@ -1,0 +1,20 @@
+# The prompt rate of a low-bit Qwen3.8-27B file with its long units' matrices read as NVFP4 made on the card (BLOOMERY_PASS_WEIGHTS=fp4) against the file's
+# values. Arms, one binary: file = BLOOMERY_PASS_WEIGHTS=file, fp4 = BLOOMERY_PASS_WEIGHTS=fp4.
+# Decomposition of 4,096 ids as one unit of 4,096 rows, 48 delta and 16 attention layers [derived; the products' rates are Glimmer's NVFP4 folder's,
+#   measured: gate and up 306, down 251, projections 249 TMAC/s]: gate and up 46.7 T in 153 ms, down 23.4 T in 93, projections 29.6 T in 119; the
+#   re-encoding of 24.3 G values once, 25 ms; everything that is no product (the delta scans, the conv, the flash, norms and joins) 100 to 214 ms, the
+#   upper end from the walk of 2,286 tok/s less its products by the old kernels' rates. 490 to 604 ms: 6,800 to 8,350 tok/s. The file's arm read 3,010.
+# Resources of a unit: the card's SMs all of it, the host one submission a launch under it, no NVMe, PCIe the ids.
+kind: ab
+question: what does the NVFP4 twin of a low-bit prompt pass give the Qwen3.8-27B at 8,192 ids?
+term: prompt tok/s @ n=8192 (timings.prompt_per_second), RTX 5090, Qwen3.8-27B GSQ-RCO IQ3_XXS, greedy, no draft, serving-default ctx; beside it 100, 512,
+  2048 and 4096 ids and the decode rate over 128 tokens
+unit: %
+predict: 120..180
+rounds: 3
+sd: 0.6 % AGENTS.md's ruler, the default; the arms' scatter is read off the rows
+condition: the lease held with this card, the card empty before; the binary started once before the lease so no kernel compile falls in a row; every request
+  answers with prompt_n = D and cache_n 0; both arms print the same plan, context and ubatch and their own pass_weights; the rounds' order rotates
+decide-in: with gsqtwin27-kld.card inside its rule the unset word becomes fp4 here too
+decide-below: an nsys trace of one unit: the launches that are no product (gdn_*, the flash) over 214 ms are the next lever, else the products' rate
+decide-above: check that both arms walked the whole prompt (prompt_n) before quoting a gain

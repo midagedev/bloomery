@@ -1,0 +1,22 @@
+# fnext-eager: Qwen3.8-Flash-Next under the eager residency rule (a plan every pass, flips live at the next one, every
+# row that ran counted, counts kept between chats) against mid-p0-s1.
+# [derived] replay of the model's own routes, 13,232 card experts: 93.5 to 94.6 % of the picks on the card against 87.7
+# to 88.7, 65 to 92 host picks a pass against 137 to 174, 13 to 19 flips a pass against 6 to 7. Measured on the logged
+# rounds: a host pick costs the round 10 to 12 us and a flip 11 to 17. So 0.8 to 0.9 ms of an 11.4 to 11.7 ms round.
+# The replay read 0.5 to 1.2 points above the card's own census for the rules both have run.
+kind: ab
+question: does the eager rule's hit rate reach the answer's speed on Qwen3.8-Flash-Next IQ3_XXS with DFlash 2?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, the four prompts of the baselines behind the ten warm-up
+  chats, bloomery-serve, RTX 5090; changed arm BLOOMERY_RESIDENCY unset, base arm BLOOMERY_RESIDENCY=mid-p0-s1, one
+  binary
+unit: %
+predict: 4..11
+rounds: 2
+condition: one lease, the 5090 alone; the changed arm's load prints residency unset residency=eager-p0-s1 and both
+  arms the same card_experts; in every residency pass line of the changed arm wait_us is under 100 but for 1 in 100;
+  the texts may part where an expert moved between card and host
+decide-in: keep eager as Flash-Next's unset word and try the lever on the other host-tier families
+decide-below: read the census first. Under 92 % on the last eight requests the replay's turned-down rows are wrong:
+  set the rule to count kept rows and read again. At 92 % or more the flips cost more than 17 us each: read late,
+  wait_us and host_serve_us by flips made, and run a cap of 24 (it gives back 0.4 to 0.6 points)
+decide-above: the host picks were under-priced: take the room the plan leaves before the host kernels

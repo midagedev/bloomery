@@ -547,13 +547,14 @@ pub static ROWS: &[ArchRow] = &[
         })),
     },
     ArchRow {
-        // Mistral 5 (NemoChonk Nano): a checkpoint folder the card body (`crates/gpu-mistral5`) opens
-        // through `model_hf::folder`; its reader builds the description and the roles a plan reads
-        // (`mistral5::place`). No coverage table names its features yet.
+        // Mistral 5 (NemoChonk Nano): the card body (`crates/gpu-mistral5`) opens a checkpoint folder
+        // through `model_hf::folder` and llama.cpp's `nemochonk` file through `gguf::Split::open`,
+        // which gives it as the folder's header; the reader builds the description and the roles a
+        // plan reads (`mistral5::place`). No coverage table names its features yet.
         arch: Some(Arch::Mistral5),
-        names: &["mistral5"],
+        names: &[mistral5::ARCH, gguf::arch::nemochonk::ARCH],
         read: Some(mistral5::spec::read),
-        draft: None,
+        draft: Some(draft::mistral5_usable),
         coverage: None,
         fixture: None,
     },
@@ -1059,6 +1060,7 @@ mod tests {
     // PIN(2026-11-16): the qwen35 body's row gained the in-file rule, so its canonical name joins
     // the list.
     // PIN(2026-12-26): "bailingmoe3" joins with its DSpark draft's rule.
+    // PIN(2026-12-31): "mistral5" joins with the rule of its next-token block's own file.
     #[test]
     fn the_draft_rules_are_the_old_tables_keys() {
         let with: Vec<&str> = ROWS
@@ -1068,7 +1070,14 @@ mod tests {
             .collect();
         assert_eq!(
             with,
-            ["qwen4exp", "qwen35moe", "qwen35", "mimo2", "bailingmoe3"]
+            [
+                "qwen4exp",
+                "qwen35moe",
+                "qwen35",
+                "mimo2",
+                "mistral5",
+                "bailingmoe3"
+            ]
         );
         assert!(row_of("llama").is_some_and(|r| r.read.is_some() && r.draft.is_none()));
         assert!(row_of("llama4").is_none());

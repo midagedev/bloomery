@@ -15,7 +15,7 @@ use gguf::Split;
 
 use super::hparams::{Hparams, Variant};
 use crate::arch::classify::{Counts, block_role_with_nextn, block_stem, classify_with};
-use crate::placement::{ModelTensors, PlacementError, Role};
+use crate::placement::{ModelTensor, ModelTensors, PlacementError, Role, SlabPlace, SlabRule};
 
 /// The role of a stem qwen35moe and qwen35 share: the GDN layers' mixer, the
 /// GQA layers' mixer, the post-attention (pre-FFN) norm.
@@ -184,6 +184,43 @@ fn role(name: &str, hp: &Hparams) -> Option<(Role, Option<usize>)> {
     )
 }
 
+/// What the qwen4exp body makes of each dense tensor after a placed load (`Body38`'s derived
+/// weights): a layer's router rows and its shared expert's gate row become one stack, its β and
+/// α one stack, and a merged tensor is split in two and freed. The lookup reads the token
+/// embedding's rows wherever the card can address them, so the table may stay on the host. Every
+/// other one stays as loaded.
+fn exp_dense(t: &ModelTensor) -> SlabPlace {
+    if t.role == Role::TokenEmbedding {
+        return SlabPlace::Yields;
+    }
+    exp_dense_tied(t)
+}
+
+/// [`exp_dense`] of a file whose head is the token embedding, which the head's matrix product
+/// reads whole: the table stays on its card.
+fn exp_dense_tied(t: &ModelTensor) -> SlabPlace {
+    match block_stem(&t.name, usize::MAX).map(|(_, stem)| stem) {
+        Some("ffn_gate_inp.weight") => SlabPlace::Part { joint: 0, at: 0 },
+        Some("ffn_gate_inp_shexp.weight") => SlabPlace::Part { joint: 0, at: 1 },
+        Some("ssm_beta.weight") => SlabPlace::Part { joint: 1, at: 0 },
+        Some("ssm_alpha.weight") => SlabPlace::Part { joint: 1, at: 1 },
+        Some(
+            "attn_qkv_gate.weight" | "hc_attn_down_inject.weight" | "hc_ffn_down_inject.weight",
+        ) => SlabPlace::Freed,
+        _ => SlabPlace::Resident,
+    }
+}
+
+/// The qwen4exp body's answer for a file of `tensors`: a file with no head of its own keeps its
+/// token embedding on the card.
+fn exp_dense_rule(tensors: &[ModelTensor]) -> SlabRule {
+    if tensors.iter().any(|t| t.name == super::names::output()) {
+        exp_dense
+    } else {
+        exp_dense_tied
+    }
+}
+
 /// Every tensor of `split` with its role and header facts.
 pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementError> {
     // The per-layer embedding table reads a row per PLE head, a count only
@@ -210,8 +247,9 @@ pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementEr
     // every layer; otherwise both are widened before joining. Every other one
     // (the convs, the injects, the parts of its joined beta/alpha stack) is
     // read as f32 values;
-    // Qwen3.5's body reads only its embedding in its words (a checkpoint folder's table as stored).
-    const WORDS: fn(&crate::placement::ModelTensor) -> bool = |t| {
+    // Qwen3.5's body reads its embedding (a checkpoint folder's table as stored) and a delta layer's
+    // beta and alpha, two sites of its own, in their words.
+    const WORDS: fn(&ModelTensor) -> bool = |t| {
         let stem = block_stem(&t.name, usize::MAX).map_or(t.name.as_str(), |(_, stem)| stem);
         matches!(
             stem,
@@ -261,7 +299,37 @@ pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementEr
         (Variant::Qwen4Exp, false) => |t| {
             WORDS(t) && t.role != Role::Router && !t.name.ends_with(".ffn_gate_inp_shexp.weight")
         },
-        _ => |t| t.name == "token_embd.weight",
+        _ => |t| {
+            t.name == "token_embd.weight"
+                || t.name.ends_with(".ssm_beta.weight")
+                || t.name.ends_with(".ssm_alpha.weight")
+        },
     };
+    model.dense_slab = (hp.variant == Variant::Qwen4Exp).then(|| exp_dense_rule(&model.tensors));
     Ok(model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The token embedding may be read on the host, but not where it is the head as well.
+    #[test]
+    fn a_tied_head_keeps_the_embedding_on_the_card() {
+        let tensor = |name: String, role| ModelTensor {
+            name,
+            shard: 0,
+            layer: None,
+            role,
+            ty: gguf::GgmlType::Q8_0,
+            dims: vec![32, 4],
+            file_bytes: 4 * 34,
+            gathered_rows: (role == Role::TokenEmbedding).then_some(1),
+        };
+        let table = tensor(super::super::names::token_embd(), Role::TokenEmbedding);
+        let head = tensor(super::super::names::output(), Role::Head);
+        let seat = |tensors: &[ModelTensor]| exp_dense_rule(tensors)(&table);
+        assert_eq!(seat(&[table.clone(), head]), SlabPlace::Yields);
+        assert_eq!(seat(std::slice::from_ref(&table)), SlabPlace::Resident);
+    }
 }

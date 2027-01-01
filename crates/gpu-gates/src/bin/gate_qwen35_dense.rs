@@ -10,13 +10,45 @@
 //!
 //! The fixture tier's model is the NVFP4 cut of `nvidia/Qwen3.8-27B-NVFP4` (`tools/fixture-cuts/qwen38nv.json`: layers 0 to
 //! 3, a folder in its stored bits) and its GGUF twin, which mainline's converter makes of the cut (`tools/ref/models/
-//! qwen38nv.sh`); the twin is the file mainline reads, as it reads no folder and ik reads no NVFP4. Three fixture-oracle
+//! qwen38nv.sh`); the twin is the file mainline reads, as it reads no folder and ik reads no NVFP4. Four fixture-oracle
 //! clauses (module `nv`) hold that route: G3, ours on the twin against mainline's forced-logits rows, within bands that are
 //! multiples of the oracle's own CPU floor; G4, ours on the folder with its FP8 projections read as Q8_0 equal bit for bit
 //! to ours on the twin, which is the folder map's bytes held to the converter's; G5, ours on the folder as a server opens
 //! it, which on a card with FP8 products keeps those projections as FP8, against ours on the twin within a derived band,
-//! and bit for bit on any other. Clauses (a) to (f) run on the real file in the real tier only (the
+//! and bit for bit on any other; G6, ours on the twin with its attention on the tensor-core pass of two rows a block
+//! (`BLOOMERY_QWEN35_FLASH=rows`), within G3's bands of mainline and a pass of five rows its five steps. Clauses (a) to (f) run on the real file in the real tier only (the
 //! family's rotation schedules them); the fixture tier holds no run of them on any file.
+//!
+//! The twin clauses (module `twin`, real tier, `--only t` alone) hold the prompt pass that reads each low-bit matrix as NVFP4
+//! made on the card (`BLOOMERY_PASS_WEIGHTS=fp4`), and the two words that round one side alone (`fp4-weights`, `fp4-rows`), against the same file's load on its own values. They read no reference set,
+//! so they run on any low-bit file of the family by its path. `t_short_is_file`: a prompt under a twin's least rows and the steps after
+//! it, bit for bit. `t_block_is_file`: a first, a middle and the last layer's dense block over more rows than that, within
+//! [`twin::TWIN_BAND`]. `t_long_moves`: a long prompt's last row differs from the file's (the arm ran), within the distance of
+//! two unrelated rows; what it costs in quality is `docs/cards/gsqtwin27-kld.card`'s to say. Three clauses, under `fp4` alone, hold
+//! the choice by where the prompt ends ([`TWIN_ALL_TO`](bloomery_gpu::arch::qwen3moe::TWIN_ALL_TO)), on the same long prompt told an
+//! end. `t_end_picks_sites`: told to end at that position it reads every twin and its last row is the untold call's, bit for
+//! bit; told one further it reads none of a delta layer's sites nor an attention layer's k and v, and its row is another.
+//! `t_parts_are_the_call`: under either end the prompt cut into two calls, each told the prompt's end, leaves the one call's row, bit
+//! for bit. `t_end_is_one_prompts`: the next call, told nothing and with no reset, reads every twin again. On a build with no native FP4 product
+//! the word is refused by name (`t_refused`). Mutants: `stand_twin` by the call's own end (`prompt_end` answering `pos0 + n`:
+//! `t_end_picks_sites` reads every site under the longer end); `late_sites` without `ssm_out` (the same clause's count); the told end kept
+//! past its call (`self.told` in place of its `take`: `t_end_is_one_prompts`); `Wide::twin` never hung (`hang_twin` without its assignment: `t_block_is_file`
+//! reads 0 and `t_long_moves` is red); the up's planes in the gate's slot (`twin_sites` adding every site to the first list: the
+//! first long unit is refused by name); the FFN norm's rows quantized for the file's types (`ffn_front` with `n.gate_ty`: the
+//! same).
+//!
+//! The side-by-side clauses (module `side`, real tier, `--only s` alone) hold the dense blocks' products that read a pass of two
+//! to four rows side by side (`bloomery_gpu::cols4`), on any file of the family by its path, with no reference set and every other
+//! site of a pass on its own gemv (no BF16 tile). `s_sites`: the FFN matrices of a type read so, counted off the file's header by the
+//! fewest rows each is (`narrow::beside_from`: three for IQ2_XS, two for the others), are some, and the numbers the load reports in
+//! the line a server prints. `s_rows_launch`: a captured pass of two, three and four rows launches as many as are read so at its
+//! count. `s_rows_are_steps`: two such passes, one behind the other, leave each row's logits and token and every layer's store bit for
+//! bit as the same ids step by step: a row's codes, sums and scales are the ones its step quantizes, and its terms are added in its
+//! step's order. Mutants: two columns swapped where the entries store them (`cols4::eight`), and the block a column's codes are
+//! written to off by one inside its bank (`cols4::seat`): `s_rows_are_steps` is red at every width, its stores from the layer behind
+//! the first block read so on, never layer 0's, which are written before any FFN; `site_gemv_on` taking the form by its type's list
+//! whatever the rows: `s_rows_launch` at two rows counts more than the header on a file with an IQ2_XS gate beside an up of another
+//! type. A pass of up to four rows holds one bank, so no clause here reaches the second's place.
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {
@@ -54,6 +86,14 @@ mod qwen3_folder;
 #[cfg(feature = "gpu")]
 #[path = "shared/dense_e2e.rs"]
 mod dense_e2e;
+
+#[cfg(feature = "gpu")]
+#[path = "shared/qwen3moe_place.rs"]
+#[allow(
+    dead_code,
+    reason = "the gate reads the load line of the products that read rows side by side; the planner serves the CLI and the seats"
+)]
+mod q3place;
 
 #[cfg(feature = "gpu")]
 mod gate {
@@ -101,8 +141,8 @@ mod gate {
     /// sets or the twin moved, not the engine.
     const OTHER_ROWS: [usize; 2] = [20, 17];
 
-    /// The Qwen3.8-27B's row: the scalar flash (the file's group of 6 runs the pairs' pass, which has no tensor-core
-    /// form).
+    /// The Qwen3.8-27B's row: the scalar flash (the file's group of 6 opens on the pairs' pass; its tensor-core pass is
+    /// the fixture tier's G6).
     const ROW: Row = Row {
         gate: "gate_qwen35_dense",
         model: MODEL,
@@ -122,12 +162,419 @@ mod gate {
     /// The real tier runs the real file's clauses and leaves the cut's to the fixture tier by name; the fixture tier runs
     /// the cut's.
     pub fn run() -> Result<(), GateError> {
+        let only = std::env::args().skip_while(|a| a != "--only").nth(1);
         match Tier::from_env()? {
+            Tier::Real if only.as_deref() == Some("t") => super::twin::run(),
+            Tier::Real if only.as_deref() == Some("s") => super::side::run(),
             Tier::Real => {
                 dense_e2e::run::<Qwen38d>(&ROW)?;
+                if only.is_none() {
+                    super::twin::run()?;
+                    super::side::run()?;
+                }
                 super::nv::declare()
             }
             Tier::Fixture => super::nv::run(),
+        }
+    }
+}
+
+/// The module doc's twin clauses.
+#[cfg(feature = "gpu")]
+mod twin {
+    use super::q35_clauses::lcg_ids;
+    use bloomery_gpu::arch::qwen3moe::{Body35, Open35, Qwen35moeModel, TWIN_ALL_TO};
+    use bloomery_gpu::kv_format::KvQ8;
+    use bloomery_gpu::model::StepMode;
+    use bloomery_gpu_gates::rel::rel;
+    use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path, verdict};
+    use bloomery_levers::PassWeights;
+    use std::path::Path;
+
+    /// The distance of a dense block's rows between the two loads. [derived, no reading yet] The body gate of Muse Glimmer's
+    /// `TWIN_BAND`: 0.23 to 0.28 on simulated blocks of random low-bit matrices, past 1 for a block that reads another matrix.
+    pub(super) const TWIN_BAND: f64 = 0.4;
+    /// What a block with four bits on either side is past. [derived, no reading yet] The same gate's `ROUNDED_LEAST`.
+    const ROUNDED_LEAST: f64 = 0.03;
+    /// The rows of the block clause and the ids of the long prompt, no multiple of a tile or a block, and a prompt under a
+    /// twin's least rows; steps after each.
+    const LONG: usize = 1_333;
+    const SHORT: usize = 100;
+    const STEPS: usize = 4;
+    /// Where the long prompt is cut in two.
+    const CUT: usize = 700;
+
+    /// What one load leaves: the short prompt's rows and its steps', the blocks' own outputs by layer, the long
+    /// prompt's last row, and under [`PassWeights::Fp4`] what it leaves told an end.
+    struct Side {
+        short: Vec<Vec<f32>>,
+        blocks: Vec<(usize, Vec<f32>)>,
+        long: Vec<f32>,
+        ends: Option<Ends>,
+    }
+
+    /// The long prompt's last row in one call and in two, and the sites the calls read of all the load can.
+    struct Told {
+        whole: Vec<f32>,
+        parts: Vec<f32>,
+        reads: [(usize, usize); 2],
+    }
+
+    /// The long prompt told to end at [`TWIN_ALL_TO`] and one position further, the sites it reads told nothing after that, and
+    /// those of the load whose rounding a longer prompt does not carry, by the file's names and types.
+    struct Ends {
+        near: Told,
+        far: Told,
+        after: (usize, usize),
+        late: usize,
+    }
+
+    /// `ids` from position 0 in calls cut at `cuts`, each told that the prompt ends at `end`: the last row, and the sites the
+    /// last call read.
+    fn told(
+        m: &mut Qwen35moeModel,
+        ids: &[u32],
+        cuts: &[usize],
+        end: u32,
+    ) -> Result<(Vec<f32>, (usize, usize)), GateError> {
+        m.reset()?;
+        let mut from = 0;
+        for &to in cuts.iter().chain([&ids.len()]) {
+            m.prompt_ends(end)?;
+            <Body35 as app::Prompt>::prompt(m, &ids[from..to])?;
+            from = to;
+        }
+        Ok((m.logits()?, reads(m)?))
+    }
+
+    fn reads(m: &Qwen35moeModel) -> Result<(usize, usize), GateError> {
+        Ok(m.twin_reads()?.ok_or("a load on fp4 with no twin")?)
+    }
+
+    fn ends(m: &mut Qwen35moeModel, ids: &[u32], late: usize) -> Result<Ends, GateError> {
+        let mut at = |end| -> Result<Told, GateError> {
+            let (whole, one) = told(m, ids, &[], end)?;
+            let (parts, two) = told(m, ids, &[CUT], end)?;
+            Ok(Told {
+                whole,
+                parts,
+                reads: [one, two],
+            })
+        };
+        let (near, far) = (at(TWIN_ALL_TO)?, at(TWIN_ALL_TO + 1)?);
+        // Behind the told prompt and with no reset, which would drop a told end that the call left standing.
+        <Body35 as app::Prompt>::prompt(m, &ids[..CUT])?;
+        Ok(Ends {
+            near,
+            far,
+            after: reads(m)?,
+            late,
+        })
+    }
+
+    fn side(path: &Path, weights: PassWeights) -> Result<Side, GateError> {
+        let o = Open35 {
+            ctx: 2 * LONG,
+            mma: false,
+            ubatch: LONG,
+            kv: KvQ8::F16,
+            media: false,
+            weights,
+        };
+        let (mut m, split) = super::qwen35_open::open_options(path, o, &|_| {})?;
+        let hidden = split
+            .find("blk.0.ffn_gate.weight")
+            .map(|(_, t)| t.dims[0] as usize)
+            .ok_or("the file holds no blk.0.ffn_gate.weight")?;
+        let layers = m.layers().len();
+        let late = (0..layers)
+            .flat_map(|l| {
+                ["attn_qkv", "attn_gate", "ssm_out", "attn_k", "attn_v"]
+                    .map(|stem| format!("blk.{l}.{stem}.weight"))
+            })
+            .filter_map(|name| split.find(&name))
+            .filter(|(_, t)| t.ty != gguf::GgmlType::Q8_0)
+            .count();
+        drop(split);
+        m.set_mode(StepMode::Eager);
+        let ids = lcg_ids(LONG, m.n_vocab()?);
+        let mut tok = <Body35 as app::Prompt>::prompt(&mut m, &ids[..SHORT])?;
+        let mut short = vec![m.logits()?];
+        for _ in 0..STEPS {
+            tok = m.step(&[tok])?;
+            short.push(m.logits()?);
+        }
+        // Rows of independent values about 1 in size: the block norms its input, so their scale is not the clause's.
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let inp: Vec<f32> = (0..LONG * hidden)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+            })
+            .collect();
+        let mut blocks = Vec::new();
+        for l in [0, layers / 2, layers - 1] {
+            let out = m.ffn_rows_wide(l, &inp)?.l_out;
+            blocks.push((l, out.iter().zip(&inp).map(|(o, x)| o - x).collect()));
+        }
+        m.reset()?;
+        <Body35 as app::Prompt>::prompt(&mut m, &ids)?;
+        let long = m.logits()?;
+        let ends = match weights {
+            PassWeights::Fp4 => Some(ends(&mut m, &ids, late)?),
+            _ => None,
+        };
+        Ok(Side {
+            short,
+            blocks,
+            long,
+            ends,
+        })
+    }
+
+    pub fn run() -> Result<(), GateError> {
+        let path = ref_model_path()?;
+        println!("(t) the prompt pass over NVFP4 twins of {}", path.display());
+        if !bloomery_gpu::NATIVE_FP4 {
+            let said = side(&path, PassWeights::Fp4).err().map(|e| e.to_string());
+            let said = said.unwrap_or_default();
+            let ok = said.contains("BLOOMERY_PASS_WEIGHTS=fp4")
+                && said.contains("no native FP4 product");
+            println!("  t_refused: {said:?} {}", verdict(ok));
+            return if ok { Ok(()) } else { Err(checks_failed()) };
+        }
+        let file = side(&path, PassWeights::File)?;
+        let bits = |a: &[f32], b: &[f32]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        let mut ok = true;
+        for word in [
+            PassWeights::Fp4,
+            PassWeights::Fp4Weights,
+            PassWeights::Fp4Rows,
+        ] {
+            println!(" {}:", word.as_str());
+            let twin = side(&path, word)?;
+            let same = (file.short.iter().zip(&twin.short))
+                .filter(|(a, b)| bits(a, b))
+                .count();
+            let short = same == STEPS + 1;
+            println!(
+                "  t_short_is_file: {same}/{} rows of a prompt of {SHORT} ids and its steps bit for bit {}",
+                STEPS + 1,
+                verdict(short)
+            );
+            ok &= short;
+            for ((l, a), (_, b)) in file.blocks.iter().zip(&twin.blocks) {
+                let d = rel(b, a);
+                let block = d > ROUNDED_LEAST && d < TWIN_BAND;
+                println!(
+                    "  t_block_is_file: layer {l}, {LONG} rows, distance {d:.3e} (above {ROUNDED_LEAST:.1e}, band {TWIN_BAND:.1e}) {}",
+                    verdict(block)
+                );
+                ok &= block;
+            }
+            let d = rel(&twin.long, &file.long);
+            let long = d > 0.0 && d < 1.0;
+            println!(
+                "  t_long_moves: the last row of {LONG} ids, distance {d:.3e} (above 0, under 1) {}",
+                verdict(long)
+            );
+            ok &= long;
+            let Some(e) = &twin.ends else { continue };
+            let all = e.near.reads[0].1;
+            let picks = e.near.reads == [(all, all); 2]
+                && e.far.reads == [(all - e.late, all); 2]
+                && e.late > 0
+                && bits(&e.near.whole, &twin.long)
+                && !bits(&e.far.whole, &twin.long);
+            println!(
+                "  t_end_picks_sites: a prompt told to end at {TWIN_ALL_TO} reads {:?} of the twins, one further {:?} ({} of the \
+                 file's sites stay) {}",
+                e.near.reads,
+                e.far.reads,
+                e.late,
+                verdict(picks)
+            );
+            let parts = [&e.near, &e.far].map(|t| bits(&t.parts, &t.whole));
+            println!(
+                "  t_parts_are_the_call: cut at {CUT}, the one call's last row bit for bit under either end: {parts:?} {}",
+                verdict(parts == [true; 2])
+            );
+            let after = e.after == (all, all);
+            println!(
+                "  t_end_is_one_prompts: the next prompt, told nothing, reads {:?} {}",
+                e.after,
+                verdict(after)
+            );
+            ok &= picks && parts == [true; 2] && after;
+        }
+        if ok { Ok(()) } else { Err(checks_failed()) }
+    }
+}
+
+/// The module doc's side-by-side clauses.
+#[cfg(feature = "gpu")]
+mod side {
+    use super::q3place::side35;
+    use super::q35_clauses::{PathRun, decode_run, fresh, lcg_ids, same_run, stores};
+    use bloomery_gpu::arch::qwen3moe::{Open35, Qwen35moeModel};
+    use bloomery_gpu::kv_format::KvQ8;
+    use bloomery_gpu::model::StepMode;
+    use bloomery_gpu::quant_sel::ROWS_PER_BLOCK;
+    use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path, verdict};
+    use bloomery_levers::PassWeights;
+    use gguf::Split;
+    use model::placement::kernels::narrow;
+
+    const CTX: usize = 256;
+    /// The passes of each width, one behind the other: the second starts from what the first left.
+    const PASSES: usize = 2;
+    const WIDEST: usize = narrow::INTERLEAVED_COLS;
+
+    /// What the file's header says of its first `layers` dense blocks.
+    struct Header {
+        /// The fewest rows each matrix of a type read side by side reads so.
+        from: Vec<usize>,
+        /// The rows of the tallest matrix.
+        rows: usize,
+    }
+
+    impl Header {
+        /// The matrices a pass of `rows` rows reads its rows side by side at.
+        fn sites(&self, rows: usize) -> usize {
+            self.from.iter().filter(|&&from| rows >= from).count()
+        }
+
+        /// The line of a load that reads them so.
+        fn line(&self) -> String {
+            let mut line = "load side_by_side".to_owned();
+            for from in 2..=WIDEST {
+                let sites = self.from.iter().filter(|&&f| f == from).count();
+                if sites > 0 {
+                    line += &format!(" rows={from}..{WIDEST} sites={sites}");
+                }
+            }
+            line
+        }
+
+        fn of(split: &Split, layers: usize) -> Result<Header, GateError> {
+            let (mut from, mut rows) = (Vec::new(), 0);
+            for l in 0..layers {
+                for stem in ["ffn_gate", "ffn_up", "ffn_down"] {
+                    let name = format!("blk.{l}.{stem}.weight");
+                    let (_, t) = split
+                        .find(&name)
+                        .ok_or_else(|| format!("the file holds no {name}"))?;
+                    from.extend(narrow::beside_from(t.ty));
+                    rows = rows.max(usize::try_from(t.dims[1])?);
+                }
+            }
+            Ok(Header { from, rows })
+        }
+    }
+
+    /// The dense blocks' launches of a captured pass of `N` rows that read its rows side by side, at one matrix row a warp and
+    /// at two. The head may launch the same entries, over more blocks than any FFN matrix takes: its rows are the vocabulary's.
+    fn launched<const N: usize>(
+        m: &mut Qwen35moeModel,
+        file: &Header,
+    ) -> Result<[usize; 2], GateError> {
+        m.capture_rows::<N>()?;
+        let nodes = m.rows_graph_nodes::<N>()?;
+        let count = |end: &str| {
+            nodes
+                .iter()
+                .filter_map(|n| n.kernel.as_ref())
+                .filter(|k| k.name.ends_with(end) && !k.name.starts_with("quantize"))
+                .filter(|k| k.grid[0] as usize <= file.rows.div_ceil(ROWS_PER_BLOCK))
+                .count()
+        };
+        Ok(["_cols4", "_cols4_two"].map(count))
+    }
+
+    /// `ids` in passes of `N` rows from zero stores.
+    fn passes<const N: usize>(m: &mut Qwen35moeModel, ids: &[u32]) -> Result<PathRun, GateError> {
+        let (rows, rest) = ids.as_chunks::<N>();
+        if !rest.is_empty() {
+            return Err(format!("{} ids in passes of {N}", ids.len()).into());
+        }
+        fresh(m)?;
+        let (mut logits, mut tokens) = (Vec::new(), Vec::new());
+        for &pass in rows {
+            tokens.extend(m.step_rows::<N>(pass)?);
+            logits.extend(m.rows_logits::<N>()?);
+        }
+        Ok(PathRun {
+            logits,
+            tokens,
+            stores: stores(m)?,
+        })
+    }
+
+    fn width<const N: usize>(
+        m: &mut Qwen35moeModel,
+        file: &Header,
+        ids: &[u32],
+    ) -> Result<bool, GateError> {
+        let [one, two] = launched::<N>(m, file)?;
+        let sites = file.sites(N);
+        let launch = one + two == sites;
+        println!(
+            "  s_rows_launch: a pass of {N} rows reads them side by side in {} launches of its dense blocks ({one} at one matrix \
+             row a warp, {two} at two), the header {sites} {}",
+            one + two,
+            verdict(launch)
+        );
+        let ids = &ids[..PASSES * N];
+        let steps = decode_run(m, ids, false)?;
+        let got = passes::<N>(m, ids)?;
+        let label = format!(
+            "s_rows_are_steps, {PASSES} passes of {N} rows vs {} steps",
+            ids.len()
+        );
+        Ok(same_run(&label, &got, &steps) && launch)
+    }
+
+    pub fn run() -> Result<(), GateError> {
+        let path = ref_model_path()?;
+        println!(
+            "(s) two to four rows side by side in the dense blocks of {}",
+            path.display()
+        );
+        let o = Open35 {
+            ctx: CTX,
+            mma: false,
+            ubatch: CTX,
+            kv: KvQ8::F16,
+            media: false,
+            weights: PassWeights::File,
+        };
+        let (mut m, split) = super::qwen35_open::open_options(&path, o, &|_| {})?;
+        let file = Header::of(&split, m.layers().len())?;
+        drop(split);
+        // As the load leaves it, said: on the tile a row is not its step's bit for bit, and no clause here is of it.
+        m.set_tile(None)?;
+        m.set_mode(StepMode::Graph);
+        let line = side35(&m)?.ok_or("a trunk with no line for its dense blocks")?;
+        let (said, all) = (file.line(), file.sites(WIDEST));
+        let sites = all > 0 && line == said && m.side_sites(WIDEST)? == all;
+        println!(
+            "  s_sites: {line:?}, the header {said:?}, {all} in all {}",
+            verdict(sites)
+        );
+        let ids = lcg_ids(PASSES * WIDEST, m.n_vocab()?);
+        let widths = [
+            width::<2>(&mut m, &file, &ids)?,
+            width::<3>(&mut m, &file, &ids)?,
+            width::<4>(&mut m, &file, &ids)?,
+        ];
+        if sites && widths == [true; 3] {
+            Ok(())
+        } else {
+            Err(checks_failed())
         }
     }
 }
@@ -154,7 +601,8 @@ mod nv {
     const G3: &str = "g3_twin_against_mainline";
     const G4: &str = "g4_folder_is_twin";
     const G5: &str = "g5_served_folder_against_twin";
-    const DECLARED: usize = 3;
+    const G6: &str = "g6_row_flash_against_mainline";
+    const DECLARED: usize = 4;
 
     /// The cache both clauses load with: the sets' context (a 4,096-id prompt and 31 forced steps fit) at the real
     /// file's gate ubatch, f16 K/V, the scalar flash (the model's group of 6 query heads runs the pairs' pass).
@@ -215,12 +663,13 @@ mod nv {
             ubatch: U_GATE,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         }
     }
 
     /// The real tier leaves the clauses to the fixture tier, each a [`tier::FIXTURE_ONLY`] line the batch counts.
     pub fn declare() -> Result<(), GateError> {
-        for clause in [G3, G4, G5] {
+        for clause in [G3, G4, G5, G6] {
             tier::run_clause(clause, Tag::FixtureOracle)?;
         }
         tier::expect_fixture_oracle(GATE, DECLARED)?;
@@ -251,12 +700,12 @@ mod nv {
             )
             .into());
         }
-        // `--only g3|g4|g5` runs one clause (the FAIL-first mutants' loop); no flag runs all.
+        // `--only g3|g4|g5|g6` runs one clause (the FAIL-first mutants' loop); no flag runs all.
         let only = std::env::args().skip_while(|a| a != "--only").nth(1);
         if let Some(o) = &only
-            && !["g3", "g4", "g5"].contains(&o.as_str())
+            && !["g3", "g4", "g5", "g6"].contains(&o.as_str())
         {
-            return Err(format!("--only {o}: a clause is one of g3, g4, g5").into());
+            return Err(format!("--only {o}: a clause is one of g3, g4, g5, g6").into());
         }
         let want = |c: &str| only.as_deref().is_none_or(|o| o == c);
         let sets = [(NV_P64, 64usize), (NV_P4096, 4096usize)];
@@ -287,6 +736,9 @@ mod nv {
             within_budget("the served folder", &served, budget)?;
             ok &= g5(&served, &twin_side, sets)?;
         }
+        if want("g6") && tier::run_clause(G6, Tag::FixtureOracle)? {
+            ok &= g6(twin, sets)?;
+        }
         if only.is_none() {
             tier::expect_fixture_oracle(GATE, DECLARED)?;
         }
@@ -304,6 +756,14 @@ mod nv {
 
     fn load_twin(path: &Path) -> Result<Qwen35moeModel, GateError> {
         super::qwen35_open::open_options(path, options(), &|_| {}).map(|(m, _)| m)
+    }
+
+    /// The twin with its attention on the two-row tensor-core pass.
+    fn load_row_flash(path: &Path) -> Result<Qwen35moeModel, GateError> {
+        let mut m = load_twin(path)?;
+        let layers = m.set_row_flash(true)?;
+        println!("  attention layers on the two-row pass: {layers}");
+        Ok(m)
     }
 
     /// The checkpoint folder at `path` with every FP8 projection read as Q8_0, as the twin stores them.
@@ -432,6 +892,25 @@ mod nv {
             ok &= dense_e2e::oracle(ours, bands, (*name, *prompt), (set, cpu), i)?;
         }
         Ok(ok)
+    }
+
+    /// G6: the twin with its attention on the two-row tensor-core pass. A pass of five rows, which that pass takes as two
+    /// pairs and a row alone, leaves the logits, the tokens and the stores of its five steps bit for bit, eager and in the
+    /// graph; and both sets' rows are within G3's bands of mainline's. The queries' rounding to f16 is at
+    /// most 2^-11 of a value (4.9e-4), a twentieth of the least of those bands' terms: in quadrature it adds nothing.
+    fn g6(twin: &Path, sets: [(&str, usize); 2]) -> Result<bool, GateError> {
+        println!("(G6) the twin with its attention on the two-row pass");
+        let toks: Vec<u32> = NvForcedLogits::open(&data_dir().join(NV_P64))?
+            .prompt
+            .iter()
+            .take(5)
+            .copied()
+            .collect();
+        let paths = {
+            let mut m = load_row_flash(twin)?;
+            super::q35_clauses::paths(&mut m, &toks)?.0
+        };
+        Ok(g3(&run_side(twin, load_row_flash)?, sets)? && paths)
     }
 
     /// Where two runs of the same rows differ, bit for bit. A NaN in either reads as a difference unless both bit patterns

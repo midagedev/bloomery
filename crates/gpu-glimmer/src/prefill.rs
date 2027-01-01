@@ -64,15 +64,25 @@ pub fn prefill_mode(levers: &Levers) -> Result<PrefillMode, GpuError> {
     })
 }
 
-/// The prompt pass a load of `inputs` serves under `levers`: `BLOOMERY_PASS_ROWS` and `BLOOMERY_PASS_MLP`, each unset as
-/// [`PassShape::served`] says.
-pub fn pass_shape(levers: &Levers, inputs: &PlanInputs) -> Result<PassShape, GpuError> {
+/// The prompt pass a load of `inputs` serves under `levers`, and why an unset `BLOOMERY_PASS_WEIGHTS` reads the file's values,
+/// one word: `BLOOMERY_PASS_WEIGHTS`, `BLOOMERY_PASS_ROWS` and `BLOOMERY_PASS_MLP`, each unset as [`PassShape::settled`] says
+/// of a load `held` from NVFP4 or not.
+pub fn pass_shape(
+    levers: &Levers,
+    inputs: &PlanInputs,
+    held: Option<&'static str>,
+) -> Result<(PassShape, Option<&'static str>), GpuError> {
     let dense = levers.pass_mlp().map(|w| match w {
         PassMlp::Split => DenseArm::Split,
         PassMlp::Fused => DenseArm::Fused(BlockOrder::Rows),
         PassMlp::FusedTiles => DenseArm::Fused(BlockOrder::Tiles),
     });
-    PassShape::served(inputs, levers.pass_rows(), dense)
+    PassShape::settled(
+        inputs,
+        levers.pass_weights(),
+        (levers.pass_rows(), dense),
+        held,
+    )
 }
 
 /// `inputs` as a load that makes its prompt pass as `shape_of` says plans with ([`crate::pass::attach_shaped`]): that pass's

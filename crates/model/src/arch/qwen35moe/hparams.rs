@@ -1693,7 +1693,23 @@ pub(super) mod tests {
             .filter(|t| (read.tensors.bf16_words)(t))
             .map(|t| t.name.as_str())
             .collect();
-        assert_eq!(words, ["token_embd.weight"]);
+        // The embedding, and each delta layer's α and β.
+        let rates = (0..KINDS.len())
+            .filter(|l| {
+                let beta = super::super::names::ssm_beta(*l);
+                read.tensors.tensors.iter().any(|t| t.name == beta)
+            })
+            .flat_map(|l| {
+                [
+                    super::super::names::ssm_alpha(l),
+                    super::super::names::ssm_beta(l),
+                ]
+            });
+        let want: Vec<String> = std::iter::once("token_embd.weight".to_string())
+            .chain(rates)
+            .collect();
+        assert_eq!(words, want);
+        assert!(words.len() > 1, "the header holds a delta layer");
     }
 
     /// The chat surface is the family's on every variant the reader reads

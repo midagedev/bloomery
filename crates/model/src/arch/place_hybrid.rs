@@ -207,13 +207,19 @@ pub const fn ring_pass_bytes_in(
     forms: RingForms,
 ) -> usize {
     let slots = rows * n_used;
-    let routed = if half < slots { half } else { slots };
-    let zeros = if half == 1 { slots } else { 0 };
-    let route = 4 * (slots + 2 * (slots / GEMM_TILE_COLS + routed) + 2 + zeros);
     ring_act_bytes(rows, n, forms.gate_up32)
-        + 2 * 4 * slots * ff
         + ring_act_bytes(slots, ff, forms.down32)
-        + route
+        + route_pass_bytes(slots, ff, half)
+}
+
+/// Card bytes of a route GEMM pass over `slots` slots of a stack of `experts` beside the forms its
+/// stacks read: every slot's gate and up rows of `ff` f32 values each and the route table.
+#[must_use]
+pub const fn route_pass_bytes(slots: usize, ff: usize, experts: usize) -> usize {
+    let routed = if experts < slots { experts } else { slots };
+    let zeros = if experts == 1 { slots } else { 0 };
+    let route = 4 * (slots + 2 * (slots / GEMM_TILE_COLS + routed) + 2 + zeros);
+    2 * 4 * slots * ff + route
 }
 
 /// The card bytes a prompt call's expert stream takes beside the plan's terms
@@ -3831,7 +3837,7 @@ mod tests {
     /// A stack is card-routed when the common kernel table gives its type the entry this
     /// program's leg launches for its part, and not otherwise, for each body on the common leg
     /// ([`routed_rule`]): a Q6_K down is carded and a Q6_K gate or up is not; the 32-value downs
-    /// other families run (Q8_0 and IQ4_NL) and the types with no row (Q2_K, the floats) keep
+    /// other families run (Q8_0 and IQ4_NL) and the types with no row (the floats) keep
     /// their layer's experts on the host.
     // PIN(2026-10-11): card_runs now runs Q4_K/Q5_K through the common leg.
     // PIN(2026-10-11): the leg also runs IQ2_XS, IQ3_XXS and IQ4_XS (the raw-block entries of
@@ -3839,7 +3845,7 @@ mod tests {
     // PIN(2026-10-12): the leg also runs IQ3_S (`iq3_s_gate_up_sel`, `iq3_s_gemv_sel`), so it is
     // card-routed too.
     // PIN(2026-10-22): each part by its own arm. A Q6_K down (the leg's 128-value `_sel` launch)
-    // is on the card beside a gate and up the gate·up arm runs; Q6_K has no gate·up arm. The
+    // is on the card beside a gate and up the gate·up arm runs; the leg launches no Q6_K gate·up. The
     // 32-value downs (Q8_0, IQ4_NL) stay off: these bodies' leg buffers hold the 128-value form
     // alone. Mutants: the down arm read through `card_runs` (Q6_K's down is `None`); the down arm
     // read through `card_down_runs` (Q8_0's down is carded).
@@ -3869,17 +3875,20 @@ mod tests {
             GgmlType::IQ3_XXS,
             GgmlType::IQ3_S,
             GgmlType::IQ4_XS,
+            GgmlType::Q1_0,
+            // PIN(2026-12-31): Q2_K left the types with no row and Q3_K the downs with no gate·up
+            // (`q2_k_gate_up_sel`, `q2_k_gemv_sel`, `q3k_gate_up_sel`).
+            GgmlType::Q2_K,
+            GgmlType::Q3_K,
         ] {
             assert_eq!(arms(ty), (k, k), "{ty}");
         }
-        // PIN(2026-12-24): Q3_K with Q6_K, a down and no gate·up (`q3k_down_sel`).
-        for ty in [GgmlType::Q3_K, GgmlType::Q6_K] {
-            assert_eq!(arms(ty), (None, k), "{ty}");
-        }
+        assert_eq!(arms(GgmlType::Q6_K), (None, k), "a down and no gate·up");
+        // PIN(2026-12-31): Q2_0 with a gate·up (`q2_0_gate_up_sel`); its down is a 32-value one.
+        assert_eq!(arms(GgmlType::Q2_0), (k, None), "a gate·up and no down");
         for ty in [
             GgmlType::Q8_0,
             GgmlType::IQ4_NL,
-            GgmlType::Q2_K,
             GgmlType::F32,
             GgmlType::BF16,
         ] {
@@ -3962,6 +3971,7 @@ mod tests {
             experts: 8,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let planned = |types: &[(usize, GgmlType, GgmlType)]| {
             ring_forms_planned(&model(types), crate::arch::names::routed_stacks)

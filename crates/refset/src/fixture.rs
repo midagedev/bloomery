@@ -197,6 +197,15 @@ pub fn root() -> Result<String, RefError> {
     Ok(variant_root(&base?, selected()?.as_deref()))
 }
 
+/// The directory of the variant `tag` whatever variant is selected: `fixture-variants/<tag>` beside
+/// the fixture root. A gate that reads a variant beside its family's own fixture names it here.
+pub fn variant_dir(tag: &str) -> Result<String, RefError> {
+    Ok(variant_root(
+        &root_of(std::env::var_os(ROOT_ENV))?,
+        Some(tag),
+    ))
+}
+
 /// `base` for no variant, `<parent of base>/fixture-variants/<tag>` for one: the shell's
 /// `__fixture_root=${__fixture_root%/*}/fixture-variants/$FIXTURE_VARIANT`. The variants sit beside the
 /// fixture root because the box manifest keys every file under the root into every fixture-tier item.

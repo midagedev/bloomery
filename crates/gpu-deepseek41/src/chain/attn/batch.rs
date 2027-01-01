@@ -56,7 +56,7 @@ use bloomery_gpu::{ColGroups, FaultSink, Gpu, GpuError, Q8Act};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, sys};
 
 use super::*;
-use crate::dense::{Dense, Q3kHeadsGroupsArgs, RowsPart};
+use crate::dense::{Dense, Q3kHeadsGroupsArgs, Q5kHeadsGroupsArgs, RowsPart};
 use crate::params::ImageLayout;
 use crate::span::{span, span_mut};
 use bloomery_gpu::hc::{HcFn, HcFnArgs};
@@ -722,6 +722,20 @@ impl AttnChain {
             .try_for_each(|lp| LayerTensors::of(w, lp, &self.dims, &self.words.layout).map(drop))
     }
 
+    /// A tensor a layer whose projections a bulk pass runs in the default
+    /// launches, a chunk of eight rows at a time: the first that is in a format
+    /// the batch-wide ones do not read. Load-time only.
+    pub fn chunked_projections(&self, w: &Weights) -> Result<Vec<String>, GpuError> {
+        let mut by_chunk = Vec::new();
+        for lp in &self.plans {
+            let t = LayerTensors::of(w, lp, &self.dims, &self.words.layout)?;
+            if let Err(name) = WideWeights::of(&t, &self.dims) {
+                by_chunk.push(name(&lp.names).to_string());
+            }
+        }
+        Ok(by_chunk)
+    }
+
     /// The lengths of the batch-wide buffers for groups of `sets` batches of
     /// up to `tokens` positions; with `whole`, a bulk pass's group, the buffers
     /// of a sub-block's one attention launch too ([`AttnBatch::open_group`]).
@@ -988,7 +1002,7 @@ impl AttnChain {
         // The importance collector reads the sub-block launches' inputs.
         let wide = wide
             .filter(|_| full < n && bloomery_gpu::imatrix::collector().is_none())
-            .zip(WideWeights::of(&t, d));
+            .zip(WideWeights::of(&t, d).ok());
         // The chunks the sub-block launches below still have to run.
         let rest = if let Some((p, ww)) = wide {
             b.mark(stream, &mut ent)?;
@@ -2075,22 +2089,18 @@ fn sub_post(
             ))?;
         }
         Dense::Q5K(wa) => {
-            // A token a launch: the step's single-input block diagonal.
-            for c in sb.clone() {
-                let (o, m) = (cx.token(c) - cx.token(sb.start), cx.cuts[c].len());
-                for t_i in 0..m {
-                    let x = span(WHAT_BATCH, &b.y, (o + t_i) * q_w, q_w)?;
-                    let mut y =
-                        span_mut(WHAT_BATCH, &mut b.wo_a, (o + t_i) * span_rows, span_rows)?;
-                    ent.one(cx.k.dense.enqueue_q5k_heads(
-                        stream,
-                        wa,
-                        &x,
-                        (d.o_lora_rank, d.group_k),
-                        &mut y,
-                    ))?;
-                }
-            }
+            ent.one(cx.k.dense.enqueue_q5k_heads_groups(
+                stream,
+                Q5kHeadsGroupsArgs {
+                    w: wa,
+                    x: &b.y,
+                    rows_per_head: d.o_lora_rank,
+                    x_head_stride: d.group_k,
+                    x_col_stride: q_w,
+                    tokens,
+                    y: &mut b.wo_a,
+                },
+            ))?;
         }
         Dense::Mxfp8(wa) => {
             // A token a launch, as the step's.

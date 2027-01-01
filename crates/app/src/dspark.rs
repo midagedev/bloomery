@@ -30,11 +30,16 @@
 //! [`CardDspark::check_fault`] after the last append — and ends the run: no
 //! pass falls back to a plain step.
 
+use std::ops::Range;
 use std::sync::Arc;
 
+use bloomery_gpu::checkpoint::saved::SaveLane;
+use bloomery_gpu::checkpoint::sheet::Pages;
+use bloomery_gpu::draft_taps::CardTapsSink;
 use bloomery_gpu::dspark::ring::CUT_REACH;
-use bloomery_gpu::dspark::{DraftLayers, DraftMark, DsparkBody};
+use bloomery_gpu::dspark::{DraftContext, DraftLayers, DraftMark, DsparkBody};
 use bloomery_gpu::model::ChainBody;
+use bloomery_gpu::round_clock::Mark;
 use bloomery_gpu::{Gpu, GpuError};
 use cuda_core::CudaContext;
 use model::arch::dspark::DraftHeld;
@@ -84,6 +89,8 @@ pub struct CardDspark<L: DraftLayers> {
     target: Arc<CudaContext>,
     card: &'static str,
     shape: DsparkShape,
+    /// The most rows a verify of its proposals runs: the target's, or fewer ([`CardDspark::new_proposing`]).
+    verify_rows: usize,
     /// Fed rows waiting for a whole group, `L::APPEND_GROUP` rows at most.
     pending: Vec<f32>,
     /// Floats of one tapped row.
@@ -106,6 +113,23 @@ pub struct CardDspark<L: DraftLayers> {
     taken: usize,
 }
 
+impl<B: ChainBody> Session<B> {
+    /// [`TappedPrompt::prompt_tapped`](runtime::TappedPrompt::prompt_tapped)
+    /// with the tapped rows handed to `sink` on the card
+    /// ([`ChainBody::prompt_on_card`]); `None`, nothing run, for a body that
+    /// hands them over through the host alone.
+    fn prompt_on_card(
+        &mut self,
+        ids: &[u32],
+        window: usize,
+        sink: &mut CardTapsSink<'_>,
+    ) -> Result<Option<u32>, SessionError> {
+        self.idle("prompt_tapped")?;
+        let _busy = self.model.prompt_busy();
+        Ok(B::prompt_on_card(&mut self.model, ids, window, sink)?)
+    }
+}
+
 impl<L: DraftLayers> CardDspark<L> {
     /// The draft `body` on `gpu`, its card `card`, drafting for a target `B`
     /// whose context is `target` and whose verify pass runs
@@ -118,7 +142,7 @@ impl<L: DraftLayers> CardDspark<L> {
     /// from `shape`; the target's taps are set at the first prompt call. A head that can score a
     /// part of its vocabulary gets the leading list ([`Reach::new`]) here.
     pub fn new<B>(
-        mut body: DsparkBody<L>,
+        body: DsparkBody<L>,
         gpu: Gpu,
         target: Arc<CudaContext>,
         card: &'static str,
@@ -130,9 +154,30 @@ impl<L: DraftLayers> CardDspark<L> {
         B: ChainBody,
         Session<B>: Verify,
     {
+        let widest = <Session<B> as Verify>::MAX_ROWS.saturating_sub(1);
+        Self::new_proposing::<B>(body, gpu, target, (card, widest), shape, held, taken)
+    }
+
+    /// [`CardDspark::new`] for proposals of at most `widest` ids, where the draft's head reads fewer rows of
+    /// the block than the target verifies: every proposal and [`Draft::widest`] stop there, and the
+    /// refusals are those of a target that verifies `widest` + 1 rows.
+    pub fn new_proposing<B>(
+        mut body: DsparkBody<L>,
+        gpu: Gpu,
+        target: Arc<CudaContext>,
+        (card, widest): (&'static str, usize),
+        shape: DsparkShape,
+        held: DraftHeld,
+        taken: usize,
+    ) -> Result<CardDspark<L>, SessionError>
+    where
+        B: ChainBody,
+        Session<B>: Verify,
+    {
+        let verify_rows = <Session<B> as Verify>::MAX_ROWS.min(widest.saturating_add(1));
         refuse_proposal(
             &shape,
-            <Session<B> as Verify>::MAX_ROWS,
+            verify_rows,
             body.layers().block_rows().min(L::MAX_ROWS),
             body.head_rows(),
         )?;
@@ -154,6 +199,7 @@ impl<L: DraftLayers> CardDspark<L> {
             target,
             card,
             shape,
+            verify_rows,
             pending: Vec::with_capacity(L::APPEND_GROUP * tap),
             width: tap,
             follows: true,
@@ -265,27 +311,71 @@ impl<L: DraftLayers> CardDspark<L> {
         // Past the window, the rows a later cut needs before it (`ring::Positions::takes_back`).
         let past = if self.cuts { CUT_REACH } else { 0 };
         let keep = self.shape.window.map(|w| w + past);
-        let (window, width) = (keep.unwrap_or(ids.len()), self.width);
-        let next = t.prompt_tapped(ids, window, &mut |first, rows| {
-            self.skip_to(first)?;
-            rows.chunks_exact(width)
-                .try_for_each(|row| self.feed(row))?;
-            Ok(())
-        })?;
+        let window = keep.unwrap_or(ids.len());
+        let next = match self.prompt_on_card(t, ids, window)? {
+            Some(next) => next,
+            None => t.prompt_tapped(ids, window, &mut |first, rows| {
+                self.skip_to(first)?;
+                Ok(self.feed_rows(rows)?)
+            })?,
+        };
         self.flush()?;
         self.reach.took(ids);
         Ok(next)
     }
 
+    /// The prompt call with its last `window` positions' rows appended where they lie, behind each unit's walk on the card:
+    /// the host reads none of them and waits for no unit. `None`, and nothing run, for a target on another card or one that
+    /// hands them over through the host.
+    fn prompt_on_card<B: ChainBody>(
+        &mut self,
+        t: &mut Session<B>,
+        ids: &[u32],
+        window: usize,
+    ) -> Result<Option<u32>, SessionError> {
+        if self.gpu.context().cu_ctx() != self.target.cu_ctx() {
+            return Ok(None);
+        }
+        t.prompt_on_card(ids, window, &mut |first, mut taps| {
+            self.skip_to(first)?;
+            self.flush()?;
+            let (rows, _) = taps.shape();
+            let mut at = 0;
+            while at < rows {
+                let n = self.body.next_append(rows - at);
+                let run = taps.run(at, n)?;
+                self.on_card(|gpu, body| {
+                    let first = body.committed();
+                    body.append_card(gpu, first, run).map(|_| ())
+                })?;
+                at += n;
+            }
+            Ok(())
+        })
+    }
+
     /// The draft's context on the host where the draft follows its target, to go back to
-    /// ([`CardDspark::go_back`]); `None` for layers that keep no such copy. `last` is a mark of this
-    /// draft no longer wanted, whose pages this one takes.
-    pub fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError> {
+    /// ([`CardDspark::go_back`]), by [`DsparkBody::mark`]'s rule of `lane` and `pages`; `None` for layers
+    /// that take none back.
+    pub fn mark(
+        &mut self,
+        lane: Option<&SaveLane>,
+        pages: Vec<Pages>,
+    ) -> Result<Option<DraftMark>, GpuError> {
         if !self.follows {
             return Ok(None);
         }
         self.flush()?;
-        self.on_card(|gpu, body| body.mark(gpu, last))
+        self.on_card(|gpu, body| body.mark(gpu, lane, pages))
+    }
+
+    /// The context [`CardDspark::mark`] copies, for a save that copies it beside the target's rows.
+    pub fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError> {
+        if !self.follows {
+            return Ok(None);
+        }
+        self.flush()?;
+        Ok(self.body.context(&self.gpu))
     }
 
     /// Whether the draft where it stands can go back to `to` with its target.
@@ -348,6 +438,12 @@ impl<L: DraftLayers> CardDspark<L> {
             },
             self.committed()
         )))
+    }
+
+    /// The path a prompt's rows take into the draft, and the most rows one append of it holds ([`DsparkBody::append_path`]).
+    #[must_use]
+    pub fn append_path(&self) -> (&'static str, usize) {
+        self.body.append_path()
     }
 
     /// The card the draft runs on.
@@ -420,6 +516,26 @@ impl<L: DraftLayers> CardDspark<L> {
         Ok(())
     }
 
+    /// Append the rows a prompt call hands over: as many at once as the layers take, or queued a group at a time where they
+    /// take no more ([`DsparkBody::appends_wide`]).
+    fn feed_rows(&mut self, rows: &[f32]) -> Result<(), GpuError> {
+        let width = self.width;
+        if !self.body.appends_wide() {
+            return rows.chunks_exact(width).try_for_each(|row| self.feed(row));
+        }
+        self.flush()?;
+        self.on_card(|gpu, body| {
+            let mut rest = rows;
+            while !rest.is_empty() {
+                let (now, later) = rest.split_at(body.next_append(rest.len() / width) * width);
+                let first = body.committed();
+                body.append_as(gpu, first, now)?;
+                rest = later;
+            }
+            Ok(())
+        })
+    }
+
     /// Append the queued fed positions.
     fn flush(&mut self) -> Result<(), GpuError> {
         if self.pending.is_empty() {
@@ -432,11 +548,14 @@ impl<L: DraftLayers> CardDspark<L> {
         r
     }
 
-    /// Append the tapped rows of the next committed positions (whole rows).
+    /// Append the tapped rows of the next committed positions (whole rows), a group at a time.
     fn append(&mut self, rows: &[f32]) -> Result<(), GpuError> {
+        let group = L::APPEND_GROUP * self.width;
         self.on_card(|gpu, body| {
-            let first = body.committed();
-            body.append_as(gpu, first, rows).map(|_| ())
+            rows.chunks(group).try_for_each(|rows| {
+                let first = body.committed();
+                body.append_as(gpu, first, rows).map(|_| ())
+            })
         })
     }
 
@@ -487,6 +606,10 @@ where
     const WIDTH: usize = <Session<B> as Verify>::MAX_ROWS - 1;
     const TAPS: TapNeed = TapNeed::Layers;
 
+    fn widest(&self) -> usize {
+        self.verify_rows - 1
+    }
+
     /// The draft reset, then [`CardDspark::feed_call`].
     fn prompt(&mut self, t: &mut Session<B>, ids: &[u32]) -> Result<u32, SessionError> {
         self.restart()?;
@@ -519,19 +642,21 @@ where
         self.propose_with(t, last, out, p)
     }
 
-    /// Every row of the launched verify appended behind it, before the host knows which of them are kept: the card then has
-    /// the draft's append to run while the host reads the ids and picks. [`Draft::accept`] cuts the rows not kept. Only where
-    /// the target hands its rows over on this card and the layers can cut that far; else the append waits for `accept`.
+    /// The launched verify's first rows, one append's at most, appended behind it before the host knows which of them are kept:
+    /// the card then has the draft's append to run while the host reads the ids and picks. [`Draft::accept`] cuts the rows
+    /// not kept, or appends the kept ones past them. Only where the target hands its rows over on this card and the layers
+    /// can cut that far; else the append waits for `accept`.
     fn launched(&mut self, t: &mut Session<B>, rows: usize) -> Result<(), SessionError> {
         self.ahead = None;
-        if self.runs_ahead(rows) && self.append_taps(t, rows)? {
-            self.ahead = Some(rows);
+        let ahead = rows.min(L::APPEND_GROUP);
+        if self.runs_ahead(ahead) && self.append_taps(t, 0..ahead)? {
+            self.ahead = Some(ahead);
         }
         Ok(())
     }
 
-    /// The kept rows' taps appended, read before the rest is taken back; where the verify's rows were all appended behind it
-    /// ([`Draft::launched`]), the rest cut.
+    /// The kept rows' taps appended, read before the rest is taken back; where the verify's first rows were appended behind
+    /// it ([`Draft::launched`]), those not kept cut, or the kept ones past them appended.
     fn accept(
         &mut self,
         t: &mut Session<B>,
@@ -540,18 +665,22 @@ where
         accepted: usize,
     ) -> Result<(), SessionError> {
         self.reach.took(&rows[..accepted.min(rows.len())]);
-        if let Some(rows) = self.ahead.take() {
-            let past = rows.checked_sub(accepted).ok_or_else(|| {
-                SessionError::Refused(format!("{WHAT}: {accepted} rows kept of {rows}"))
-            })?;
+        if accepted > rows.len() {
+            return Err(SessionError::Refused(format!(
+                "{WHAT}: {accepted} rows kept of {}",
+                rows.len()
+            )));
+        }
+        let held = self.ahead.take().unwrap_or(0);
+        if let Some(past) = held.checked_sub(accepted) {
             let to = self.committed() - past as u32;
             return Ok(self.on_card(|_, body| body.cut(to))?);
         }
-        if self.append_taps(t, accepted)? {
+        if self.append_taps(t, held..accepted)? {
             return Ok(());
         }
         let rows = t.taps(accepted)?;
-        Ok(self.append(rows)?)
+        Ok(self.append(&rows[held * self.width..])?)
     }
 
     /// The step's one row appended: the tap of `last`'s position.
@@ -577,23 +706,26 @@ where
 }
 
 impl<L: DraftLayers> CardDspark<L> {
-    /// The tapped rows of the target's last pass, its first `rows`, appended where they lie; `false`, and nothing done, for a
-    /// target on another card or one that hands them over through the host.
+    /// The tapped rows `rows` of the target's last pass appended where they lie, a group at a time; `false`, and nothing done,
+    /// for a target on another card or one that hands them over through the host.
     fn append_taps<B: ChainBody>(
         &mut self,
         t: &mut Session<B>,
-        rows: usize,
+        rows: Range<usize>,
     ) -> Result<bool, SessionError> {
         if self.gpu.context().cu_ctx() != self.target.cu_ctx() {
             return Ok(false);
         }
-        let Some(taps) = B::card_taps(t.model_mut(), rows)? else {
-            return Ok(false);
-        };
-        self.on_card(|gpu, body| {
-            let first = body.committed();
-            body.append_card(gpu, first, taps).map(|_| ())
-        })?;
+        for at in rows.clone().step_by(L::APPEND_GROUP) {
+            let end = rows.end.min(at + L::APPEND_GROUP);
+            let Some(taps) = B::card_taps(t.model_mut(), end)? else {
+                return Ok(false);
+            };
+            self.on_card(|gpu, body| {
+                let first = body.committed();
+                body.append_card(gpu, first, taps.past(at)?).map(|_| ())
+            })?;
+        }
         Ok(true)
     }
 
@@ -604,10 +736,13 @@ impl<L: DraftLayers> CardDspark<L> {
     }
 
     /// [`Draft::propose`] and [`Draft::propose_p`]: the proposal the target's
-    /// verify holds, `p` empty for no probabilities.
+    /// verify holds, `p` empty for no probabilities. The target's next
+    /// residency boundary is made under the block, in the target's context,
+    /// when one is due ([`bloomery_gpu::GpuModel::boundary_under_draft`]): the block reads
+    /// the draft's own weights alone.
     fn propose_with<B>(
         &mut self,
-        t: &Session<B>,
+        t: &mut Session<B>,
         last: u32,
         out: &mut [u32],
         p: &mut [f32],
@@ -617,7 +752,7 @@ impl<L: DraftLayers> CardDspark<L> {
         Session<B>: Verify,
     {
         self.following(t.pos())?;
-        let width = self.shape.width(<Session<B> as Verify>::MAX_ROWS);
+        let width = self.shape.width(self.verify_rows);
         let pos = self.body.committed();
         let room = |have: usize| {
             SessionError::Refused(format!(
@@ -633,12 +768,21 @@ impl<L: DraftLayers> CardDspark<L> {
         };
         self.body.set_rows(self.reach.pick());
         let writes = self.reach.writes();
+        let target = Arc::clone(&self.target);
+        t.model().gpu().round_mark(Mark::Block)?;
         let n = self.on_card(|gpu, body| {
             writes
                 .into_iter()
                 .try_for_each(|w| body.write_list(gpu, w))?;
-            body.propose_as(gpu, pos, last, width, out, p)
+            body.propose_as_under(gpu, pos, last, width, out, p, || {
+                t.model().gpu().round_mark(Mark::Queued)?;
+                target.bind_to_thread()?;
+                let made = t.model_mut().boundary_under_draft();
+                gpu.context().bind_to_thread()?;
+                made
+            })
         })?;
+        t.model().gpu().round_mark(Mark::Drafted)?;
         Ok(before(&out[..n], &self.barred))
     }
 }

@@ -1,0 +1,18 @@
+# The one term the paper cannot fix: what a second bank of four rows costs a launch that reads and decodes its weights once.
+# One nsys trace of Qwen4-35B-A3B GSQ-RCO IQ3_XXS with a DFlash 2 draft, RTX 5090 [measured, us a launch, mean, beside what
+# overlaps it]: Q5_K at 2,048 rows of 4,096 values 17.35 over 5 to 8 rows (four passes of five at 8), 6.35 over 2 to 4, 6.15
+# at one; IQ4_XS 12.71 / 5.24 / 4.79; Q4_K 10.14 / 5.50 / 4.23; Q6_K 13.41 / 6.99.
+# [derived] a second bank is one more trip of the dot products and adds about 1.5 us (1.0 to 3.0), so Q5_K goes to 7.4 to 9.4
+# of 17.5 us, 0.42 to 0.53. Past 128 registers an SM holds 8 warps for the 12 it is given: about 0.65.
+kind: profile
+question: does a second bank of four rows cost a dense launch about 1.5 us, as the saving of an eight-row verify assumes?
+term: side_m8 / after_m8 mean us a launch, beside_q5k_2048x4096, RTX 5090 (just bench-picks --arm beside_)
+unit: ratio
+predict: 0.40..0.60
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and every
+  candidate's bits equal the one-column launches' (a mismatch ends the run)
+decide-in: the entries stand, a warp walking one matrix row or two by `pairs` in crates/gpu/src/cols4.rs
+decide-below: the second bank is cheaper than one trip: the saving of a pass is priced again and the head's list, which reads
+  its rows one after another, takes the same form next
+decide-above: read the entry's registers in the ptx-spill table: past 128, the two banks' dots go one after the other so that
+  one bank's columns are live; at or under it, count the launch's stall reasons before any change

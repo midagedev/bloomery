@@ -23,8 +23,8 @@ use super::gemm32::{
 use super::grouped::{GEMM_BM, GEMM_NT, GEMM_THREADS, VOTE_WORDS};
 use super::remap::remap_id;
 use super::route::{
-    GEMM_MAX_EXPERTS, NO_EXPERT, ROUTE_HIST, ROUTE_THREADS, ROUTE_WARPS, scan_parts, scan_word,
-    tile_parts, tile_word,
+    GEMM_MAX_EXPERTS, NO_EXPERT, ROUTE_HIST, ROUTE_THREADS, ROUTE_WARPS, even_tile,
+    one_expert_listed, scan_parts, scan_word, tile_parts, tile_word,
 };
 use super::{GEMM_BN, GEMM_SLOT_CAP};
 use crate::GpuError;
@@ -581,6 +581,117 @@ mod gemm32_kernels {
             wt: plane(qs, wd),
             mins: false,
             epi: plain,
+            params: (q, d, s, cols, tiles, n_tiles, n_experts, rows, blocks, steps, act_cols,
+                n_slots, max_tiles, slot_div, row_tiles, y),
+        );
+    }
+
+    /// [`gemm_q8_0p`] over a one-expert table cut into `max_tiles` equal tiles
+    /// (`even_tile`) instead of the table's own of 64 columns, for a matrix of
+    /// few rows (`narrow_tiles`): the same operands, outputs and bits.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs.len() >= n_experts * rows * 8 * blocks,
+            wd.len() >= n_experts * rows * blocks,
+            2 * steps >= blocks,
+            q.len() >= act_cols * 16 * steps,
+            d.len() >= act_cols * 2 * steps,
+            cols.len() >= n_slots,
+            32 * tiles.len() >= n_slots,
+            n_experts == 1,
+            n_slots <= 64 * max_tiles,
+            n_tiles.len() >= 2,
+            y.len() >= n_slots * rows
+        )
+    )]
+    pub fn gemm_q8_0p_even(
+        qs: &[u32],
+        wd: &[u16],
+        q: &[u32],
+        d: &[f32],
+        s: &[i32],
+        cols: &[u32],
+        tiles: &[u32],
+        n_tiles: &[u32],
+        n_experts: u32,
+        rows: u32,
+        blocks: u32,
+        steps: u32,
+        act_cols: u32,
+        n_slots: u32,
+        max_tiles: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        gemm32_block!(
+            wt: plane(qs, wd),
+            mins: false,
+            epi: plain,
+            tile: even,
+            params: (q, d, s, cols, tiles, n_tiles, n_experts, rows, blocks, steps, act_cols,
+                n_slots, max_tiles, slot_div, row_tiles, y),
+        );
+    }
+
+    /// [`gemm_q8_0p_even`] storing each output as its BF16 bits, the F32 output
+    /// rounded to nearest even (`ProductCell`), a refused slot's as a NaN.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs.len() >= n_experts * rows * 8 * blocks,
+            wd.len() >= n_experts * rows * blocks,
+            2 * steps >= blocks,
+            q.len() >= act_cols * 16 * steps,
+            d.len() >= act_cols * 2 * steps,
+            cols.len() >= n_slots,
+            32 * tiles.len() >= n_slots,
+            n_experts == 1,
+            n_slots <= 64 * max_tiles,
+            n_tiles.len() >= 2,
+            y.len() >= n_slots * rows
+        )
+    )]
+    pub fn gemm_q8_0p_even_bf16(
+        qs: &[u32],
+        wd: &[u16],
+        q: &[u32],
+        d: &[f32],
+        s: &[i32],
+        cols: &[u32],
+        tiles: &[u32],
+        n_tiles: &[u32],
+        n_experts: u32,
+        rows: u32,
+        blocks: u32,
+        steps: u32,
+        act_cols: u32,
+        n_slots: u32,
+        max_tiles: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        mut y: DisjointSlice<u16>,
+    ) {
+        gemm32_block!(
+            wt: plane(qs, wd),
+            mins: false,
+            epi: plain,
+            tile: even,
             params: (q, d, s, cols, tiles, n_tiles, n_experts, rows, blocks, steps, act_cols,
                 n_slots, max_tiles, slot_div, row_tiles, y),
         );
@@ -2630,6 +2741,8 @@ pub struct Gemm32Kernels {
     pub(super) mx8: super::mxfp8gemm::Mxfp8GemmKernels,
     /// One wave of `gemm_q8_0p_slab` on the card ([`q8_0p_wave`]).
     pub(super) q8_0p_wave: u32,
+    /// The card's SMs.
+    pub(super) sms: usize,
     /// A wide Q8_0 stack goes in groups of tiles ([`Gemm32Kernels::load_in_groups`]).
     pub(super) groups: bool,
 }
@@ -2645,6 +2758,7 @@ impl Gemm32Kernels {
             module,
             mx8: super::mxfp8gemm::Mxfp8GemmKernels::load(ctx)?,
             q8_0p_wave,
+            sms: ctx.multiprocessor_count()? as usize,
             groups: false,
             #[cfg(bloomery_nvfp4_mma)]
             native: super::nvfp4mma::Kernels::load(ctx)?,

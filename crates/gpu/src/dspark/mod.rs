@@ -11,18 +11,21 @@
 //! draft's geometry is [`bloomery_runtime::dspark::DsparkShape`].
 
 use crate::DeviceBufferRaw;
+use crate::checkpoint::saved::SaveLane;
+use crate::checkpoint::sheet::{HostPlane, Pages, Place, Planes, Sheet};
 use crate::draft_taps::CardTaps;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, DeviceCopy};
 use gguf::GgmlType;
+use model::arch::dspark::head_matrix;
 use runtime::dspark::{
-    BaseHead, Context, DraftVocab, DsparkShape, HeadKind, HeadMatrix, HeadPlace,
+    BaseHead, Context, DraftVocab, DsparkShape, HeadKind, HeadMatrix, HeadPlace, append_cut,
 };
 use runtime::reach::{Rows, Write};
 
-use crate::q8f32::{GemvOut, Q8_0GemvMcolArgs};
+use crate::q8f32::{E4m3Scales, GemvOut, Q8_0GemvMcolArgs};
 use crate::tensor::fill_u32_async;
 use crate::weights::{DevWeight, Weights};
 use crate::{DeviceTensor, Gpu, GpuError, Graph, WindowMut};
@@ -43,12 +46,14 @@ pub mod rnn;
 pub mod selector;
 pub mod stage;
 pub mod w4a16;
+pub mod wide;
 
 use fuse::{FuseArgs, FuseKernels};
 use head::{Head, HeadRows, HeadWeights};
 use ring::Positions;
 use stage::{Inbox, put_f32};
 use w4a16::{Cols, Nv4Rows, Out, W4a16};
+use wide::WideAppend;
 
 const WHAT: &str = "dspark";
 
@@ -141,7 +146,8 @@ pub trait DraftLayers {
 
     /// The most context rows one append graph takes. The owner records one
     /// append graph per row count in `1..=APPEND_GROUP`; an append of more
-    /// rows runs eager, a group at a time.
+    /// rows runs eager, a group at a time or the layers' wide one
+    /// ([`DraftLayers::append_wide`]).
     const APPEND_GROUP: usize;
 
     /// The draft's hidden width: the rows [`DraftLayers::enqueue_block`]
@@ -162,6 +168,24 @@ pub trait DraftLayers {
     /// `l`'s mix from row `l · APPEND_GROUP`. The layer's own K/V projections and
     /// rotation are its own. Capturable.
     fn append_kv(&mut self, gpu: &Gpu, x: &DeviceBuffer<f32>, n: usize) -> Result<(), GpuError>;
+
+    /// The rows the next [`DraftLayers::append_wide`] may hold: what is left to
+    /// the ring's end, at most the rows this load's scratch takes, which a load
+    /// with no context yet gives. 0, the default, for layers with no such
+    /// append.
+    fn wide_room(&self) -> usize {
+        0
+    }
+
+    /// [`DraftLayers::append_kv`] of more than [`DraftLayers::APPEND_GROUP`]
+    /// staged rows, at most [`DraftLayers::wide_room`], from the owner's
+    /// quantized rows. Launched as it is called: no graph holds it.
+    fn append_wide(&mut self, _gpu: &Gpu, _x: &WideAppend, _n: usize) -> Result<(), GpuError> {
+        Err(GpuError::State {
+            what: WHAT,
+            missing: "layers with a wide append",
+        })
+    }
 
     /// Stage the next [`DraftLayers::enqueue_block`]: `m` rows after `last`,
     /// the token at the target's position `pos`, over `ctx` visible context
@@ -204,11 +228,10 @@ pub trait DraftLayers {
         false
     }
 
-    /// The context rows on the host ([`LayersMark`]), or `None` for layers that cannot give them
-    /// back, the default. `last` is a mark of these layers no longer wanted, whose pages this one
-    /// takes. Waits for the card.
-    fn mark(&self, _gpu: &Gpu, _last: Option<LayersMark>) -> Result<Option<LayersMark>, GpuError> {
-        Ok(None)
+    /// The context rows where they stand, for a copy a later [`DraftLayers::put`] gives back, or `None`
+    /// for layers that take none back, the default.
+    fn context(&self) -> Option<LayersContext<'_>> {
+        None
     }
 
     /// Put back the context rows of `mark`, which these layers made. Waits for the card.
@@ -257,71 +280,41 @@ pub trait DraftLayers {
     fn card_bytes(&self, ctx: usize) -> u64;
 }
 
-/// A draft layers' context on the host ([`DraftLayers::mark`]): where its rows start, how many, and
+/// A draft layers' context on the card ([`DraftLayers::context`]): where its rows start, how many, and
 /// each layer's K and V planes.
+pub struct LayersContext<'a> {
+    pub base: Option<u32>,
+    pub count: usize,
+    pub planes: Vec<&'a DeviceBuffer<u16>>,
+}
+
+/// A [`LayersContext`] on the host.
 pub struct LayersMark {
     pub base: Option<u32>,
     pub count: usize,
-    pub planes: Vec<Vec<u16>>,
+    pub planes: Vec<HostPlane<u16>>,
 }
 
-/// The values of `held`, a buffer a plane, on the host in the pages of `last`. Waits for the card.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the planes are resized, so written, before the copy"
-)]
-pub fn planes_to_host(
-    gpu: &Gpu,
-    held: &[&DeviceBuffer<u16>],
-    last: Option<LayersMark>,
-) -> Result<Vec<Vec<u16>>, GpuError> {
-    let stream = gpu.stream();
-    let mut planes = last.map_or_else(Vec::new, |m| m.planes);
-    planes.resize_with(held.len(), Vec::new);
-    for (p, m) in held.iter().zip(&mut planes) {
-        m.resize(p.len(), 0);
-    }
-    let copied = held.iter().zip(&mut planes).try_for_each(|(p, m)| {
-        // SAFETY: `m` holds the plane's values, sized above, and outlives the wait below, which a copy
-        // that was refused reaches too.
-        unsafe {
-            cuda_core::memory::memcpy_dtoh_async(
-                m.as_mut_ptr(),
-                p.cu_deviceptr(),
-                size_of_val(&m[..]),
-                stream.cu_stream(),
-            )
-        }
-        .map_err(|source| GpuError::Driver {
-            op: Some("cuMemcpyDtoHAsync_v2"),
-            source,
-        })
-    });
-    let waited = stream.synchronize();
-    copied?;
-    waited?;
-    Ok(planes)
-}
-
-/// `planes` ([`planes_to_host`]) back into `held`, refused by name for buffers of other lengths. Waits for
-/// the card.
+/// `planes` ([`LayersMark::planes`]) back into `held`, refused by name for buffers of other lengths. Waits
+/// for the card.
 pub fn planes_to_card(
     gpu: &Gpu,
     held: &[&DeviceBuffer<u16>],
-    planes: &[Vec<u16>],
+    planes: &[HostPlane<u16>],
 ) -> Result<(), GpuError> {
     if held.len() != planes.len() || held.iter().zip(planes).any(|(p, m)| p.len() != m.len()) {
         return Err(GpuError::shape(WHAT, "a context of another draft put back"));
     }
     let stream = gpu.stream();
     let copied = held.iter().zip(planes).try_for_each(|(p, m)| {
+        let m = m.values()?;
         // SAFETY: the plane holds `m`'s values, checked above, and `m` outlives the wait below, which a
         // copy that was refused reaches too.
         unsafe {
             cuda_core::memory::memcpy_htod_async(
                 p.cu_deviceptr(),
                 m.as_ptr(),
-                size_of_val(&m[..]),
+                size_of_val(m),
                 stream.cu_stream(),
             )
         }
@@ -334,6 +327,66 @@ pub fn planes_to_card(
     copied?;
     waited?;
     Ok(())
+}
+
+/// A draft's context where it stands ([`DsparkBody::context`]) and the stream that writes it.
+pub struct DraftContext<'a> {
+    positions: Positions,
+    layers: LayersContext<'a>,
+    stream: &'a CudaStream,
+}
+
+impl<'a> DraftContext<'a> {
+    /// The context in the front of `sheet`'s copy, which keeps the order with the draft's own stream
+    /// ([`Sheet::written_on`]). [`DraftPlaces::mark`] makes the mark of the planes.
+    pub fn lay(self, sheet: &mut Sheet<'a>) -> Result<DraftPlaces, GpuError> {
+        let LayersContext {
+            base,
+            count,
+            planes,
+        } = self.layers;
+        sheet.written_on(self.stream);
+        Ok(DraftPlaces {
+            positions: self.positions,
+            base,
+            count,
+            planes: (planes.into_iter())
+                .map(|p| sheet.whole(p))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// The context on the host ([`Sheet::keep`]), in `pages` where it is not on `lane`.
+    fn mark(self, lane: Option<&SaveLane>, pages: Vec<Pages>) -> Result<DraftMark, GpuError> {
+        let stream = self.stream;
+        let mut sheet = Sheet::default();
+        let places = self.lay(&mut sheet)?;
+        places.mark(&mut sheet.keep(lane, stream, pages)?)
+    }
+}
+
+/// Where a sheet holds a draft's context ([`DraftContext::lay`]).
+pub struct DraftPlaces {
+    positions: Positions,
+    base: Option<u32>,
+    count: usize,
+    planes: Vec<Place<u16>>,
+}
+
+impl DraftPlaces {
+    /// The mark the sheet's `planes` hold.
+    pub fn mark(self, planes: &mut Planes) -> Result<DraftMark, GpuError> {
+        Ok(DraftMark {
+            positions: self.positions,
+            layers: LayersMark {
+                base: self.base,
+                count: self.count,
+                planes: (self.planes.into_iter())
+                    .map(|p| planes.get(p))
+                    .collect::<Result<_, _>>()?,
+            },
+        })
+    }
 }
 
 /// A draft's context on the host ([`DsparkBody::mark`]), at the position it was taken.
@@ -352,7 +405,15 @@ impl DraftMark {
     /// The host bytes it holds.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.layers.planes.iter().map(|p| size_of_val(&p[..])).sum()
+        self.layers.planes.iter().map(HostPlane::bytes).sum()
+    }
+
+    /// The mark's pageable memory, for the next to fill ([`DsparkBody::mark`]); none of a mark on a save
+    /// lane, whose staging goes back to the lane here.
+    #[must_use]
+    pub fn into_pages(self) -> Vec<Pages> {
+        let planes = self.layers.planes.into_iter();
+        planes.filter_map(HostPlane::into_pages).collect()
     }
 
     /// Whether a draft put back here can stand at `to` ([`DsparkBody::go_back`]).
@@ -400,6 +461,12 @@ pub enum TargetHead {
     /// The target's resident Q4_K matrix, read in place: the super-blocks'
     /// words the K-quant gemv takes over the head's q8_1 rows.
     Q4KInPlace(InPlace),
+    /// The target's resident Q5_K matrix, read in place: the file's blocks as words, over the head's
+    /// q8_1 rows as the target's own head reads them
+    /// ([`QuantSelKernels::enqueue_gemv_q5k_dense`]), or a list's rows of it.
+    ///
+    /// [`QuantSelKernels::enqueue_gemv_q5k_dense`]: crate::quant_sel::QuantSelKernels::enqueue_gemv_q5k_dense
+    Q5KInPlace(InPlace),
     /// The target's resident NVFP4 matrix, read in place: its code and scale
     /// planes (`DevWeight::Nvfp4`) and the tensor's scale, which the NVFP4
     /// gemv takes over the head's q8_1 rows.
@@ -412,8 +479,17 @@ pub enum TargetHead {
     Q8_0InPlace { qs: InPlace, d: InPlace<u16> },
     /// The target's resident BF16 matrix, read in place: two values to a word.
     Bf16InPlace(InPlace),
-    /// The target's resident MXFP8 matrix, read in place: E4M3 quants and E8M0 scales.
-    Mxfp8InPlace { qs: InPlace, e: InPlace },
+    /// The target's resident MXFP8, MXFP6 or FP8_B128 matrix, read in place: its code plane and
+    /// its block scales, which `scales` names.
+    E4m3InPlace {
+        qs: InPlace,
+        e: InPlace,
+        scales: E4m3Scales,
+    },
+    /// The target's resident matrix in a type [`crate::raw_a16`] reads (Q3_K, Q2_K, Q2_0 and the
+    /// I-quants), read in place: the file's own blocks as words, which one launch takes over up to
+    /// [`Head::MAX_ROWS`] of the head's rows in BF16.
+    LowBitInPlace { ty: GgmlType, w: InPlace },
 }
 
 impl TargetHead {
@@ -424,36 +500,38 @@ impl TargetHead {
             TargetHead::Q6K(w) => Some(w),
             TargetHead::Q6KInPlace(p) => Some(&p.w),
             TargetHead::Q4KInPlace(_)
+            | TargetHead::Q5KInPlace(_)
             | TargetHead::Nvfp4InPlace { .. }
             | TargetHead::Q8_0(_)
             | TargetHead::Q8_0InPlace { .. }
             | TargetHead::Bf16InPlace(_)
-            | TargetHead::Mxfp8InPlace { .. } => None,
+            | TargetHead::E4m3InPlace { .. }
+            | TargetHead::LowBitInPlace { .. } => None,
         }
     }
 
-    /// The Q4_K words the head's row kernel reads in place; `None` for
-    /// another type.
-    pub(crate) fn q4k(&self) -> Option<&DeviceTensor<u32>> {
-        match self {
-            TargetHead::Q4KInPlace(p) => Some(&p.w),
-            _ => None,
-        }
-    }
-
-    /// Whether the projection reads the head's rows as q8_1 columns: a
-    /// K-quant matrix (Q6_K, Q4_K) or an NVFP4 one, whose gemv the quantizer
-    /// feeds.
+    /// Whether the projection reads the head's rows as q8_1 columns: a Q6_K,
+    /// Q5_K, Q4_K or NVFP4 matrix, whose gemv the quantizer feeds.
     pub(crate) fn reads_q8_1(&self) -> bool {
-        self.q6k().is_some()
-            || self.q4k().is_some()
-            || matches!(self, TargetHead::Nvfp4InPlace { .. })
+        match self {
+            TargetHead::Q6K(_)
+            | TargetHead::Q6KInPlace(_)
+            | TargetHead::Q4KInPlace(_)
+            | TargetHead::Q5KInPlace(_)
+            | TargetHead::Nvfp4InPlace { .. } => true,
+            TargetHead::Q8_0(_)
+            | TargetHead::Q8_0InPlace { .. }
+            | TargetHead::Bf16InPlace(_)
+            | TargetHead::E4m3InPlace { .. }
+            | TargetHead::LowBitInPlace { .. } => false,
+        }
     }
 
-    /// The target's output matrix `name` of `w`, rows of `k` values, read in place by a head of
-    /// `head_rows` rows in `ctx`, the draft's context on the target's card. A matrix of another width, a
-    /// type with no in-place row kernel, and one whose kernel takes fewer rows than the head reads are
-    /// refused by name. Load-time only.
+    /// The target's output matrix `name` of `w`, rows of `k` values, read in place by a head in `ctx`,
+    /// the draft's context on the card `w` stands on: every type a target's own head opens with
+    /// ([`head_matrix`]). `w` is the target's weights, or a copy of the matrix the caller holds on a
+    /// draft's own card. A matrix of another width and a type with no row kernel are refused by name;
+    /// the rows a block takes over it are [`Head::most_rows`]. Load-time only.
     ///
     /// # Safety
     ///
@@ -461,29 +539,39 @@ impl TargetHead {
     pub unsafe fn in_place(
         w: &Weights,
         (name, k): (&str, usize),
-        head_rows: usize,
         ctx: &Arc<CudaContext>,
     ) -> Result<TargetHead, GpuError> {
         let held = w
             .get(name)
             .ok_or_else(|| GpuError::tensor(WHAT, name, "resident on the target's card"))?;
-        let narrow = head_rows <= Head::NARROW_ROWS;
         // SAFETY: the caller holds the matrix's buffers allocated and in place on `ctx`'s card.
         let words = |t: &DeviceTensor<u32>| unsafe { InPlace::new(t, ctx) };
+        let refused = || {
+            GpuError::shape(
+                WHAT,
+                format!(
+                    "the target's {name} is no matrix of rows of {k} values a head reads in place (Q6_K, \
+                     Q5_K, Q4_K, NVFP4, Q8_0, BF16 or E4M3 planes, or a low-bit type over rows of a \
+                     multiple of 256)"
+                ),
+            )
+        };
         match held {
-            DevWeight::KQuant {
-                ty: GgmlType::Q6_K,
-                w,
-                k: n,
-            } if *n == k => Ok(TargetHead::Q6KInPlace(words(w))),
-            DevWeight::KQuant {
-                ty: GgmlType::Q4_K,
-                w,
-                k: n,
-            } if *n == k && narrow => Ok(TargetHead::Q4KInPlace(words(w))),
+            DevWeight::KQuant { ty, w, k: n } if *n == k => match head_matrix(*ty) {
+                Some(HeadMatrix::Q6K) => Ok(TargetHead::Q6KInPlace(words(w))),
+                Some(HeadMatrix::Q5K) => Ok(TargetHead::Q5KInPlace(words(w))),
+                Some(HeadMatrix::Q4K) => Ok(TargetHead::Q4KInPlace(words(w))),
+                Some(HeadMatrix::LowBit) if TargetHead::reads_low_bit(*ty, k) => {
+                    Ok(TargetHead::LowBitInPlace {
+                        ty: *ty,
+                        w: words(w),
+                    })
+                }
+                _ => Err(refused()),
+            },
             DevWeight::Nvfp4 {
                 qs, e, k: n, scale, ..
-            } if *n == k && narrow => Ok(TargetHead::Nvfp4InPlace {
+            } if *n == k => Ok(TargetHead::Nvfp4InPlace {
                 qs: words(qs),
                 e: words(e),
                 scale: *scale,
@@ -494,19 +582,27 @@ impl TargetHead {
                 d: unsafe { InPlace::new(d, ctx) },
             }),
             DevWeight::Bf16 { w, k: n } if *n == k => Ok(TargetHead::Bf16InPlace(words(w))),
-            DevWeight::Mxfp8 { qs, e, k: n } if *n == k => Ok(TargetHead::Mxfp8InPlace {
-                qs: words(qs),
-                e: words(e),
-            }),
-            _ => Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "the target's {name} is no matrix of rows of {k} values a head of {head_rows} rows \
-                     reads in place (Q6_K, Q8_0, BF16, MXFP8, or Q4_K or NVFP4 at up to {} rows)",
-                    Head::NARROW_ROWS
-                ),
-            )),
+            DevWeight::Mxfp8 { k: n, .. }
+            | DevWeight::Mxfp6 { k: n, .. }
+            | DevWeight::Fp8B128 { k: n, .. }
+                if *n == k =>
+            {
+                let e4m3 = w.e4m3(WHAT, name)?;
+                Ok(TargetHead::E4m3InPlace {
+                    qs: words(e4m3.qs),
+                    e: words(e4m3.e),
+                    scales: e4m3.scales,
+                })
+            }
+            _ => Err(refused()),
         }
+    }
+
+    /// Whether a head reads a matrix of type `ty`, rows of `k` values, in the file's own low-bit blocks
+    /// ([`TargetHead::LowBitInPlace`]).
+    #[must_use]
+    pub fn reads_low_bit(ty: GgmlType, k: usize) -> bool {
+        crate::raw_a16::RawA16Kernels::takes(ty, k)
     }
 
     /// The matrix's type and place, in the plan's terms.
@@ -516,11 +612,20 @@ impl TargetHead {
             TargetHead::Q6K(_) => (HeadMatrix::Q6K, HeadPlace::Copy),
             TargetHead::Q6KInPlace(_) => (HeadMatrix::Q6K, HeadPlace::InPlace),
             TargetHead::Q4KInPlace(_) => (HeadMatrix::Q4K, HeadPlace::InPlace),
+            TargetHead::Q5KInPlace(_) => (HeadMatrix::Q5K, HeadPlace::InPlace),
             TargetHead::Nvfp4InPlace { .. } => (HeadMatrix::Nvfp4, HeadPlace::InPlace),
             TargetHead::Q8_0(_) => (HeadMatrix::Q8_0, HeadPlace::Copy),
             TargetHead::Q8_0InPlace { .. } => (HeadMatrix::Q8_0, HeadPlace::InPlace),
             TargetHead::Bf16InPlace(_) => (HeadMatrix::Bf16, HeadPlace::InPlace),
-            TargetHead::Mxfp8InPlace { .. } => (HeadMatrix::Mxfp8, HeadPlace::InPlace),
+            TargetHead::E4m3InPlace { scales, .. } => (
+                match scales {
+                    E4m3Scales::Mxfp8 => HeadMatrix::Mxfp8,
+                    E4m3Scales::Mxfp6 => HeadMatrix::Mxfp6,
+                    E4m3Scales::Fp8B128 | E4m3Scales::Fp8Rows => HeadMatrix::Fp8B128,
+                },
+                HeadPlace::InPlace,
+            ),
+            TargetHead::LowBitInPlace { .. } => (HeadMatrix::LowBit, HeadPlace::InPlace),
         };
         BaseHead { matrix, place }
     }
@@ -615,6 +720,17 @@ pub enum Submit {
     Eager,
 }
 
+/// What a queued block's readback holds beside its ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockTail {
+    /// Nothing: no probabilities were asked for.
+    Ids,
+    /// The head's softmax of each id ([`Head::enqueue_p`]).
+    Probabilities,
+    /// A confidence head's word for each, read on the host ([`Head::tokens_conf`]).
+    Confidence,
+}
+
 /// The graphs [`DsparkBody::new`] captures.
 struct Graphs {
     /// The block pass of `m` rows at `m - 1`: the layers, the head and its
@@ -685,8 +801,11 @@ pub struct DsparkBody<L: DraftLayers> {
     /// The rows between fc and the head: an append's normed context rows (a
     /// fused context's mixes), and a block's rows in and out of the layers.
     x: DeviceBuffer<f32>,
-    /// fc's output before its norm, one group's rows.
+    /// fc's output before its norm, one group's rows or a wide append's.
     fc_out: DeviceBuffer<f32>,
+    /// The products of an append of more than a group's rows, over a Q8_0 fc
+    /// and layers that take one ([`DraftLayers::wide_room`]).
+    wide: Option<WideAppend>,
     /// An append's tapped rows, token-major.
     feats: Inbox,
     /// A block's inputs: the id after which it runs at word 0, then under
@@ -949,9 +1068,17 @@ impl<L: DraftLayers> DsparkBody<L> {
                 shape.vocab.rows()
             )));
         }
-        let capacity = Self::capacity(shape);
+        let wide_rows = match &context {
+            ContextIn::Fc { .. } => layers.wide_room(),
+            ContextIn::Fc4 { .. } | ContextIn::Fuse { .. } => 0,
+        };
+        let wide = match wide_rows {
+            0 => None,
+            rows => Some(WideAppend::new(gpu, rows, (feat, hidden))?),
+        };
+        let capacity = Self::capacity(shape, wide_rows);
         let [x, fc_out, feats, block_in] =
-            Self::working_lens(shape, hidden, matches!(embed, Embed::Host(_)));
+            Self::working_lens(shape, hidden, matches!(embed, Embed::Host(_)), wide_rows);
         let s = gpu.stream();
         let x = DeviceBuffer::zeroed(s, x)?;
         let fc_out = DeviceBuffer::zeroed(s, fc_out)?;
@@ -974,6 +1101,7 @@ impl<L: DraftLayers> DsparkBody<L> {
             capacity,
             x,
             fc_out,
+            wide,
             feats,
             block_in,
             head_rows,
@@ -1120,6 +1248,61 @@ impl<L: DraftLayers> DsparkBody<L> {
         self.layers.append_kv(gpu, &self.x, n)
     }
 
+    /// Enqueue a wide append of `n` rows over the staged tapped rows: fc and
+    /// the hidden norm of them all into `x`, then the layers' K and V.
+    fn enqueue_append_wide(&mut self, gpu: &Gpu, n: usize) -> Result<(), GpuError> {
+        let (ContextIn::Fc { w: fc, .. }, Some(wide)) = (&self.context, self.wide.as_mut()) else {
+            return Err(GpuError::State {
+                what: WHAT,
+                missing: "the wide append's products",
+            });
+        };
+        let feats = self.feats.f32s(0, n * self.feat)?;
+        wide.fc(gpu, &fc.fc, (&feats, n), &mut self.fc_out)?;
+        gpu.elem().enqueue_rms_norm(
+            gpu.stream(),
+            &self.fc_out,
+            fc.norm.buf(),
+            fc.eps,
+            self.hidden,
+            n,
+            &mut self.x,
+        )?;
+        wide.quantize(gpu, &self.x, n)?;
+        self.layers.append_wide(gpu, wide, n)
+    }
+
+    /// The rows the next append takes of `rest` a caller still has: a wide
+    /// append's, as many as fit to the ring's end, where both pass a group;
+    /// else a group's.
+    #[must_use]
+    pub fn next_append(&self, rest: usize) -> usize {
+        append_cut(rest, L::APPEND_GROUP, self.wide_room())
+    }
+
+    /// Whether an append may hold more than a group's rows.
+    #[must_use]
+    pub fn appends_wide(&self) -> bool {
+        self.wide.is_some()
+    }
+
+    /// The path a prompt's rows take into the layers, as a load's record names
+    /// it, and the most rows one append of it holds: `wide`, the tensor cores'
+    /// products over many rows ([`DraftLayers::append_wide`]), or `groups`, the
+    /// captured append of a group.
+    #[must_use]
+    pub fn append_path(&self) -> (&'static str, usize) {
+        if self.appends_wide() {
+            ("wide", self.capacity)
+        } else {
+            ("groups", L::APPEND_GROUP)
+        }
+    }
+
+    fn wide_room(&self) -> usize {
+        self.wide.as_ref().map_or(0, |_| self.layers.wide_room())
+    }
+
     /// Commit positions before `to` without their rows: a reader that keeps
     /// only a window's rows skips the older ones. A block that would read a
     /// skipped position before appended rows overwrite it is refused by
@@ -1148,9 +1331,10 @@ impl<L: DraftLayers> DsparkBody<L> {
     }
 
     /// Context rows from tapped target rows (`shape.taps.len() * shape.hidden`
-    /// floats each, at most a window of rows), the first at position `first`,
-    /// which is the committed position. Returns the rows appended. Enqueues on the engine stream
-    /// and returns without waiting.
+    /// floats each), the first at position `first`, which is the committed
+    /// position: the rows [`DsparkBody::next_append`] gives, and never more than
+    /// a wide append holds, or than the window on a load without one. Returns the
+    /// rows appended. Enqueues on the engine stream and returns without waiting.
     pub fn append_as(&mut self, gpu: &Gpu, first: u32, taps: &[f32]) -> Result<usize, GpuError> {
         self.append_as_with(gpu, first, taps, Submit::Graph)
     }
@@ -1208,12 +1392,13 @@ impl<L: DraftLayers> DsparkBody<L> {
         submit: Submit,
         fill: impl FnOnce(&CudaStream, &mut Inbox) -> Result<(), GpuError>,
     ) -> Result<usize, GpuError> {
-        // Rows past the window would stand in slots the same call's earlier
-        // rows hold.
-        let limit = self
-            .shape
-            .window
-            .map_or(self.capacity, |w| w.min(self.capacity));
+        // No row of an append may stand in a slot an earlier row of it holds. A
+        // wide append's rows end inside the layers' ring, which may be longer
+        // than the window; without one the window bounds them.
+        let limit = match (&self.wide, self.shape.window) {
+            (None, Some(w)) => w.min(self.capacity),
+            (Some(_), _) | (None, None) => self.capacity,
+        };
         if n == 0 || n > limit {
             return Err(GpuError::shape(
                 WHAT,
@@ -1221,6 +1406,7 @@ impl<L: DraftLayers> DsparkBody<L> {
             ));
         }
         self.positions.check_append(first, n)?;
+        let wide = n > L::APPEND_GROUP && self.wide.is_some();
         let graph = match submit {
             Submit::Graph => self.graphs.append.get(n - 1),
             Submit::Eager => None,
@@ -1233,6 +1419,7 @@ impl<L: DraftLayers> DsparkBody<L> {
                 self.layers.replayable()?;
                 g.launch(s)?;
             }
+            None if wide => self.enqueue_append_wide(gpu, n)?,
             None => self.enqueue_append(gpu, n)?,
         }
         self.positions.append(first, n)?;
@@ -1257,7 +1444,34 @@ impl<L: DraftLayers> DsparkBody<L> {
         out: &mut [u32],
         p: &mut [f32],
     ) -> Result<usize, GpuError> {
-        self.propose_as_with(gpu, pos, last, width, out, p, Submit::Graph)
+        self.propose_as_under(gpu, pos, last, width, out, p, || Ok(()))
+    }
+
+    /// [`DsparkBody::propose_as`] with the caller's host work `under` the
+    /// block: called once, when every launch of the block is queued and
+    /// before its ids are waited for, so its time runs under the card's. It
+    /// finds the draft's context bound and leaves it bound. The block is read
+    /// whatever `under` returns; its error is the call's once the ids are
+    /// here.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the contract's propose_as arguments and the caller's work: 8 with self, where R8 asks a struct past 8"
+    )]
+    pub fn propose_as_under(
+        &mut self,
+        gpu: &Gpu,
+        pos: u32,
+        last: u32,
+        width: usize,
+        out: &mut [u32],
+        p: &mut [f32],
+        under: impl FnOnce() -> Result<(), GpuError>,
+    ) -> Result<usize, GpuError> {
+        let (h, tail) =
+            self.launch_block(gpu, (pos, last, width), (out.len(), p.len()), Submit::Graph)?;
+        let under = under();
+        self.read_block(gpu, (last, width), (h, tail), out, p)?;
+        under.map(|()| width)
     }
 
     /// [`DsparkBody::propose_as`], submitted as `submit` says.
@@ -1275,6 +1489,24 @@ impl<L: DraftLayers> DsparkBody<L> {
         p: &mut [f32],
         submit: Submit,
     ) -> Result<usize, GpuError> {
+        let (h, tail) = self.launch_block(gpu, (pos, last, width), (out.len(), p.len()), submit)?;
+        self.read_block(gpu, (last, width), (h, tail), out, p)?;
+        Ok(width)
+    }
+
+    /// The block after `last` at `pos` queued, its `width` ids' head with it,
+    /// for a proposal with room for `room` ids and probabilities (0 of the
+    /// second asks for none): the head's rows, and what
+    /// [`DsparkBody::read_block`] reads of them. Every refusal of
+    /// [`DsparkBody::propose_as`] but the ids' own is here, before the first
+    /// launch.
+    fn launch_block(
+        &mut self,
+        gpu: &Gpu,
+        (pos, last, width): (u32, u32, usize),
+        (ids_room, p_room): (usize, usize),
+        submit: Submit,
+    ) -> Result<(usize, BlockTail), GpuError> {
         self.positions.check_block(pos)?;
         let refuse = |detail: String| GpuError::shape(WHAT, detail);
         if width == 0 || width > self.shape.ids_per_block() {
@@ -1298,11 +1530,10 @@ impl<L: DraftLayers> DsparkBody<L> {
                 "a proposal of {width} ids from block row {first}; the head reads {h} rows"
             )));
         }
-        if out.len() < width || (!p.is_empty() && p.len() < width) {
+        let asked = p_room > 0;
+        if ids_room < width || (asked && p_room < width) {
             return Err(refuse(format!(
-                "{} ids and {} probabilities of room for a proposal of {width}",
-                out.len(),
-                p.len()
+                "{ids_room} ids and {p_room} probabilities of room for a proposal of {width}"
             )));
         }
         let n_target = self.shape.vocab.n_target();
@@ -1342,16 +1573,42 @@ impl<L: DraftLayers> DsparkBody<L> {
             }
             None => self.enqueue_block(gpu, m, self.rows)?,
         }
-        let asked = !p.is_empty();
-        let (ids, probs) = if asked && self.head.conf_on_host() {
-            let (ids, probs) = self.head.tokens_conf(s, h, last)?;
-            (ids, Some(probs))
-        } else if asked {
-            self.head.enqueue_p(gpu, h)?;
-            let (ids, probs) = self.head.tokens_p(s, h)?;
-            (ids, Some(probs))
-        } else {
-            (self.head.tokens(s, h)?, None)
+        Ok((
+            h,
+            match asked {
+                true if self.head.conf_on_host() => BlockTail::Confidence,
+                true => {
+                    self.head.enqueue_p(gpu, h)?;
+                    BlockTail::Probabilities
+                }
+                false => BlockTail::Ids,
+            },
+        ))
+    }
+
+    /// The block [`DsparkBody::launch_block`] queued read back: `width` ids
+    /// in the target's vocabulary to the front of `out`, and their
+    /// probabilities to the front of `p` where `tail` has them. Blocking.
+    fn read_block(
+        &self,
+        gpu: &Gpu,
+        (last, width): (u32, usize),
+        (h, tail): (usize, BlockTail),
+        out: &mut [u32],
+        p: &mut [f32],
+    ) -> Result<(), GpuError> {
+        let s = gpu.stream();
+        let first = self.shape.first_row();
+        let (ids, probs) = match tail {
+            BlockTail::Confidence => {
+                let (ids, probs) = self.head.tokens_conf(s, h, last)?;
+                (ids, Some(probs))
+            }
+            BlockTail::Probabilities => {
+                let (ids, probs) = self.head.tokens_p(s, h)?;
+                (ids, Some(probs))
+            }
+            BlockTail::Ids => (self.head.tokens(s, h)?, None),
         };
         // A row 0 that is only the anchor drafts no id: the ids start at the
         // shape's first drafting row.
@@ -1360,12 +1617,12 @@ impl<L: DraftLayers> DsparkBody<L> {
                 .shape
                 .vocab
                 .target(d)
-                .map_err(|e| refuse(e.to_string()))?;
+                .map_err(|e| GpuError::shape(WHAT, e.to_string()))?;
         }
         if let Some(probs) = probs {
             p[..width].copy_from_slice(&probs[first..first + width]);
         }
-        Ok(width)
+        Ok(())
     }
 
     /// The gate's seat: commit `committed` positions as if that many rows
@@ -1388,15 +1645,28 @@ impl<L: DraftLayers> DsparkBody<L> {
         self.positions.append(0, n)
     }
 
-    /// The draft's context on the host, for [`DsparkBody::go_back`]; `None` where the layers keep no
-    /// such copy. `last` is a mark of this draft no longer wanted, whose pages this one takes. Waits for
-    /// the card.
-    pub fn mark(&self, gpu: &Gpu, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError> {
-        let last = last.map(|m| m.layers);
-        Ok(self.layers.mark(gpu, last)?.map(|layers| DraftMark {
+    /// The draft's context where it stands, for a copy [`DsparkBody::go_back`] gives back; `None` where
+    /// the layers take none back.
+    #[must_use]
+    pub fn context<'a>(&'a self, gpu: &'a Gpu) -> Option<DraftContext<'a>> {
+        self.layers.context().map(|layers| DraftContext {
             positions: self.positions.clone(),
             layers,
-        }))
+            stream: gpu.stream(),
+        })
+    }
+
+    /// The draft's context on the host, for [`DsparkBody::go_back`]; `None` where the layers take none
+    /// back. On `lane` where it has room for it, the draft's next work held back on the card until it is
+    /// read; else waited for here, in `pages`, those of a mark of this draft no longer wanted
+    /// ([`DraftMark::into_pages`]).
+    pub fn mark(
+        &self,
+        gpu: &Gpu,
+        lane: Option<&SaveLane>,
+        pages: Vec<Pages>,
+    ) -> Result<Option<DraftMark>, GpuError> {
+        self.context(gpu).map(|c| c.mark(lane, pages)).transpose()
     }
 
     /// Whether the layers can take rows back ([`DraftLayers::cuts`]).
@@ -1466,11 +1736,15 @@ impl<L: DraftLayers> DsparkBody<L> {
         self.positions.committed()
     }
 
-    /// The most rows one append takes: the window in whole groups, or one
-    /// group for a draft with no window or a fused context (its mixes stand
-    /// in blocks of one group).
-    fn capacity(shape: &DsparkShape) -> usize {
+    /// The most rows one append takes: the wide append's `wide`, where the
+    /// load has one (its layers refuse more); else the window in whole
+    /// groups, or one group for a draft with no window or a fused context
+    /// (its mixes stand in blocks of one group).
+    fn capacity(shape: &DsparkShape, wide: usize) -> usize {
         let group = L::APPEND_GROUP;
+        if wide > 0 {
+            return wide;
+        }
         if let Context::Fuse { .. } = shape.context {
             return group;
         }
@@ -1479,14 +1753,18 @@ impl<L: DraftLayers> DsparkBody<L> {
 
     /// The lengths of the owner's working buffers for a draft of `shape`
     /// over rows of `hidden` values, `host` when it embeds the block's rows
-    /// on the host, as [`DsparkBody::new`] allocates them: `x`, `fc_out`, the
-    /// tapped rows' inbox and the block's, each of 4-byte elements.
-    fn working_lens(shape: &DsparkShape, hidden: usize, host: bool) -> [usize; 4] {
-        let capacity = Self::capacity(shape);
+    /// on the host and `wide` the rows of its wide append (0 for none), as
+    /// [`DsparkBody::new`] allocates them: `x`, `fc_out`, the tapped rows'
+    /// inbox and the block's, each of 4-byte elements.
+    fn working_lens(shape: &DsparkShape, hidden: usize, host: bool, wide: usize) -> [usize; 4] {
+        let capacity = Self::capacity(shape, wide);
         let feat = shape.taps.len() * shape.hidden;
         let block_words = 1 + if host { L::MAX_ROWS * hidden } else { 0 };
         let (x_rows, fc_out) = match shape.context {
-            Context::Fc => (capacity.max(L::MAX_ROWS), L::APPEND_GROUP * hidden),
+            Context::Fc => (
+                capacity.max(L::MAX_ROWS),
+                L::APPEND_GROUP.max(wide) * hidden,
+            ),
             Context::Fuse { mixes } => ((mixes * L::APPEND_GROUP).max(L::MAX_ROWS), 1),
         };
         [x_rows * hidden, fc_out, capacity * feat, block_words]
@@ -1494,13 +1772,16 @@ impl<L: DraftLayers> DsparkBody<L> {
 
     /// Card bytes of the owner's working buffers for a draft of `shape` over
     /// rows of `hidden` values, `host` when it embeds the block's rows on the
-    /// host, before any load: [`OwnHeld::working`] less the head's scratch and,
-    /// for layers that read BF16 rows, less the tapped rows' pairs beside the fc
-    /// (`APPEND_GROUP` rows of `taps * hidden` values, 2 B each).
+    /// host and `wide` the rows of its wide append
+    /// ([`DraftLayers::wide_room`] of the load, 0 for none), before any load:
+    /// [`OwnHeld::working`] less the head's scratch and, for layers that read
+    /// BF16 rows, less the tapped rows' pairs beside the fc (`APPEND_GROUP`
+    /// rows of `taps * hidden` values, 2 B each).
     #[must_use]
-    pub fn working_bytes(shape: &DsparkShape, hidden: usize, host: bool) -> u64 {
-        let words: usize = Self::working_lens(shape, hidden, host).iter().sum();
-        words as u64 * 4
+    pub fn working_bytes(shape: &DsparkShape, hidden: usize, host: bool, wide: usize) -> u64 {
+        let words: usize = Self::working_lens(shape, hidden, host, wide).iter().sum();
+        let feat = shape.taps.len() * shape.hidden;
+        words as u64 * 4 + WideAppend::bytes_at(wide, (feat, hidden))
     }
 
     /// Card bytes the draft holds at `ctx` positions: the layers', and the
@@ -1541,6 +1822,7 @@ impl<L: DraftLayers> DsparkBody<L> {
             + self.feats.device_bytes()
             + self.block_in.device_bytes()) as u64
             + self.head.scratch_bytes()
+            + self.wide.as_ref().map_or(0, WideAppend::bytes)
             + fc_rows;
         OwnHeld { weights, working }
     }
@@ -1613,7 +1895,7 @@ impl<L: DraftLayers> DsparkBody<L> {
         let mut graphs = Vec::with_capacity(self.graphs.block.len());
         for m in 1..=self.graphs.block.len() {
             let g = gpu.capture(|_| self.enqueue_block(gpu, m, at))?;
-            self.counted(&g, self.head.launches_of(m.min(self.head_rows)))?;
+            self.counted(&g, self.head.listed_launches(m.min(self.head_rows)))?;
             graphs.push(g);
         }
         self.graphs.listed.push(graphs);
@@ -1704,6 +1986,98 @@ fn put_embedded(host: &mut [u32], table: &HostEmbed, last: u32, mask: u32) {
         let src = row(if i == 0 { last } else { mask });
         for (w, &b) in out.iter_mut().zip(src) {
             *w = u32::from(b) << 16;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoint::hold::Hold;
+    use crate::checkpoint::saved::SaveLane;
+
+    const STOOD: [u16; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    fn context<'a>(plane: &'a DeviceBuffer<u16>, stream: &'a CudaStream) -> DraftContext<'a> {
+        DraftContext {
+            positions: Positions::new(None).expect("positions"),
+            layers: LayersContext {
+                base: Some(0),
+                count: 1,
+                planes: vec![plane],
+            },
+            stream,
+        }
+    }
+
+    /// The context copied beside a sequence's rows, in a save given the
+    /// sequence's stream alone: as it is saved on `lane`, or waited for.
+    fn saved(context: DraftContext<'_>, engine: &CudaStream, lane: Option<&SaveLane>) -> DraftMark {
+        let mut sheet = Sheet::default();
+        let places = context.lay(&mut sheet).expect("places");
+        let mut planes = match lane {
+            Some(lane) => {
+                let sent = sheet.send(lane, engine, Some(1)).expect("a copy");
+                sent.expect("room for the plane").0
+            }
+            None => sheet.take(engine, Vec::new()).expect("a copy"),
+        };
+        places.mark(&mut planes).expect("the mark")
+    }
+
+    /// A draft writes its context on a stream of its own, which a save beside
+    /// the sequence is not given: what the draft is given after the save waits
+    /// until the copy has read the context. With the lane shut, the plane is
+    /// zeroed on the draft's stream right after the save, and the mark still
+    /// holds what stood. Mutants, each giving zeros: the writers not held back
+    /// (`Sheet::send` without its `hold_back`), the draft's stream not named
+    /// (`DraftContext::lay` without its `written_on`).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_saved_context_is_read_before_the_drafts_next_write() {
+        let (ctx, engine) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let draft = ctx.new_stream().expect("the draft's stream");
+        let mut plane = DeviceBuffer::from_host(&draft, &STOOD).expect("a plane");
+        let lane = SaveLane::new(&ctx, 2 << 20).expect("a lane");
+        draft.synchronize().expect("the plane is in");
+        let hold = Hold::on(lane.stream()).expect("a held lane");
+        let mark = saved(context(&plane, &draft), &engine, Some(&lane));
+        plane.zero_raw(&draft).expect("the draft's next write");
+        // Time for a write nothing holds back to reach the card.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        hold.open();
+        let held = mark.layers.planes[0].values().expect("a landed copy");
+        assert_eq!(held, STOOD, "the copy read the draft's later write");
+        draft.synchronize().expect("the next write ran");
+    }
+
+    /// The context is copied as the draft's stream leaves it, whichever way the
+    /// save is made: with that stream shut before a write of the plane, a save
+    /// on the lane and one the caller waits for both read the written values.
+    /// Mutants, each giving the values before the write: `SaveLane::run` after
+    /// the engine's stream alone (`Sheet::send`), `Sheet::take` without its
+    /// wait for the writers.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_saved_context_follows_the_drafts_pending_writes() {
+        use std::time::Duration;
+        let (ctx, engine) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let draft = ctx.new_stream().expect("the draft's stream");
+        let lane = SaveLane::new(&ctx, 2 << 20).expect("a lane");
+        for lane in [Some(&lane), None] {
+            let mut plane = DeviceBuffer::from_host(&draft, &STOOD).expect("a plane");
+            draft.synchronize().expect("the plane is in");
+            let hold = Hold::on(&draft).expect("the draft's stream shut");
+            plane.zero_raw(&draft).expect("a pending write");
+            let mark = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(200));
+                    hold.open();
+                });
+                saved(context(&plane, &draft), &engine, lane)
+            });
+            let held = mark.layers.planes[0].values().expect("a landed copy");
+            assert_eq!(held, [0; 8], "on a lane: {}", lane.is_some());
         }
     }
 }

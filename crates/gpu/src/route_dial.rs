@@ -57,8 +57,6 @@ pub struct RouteDials {
     bonus: BonusAsk,
     /// k'; `None` the model's own.
     topk: Option<usize>,
-    /// Why an unset bonus is not applied, when the caller of the load already knows it (a draft).
-    declined: Option<BonusDeclined>,
 }
 
 impl RouteDials {
@@ -66,7 +64,6 @@ impl RouteDials {
     pub const OFF: RouteDials = RouteDials {
         bonus: BonusAsk::Off,
         topk: None,
-        declined: None,
     };
 
     /// The dials of a binary's one parse (`bloomery_levers::at_main`).
@@ -75,7 +72,6 @@ impl RouteDials {
         RouteDials {
             bonus: levers.route_resident_bonus(),
             topk: levers.route_topk(),
-            declined: None,
         }
     }
 
@@ -87,7 +83,6 @@ impl RouteDials {
                 .filter(|&b| b != 0.0)
                 .map_or(BonusAsk::Off, BonusAsk::Lambda),
             topk,
-            declined: None,
         }
     }
 
@@ -107,24 +102,12 @@ impl RouteDials {
         matches!(self.bonus, BonusAsk::Unset)
     }
 
-    /// These dials with `why` as the reason an unset bonus is not applied, which the caller of the
-    /// load knows before it (a draft); a set bonus keeps its refusals ([`RouteDials::check`]).
-    #[must_use]
-    pub fn declined(self, why: BonusDeclined) -> RouteDials {
-        RouteDials {
-            declined: Some(why),
-            ..self
-        }
-    }
-
     /// The bonus a family's load runs ([`BonusAsk::pick`]): a set λ, none at 0, and an unset ask
-    /// the family's default `family` unless a draft runs (`declined`) or the load keeps no hot
+    /// the family's default `family` unless the load keeps no hot
     /// subset on its stage card (`hot_subset` false). The one place an unset bonus gets a value.
     #[must_use]
     pub fn pick_bonus(&self, family: f32, hot_subset: bool) -> BonusPick {
-        let declined = self
-            .declined
-            .or_else(|| (!hot_subset).then_some(BonusDeclined::NoHotSubset));
+        let declined = (!hot_subset).then_some(BonusDeclined::NoHotSubset);
         self.bonus.pick(family, declined)
     }
 
@@ -137,9 +120,7 @@ impl RouteDials {
     /// Like [`RouteDials::pick_bonus`], resolving an unset ask to a per-layer ramp `(lo, hi)`.
     #[must_use]
     pub fn pick_bonus_ramp(&self, lo: f32, hi: f32, hot_subset: bool) -> BonusPick {
-        let declined = self
-            .declined
-            .or_else(|| (!hot_subset).then_some(BonusDeclined::NoHotSubset));
+        let declined = (!hot_subset).then_some(BonusDeclined::NoHotSubset);
         self.bonus.pick_ramp(lo, hi, declined)
     }
 

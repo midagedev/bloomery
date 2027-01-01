@@ -1079,6 +1079,7 @@ impl NextnInputs {
                 experts: inputs.model.experts,
                 experts_used: inputs.model.experts_used,
                 bf16_words: |_| false,
+                dense_slab: None,
             },
             machine: nextn_machine(),
             kv: NextnKv {
@@ -1985,6 +1986,7 @@ mod tests {
                 experts: 288,
                 experts_used: 8,
                 bf16_words: |_| false,
+                dense_slab: None,
             }
         }
 

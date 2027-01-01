@@ -47,6 +47,8 @@
 //!   for bit, the last five and the logits within [`TAIL_BAND`].
 //! - `tapped_chunks`: a tapped prompt on units of 2,048 hands its sink at most [`PASS_ROWS`] rows a call, contiguous, the rows
 //!   of the units of 512 bit for bit.
+//! - `tapped_card`: the same prompt with its rows taken on the card by a second stream, on units of 512 and of 2,048: a call a
+//!   unit, contiguous, the host path's rows and argmax bit for bit.
 //! - `cut_to_context`: the served fused shape on a load of 512 positions starts, its pass within the reserve, and serves a
 //!   prompt and the steps after it bit for bit with the load of [`CTX`] positions.
 //! - `narrow_is_wide_<set>`: the steps walk (the attention projections of a one-row step on the gemv) against the steps walk with
@@ -64,14 +66,14 @@
 //!   description's tensor types) at every position, `pass_seat` and `rows` one per such layer at every tail step, the
 //!   wide-arm walks none.
 //! - `rows_quad_<set>`: the attention launches of the `rows` and `rows_served` walks' prompt passes of [`VERIFY_ROWS`] rows
-//!   (the pass's own scratch, `pass_take_arm_sites`): `rows` one quad a unit and quad layer and none on the wide arm or the
-//!   W4A16 arm; `rows_served` the W4A16 arm's five projections a unit of two rows or more and layer whose five are NVFP4
+//!   (the pass's own scratch, `pass_take_arm_sites`): `rows` one quad an eight rows and quad layer and none on the wide arm
+//!   or the W4A16 arm; `rows_served` the W4A16 arm's five projections a unit of two rows or more and layer whose five are NVFP4
 //!   (`Scratch::set_served`), the quad at a one-row unit, none on the wide arm; and the dense block's W4A16 arm
 //!   (`pass_take_ffn_w4a16`) a layer of every `rows_served` unit of two rows or more where every layer's three dense sites
 //!   are NVFP4 at whole 128-value widths, never in `rows`. The quad at a verify's columns is the gemv's bit for bit and
 //!   the W4A16 arms move the rows within the served bands, so a route that stops firing moves no clause but this count.
-//! - `rows_are_steps_<set>`: the prompt as passes of [`VERIFY_ROWS`] rows, a verify's width (each attention projection a
-//!   column of the gemv, as the step's), against the steps walk: every tap row bit for bit, the logits within [`WALK_BAND`].
+//! - `rows_are_steps_<set>`: the prompt as passes of [`VERIFY_ROWS`] rows, a verify's width (each attention projection
+//!   columns of the gemv, as the step's), against the steps walk: every tap row bit for bit, the logits within [`WALK_BAND`].
 //!   Every walk clause runs on the twin (`set_rows_exact` on, the dense block's sites the step's gemv).
 //! - `taps_<set>_rows_served`, `logits_<set>_rows_served`, `served_rows_are_steps_<set>` (and `gguf_served_rows_are_steps_<set>`):
 //!   the same passes as served (`set_rows_exact` off), the dense block on its wide arm where `rows_wide` takes it (the
@@ -95,8 +97,10 @@
 //! - `unset_arms`, `gguf_unset_arms`: what a load serves with the pass's levers unset (`set_prompt_arms`, `PassShape::served`): on
 //!   the folder FP4 rows, the joined norm launch and units of [`PASS_ROWS_MAX`] rows through the fused gate and up launch where the
 //!   build has the product and the card is not an integrated one (else 512 rows on the split launches), and the tensor-core
-//!   attention; on the GGUF cut 8-bit rows and split joins, each with its reason, units
-//!   of 512 rows on the split launches, and the tensor-core attention.
+//!   attention; on the GGUF cut 8-bit rows and split joins, each with its reason, over the file's values, and the tensor-core
+//!   attention, the shape of an unset load being NVFP4 made of its Q4_K matrices with the fused launch and units of
+//!   [`PASS_ROWS_MAX`] rows on such a build and card, and units of 512 rows on the split launches over the file's values
+//!   elsewhere and on a load with no room (`PassShape::settled`).
 //!   A body with no prompt pass yet takes neither and refuses a named one, or the load stops.
 //! - `gguf_fp4_refused`: `set_attention_fp4(true)` on the GGUF cut, whose Q4_K projections have no FP4 rows, is refused by name.
 //! - `graph_is_eager`: the captured step (the graph the seat and the timed row replay, taps off) from position 0 over set a's ids,
@@ -115,6 +119,30 @@
 //!   the folder's clause (gemv arm held, no row the same past the first attention site), and `gguf_arm_sites_<set>` the launches
 //!   by arm as `arm_sites_<set>` reads them, with no quad launch on any walk (the quad entry is NVFP4's, the cut's sites are
 //!   Q4_K). The cut's `result_output` is the four-layer head's: no frozen set holds it.
+//! - `mixed_*`: the GGUF cut requantized to a type a site (the variant `glimgsq` of `tools/fixture-variants.tsv`: IQ1_S, IQ1_M,
+//!   IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K and Q2_0 each at an attention projection and at a block matrix, a BF16
+//!   embedding and an IQ3_S head), over set a's ids. `mixed_types`: the file holds them. `mixed_block_is_dequant`: every layer's
+//!   down rows, of the steps and of the wide pass, against the f64 products of `dequant_row`'s rows with the block's own input
+//!   rows, within [`MIXED_BAND`]. `mixed_host_layers`: the steps' rows after layers 2 and 3 against a load whose first
+//!   [`MIXED_HOST`] layers the host runs, within [`MIXED_HOST_BAND`]: the attention's sites and the embedding.
+//!   `mixed_graph_is_eager`, `mixed_pass_is_steps_a`, `mixed_rows_are_steps_a`, `mixed_narrow_is_wide_a`, `mixed_arm_sites_a`
+//!   and `mixed_served_rows_are_steps_a` are the clauses of those names above on this file.
+//! - `gguf_served_sites_<set>`, `mixed_served_sites_a`: the attention projections and dense blocks that ran on BF16 rows
+//!   (`pass_take_arm_sites`, `pass_take_ffn_w4a16`): all five and the one a layer of every served unit of two rows or more,
+//!   whatever the layer's types, and none in the walks held to the steps.
+//! - `mixed_twin_*`: the variant on a load whose long units read their low-bit matrices as NVFP4 made on the card
+//!   (`BLOOMERY_PASS_WEIGHTS=fp4`), over set d's ids as one unit. `mixed_twin_block_is_dequant`: every layer's down rows of that
+//!   unit as `mixed_block_is_dequant` holds them, within [`TWIN_BAND`]. `mixed_twin_arms`: a fused launch a layer, and the q,
+//!   output gate and O of every layer on FP4 rows beside its Q8_0 k and v. `mixed_twin_joined_norm`: the unit's logits with its
+//!   joins fused bit for bit those of the split joins, one joined launch a sub-layer but the last. `mixed_twin_short_is_file`: a
+//!   prompt of fewer rows than a twin is made for, and the steps after it, bit for bit the load on the file's values.
+//!   `mixed_twin_apart`: the two words that round one side alone (`fp4-weights`, `fp4-rows`), each on a load of its own,
+//!   between `ROUNDED_LEAST` and [`TWIN_BAND`] on the split launches with no projection on FP4 rows; a word whose rounding never
+//!   ran (`WideActs::read_as_fp4` without its call) is under the first.
+//!   `mixed_twin_bytes`: the pass holds no more than its plan. On a build with no native FP4 product the word is refused by name
+//!   (`mixed_twin_refused`). Mutants: the down's planes never written (`gated_twin` without its second `write_held`: refused by
+//!   name, the load's first prompt stops); the up's site in the gate's slot (`over_twin` zipping `[0, 0, 0]`: the same); the
+//!   attention's O projection given the query's planes (`enqueue_out` without its write: the same).
 //! - `refusals`: an id past the vocabulary refused by name before any unit or step, an empty prompt, and the model steps after them.
 //! - `slots_together_<load>_<arm>`: the next rows of several resident sequences as one pass (`GpuModel::step_slots`,
 //!   `bloomery_gpu_glimmer::slots`), [`ROUNDS`] rounds of [`TOGETHER`]'s passes: two, four and eight slots, slot 0 first and not
@@ -133,10 +161,19 @@
 //!   is gone: every row as above, no more graphs held than `SlotRows::HELD_PASSES`, and the 8-slot pass's nodes within what the
 //!   plan counts (`pass_graphs`) on the default arms.
 //! - `slots_graph_is_eager_<load>_<arm>`: `slots_together`'s passes captured and replayed, every row the eager pass's bit for bit;
-//!   a slot more adds [`SEQ_LAUNCHES`] launches a layer to a captured pass and nothing else. The launches of a step are printed.
+//!   a slot more adds [`SEQ_LAUNCHES`] launches a layer to a captured pass and nothing else but, past the slots a device reads side by side of a file with
+//!   Q4_K or Q6_K sites, their token-major copies ([`TOKEN_MAJOR`]). The launches of a step are printed.
 //! - `slots_refused_<load>`: refused by name, with every sequence's next step then its next step alone bit for bit: an id past the
 //!   vocabulary, armed taps, armed draft taps, a sequence that stands elsewhere, the second range of a pass whose first is sound,
 //!   and rows past the context; and before the load made its prompt pass, a pass of two slots.
+//! - `slots_saved_on_a_lane_<load>`: a slot past its ring's rows saved at its prompt's end on a save lane (`seq_save_async`) and
+//!   stepped on as soon as the front of the copy has landed: the state's rows are bit for bit those of the save the model waits for
+//!   (`seq_save`), taken before it; the front fills the bytes of every ring and of the full-attention rows a call that goes on
+//!   from the prompt's end may write; and the state put back on another slot steps as the first did, bit for bit. Mutant: the
+//!   rings laid in the rest of the copy (`gpu-glimmer/src/seq.rs`, `LayerCopy::rows`, the two parts swapped).
+//! - `slots_marked_beside_a_state_<load>`: a save lane (`seq_lane`) has room for every slot's mark of its prompt's end
+//!   (`seq_mark`) beside the bytes it was asked for: with all the marks on it, what is left is those bytes, and a slot's state
+//!   fits them. Mutant: the lane sized to the asked bytes alone: the marks take the state's room, and the save finds none.
 //! - `slots_host_refused`: a load whose first layer the host runs refuses a pass of several slots by name.
 //! - `finite_and_fault_clean`: every row read (taps and logits, both models) is finite and the fault words clean; the slot clauses
 //!   read their own loads' fault words.
@@ -210,6 +247,7 @@ mod gate_card;
 #[cfg(feature = "glimmer")]
 mod gate {
     use crate::gate_card;
+    use bloomery_gpu::GpuError;
     use bloomery_gpu::folder::{Folder, Model};
     use bloomery_gpu::gemm::BlockOrder;
     use bloomery_gpu::model::{SlotRange, SlotRows, StepMode};
@@ -219,11 +257,16 @@ mod gate {
         TapKind, VERIFY_ROWS, attach_host, attach_pass_shaped, attention_narrow_held,
         attention_take_arm_sites, draft_tap_width, pass_graphs, pass_take_arm_sites,
         pass_take_ffn_fused, pass_take_ffn_w4a16, pass_take_joins, prefill_inputs_shaped,
-        price_slots, prompt, prompt_steps, prompt_tapped, rows_wide, set_attention_fp4,
-        set_attention_narrow, set_attention_tiles, set_draft_taps, set_pass_dense, set_pass_join,
-        set_prompt_arms, set_rows_exact, set_slots_exact, set_taps, take_taps,
+        price_slots, prompt, prompt_on_card, prompt_steps, prompt_tapped, rows_wide, seq_bytes,
+        seq_lane, seq_mark, seq_prompt_end, seq_resume, seq_save, seq_save_async, seq_save_bytes,
+        set_attention_fp4, set_attention_narrow, set_attention_tiles, set_draft_taps,
+        set_pass_dense, set_pass_join, set_prompt_arms, set_rows_exact, set_slots_exact, set_taps,
+        take_taps,
     };
+    use bloomery_levers::PassWeights;
+    use cuda_core::DeviceBuffer;
     use gguf::Split;
+    use gguf::quant::{GgmlType, dequant_row};
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
     use model::arch::kv_quant::{KvPair, KvSideFmt};
     use model::arch::models::Residual;
@@ -330,6 +373,25 @@ mod gate {
     /// band is a re-pin on a fresh reading with those numbers.
     const GGUF_NARROW_BAND: f64 = 2.5e-2;
 
+    /// The distance of the mixed variant's block rows from the f64 products of the same input rows, and of its narrow arm from its
+    /// wide one. [derived, no reading yet] Both sides hold the same weights, so what is left is the card's rounding of a site's
+    /// activation to 8 bits, whatever the weight's type: [`GGUF_TAP_BAND`]'s noise over fewer sites, under its band.
+    const MIXED_BAND: f64 = GGUF_TAP_BAND;
+
+    /// The distance of a dense block's rows from the f64 products of the same input rows where both weights and rows are rounded to
+    /// NVFP4. [derived, no reading yet] A simulation of a block of random low-bit matrices with E2M1 values under a UE4M3 scale a
+    /// sixteen on both sides gives 0.23 to 0.28; a block that reads another matrix is past 1.
+    const TWIN_BAND: f64 = 0.4;
+    /// What the worst block of an arm that rounds one side to four bits is past, and one on 8-bit rows over the file's
+    /// values is not: a q8_1 row's rounding is under 0.01 relative and a block's two products and gate carry it to under
+    /// 0.02, where four bits of either side alone are 0.06 to 0.1. [derived, no reading yet]
+    const ROUNDED_LEAST: f64 = 0.03;
+
+    /// The distance of the variant's rows from a load whose first [`MIXED_HOST`] layers the host's kernels run. [derived, no
+    /// reading yet] The card rounds an activation in blocks of 128 and the host's kernels of these types in blocks of 256
+    /// (`Q8_K`): the two noises [`GGUF_TAP_BAND`] is over, its worst reading 3.360e-2; the band is 1.8 times that.
+    const MIXED_HOST_BAND: f64 = 6.0e-2;
+
     /// The distance of the served rows (the prompt as passes of a verify's rows, `set_rows_exact` off: the dense block on its
     /// wide arm where `rows_wide` takes it) from the seat's steps, taps and logits. PIN(2026-12-19): [measured, the round's
     /// run, the folder's NVFP4 sites on the native FP4 product] worst 8.425e-2 (set a), 1.064e-1 (b), 9.489e-2 (c), 1.209e-1
@@ -340,8 +402,9 @@ mod gate {
     /// (`rows_are_steps_<set>`); the band holds the served block's own defects, [measured, FAIL-first 2026-12-19] gate and
     /// up swapped in the wide arm read 2.337e1 (set b) to 4.124e1 (set d), 130 times the band at least, and every served
     /// clause red with the twin's green; the arm never taken leaves the rows the steps' bit for bit, which the clause
-    /// refuses. A load whose sites' GEMM is not the native FP4 product (the GGUF cut's Q4_K) takes the gemv at a
-    /// verify's rows, and its served rows are held to the steps bit for bit.
+    /// refuses. A load whose dense sites all have an entry that reads BF16 rows (the GGUF cut's Q4_K, the mixed variant's
+    /// types) runs it at a verify's rows and is held to this band; one that takes the gemv there is held to the steps bit for
+    /// bit.
     ///
     /// The whole-unit passes share the bands of the served rows. [measured 2026-12-22, `pass_served_q8`'s walk] against the
     /// steps 8.423e-2 (a), 8.348e-2 (b), 9.462e-2 (c), 1.270e-1 (d), 2.472e-2 (e); against the oracle at most 1.250e-1 at a tap
@@ -437,6 +500,25 @@ mod gate {
     const GGUF_CUT_DIR: &str = "glimmer-q4k";
     const GGUF_CUT_FILE: &str = "Muse-Glimmer-1.5-30B-INT4-Q4_K-cut4.gguf";
     const GGUF_LAYERS: usize = 4;
+
+    /// The GGUF cut's variant of mixed types (`tools/fixture-variants.tsv`), `<parent of the fixture root>/fixture-variants/<tag>/`.
+    const MIXED_TAG: &str = "glimgsq";
+
+    /// The types the variant holds at an attention's sites and at a block's.
+    const MIXED_TYPES: [GgmlType; 9] = [
+        GgmlType::IQ1_S,
+        GgmlType::IQ1_M,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ2_S,
+        GgmlType::IQ3_XXS,
+        GgmlType::IQ3_S,
+        GgmlType::Q2_K,
+        GgmlType::Q2_0,
+    ];
+
+    /// The variant's layers the host runs in `mixed_host_layers`: every one but the last, which a split leaves the card.
+    const MIXED_HOST: usize = GGUF_LAYERS - 1;
 
     /// The rows a run reads and how many of them hold a value that is not finite.
     #[derive(Default)]
@@ -625,6 +707,16 @@ mod gate {
     fn load(
         inputs: PlanInputs,
         file: impl Into<Model>,
+        at: (PassShape, usize),
+    ) -> Result<(GlimmerModel, PlanInputs), GateError> {
+        load_behind(inputs, file, None, at)
+    }
+
+    /// [`load`] behind `host`'s layers where there are any.
+    fn load_behind(
+        inputs: PlanInputs,
+        file: impl Into<Model>,
+        host: Option<HostHead>,
         (shape, ctx): (PassShape, usize),
     ) -> Result<(GlimmerModel, PlanInputs), GateError> {
         let levers = bloomery_levers::at_main(&[])?;
@@ -634,6 +726,9 @@ mod gate {
         let place = PlanLevers::from_levers(&levers)?;
         let plan = inputs.plan(&machine, ctx as u64, &place)?;
         let mut m = GlimmerBody::open_placed(file, &plan, &inputs, 0, levers.host())?;
+        if let Some(host) = host {
+            attach_host(&mut m, host)?;
+        }
         // No pass yet: unset, the steps' arms; a named one is refused.
         let bare = set_prompt_arms(&mut m, None, None, None)?;
         let on = Some(true);
@@ -1160,19 +1255,34 @@ mod gate {
                 .as_ref()
                 .is_some_and(|e| e.contains("BLOOMERY_PROJ_ACT=fp4")),
         );
+        // The arms of this load, whose pass reads the file's values; and the shape a load with nothing set makes: NVFP4 of the
+        // Q4_K matrices where the build has the product and the card its own memory, else this one.
         let arms = set_prompt_arms(g, None, None, None)?;
         let served = PassShape::served(inputs, None, None)?;
+        let integrated = bloomery_gpu::device_integrated(g.gpu().context().ordinal())?;
+        let want = if bloomery_gpu::NATIVE_FP4 && !integrated {
+            PassShape {
+                rows: PASS_ROWS_MAX,
+                dense: DenseArm::Fused(BlockOrder::Rows),
+                weights: PassWeights::Fp4,
+            }
+        } else {
+            PassShape::SPLIT
+        };
+        let (held, why) = PassShape::settled(inputs, None, (None, None), Some("no-room"))?;
         check(
             ok,
             "gguf_unset_arms",
-            &format!("{arms:?}, {served:?}"),
+            &format!("{arms:?}, {served:?}, held {held:?} {why:?}"),
             !arms.fp4
                 && arms.fp4_fallback.is_some()
                 && arms.tiles
                 && arms.tiles_fallback.is_none()
                 && !arms.join
                 && arms.join_fallback.is_some()
-                && served == PassShape::SPLIT,
+                && served == want
+                && held == PassShape::SPLIT
+                && why.is_some(),
         );
         set_prompt_arms(g, Some(false), Some(false), Some(false))?;
         for set in lcpp_sets::SETS {
@@ -1193,179 +1303,238 @@ mod gate {
                 layers.len()
             };
             let name = set.strip_prefix("ref_glimmer_").unwrap_or(set);
-            // Five walks: the seat's steps (the one-row attention projections on the gemv) and pass, the wide-arm steps and
-            // pass, and the seat's passes of a verify's rows. The seat's steps and pass are held to the oracle; the wide pass to
-            // the wide steps bit for bit, as on the folder; the verify-width passes to the seat's steps bit for bit.
-            // A sixth, the seat's passes of a verify's rows as served (`set_rows_exact` off), held to the steps.
-            let mut walks = Vec::new();
-            let mut arms = Vec::new();
-            let mut served_wide = false;
-            for (walk, narrow, exact) in [
-                (Walk::Steps, true, true),
-                (Walk::Pass, true, true),
-                (Walk::Steps, false, true),
-                (Walk::Pass, false, true),
-                (Walk::Rows, true, true),
-                (Walk::Rows, true, false),
-            ] {
-                g.set_mode(StepMode::Eager);
-                set_attention_narrow(g, narrow)?;
-                set_rows_exact(g, exact)?;
-                if !exact {
-                    served_wide = rows_wide(g, VERIFY_ROWS)? && ids.len() > 1;
-                }
-                attention_take_arm_sites(g)?;
-                let fed = feed(
-                    g,
-                    health,
-                    &ids,
-                    (ids.len(), first as u32, &layers),
-                    walk,
-                    (vocab, hidden),
-                )?;
-                arms.push(attention_take_arm_sites(g)?);
-                if !narrow || walk == Walk::Rows {
-                    walks.push(fed);
-                    continue;
-                }
-                let worst = tap_distances(
-                    &fed.taps,
-                    &man,
-                    &|pos| pos.checked_sub(first),
-                    hidden,
-                    false,
-                )?;
-                let (tap, (dist, pos)) = worst
-                    .iter()
-                    .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
-                    .map(|(n, d)| (n.clone(), *d))
-                    .ok_or("no tap compared")?;
-                for (n, (d, p)) in &worst {
-                    println!(
-                        "  gguf {name} {} {n}: worst row distance {d:.3e} at position {p}",
-                        walk.word()
-                    );
-                }
-                check(
-                    ok,
-                    &format!("gguf_taps_{name}_{}", walk.word()),
-                    &format!(
-                        "{} of {held} taps compared, worst {tap} {dist:.3e} at position {pos} (band {GGUF_TAP_BAND:.0e})",
-                        worst.len()
-                    ),
-                    worst.len() == held && dist < GGUF_TAP_BAND,
-                );
-                walks.push(fed);
-            }
-            set_rows_exact(g, true)?;
-            // The tensor-core attention alone: the wide pass's walk with that switch on, held to the wide steps.
-            let unit = g.body(NAME)?.pass().map_or(1, |p| p.rows());
-            let want = tile_launches(ids.len(), unit, layers.len());
-            if want > 0 {
-                set_attention_narrow(g, false)?;
-                set_attention_tiles(g, true)?;
-                pass_take_arm_sites(g)?;
-                let tiles = feed(
-                    g,
-                    health,
-                    &ids,
-                    (ids.len(), first as u32, &layers),
-                    Walk::Pass,
-                    (vocab, hidden),
-                )?;
-                let ran = pass_take_arm_sites(g)?.tiles;
-                set_attention_tiles(g, false)?;
-                tiles_clause(
-                    ok,
-                    &format!("gguf_tiles_is_steps_{name}"),
-                    (&walks[2], &tiles),
-                    (ran, want),
-                );
-            }
-            set_attention_narrow(g, true)?;
-            let held = attention_narrow_held(g)?;
-            let (on, pass_arms, off, wide_pass_arms) = (arms[0], arms[1], arms[2], arms[3]);
-            let quad: u64 = arms.iter().map(|a| a.quad).sum();
-            check(
+            gguf_walks(
+                g,
+                (&layers, vocab, hidden),
+                health,
                 ok,
-                &format!("gguf_arm_sites_{name}"),
-                &format!(
-                    "steps {} gemv {} wide, pass {} gemv {} wide, steps_wide {} gemv {} wide, pass_wide {} gemv {} wide, \
-                     quad launches {} over the six walks (want 0: the quad launch is NVFP4's)",
-                    on.gemv,
-                    on.wide,
-                    pass_arms.gemv,
-                    pass_arms.wide,
-                    off.gemv,
-                    off.wide,
-                    wide_pass_arms.gemv,
-                    wide_pass_arms.wide,
-                    quad,
-                ),
-                on.gemv > 0
-                    && on.wide == 0
-                    && pass_arms.gemv == 0
-                    && off.gemv == 0
-                    && off.wide > 0
-                    && wide_pass_arms.gemv == 0
-                    && quad == 0,
-            );
-            let (steps, wide_steps, wide_pass, rows) = (&walks[0], &walks[2], &walks[3], &walks[4]);
-            // The seat's pass runs a unit of up to a verify's rows on the gemv, so it is held to the oracle and the wide pass,
-            // the wide arm end to end, to the wide steps.
-            let (worst, same, total) = walk_distance(wide_steps, wide_pass);
-            check(
-                ok,
-                &format!("gguf_pass_is_steps_{name}"),
-                &format!(
-                    "{same}/{total} tap rows bit for bit (both walks the wide arm), worst distance {worst:.3e} (band \
-                     {WALK_BAND:.0e})"
-                ),
-                total > 0 && wide_steps.taps.len() == wide_pass.taps.len() && worst < WALK_BAND,
-            );
-            let (worst, same, total) = walk_distance(steps, wide_steps);
-            let by_tap = tap_walk(steps, wide_steps);
-            let unmoved = unmoved_after_first_site(&by_tap);
-            for (n, t) in &by_tap {
-                println!(
-                    "  gguf {name} narrow_vs_wide {n}: worst row distance {:.3e}, at the first position {:.3e}, {}/{} rows bit for bit",
-                    t.worst, t.first, t.same, t.rows
-                );
-            }
-            check(
-                ok,
-                &format!("gguf_narrow_is_wide_{name}"),
-                &format!(
-                    "{same}/{total} tap rows bit for bit, {unmoved} of them past the first attention site, worst distance \
-                     {worst:.3e} (band {GGUF_NARROW_BAND:.1e}), gemv arm held {held}"
-                ),
-                held && total > 0
-                    && steps.taps.len() == wide_steps.taps.len()
-                    && unmoved == 0
-                    && worst > 0.0
-                    && worst < GGUF_NARROW_BAND,
-            );
-            let (worst, same, total) = walk_distance(steps, rows);
-            check(
-                ok,
-                &format!("gguf_rows_are_steps_{name}"),
-                &format!(
-                    "{same}/{total} tap rows bit for bit, worst distance {worst:.3e} with the logits (band \
-                     {WALK_BAND:.0e})"
-                ),
-                total > 0
-                    && steps.taps.len() == rows.taps.len()
-                    && same == total
-                    && worst < WALK_BAND,
-            );
-            served_clause(
-                ok,
-                &format!("gguf_served_rows_are_steps_{name}"),
-                (steps, &walks[5]),
-                served_wide,
-            );
+                GgufCase {
+                    route: "gguf",
+                    name,
+                    ids: &ids,
+                    first,
+                    oracle: Some((&man, held)),
+                    narrow_band: GGUF_NARROW_BAND,
+                },
+            )?;
         }
         Ok(())
+    }
+
+    /// One prompt of [`gguf_walks`]: the clause names' first word and the prompt's, its ids, the first tapped position, the node
+    /// dump that holds the taps and how many of them (none for a file no dump is of), and the narrow arm's distance from the wide.
+    struct GgufCase<'a> {
+        route: &'a str,
+        name: &'a str,
+        ids: &'a [u32],
+        first: usize,
+        oracle: Option<(&'a RefManifest, usize)>,
+        narrow_band: f64,
+    }
+
+    /// The walks of one prompt over a GGUF load and the clauses that compare them. Returns the walks in the order they ran: the
+    /// steps, the pass, the wide-arm steps and pass, the passes of a verify's rows, exact and as served.
+    fn gguf_walks(
+        g: &mut GlimmerModel,
+        (layers, vocab, hidden): (&[usize], usize, usize),
+        health: &mut Health,
+        ok: &mut bool,
+        case: GgufCase<'_>,
+    ) -> Result<Vec<Fed>, GateError> {
+        let GgufCase {
+            route,
+            name,
+            ids,
+            first,
+            oracle,
+            narrow_band,
+        } = case;
+        // Five walks: the seat's steps (the one-row attention projections on the gemv) and pass, the wide-arm steps and
+        // pass, and the seat's passes of a verify's rows. The seat's steps and pass are held to the oracle; the wide pass to
+        // the wide steps bit for bit, as on the folder; the verify-width passes to the seat's steps bit for bit.
+        // A sixth, the seat's passes of a verify's rows as served (`set_rows_exact` off), held to the steps.
+        let mut walks = Vec::new();
+        let mut arms = Vec::new();
+        // The W4A16 arm's attention projections and dense blocks of each walk's units.
+        let mut bf16 = Vec::new();
+        let mut served_wide = false;
+        for (walk, narrow, exact) in [
+            (Walk::Steps, true, true),
+            (Walk::Pass, true, true),
+            (Walk::Steps, false, true),
+            (Walk::Pass, false, true),
+            (Walk::Rows, true, true),
+            (Walk::Rows, true, false),
+        ] {
+            g.set_mode(StepMode::Eager);
+            set_attention_narrow(g, narrow)?;
+            set_rows_exact(g, exact)?;
+            if !exact {
+                served_wide = rows_wide(g, VERIFY_ROWS)? && ids.len() > 1;
+            }
+            attention_take_arm_sites(g)?;
+            pass_take_arm_sites(g)?;
+            pass_take_ffn_w4a16(g)?;
+            let fed = feed(
+                g,
+                health,
+                ids,
+                (ids.len(), first as u32, layers),
+                walk,
+                (vocab, hidden),
+            )?;
+            arms.push(attention_take_arm_sites(g)?);
+            bf16.push((pass_take_arm_sites(g)?.w4a16, pass_take_ffn_w4a16(g)?));
+            let Some((man, held)) = oracle.filter(|_| narrow && walk != Walk::Rows) else {
+                walks.push(fed);
+                continue;
+            };
+            let worst =
+                tap_distances(&fed.taps, man, &|pos| pos.checked_sub(first), hidden, false)?;
+            let (tap, (dist, pos)) = worst
+                .iter()
+                .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
+                .map(|(n, d)| (n.clone(), *d))
+                .ok_or("no tap compared")?;
+            for (n, (d, p)) in &worst {
+                println!(
+                    "  {route} {name} {} {n}: worst row distance {d:.3e} at position {p}",
+                    walk.word()
+                );
+            }
+            check(
+                ok,
+                &format!("{route}_taps_{name}_{}", walk.word()),
+                &format!(
+                    "{} of {held} taps compared, worst {tap} {dist:.3e} at position {pos} (band {GGUF_TAP_BAND:.0e})",
+                    worst.len()
+                ),
+                worst.len() == held && dist < GGUF_TAP_BAND,
+            );
+            walks.push(fed);
+        }
+        set_rows_exact(g, true)?;
+        // The tensor-core attention alone: the wide pass's walk with that switch on, held to the wide steps.
+        let unit = g.body(NAME)?.pass().map_or(1, |p| p.rows());
+        let want = tile_launches(ids.len(), unit, layers.len());
+        if want > 0 {
+            set_attention_narrow(g, false)?;
+            set_attention_tiles(g, true)?;
+            pass_take_arm_sites(g)?;
+            let tiles = feed(
+                g,
+                health,
+                ids,
+                (ids.len(), first as u32, layers),
+                Walk::Pass,
+                (vocab, hidden),
+            )?;
+            let ran = pass_take_arm_sites(g)?.tiles;
+            set_attention_tiles(g, false)?;
+            tiles_clause(
+                ok,
+                &format!("{route}_tiles_is_steps_{name}"),
+                (&walks[2], &tiles),
+                (ran, want),
+            );
+        }
+        set_attention_narrow(g, true)?;
+        let held = attention_narrow_held(g)?;
+        let (on, pass_arms, off, wide_pass_arms) = (arms[0], arms[1], arms[2], arms[3]);
+        let quad: u64 = arms.iter().map(|a| a.quad).sum();
+        check(
+            ok,
+            &format!("{route}_arm_sites_{name}"),
+            &format!(
+                "steps {} gemv {} wide, pass {} gemv {} wide, steps_wide {} gemv {} wide, pass_wide {} gemv {} wide, \
+                 quad launches {} over the six walks (want 0: the quad launch is NVFP4's)",
+                on.gemv,
+                on.wide,
+                pass_arms.gemv,
+                pass_arms.wide,
+                off.gemv,
+                off.wide,
+                wide_pass_arms.gemv,
+                wide_pass_arms.wide,
+                quad,
+            ),
+            on.gemv > 0
+                && on.wide == 0
+                && pass_arms.gemv == 0
+                && off.gemv == 0
+                && off.wide > 0
+                && wide_pass_arms.gemv == 0
+                && quad == 0,
+        );
+        let (steps, wide_steps, wide_pass, rows) = (&walks[0], &walks[2], &walks[3], &walks[4]);
+        // The seat's pass runs a unit of up to a verify's rows on the gemv, so it is held to the oracle and the wide pass,
+        // the wide arm end to end, to the wide steps.
+        let (worst, same, total) = walk_distance(wide_steps, wide_pass);
+        check(
+            ok,
+            &format!("{route}_pass_is_steps_{name}"),
+            &format!(
+                "{same}/{total} tap rows bit for bit (both walks the wide arm), worst distance {worst:.3e} (band \
+                 {WALK_BAND:.0e})"
+            ),
+            total > 0 && wide_steps.taps.len() == wide_pass.taps.len() && worst < WALK_BAND,
+        );
+        let (worst, same, total) = walk_distance(steps, wide_steps);
+        let by_tap = tap_walk(steps, wide_steps);
+        let unmoved = unmoved_after_first_site(&by_tap);
+        for (n, t) in &by_tap {
+            println!(
+                "  {route} {name} narrow_vs_wide {n}: worst row distance {:.3e}, at the first position {:.3e}, {}/{} rows bit for bit",
+                t.worst, t.first, t.same, t.rows
+            );
+        }
+        check(
+            ok,
+            &format!("{route}_narrow_is_wide_{name}"),
+            &format!(
+                "{same}/{total} tap rows bit for bit, {unmoved} of them past the first attention site, worst distance \
+                 {worst:.3e} (band {narrow_band:.1e}), gemv arm held {held}"
+            ),
+            held && total > 0
+                && steps.taps.len() == wide_steps.taps.len()
+                && unmoved == 0
+                && worst > 0.0
+                && worst < narrow_band,
+        );
+        let (worst, same, total) = walk_distance(steps, rows);
+        check(
+            ok,
+            &format!("{route}_rows_are_steps_{name}"),
+            &format!(
+                "{same}/{total} tap rows bit for bit, worst distance {worst:.3e} with the logits (band \
+                 {WALK_BAND:.0e})"
+            ),
+            total > 0 && steps.taps.len() == rows.taps.len() && same == total && worst < WALK_BAND,
+        );
+        served_clause(
+            ok,
+            &format!("{route}_served_rows_are_steps_{name}"),
+            (steps, &walks[5]),
+            served_wide,
+        );
+        // Every dense site of both files has an entry that reads BF16 rows, so every layer of a served unit of two rows or
+        // more runs them; the rows stay within the served band whichever arm ran, so only this count sees one skipped.
+        let units = ids.len() / VERIFY_ROWS + usize::from(ids.len() % VERIFY_ROWS > 1);
+        let blocks = (units * layers.len()) as u64;
+        let (exact, served) = (&bf16[..5], bf16[5]);
+        check(
+            ok,
+            &format!("{route}_served_sites_{name}"),
+            &format!(
+                "{} projections and {} dense blocks on BF16 rows (want {} and {blocks}: {units} units of 2 to {VERIFY_ROWS} \
+                 rows), the exact walks {exact:?}",
+                served.0,
+                served.1,
+                5 * blocks
+            ),
+            blocks > 0 && served == (5 * blocks, blocks) && exact.iter().all(|&n| n == (0, 0)),
+        );
+        Ok(walks)
     }
 
     /// The units of a prompt of `prompt` ids, `unit` rows a unit, that run past a verify's rows: those whose dense block
@@ -1572,6 +1741,7 @@ mod gate {
             let shape = PassShape {
                 rows: PASS_ROWS_MAX,
                 dense,
+                ..PassShape::SPLIT
             };
             let (mut wide, inputs) = open(folder_path, shape)?;
             let (held, planned, unit) = wide
@@ -1783,6 +1953,8 @@ mod gate {
 
     /// `tapped_chunks`: a tapped prompt of set d's ids, the rows of the last 1,000 positions to the sink: on units of 2,048
     /// every call holds at most [`PASS_ROWS`] rows, the calls are contiguous, and the rows are those of the units of 512.
+    /// `tapped_card`: on either width the rows a second stream copies on the card ([`prompt_on_card`]) are the same, a call a
+    /// unit that holds any of them, and so is the argmax.
     fn tapped_chunks(
         ok: &mut bool,
         (narrow, wide): (&mut GlimmerModel, &mut GlimmerModel),
@@ -1791,26 +1963,74 @@ mod gate {
         const WINDOW: usize = 1000;
         const PROMPT: usize = 2200;
         let ids = d.get(..PROMPT).ok_or("set d is short")?;
-        let tapped = |m: &mut GlimmerModel| -> Result<Sunk, GateError> {
+        // The host path's calls, the card path's, and whether their argmaxes agree.
+        let tapped = |m: &mut GlimmerModel| -> Result<(Sunk, Sunk, bool), GateError> {
             served_fused(m)?;
             set_draft_taps(m, &[1, 2, 3])?;
             m.reset()?;
             let width = draft_tap_width(m);
             let (mut calls, mut rows) = (Vec::new(), Vec::new());
-            prompt_tapped(m, ids, WINDOW, &mut |first, got: &[f32]| {
+            let next = prompt_tapped(m, ids, WINDOW, &mut |first, got: &[f32]| {
                 calls.push((first, got.len() / width));
                 rows.extend_from_slice(got);
                 Ok(())
             })?;
+            m.reset()?;
+            let to = m.body_parts(NAME)?.0.context().new_stream()?;
+            // A buffer a unit, made before the call, and no wait inside it: a unit whose rows the walk writes over before
+            // the second stream has copied them shows here.
+            let mut laid = (0..=WINDOW.div_ceil(PASS_ROWS))
+                .map(|_| DeviceBuffer::<u32>::zeroed(&to, WINDOW * width))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut card_calls = Vec::new();
+            let card_next = prompt_on_card(m, ids, WINDOW, &mut |first, taps| {
+                let (n, _) = taps.shape();
+                let unit = laid.get_mut(card_calls.len()).ok_or_else(|| {
+                    GpuError::shape(NAME, format!("the unit at position {first} is one more than the {WINDOW} tapped rows span"))
+                })?;
+                taps.lay(&to, unit)?;
+                card_calls.push((first, n));
+                Ok(())
+            })?;
+            let mut card_rows = Vec::new();
+            for (unit, &(_, n)) in laid.iter().zip(&card_calls) {
+                let got = unit.to_host_vec(&to)?;
+                card_rows.extend(got[..n * width].iter().map(|&v| f32::from_bits(v)));
+            }
             set_draft_taps(m, &[])?;
             exact_again(m)?;
-            Ok((calls, rows))
+            Ok((
+                (calls, rows),
+                (card_calls, card_rows),
+                card_next == Some(next),
+            ))
         };
-        let (_, want) = tapped(narrow)?;
-        let (calls, got) = tapped(wide)?;
-        let contiguous = calls.iter().try_fold(PROMPT - WINDOW, |at, &(first, n)| {
-            (first as usize == at).then(|| at + n)
-        }) == Some(PROMPT);
+        let contiguous = |calls: &[(u32, usize)]| {
+            calls.iter().try_fold(PROMPT - WINDOW, |at, &(first, n)| {
+                (first as usize == at).then(|| at + n)
+            }) == Some(PROMPT)
+        };
+        let ((_, want), narrow_card, narrow_ids) = tapped(narrow)?;
+        let ((calls, got), wide_card, wide_ids) = tapped(wide)?;
+        for (unit, (calls, rows), ids_same) in [
+            (PASS_ROWS, &narrow_card, narrow_ids),
+            (PASS_ROWS_MAX, &wide_card, wide_ids),
+        ] {
+            // The units holding a position of the window: from the first tapped one's on.
+            let units = PROMPT.div_ceil(unit) - (PROMPT - WINDOW) / unit;
+            let (whole, same) = (contiguous(calls), same_bits(&want, rows));
+            check(
+                ok,
+                "tapped_card",
+                &format!(
+                    "{PROMPT} ids on units of {unit}, the last {WINDOW} tapped on the card: {} sink calls of {units}, contiguous \
+                     {whole}, the host path's rows bit for bit {same}, its argmax {ids_same}",
+                    calls.len()
+                ),
+                calls.len() == units && whole && same && ids_same,
+            );
+        }
+        let contiguous = contiguous(&calls);
         let widest = calls.iter().map(|&(_, n)| n).max().unwrap_or(0);
         check(
             ok,
@@ -1838,6 +2058,7 @@ mod gate {
         let shape = PassShape {
             rows: PASS_ROWS_MAX,
             dense: DenseArm::Fused(BlockOrder::Rows),
+            ..PassShape::SPLIT
         };
         let mut cut = match open_at(folder_path, shape, CUT) {
             Ok((cut, _)) => cut,
@@ -1984,6 +2205,10 @@ mod gate {
 
     /// The launches a slot adds to each layer of a pass: its append, its attention's segments and their merge.
     const SEQ_LAUNCHES: usize = 3;
+
+    /// The entry that copies a row-major product token-major: a Q4_K or Q6_K site's launch goes without it at the columns the
+    /// device reads side by side and needs it at more (`bloomery_gpu::site::by_name_extra`).
+    const TOKEN_MAJOR: &str = "token_major";
 
     /// The full-attention layer's keys and values on the GGUF cut's slot load.
     const SLOTS_KV: KvPair = KvPair {
@@ -2153,7 +2378,7 @@ mod gate {
         name: &str,
         seqs: &[SlotSeq],
         (band, w4a16): (f64, u64),
-        (vocab, layers): (usize, usize),
+        (vocab, layers, by_row): (usize, usize, bool),
     ) -> Result<(), GateError> {
         m.set_mode(StepMode::Eager);
         let alone = slots_alone(m, health, seqs, vocab)?;
@@ -2245,31 +2470,43 @@ mod gate {
             .zip(&eager.rows)
             .filter(|(a, b)| same_bits(a, b))
             .count();
+        // A pass's launches, and the token-major copies among them, which the site's rule gives by the columns.
         let mut launches = [0usize; 3];
-        for (n, pass) in launches.iter_mut().zip(TOGETHER) {
-            let nodes = m.slots_graph_nodes(pass)?;
-            *n = nodes.iter().filter(|n| n.kernel.is_some()).count();
+        let mut copies = [0usize; 3];
+        for ((n, c), pass) in launches.iter_mut().zip(&mut copies).zip(TOGETHER) {
+            for kernel in m
+                .slots_graph_nodes(pass)?
+                .iter()
+                .filter_map(|n| n.kernel.as_ref())
+            {
+                *n += 1;
+                *c += usize::from(kernel.name == TOKEN_MAJOR);
+            }
         }
+        let others = std::array::from_fn::<_, 3, _>(|i| launches[i] - copies[i]);
         let step = m
             .step_graph_nodes()?
             .iter()
             .filter(|n| n.kernel.is_some())
             .count();
-        let [two, four, eight] = launches;
+        let [two, four, eight] = others;
         let a_slot = SEQ_LAUNCHES * layers;
         check(
             ok,
             &format!("slots_graph_is_eager_{name}"),
             &format!(
-                "{same}/{} rows bit for bit the eager passes'; launches at 2, 4 and 8 slots {two}, {four} and {eight} ({a_slot} a \
-                 slot), a step's {step}",
+                "{same}/{} rows bit for bit the eager passes'; launches at 2, 4 and 8 slots {launches:?}, {copies:?} of them \
+                 token-major copies, the others {two}, {four} and {eight} ({a_slot} a slot), a step's {step}",
                 eager.rows.len()
             ),
             same == eager.rows.len()
                 && graph.rows.len() == eager.rows.len()
                 && two > 2 * a_slot
                 && four == two + 2 * a_slot
-                && eight == two + 6 * a_slot,
+                && eight == two + 6 * a_slot
+                && copies[0] == copies[1]
+                && copies[2] >= copies[1]
+                && (by_row || copies[2] == copies[1]),
         );
         let nodes = m.slots_graph_nodes(TOGETHER[2])?.len();
         let bound = pass_graphs(layers).most_nodes(NonZeroUsize::new(SLOTS).ok_or("no slot")?);
@@ -2378,6 +2615,575 @@ mod gate {
         Ok(())
     }
 
+    /// The captured step from position 0 over `ids`, each position's logits row against the eager walk's.
+    fn graph_is_eager(
+        m: &mut GlimmerModel,
+        (ok, health): (&mut bool, &mut Health),
+        name: &str,
+        ids: &[u32],
+        (vocab, hidden): (usize, usize),
+    ) -> Result<(), GateError> {
+        let eager = feed(
+            m,
+            health,
+            ids,
+            (1, u32::try_from(ids.len())?, &[]),
+            Walk::Steps,
+            (vocab, hidden),
+        )?;
+        set_taps(m, false, (&[], 0))?;
+        // The seat captures at load, before any token is held: reset first, so the capture meets the same state.
+        m.reset()?;
+        m.set_mode(StepMode::Graph);
+        let nodes = m.capture_step()?;
+        let (mut worst, mut same) = (0.0f64, 0usize);
+        for (i, &id) in ids.iter().enumerate() {
+            m.step(&[id])?;
+            let got = read_row(m, health, vocab, "graph logits row")?;
+            let want = eager
+                .logits
+                .get(i)
+                .ok_or_else(|| format!("no eager row {i}"))?;
+            worst = worst.max(rel(&got, want));
+            same += usize::from(got == *want);
+        }
+        check(
+            ok,
+            name,
+            &format!(
+                "{} positions, {same} logits rows bit for bit, worst {worst:.3e} (band {WALK_BAND:.0e}), {nodes} graph nodes",
+                ids.len()
+            ),
+            nodes > 0 && worst < WALK_BAND,
+        );
+        Ok(())
+    }
+
+    /// The variant's cut beside the fixture root ([`MIXED_TAG`]), or a named refusal where it is not there.
+    fn mixed_cut() -> Result<PathBuf, GateError> {
+        let stem = GGUF_CUT_FILE.trim_end_matches(".gguf");
+        let path = Path::new(&refset::fixture::variant_dir(MIXED_TAG)?)
+            .join(GGUF_CUT_DIR)
+            .join(format!("{stem}-{MIXED_TAG}.gguf"));
+        if !path.is_file() {
+            return Err(format!(
+                "{}: no {MIXED_TAG} variant of the GGUF cut; write it with `just fixture-requant muse-glimmer {MIXED_TAG}` \
+                 (tools/ref/fixture-requant.sh, REQUANT_SRC the cut)",
+                path.display()
+            )
+            .into());
+        }
+        Ok(path)
+    }
+
+    /// `W · x` in f64 of the file's matrix `name` with each of `xs`, its rows by `dequant_row`, over the machine's threads.
+    fn host_product(
+        split: &Split,
+        name: &str,
+        xs: &[Vec<f64>],
+    ) -> Result<Vec<Vec<f64>>, GateError> {
+        let (_, t) = split.find(name).ok_or_else(|| format!("no {name}"))?;
+        let bytes = split.data(name)?;
+        let &[k, rows] = t.dims.as_slice() else {
+            return Err(format!("{name} is no matrix: {:?}", t.dims).into());
+        };
+        let (k, rows) = (usize::try_from(k)?, usize::try_from(rows)?);
+        if xs.iter().any(|x| x.len() != k) || !bytes.len().is_multiple_of(rows) {
+            return Err(format!("{name}: {rows} rows of {k} over {} bytes", bytes.len()).into());
+        }
+        let (rb, ty) = (bytes.len() / rows, t.ty);
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get().min(32));
+        let per = rows.div_ceil(threads);
+        let parts: Vec<Result<Vec<f64>, String>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = bytes
+                .chunks(per * rb)
+                .map(|part| {
+                    sc.spawn(move || {
+                        let mut w = vec![0.0f32; k];
+                        let mut out = Vec::with_capacity(part.len() / rb * xs.len());
+                        for row in part.chunks_exact(rb) {
+                            dequant_row(ty, row, &mut w).map_err(|e| e.to_string())?;
+                            out.extend(xs.iter().map(|x| {
+                                w.iter()
+                                    .zip(x)
+                                    .map(|(&a, &b)| f64::from(a) * b)
+                                    .sum::<f64>()
+                            }));
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("a reference thread panicked".into()))
+                })
+                .collect()
+        });
+        let mut out = vec![Vec::with_capacity(rows); xs.len()];
+        for part in parts {
+            for row in part?.chunks_exact(xs.len()) {
+                for (y, &v) in out.iter_mut().zip(row) {
+                    y.push(v);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The dense block's rows of the layers `layers` in each walk of `feds` at the positions `at`, against the f64 products of the
+    /// file's matrices with the block's own input rows: the worst distance and where, and the rows compared.
+    fn blocks_distance(
+        split: &Split,
+        layers: &[usize],
+        feds: &[(&str, &Fed)],
+        at: &[usize],
+    ) -> Result<((f64, String), usize), GateError> {
+        let (mut worst, mut rows) = ((0.0f64, String::new()), 0usize);
+        for &l in layers {
+            let (mut xs, mut ours, mut named) = (Vec::new(), Vec::new(), Vec::new());
+            for (word, fed) in feds {
+                for pos in at {
+                    let row = |kind| {
+                        let name = tap_name(kind, l);
+                        let row = fed.taps.get(&name).and_then(|r| r.get(pos));
+                        row.ok_or_else(|| format!("{word}: no {name} at position {pos}"))
+                    };
+                    xs.push(
+                        row(TapKind::FfnNorm)?
+                            .iter()
+                            .map(|&v| f64::from(v))
+                            .collect(),
+                    );
+                    ours.push(row(TapKind::FfnOut)?);
+                    named.push(format!("{word} layer {l} position {pos}"));
+                }
+            }
+            let gate = host_product(split, &format!("blk.{l}.ffn_gate.weight"), &xs)?;
+            let up = host_product(split, &format!("blk.{l}.ffn_up.weight"), &xs)?;
+            let h: Vec<Vec<f64>> = gate
+                .iter()
+                .zip(&up)
+                .map(|(g, u)| {
+                    let silu = |g: f64| g / (1.0 + (-g).exp());
+                    g.iter().zip(u).map(|(&g, &u)| silu(g) * u).collect()
+                })
+                .collect();
+            let down = host_product(split, &format!("blk.{l}.ffn_down.weight"), &h)?;
+            for ((want, ours), name) in down.iter().zip(&ours).zip(named) {
+                let want: Vec<f32> = want.iter().map(|&v| v as f32).collect();
+                let d = rel(ours, &want);
+                println!("  mixed block {name}: row distance {d:.3e}");
+                rows += 1;
+                if d >= worst.0 {
+                    worst = (d, name);
+                }
+            }
+        }
+        Ok((worst, rows))
+    }
+
+    /// `mixed_twin_*` (module doc) on a second load of the variant beside `g`, the one on the file's values.
+    fn mixed_twin(
+        health: &mut Health,
+        ok: &mut bool,
+        (path, split): (&Path, &Split),
+        g: &mut GlimmerModel,
+        (vocab, hidden): (usize, usize),
+    ) -> Result<(), GateError> {
+        /// The prompt of one unit, a multiple of no block or tile, and one under a twin's least rows; steps after each.
+        const LONG: usize = 1_333;
+        const SHORT: usize = 100;
+        const STEPS: usize = 3;
+        let file = || Split::open(path).map_err(|e| format!("open {}: {e}", path.display()));
+        let header = file()?;
+        let served =
+            PassShape::served_over(&plan_inputs(&header)?, Some(PassWeights::Fp4), None, None);
+        if !bloomery_gpu::NATIVE_FP4 {
+            let said = served.err().map(|e| e.to_string()).unwrap_or_default();
+            check(
+                ok,
+                "mixed_twin_refused",
+                &format!("a build without the native FP4 product: {said:?}"),
+                said.contains("BLOOMERY_PASS_WEIGHTS=fp4")
+                    && said.contains("no native FP4 product"),
+            );
+            return Ok(());
+        }
+        let shape = PassShape {
+            rows: PASS_ROWS_MAX,
+            ..served?
+        };
+        let (mut m, inputs) = load(plan_of(&header, shape)?, header, (shape, CTX))?;
+        let layers: Vec<usize> = (0..inputs.model.layers).collect();
+        let (held, planned) =
+            (m.body(NAME)?.pass()).map_or((0, 0), |p| (p.bytes() as u64, p.planned()));
+        check(
+            ok,
+            "mixed_twin_bytes",
+            &format!("the pass holds {held} bytes, planned {planned}"),
+            held > 0 && held <= planned,
+        );
+        let ids = ids_of(nvfp4::SEQS[3].ids);
+        let case = |name, prompt: usize| ServedCase {
+            name,
+            ids: &ids[..prompt + STEPS],
+            prompt,
+            from: 0,
+        };
+        let arm = (true, shape.dense);
+        let long = case("d", LONG);
+        pass_take_arm_sites(&mut m)?;
+        let fed = feed_served(&mut m, health, &long, arm, (vocab, hidden))?;
+        let (fused, sites) = (pass_take_ffn_fused(&mut m)?, pass_take_arm_sites(&mut m)?);
+        let n = layers.len() as u64;
+        check(
+            ok,
+            "mixed_twin_arms",
+            &format!("a unit of {LONG} rows: fused launches {fused}/{n}, {sites:?}"),
+            fused == n && sites.wide == 5 * n && sites.fp4 == 3 * n && sites.gemv == 0,
+        );
+        let at = [0, LONG / 2, LONG - 1];
+        let (worst, rows) = blocks_distance(split, &layers, &[("twin", &fed)], &at)?;
+        check(
+            ok,
+            "mixed_twin_block_is_dequant",
+            &format!(
+                "{rows} rows against dequant_row's products, worst {:.3e} at {} (band {TWIN_BAND:.1e})",
+                worst.0, worst.1
+            ),
+            rows == at.len() * layers.len() && worst.0 < TWIN_BAND,
+        );
+        let join = |m: &mut GlimmerModel, on| -> Result<_, GateError> {
+            set_pass_join(m, on)?;
+            pass_take_joins(m)?;
+            let rows = served_logits(m, &long, vocab)?;
+            Ok((rows, pass_take_joins(m)?))
+        };
+        let ((apart, none), (joined, runs)) = (join(&mut m, false)?, join(&mut m, true)?);
+        let same = (apart.iter().zip(&joined))
+            .filter(|(a, b)| same_bits(a, b))
+            .count();
+        check(
+            ok,
+            "mixed_twin_joined_norm",
+            &format!(
+                "{same}/{} logits rows bit for bit with the split joins, joined launches {runs}/{}, {none} split",
+                apart.len(),
+                2 * n - 1
+            ),
+            same == apart.len() && same == joined.len() && runs == 2 * n - 1 && none == 0,
+        );
+        let short = case("d", SHORT);
+        let walk = |m: &mut GlimmerModel, health: &mut Health, fp4, dense| {
+            m.set_mode(StepMode::Eager);
+            set_attention_narrow(m, true)?;
+            set_rows_exact(m, false)?;
+            set_attention_fp4(m, fp4)?;
+            set_attention_tiles(m, true)?;
+            set_pass_dense(m, dense)?;
+            feed(
+                m,
+                health,
+                short.ids,
+                (short.prompt, short.from, &layers),
+                Walk::Pass,
+                (vocab, hidden),
+            )
+        };
+        let on_file = walk(g, health, false, DenseArm::Split)?;
+        // The count is of this walk alone: `mixed_twin_joined_norm`'s two long units each ran a fused launch a layer.
+        pass_take_ffn_fused(&mut m)?;
+        let on_twin = walk(&mut m, health, true, shape.dense)?;
+        let fused = pass_take_ffn_fused(&mut m)?;
+        let (worst, same, total) = walk_distance(&on_file, &on_twin);
+        check(
+            ok,
+            "mixed_twin_short_is_file",
+            &format!(
+                "a unit of {SHORT} rows and {STEPS} steps: {same}/{total} tap rows bit for bit, worst {worst:.3e} with the \
+                 logits, fused launches {fused}"
+            ),
+            total > 0 && same == total && worst == 0.0 && fused == 0,
+        );
+        set_prompt_arms(g, Some(false), Some(false), Some(false))?;
+        set_rows_exact(g, true)?;
+        let clean = m.poisoned().is_none() && m.body_parts(NAME)?.0.fault()?.is_none();
+        check(ok, "mixed_twin_clean", &format!("clean {clean}"), clean);
+        drop(m);
+        for word in [PassWeights::Fp4Weights, PassWeights::Fp4Rows] {
+            let header = file()?;
+            let shape =
+                PassShape::served_over(&plan_inputs(&header)?, Some(word), Some(LONG), None)?;
+            let (mut m, _) = load(plan_of(&header, shape)?, header, (shape, CTX))?;
+            let (held, planned) =
+                (m.body(NAME)?.pass()).map_or((0, 0), |p| (p.bytes() as u64, p.planned()));
+            pass_take_arm_sites(&mut m)?;
+            let fed = feed_served(&mut m, health, &long, (false, shape.dense), (vocab, hidden))?;
+            let (fused, sites) = (pass_take_ffn_fused(&mut m)?, pass_take_arm_sites(&mut m)?);
+            let (worst, rows) = blocks_distance(split, &layers, &[(word.as_str(), &fed)], &at)?;
+            check(
+                ok,
+                "mixed_twin_apart",
+                &format!(
+                    "{}: {rows} rows against dequant_row's products, worst {:.3e} at {} (above {ROUNDED_LEAST:.1e}, band \
+                     {TWIN_BAND:.1e}), fused launches {fused}, {sites:?}, {held} bytes of {planned} planned",
+                    word.as_str(),
+                    worst.0,
+                    worst.1
+                ),
+                rows == at.len() * layers.len()
+                    && worst.0 > ROUNDED_LEAST
+                    && worst.0 < TWIN_BAND
+                    && fused == 0
+                    && sites.wide == 5 * n
+                    && sites.fp4 == 0
+                    && held <= planned,
+            );
+        }
+        Ok(())
+    }
+
+    /// The mixed variant's clauses (module doc, `mixed_*`).
+    fn mixed_clauses(health: &mut Health, ok: &mut bool, path: &Path) -> Result<(), GateError> {
+        let open = || Split::open(path).map_err(|e| format!("open {}: {e}", path.display()));
+        let split = open()?;
+        // The file is the variant the clauses are written for: each type at one site of an attention and one of a block.
+        let held = |stems: &[&str], ty: GgmlType| {
+            (0..GGUF_LAYERS).any(|l| {
+                stems.iter().any(|stem| {
+                    let found = split.find(&format!("blk.{l}.{stem}.weight"));
+                    found.is_some_and(|(_, t)| t.ty == ty)
+                })
+            })
+        };
+        let missing: Vec<String> = MIXED_TYPES
+            .iter()
+            .flat_map(|&ty| {
+                [
+                    ("attention", ["attn_q", "attn_gate", "attn_output"]),
+                    ("block", ["ffn_gate", "ffn_up", "ffn_down"]),
+                ]
+                .into_iter()
+                .filter(move |(_, stems)| !held(stems, ty))
+                .map(move |(part, _)| format!("{ty} in the {part}"))
+            })
+            .collect();
+        let of = |name: &str| split.find(name).map(|(_, t)| t.ty);
+        let ends = (of("token_embd.weight"), of("output.weight"));
+        check(
+            ok,
+            "mixed_types",
+            &format!("absent {missing:?}, embedding and head {ends:?}"),
+            missing.is_empty() && ends == (Some(GgmlType::BF16), Some(GgmlType::IQ3_S)),
+        );
+        let (mut g, inputs) = open_gguf(path)?;
+        let (vocab, hidden) = (inputs.spec.vocab as usize, inputs.spec.hidden as usize);
+        println!(
+            "{NAME}: {} loaded, resident {} bytes, attention projections {}, gemv arm held {}",
+            path.display(),
+            g.resident_bytes(),
+            attention_types(&inputs),
+            attention_narrow_held(&g)?
+        );
+        set_prompt_arms(&mut g, Some(false), Some(false), Some(false))?;
+        let layers: Vec<usize> = (0..GGUF_LAYERS).collect();
+        let ids = ids_of(nvfp4::SEQS[0].ids);
+        let walks = gguf_walks(
+            &mut g,
+            (&layers, vocab, hidden),
+            health,
+            ok,
+            GgufCase {
+                route: "mixed",
+                name: nvfp4::SEQS[0].name,
+                ids: &ids,
+                first: 0,
+                oracle: None,
+                narrow_band: MIXED_BAND,
+            },
+        )?;
+        // The dense block of every layer from its own input rows: the first, a middle and the last position of the steps (the
+        // one-expert gemvs) and of the wide pass (the grouped GEMM).
+        let at = [0, ids.len() / 2, ids.len() - 1];
+        let feds = [("steps", &walks[0]), ("pass_wide", &walks[3])];
+        let (worst, rows) = blocks_distance(&split, &layers, &feds, &at)?;
+        check(
+            ok,
+            "mixed_block_is_dequant",
+            &format!(
+                "{rows} rows against dequant_row's products, worst {:.3e} at {} (band {MIXED_BAND:.1e})",
+                worst.0, worst.1
+            ),
+            rows == 2 * at.len() * layers.len() && worst.0 < MIXED_BAND,
+        );
+        mixed_twin(health, ok, (path, &split), &mut g, (vocab, hidden))?;
+        graph_is_eager(
+            &mut g,
+            (ok, health),
+            "mixed_graph_is_eager",
+            &ids,
+            (vocab, hidden),
+        )?;
+        let clean = g.poisoned().is_none() && g.body_parts(NAME)?.0.fault()?.is_none();
+        drop(g);
+        // The same file with its first layers on the host's kernels, which share no code with the card's: the rows that enter the
+        // card's layer and the ones it leaves.
+        let tail = open()?.tail(MIXED_HOST as u64)?;
+        let inputs = plan_of(&tail, PassShape::SPLIT)?;
+        let (mut m, _) = load_behind(
+            inputs,
+            tail,
+            Some(HostHead::open(open()?, MIXED_HOST)?),
+            (PassShape::SPLIT, CTX),
+        )?;
+        m.set_mode(StepMode::Eager);
+        m.reset()?;
+        set_taps(&mut m, true, (&[], 0))?;
+        take_taps(&mut m)?;
+        for &id in &ids {
+            m.step(&[id])?;
+        }
+        let split_rows = rows_of(&take_taps(&mut m)?, hidden);
+        set_taps(&mut m, false, (&[], 0))?;
+        let (mut worst, mut rows) = ((0.0f64, 0usize, 0usize), 0usize);
+        for (theirs, enters) in [
+            (tap_name(TapKind::EmbdNorm, 0), MIXED_HOST - 1),
+            (tap_name(TapKind::LOut, 0), GGUF_LAYERS - 1),
+        ] {
+            let ours = walks[0].taps.get(&tap_name(TapKind::LOut, enters));
+            let (Some(ours), Some(theirs)) = (ours, split_rows.get(&theirs)) else {
+                return Err(format!("no rows of layer {enters}'s output on both loads").into());
+            };
+            for (pos, row) in theirs {
+                let d = ours.get(pos).map_or(f64::INFINITY, |o| rel(o, row));
+                rows += 1;
+                if d >= worst.0 {
+                    worst = (d, enters, *pos);
+                }
+            }
+        }
+        let clean = clean && m.poisoned().is_none() && m.body_parts(NAME)?.0.fault()?.is_none();
+        check(
+            ok,
+            "mixed_host_layers",
+            &format!(
+                "{rows} rows with {MIXED_HOST} layers on the host, worst {:.3e} at l_out-{} position {} (band \
+                 {MIXED_HOST_BAND:.1e}), no load poisoned or faulted {clean}",
+                worst.0, worst.1, worst.2
+            ),
+            rows == 2 * ids.len() && worst.0 < MIXED_HOST_BAND && clean,
+        );
+        Ok(())
+    }
+
+    /// Clause `slots_saved_on_a_lane_<load>` (the module doc), on the slot whose prompt is past its ring's rows.
+    fn slots_saved_on_a_lane(
+        ok: &mut bool,
+        (m, health): (&mut GlimmerModel, &mut Health),
+        name: &str,
+        (ids, fed): &SlotSeq,
+        (inputs, vocab): (&PlanInputs, usize),
+    ) -> Result<(), GateError> {
+        let mut steps = |m: &mut GlimmerModel| -> Result<Vec<Vec<f32>>, GateError> {
+            let mut rows = Vec::with_capacity(fed.len());
+            for &id in fed {
+                m.step(&[id])?;
+                rows.push(read_row(m, health, vocab, "a step beside a saved state")?);
+            }
+            Ok(rows)
+        };
+        m.select_slot(1)?;
+        m.reset()?;
+        prompt(m, ids)?;
+        seq_prompt_end(m)?;
+        let pos = m.pos();
+        let bytes = seq_save_bytes(m, None)?;
+        let (want, _) = seq_save(m, None)?;
+        let lane = seq_lane(m, 2 * bytes, None)?;
+        let ((got, _), copy) = seq_save_async(m, &lane, None)?.map_err(GateError::from)?;
+        let front = copy.front().ok_or("a copy with no front")?.clone();
+        front.wait()?;
+        let live = steps(m)?;
+        let cost = copy.land()?;
+        let apart = got.first_apart(&want)?;
+        let written = seq_bytes(inputs, CTX, (pos - front.keeps()) as usize);
+        m.select_slot(0)?;
+        m.reset()?;
+        seq_resume(m, &got)?;
+        let back = steps(m)?;
+        let same = live.iter().zip(&back).filter(|(a, b)| same_bits(a, b));
+        let same = same.count();
+        check(
+            ok,
+            &format!("slots_saved_on_a_lane_{name}"),
+            &format!(
+                "{pos} positions, {} bytes in {:.3} ms under {} steps, the first layer apart from the waited save {apart:?}; \
+                 the front keeps {} positions and fills {} bytes (derived {written}); {same} steps bit for bit from the state",
+                cost.bytes,
+                cost.copy_ms,
+                fed.len(),
+                front.keeps(),
+                front.bytes()
+            ),
+            apart.is_none()
+                && cost.bytes == bytes
+                && front.keeps() < pos
+                && front.bytes() == written
+                && same == fed.len(),
+        );
+        Ok(())
+    }
+
+    /// Clause `slots_marked_beside_a_state_<load>` (the module doc).
+    fn slots_marked_beside_a_state(
+        ok: &mut bool,
+        m: &mut GlimmerModel,
+        name: &str,
+        seqs: &[SlotSeq],
+    ) -> Result<(), GateError> {
+        /// What a pool's extents are whole numbers of.
+        const GRAIN: u64 = 2 << 20;
+        let past = 1;
+        m.select_slot(past)?;
+        m.reset()?;
+        prompt(m, &seqs[past].0)?;
+        // One grain for the last in part, one for the planes' cache lines.
+        let asked = (seq_save_bytes(m, None)? / GRAIN + 2) * GRAIN;
+        let lane = seq_lane(m, asked, None)?;
+        for (slot, (ids, _)) in seqs.iter().enumerate() {
+            m.select_slot(slot)?;
+            m.reset()?;
+            prompt(m, ids)?;
+            seq_prompt_end(m)?;
+            seq_mark(m, Some(&lane))?;
+        }
+        let pool = lane.staging().stats();
+        let left = pool.held - pool.lent;
+        m.select_slot(past)?;
+        let short = match seq_save_async(m, &lane, None)? {
+            Ok((_, copy)) => {
+                copy.land()?;
+                None
+            }
+            Err(short) => Some(short.to_string()),
+        };
+        check(
+            ok,
+            &format!("slots_marked_beside_a_state_{name}"),
+            &format!(
+                "{} slots' marks hold {} bytes of a lane of {}, {left} left of the {asked} asked for; the state's save: {}",
+                seqs.len(),
+                pool.lent,
+                pool.held,
+                short.as_deref().unwrap_or("on the lane")
+            ),
+            seqs.len() == m.slots() && pool.lent > 0 && left == asked && short.is_none(),
+        );
+        Ok(())
+    }
+
     /// The clauses of a pass of several slots, on loads of their own: the folder's cut, then the GGUF cut with its
     /// full-attention layer's keys and values quantized, then the GGUF cut behind a host layer.
     fn slots_clauses(
@@ -2408,8 +3214,13 @@ mod gate {
                 m.body(NAME)?.pass().map_or(0, |p| p.slot_words_bytes()),
                 m.body(NAME)?.full_kv()
             );
-            let dims = (vocab, inputs.model.layers);
-            // The five projections of a pass of 2 to 8 served rows run the W4A16 arm on both loads: the folder's NVFP4 sites and
+            let by_row = inputs
+                .model
+                .tensors
+                .iter()
+                .any(|t| matches!(t.ty, GgmlType::Q4_K | GgmlType::Q6_K));
+            let dims = (vocab, inputs.model.layers, by_row);
+            // The five projections of a pass of several served rows run the W4A16 arm on both loads: the folder's NVFP4 sites and
             // the file's Q4_K ones.
             let w4a16 = 5 * inputs.model.layers as u64;
             set_slots_exact(&mut m, true)?;
@@ -2436,6 +3247,8 @@ mod gate {
                 (SERVED_BAND, w4a16),
                 dims,
             )?;
+            slots_saved_on_a_lane(ok, (&mut m, &mut *health), name, &seqs[1], (&inputs, vocab))?;
+            slots_marked_beside_a_state(ok, &mut m, name, &seqs)?;
             let poisoned = m.poisoned();
             let fault = m.body_parts(NAME)?.0.fault()?;
             check(
@@ -2473,6 +3286,8 @@ mod gate {
                     .to_path_buf()
             }
         };
+        // The other two files the run reads, named before the first load where one is not there.
+        let (cut, mixed) = (gguf_cut()?, mixed_cut()?);
         let (mut m, inputs) = open(&folder_path, PassShape::SPLIT)?;
         let hidden = inputs.spec.hidden as usize;
         let vocab = inputs.spec.vocab as usize;
@@ -2518,6 +3333,7 @@ mod gate {
                         PassShape {
                             rows: PASS_ROWS_MAX,
                             dense: DenseArm::Fused(BlockOrder::Rows),
+                            ..PassShape::SPLIT
                         }
                     } else {
                         PassShape::SPLIT
@@ -2755,15 +3571,16 @@ mod gate {
                     && off.quad == 0
                     && twin.quad == 0,
             );
-            // The quad launch at a verify's columns is the gemv's bit for bit, so no distance sees it skipped: the `rows`
-            // walk's prompt passes of a verify's rows (on the pass's scratch) are counted instead, one quad launch a unit and
-            // quad layer, none on the wide arm. The `rows_served` walk's units of two rows or more take the served W4A16 arm
-            // at each layer whose five projections are NVFP4 (`Scratch::set_served`: five projections a layer, the quad
+            // The quad launch at the gemv's columns is the gemv's bit for bit, so no distance sees it skipped: the `rows`
+            // walk's prompt passes of a verify's rows (on the pass's scratch) are counted instead, one quad launch for each
+            // eight of a unit's rows and quad layer, none on the wide arm. The `rows_served` walk's units of two rows or more
+            // take the served W4A16 arm at each layer whose five projections are NVFP4 (`Scratch::set_served`: five projections a layer, the quad
             // none), a one-row unit the quad; the arm moves the rows within the served bands, so only this count sees it
             // skipped. The same walk's units of two rows or more run the dense block's W4A16 arm at every layer where every
             // layer's three dense sites are NVFP4 at whole 128-value widths (`pass_take_ffn_w4a16`), the `rows` walk never.
             let units = seq.prompt.div_ceil(VERIFY_ROWS);
-            let units_quad = (units * quad_layers) as u64;
+            let units_quad =
+                (seq.prompt.div_ceil(bloomery_gpu::site::BY_NAME_COLS) * quad_layers) as u64;
             let one_row = usize::from(seq.prompt % VERIFY_ROWS == 1);
             let served_quad = (one_row * quad_layers) as u64;
             let served_w4a16 = (5 * (units - one_row) * w4a16_layers) as u64;
@@ -3001,41 +3818,13 @@ mod gate {
         // run. Capture it with the taps off, step set a's ids from position 0, and hold each position's logits row to the eager
         // walk's at the same position.
         {
-            let seq = &nvfp4::SEQS[0];
-            let ids = ids_of(seq.ids);
-            let eager = feed(
+            graph_is_eager(
                 &mut m,
-                &mut health,
-                &ids,
-                (1, u32::try_from(ids.len())?, &[]),
-                Walk::Steps,
+                (&mut ok, &mut health),
+                "graph_is_eager",
+                &ids_of(nvfp4::SEQS[0].ids),
                 (vocab, hidden),
             )?;
-            set_taps(&mut m, false, (&[], 0))?;
-            // The seat captures at load, before any token is held: reset first, so the capture meets the same state.
-            m.reset()?;
-            m.set_mode(StepMode::Graph);
-            let nodes = m.capture_step()?;
-            let (mut worst, mut same) = (0.0f64, 0usize);
-            for (i, &id) in ids.iter().enumerate() {
-                m.step(&[id])?;
-                let got = read_row(&m, &mut health, vocab, "graph logits row")?;
-                let want = eager
-                    .logits
-                    .get(i)
-                    .ok_or_else(|| format!("no eager row {i}"))?;
-                worst = worst.max(rel(&got, want));
-                same += usize::from(got == *want);
-            }
-            check(
-                &mut ok,
-                "graph_is_eager",
-                &format!(
-                    "{} positions, {same} logits rows bit for bit, worst {worst:.3e} (band {WALK_BAND:.0e}), {nodes} graph nodes",
-                    ids.len()
-                ),
-                nodes > 0 && worst < WALK_BAND,
-            );
             // The same graph's launches: what a one-row step runs as one launch and on its narrow entries, the counts the
             // description's tensor types give (`step_launches`), and no launch of the entries they replace.
             let list = m.step_graph_nodes()?;
@@ -3098,7 +3887,6 @@ mod gate {
             );
         }
         // The GGUF route: its cut on a second load beside the folder's.
-        let cut = gguf_cut()?;
         let (mut g, ginputs) = open_gguf(&cut)?;
         println!(
             "{NAME}: {} loaded, resident {} bytes, ctx {CTX}, pass rows {}",
@@ -3112,6 +3900,7 @@ mod gate {
             attention_narrow_held(&g)?
         );
         gguf_clauses(&mut g, &ginputs, &mut health, &mut ok)?;
+        mixed_clauses(&mut health, &mut ok, &mixed)?;
         slots_clauses(&mut ok, &mut health, (&folder_path, &cut), vocab)?;
         // Health.
         {

@@ -6,10 +6,29 @@
 
 use crate::GateError;
 use crate::model_file::refuse_decision_model;
+use bloomery_levers::{BonusPick, Qwen35Tile};
 use gguf::Split;
 use model::arch::models::shape::gqa_row;
 use model::arch::models::{Ffn, ModelSpec};
+use model::arch::qwen35moe::place::PlanInputs;
 use model::placement::accepts::{Program, program_of};
+
+/// `BLOOMERY_QWEN38_HC=q8_0` (`q8`) on the plan inputs of a qwen4exp file
+/// ([`PlanInputs::bottlenecks_in_q8`]): every plan and the load made from `inputs` hold the
+/// matrices in Q8_0 planes. Nothing with the lever off.
+///
+/// # Errors
+/// The lever set on a file that holds none of the matrices in bf16.
+pub fn hold_bottlenecks(inputs: &mut PlanInputs, q8: bool) -> Result<(), GateError> {
+    if q8 && inputs.bottlenecks_in_q8() == 0 {
+        return Err(
+            "BLOOMERY_QWEN38_HC=q8_0 requantizes the BF16 downs and ups of the layers' \
+             hyper-connections; this file holds none in BF16"
+                .into(),
+        );
+    }
+    Ok(())
+}
 
 /// The families of the Qwen generative seat's two bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,19 +105,83 @@ fn dense(spec: &ModelSpec) -> bool {
         .all(|l| matches!(l.ffn, Ffn::Dense { .. }))
 }
 
-/// Body35's decode flash from the file's head shape. The existing pair
-/// kernel (27B: 24 query heads / 4 KV heads) has a scalar pass only; the
-/// group-of-eight and quad entries retain the tensor-core default.
+/// Body35's decode flash from the file's head shape: the pairs' layout (the
+/// 27B's 24 query heads over 4 KV heads) opens on its scalar pass, whose
+/// tensor-core one `BLOOMERY_QWEN35_FLASH=rows` picks after the load; the
+/// group-of-eight and quad entries on their tensor-core one.
 pub fn decode_mma(head: usize, group: usize) -> Result<bool, GateError> {
     let row = gqa_row(u32::try_from(head)?, u32::try_from(group)?)
         .ok_or_else(|| format!("no Qwen decode flash for head {head}, group {group}"))?;
     Ok(row.pack != 2)
 }
 
+/// The least rows of a pass `BLOOMERY_QWEN35_TILE` unset puts on the BF16 tile: the least verify of
+/// a proposal of two ids. A pass of two rows costs its two gemvs no more than the tile's one read. A dense
+/// block's products that read a few rows side by side, up to four, go there from five rows on
+/// (`narrow::by_name_or_tile`).
+pub const TILE_FROM: usize = 3;
+
+/// Which passes of a Body35 load run their low-bit sites on the BF16 tile, and by whose word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TilePick {
+    /// The passes of at least `rows` rows; `set` where the lever names them, and then the model's
+    /// setter refuses a load the tile does not serve.
+    From { rows: usize, set: bool },
+    /// Every pass on its gemvs, and why; `None` on a load that verifies no long round.
+    Gemv(Option<&'static str>),
+}
+
+/// What [`tile_pick`] reads of a load.
+#[derive(Clone, Copy, Debug)]
+pub struct TileLoad {
+    /// A draft proposes two ids a round or more, on one slot: a pass of several slots' rows would tie a
+    /// request's text to its neighbours'.
+    pub long_rounds: bool,
+    /// A layer of the trunk routes experts: a row rounded another way can move a pick, and what that
+    /// costs is not the dense trunk's divergence.
+    pub routed: bool,
+    /// The sites the tile reads.
+    pub sites: usize,
+}
+
+/// [`TilePick`] of `asked`: the lever's word where it is set, else the passes of [`TILE_FROM`] rows
+/// on where the load verifies long rounds of a dense trunk that has a site the tile reads.
+#[must_use]
+pub fn tile_pick(asked: Qwen35Tile, load: TileLoad) -> TilePick {
+    match asked {
+        Qwen35Tile::From(rows) => TilePick::From { rows, set: true },
+        Qwen35Tile::Off => TilePick::Gemv(Some("set")),
+        Qwen35Tile::Unset if !load.long_rounds => TilePick::Gemv(None),
+        Qwen35Tile::Unset if load.routed => TilePick::Gemv(Some(
+            "unset: the trunk routes experts, and a row rounded on the tile can move a pick",
+        )),
+        Qwen35Tile::Unset if load.sites == 0 => {
+            TilePick::Gemv(Some("unset: no site of a type the BF16 tile reads"))
+        }
+        Qwen35Tile::Unset => TilePick::From {
+            rows: TILE_FROM,
+            set: false,
+        },
+    }
+}
+
+/// The load line of a resident bonus on a qwen4exp file's router: `pick` over the `layers` it steers,
+/// 0 where the card holds every expert or none. Nothing without a bonus.
+#[must_use]
+pub fn bonus_line(pick: BonusPick, layers: usize) -> Option<String> {
+    let lo = pick.lambda?;
+    let hi = pick.lambda_hi.map_or(String::new(), |hi| format!(":{hi}"));
+    Some(format!(
+        "load route_bonus={lo}{hi} route_bonus_layers={layers}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Family, Program, decode_mma};
+    use super::{Family, Program, TileLoad, TilePick, bonus_line, decode_mma, tile_pick};
     use crate::model_file::test_header;
+    use bloomery_levers::BonusAsk;
+    use bloomery_levers::Qwen35Tile;
     use gguf::Value;
 
     /// A file of Clef's layout carries its decision type in its header, and the seat refuses it
@@ -121,6 +204,62 @@ mod tests {
             err,
             "a clef file declares clef.decision.type = clef: a decision model is the decide seat's, not generation"
         );
+    }
+
+    /// Unset, a drafted load of one slot verifies a dense trunk on the tile from three rows on; a load
+    /// with no long round, a trunk that routes and a file the tile reads nothing of keep their gemvs,
+    /// the last two with a reason. A set word stands whatever the load is.
+    #[test]
+    fn an_unset_tile_is_three_rows_under_a_draft() {
+        let load = |long_rounds, routed, sites| TileLoad {
+            long_rounds,
+            routed,
+            sites,
+        };
+        let unset = |long, routed, sites| tile_pick(Qwen35Tile::Unset, load(long, routed, sites));
+        assert_eq!(
+            unset(true, false, 304),
+            TilePick::From {
+                rows: 3,
+                set: false
+            }
+        );
+        assert_eq!(unset(false, false, 304), TilePick::Gemv(None));
+        assert_eq!(unset(false, true, 304), TilePick::Gemv(None));
+        assert!(matches!(
+            unset(true, true, 304),
+            TilePick::Gemv(Some(why)) if why.contains("routes experts")
+        ));
+        assert_eq!(
+            unset(true, false, 0),
+            TilePick::Gemv(Some("unset: no site of a type the BF16 tile reads"))
+        );
+        for at in [
+            load(true, false, 304),
+            load(true, true, 304),
+            load(false, false, 304),
+            load(true, false, 0),
+        ] {
+            assert_eq!(tile_pick(Qwen35Tile::Off, at), TilePick::Gemv(Some("set")));
+            assert_eq!(
+                tile_pick(Qwen35Tile::From(2), at),
+                TilePick::From { rows: 2, set: true }
+            );
+        }
+    }
+
+    #[test]
+    fn a_bonus_says_itself_and_none_says_nothing() {
+        let line = |ask: BonusAsk| bonus_line(ask.pick(0.0, None), 48);
+        assert_eq!(
+            line(BonusAsk::Lambda(0.5)).as_deref(),
+            Some("load route_bonus=0.5 route_bonus_layers=48")
+        );
+        assert_eq!(
+            line(BonusAsk::Ramp { lo: 0.1, hi: 0.7 }).as_deref(),
+            Some("load route_bonus=0.1:0.7 route_bonus_layers=48")
+        );
+        assert_eq!(line(BonusAsk::Off), None);
     }
 
     #[test]

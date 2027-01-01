@@ -14,11 +14,12 @@
 //!
 //! V4.1's card layers are the fused one ([`DS41_LEG`] and its q5_K-down twin
 //! `accepts::ds41_fused` reads: a Q3_K gate and up, a Q4_K or Q5_K down) or
-//! the common leg's types, never a mix of the two (`accepts::ds41_pair`), so
-//! the sweep holds both fused triples, the IQ1_M and
-//! IQ2_XXS layer of the ISTA set, a leg gate and up beside the fused layer's
-//! Q4_K down, and the fused gate and up beside a leg down and a Q6_K down,
-//! which the pair rule keeps on the host.
+//! the common leg's types (`accepts::ds41_pair`), so the sweep holds both fused
+//! triples, the IQ1_M and IQ2_XXS layer of the ISTA set and its IQ1_S file's
+//! Q1_0 layers, a leg gate and up beside the fused layer's Q4_K down, the fused
+//! gate and up beside a Q2_K, an IQ2_XXS and a Q6_K down, which the common leg
+//! runs, and a Q2_0 gate and up, which the host keeps
+//! (`accepts::ds41_gate_up`).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -61,7 +62,11 @@ impl Adapter for Row {
             DS41_LEG,
             [DS41_LEG[0], DS41_LEG[1], GgmlType::Q5_K],
             [DS41_LEG[0], DS41_LEG[1], GgmlType::Q6_K],
+            [DS41_LEG[0], DS41_LEG[1], GgmlType::Q2_K],
+            [GgmlType::Q2_0, GgmlType::Q2_0, GgmlType::Q2_K],
             [GgmlType::IQ1_M, GgmlType::IQ1_M, GgmlType::IQ2_XXS],
+            [GgmlType::Q1_0, GgmlType::Q1_0, GgmlType::IQ1_S],
+            [GgmlType::Q1_0, GgmlType::Q1_0, GgmlType::Q1_0],
             [DS41_LEG[0], DS41_LEG[1], GgmlType::IQ2_XXS],
             [GgmlType::IQ2_XXS, GgmlType::IQ2_XXS, DS41_LEG[2]],
         ]

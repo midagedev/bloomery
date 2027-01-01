@@ -20,7 +20,11 @@ use super::{HEAD_TENSOR, ModelTensors, PlacementError, Role};
 use crate::kernels;
 
 /// The most rows one pass takes, and so the widest head a pass makes.
-pub const MAX_HEAD_ROWS: usize = 8;
+pub const MAX_HEAD_ROWS: usize = 16;
+
+/// The most rows one launch of a head's q8_1 or f32 gemv takes. A head of more holds the token-major
+/// logits its launches write in turn, and the quantized form of one launch's rows.
+pub const HEAD_GEMV_ROWS: usize = 8;
 
 /// The form a head's projection reads, as its buffers depend on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,9 +33,10 @@ pub enum HeadReads {
     F32,
     /// The q8_1 rows of 128 values a K-quant gemv reads.
     Q8x128,
-    /// The q8_1 rows of the `_sel` Q5_K gemv, its one expert's id a row, and past one row the
-    /// token-major logits it writes before the copy into the argmax's layout.
-    Q5kSel,
+    /// The q8_1 rows of a `_sel` gemv over the matrix as one expert (Q5_K, IQ3_S, IQ4_XS), that
+    /// expert's id a row, and past one row the token-major logits it writes before the copy into the
+    /// argmax's layout.
+    OneExpertSel,
     /// NVFP4 over the q8_1 rows of 128 values; past one row its token-major logits.
     Nvfp4Q8x128,
     /// NVFP4 over the 32-value rows (a width of no whole super-block); past one row its
@@ -48,9 +53,9 @@ impl HeadReads {
             return Some(HeadReads::F32);
         }
         Some(match kernels::head(ty)? {
-            HeadEntry::Q6k | HeadEntry::Q4k => HeadReads::Q8x128,
+            HeadEntry::Q6k | HeadEntry::Q4k | HeadEntry::Q3k => HeadReads::Q8x128,
             HeadEntry::Q8_0 | HeadEntry::Bf16 => HeadReads::F32,
-            HeadEntry::Q5k => HeadReads::Q5kSel,
+            HeadEntry::Q5k | HeadEntry::Iq3s | HeadEntry::Iq4xs => HeadReads::OneExpertSel,
             HeadEntry::Nvfp4 => match kernels::dense(ty)?.reads_at(k) {
                 SiteAct::Q8x128 => HeadReads::Nvfp4Q8x128,
                 _ => HeadReads::Nvfp4Blocks32,
@@ -115,6 +120,14 @@ const ONE_HEAD: [&str; MAX_HEAD_ROWS] = [
     "pass head of 6 rows",
     "pass head of 7 rows",
     "pass head of 8 rows",
+    "pass head of 9 rows",
+    "pass head of 10 rows",
+    "pass head of 11 rows",
+    "pass head of 12 rows",
+    "pass head of 13 rows",
+    "pass head of 14 rows",
+    "pass head of 15 rows",
+    "pass head of 16 rows",
 ];
 
 /// The part name of row `r`'s head of one row (a head a row).
@@ -127,10 +140,18 @@ const ROW_HEAD: [&str; MAX_HEAD_ROWS] = [
     "row head 6",
     "row head 7",
     "row head 8",
+    "row head 9",
+    "row head 10",
+    "row head 11",
+    "row head 12",
+    "row head 13",
+    "row head 14",
+    "row head 15",
+    "row head 16",
 ];
 
 /// The expert ids an NVFP4 head's `_sel` gemv family holds, one a column of its widest launch.
-const SEL_IDS: usize = 8;
+const SEL_IDS: usize = HEAD_GEMV_ROWS;
 
 /// How the heads of a pass's rows are laid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,12 +163,13 @@ pub enum HeadLayout {
 }
 
 /// The buffers of one head of `m` rows (1 to [`MAX_HEAD_ROWS`]) of `form`, in the order the
-/// card's head allocates them, under `name`: the one-expert ids and past one row the token-major
-/// logits (`_sel` Q5_K); the `_sel` family's ids, the 32-value rows of a width of no whole
-/// super-block and past one row the token-major logits (NVFP4); then the input rows, the normed
-/// rows under an RMS norm, the q8_1 rows of a form that reads them, the logits, the argmax's
-/// readback words (the `m` tokens and the fault pair), and its keys (one a row and the ticket its
-/// blocks draw, eight bytes each).
+/// card's head allocates them, under `name`: the one-expert ids (the one-expert `_sel`
+/// types), or the `_sel` family's ids and the 32-value rows of a width of no whole super-block
+/// (NVFP4); the token-major logits, past one row of a form whose gemv writes them (those two) and
+/// past [`HEAD_GEMV_ROWS`] rows of any; then the input rows, the normed rows under an RMS norm, the
+/// q8_1 rows of a form that reads them, the logits, the argmax's readback words (the `m` tokens and
+/// the fault pair), and its keys (one a row and the ticket its blocks draw, eight bytes each). The
+/// ids and the quantized rows are one launch's, [`HEAD_GEMV_ROWS`] at most.
 ///
 /// # Panics
 ///
@@ -163,33 +185,28 @@ pub fn head_part(name: &'static str, form: HeadForm, m: usize) -> Part {
         vocab, k, normed, ..
     } = form;
     let logits = m * vocab;
+    let cols = m.min(HEAD_GEMV_ROWS);
     let mut p = Part::new(name);
     match form.reads {
-        HeadReads::Q5kSel => {
-            p = p.word(m);
-            if m > 1 {
-                p = p.word(logits);
-            }
-        }
+        HeadReads::OneExpertSel => p = p.word(cols),
         HeadReads::Nvfp4Blocks32 => {
             assert!(k > 0 && k.is_multiple_of(32), "32-value rows of {k} values");
             let blocks = k / 32;
             p = p
                 .word(SEL_IDS)
-                .word(256 * blocks.div_ceil(32) * m)
-                .word(blocks * m)
-                .word(blocks * m);
-            if m > 1 {
-                p = p.word(logits);
-            }
+                .word(256 * blocks.div_ceil(32) * cols)
+                .word(blocks * cols)
+                .word(blocks * cols);
         }
-        HeadReads::Nvfp4Q8x128 => {
-            p = p.word(SEL_IDS);
-            if m > 1 {
-                p = p.word(logits);
-            }
-        }
+        HeadReads::Nvfp4Q8x128 => p = p.word(SEL_IDS),
         HeadReads::F32 | HeadReads::Q8x128 => {}
+    }
+    let one_layout = match form.reads {
+        HeadReads::F32 | HeadReads::Q8x128 => HEAD_GEMV_ROWS,
+        HeadReads::OneExpertSel | HeadReads::Nvfp4Q8x128 | HeadReads::Nvfp4Blocks32 => 1,
+    };
+    if m > one_layout {
+        p = p.word(logits);
     }
     p = p.word(m * k);
     if normed {
@@ -197,16 +214,16 @@ pub fn head_part(name: &'static str, form: HeadForm, m: usize) -> Part {
     }
     if matches!(
         form.reads,
-        HeadReads::Q8x128 | HeadReads::Q5kSel | HeadReads::Nvfp4Q8x128
+        HeadReads::Q8x128 | HeadReads::OneExpertSel | HeadReads::Nvfp4Q8x128
     ) {
         assert!(k.is_multiple_of(256), "q8_1 rows of {k} values");
         let sb = k / 256;
         p = p
-            .with(m * 64 * sb.div_ceil(2), 8)
-            .word(m * 256 * sb.div_ceil(4))
-            .word(m * 128 * sb.div_ceil(2))
-            .word(m * 8 * sb)
-            .word(m * 2 * sb);
+            .with(cols * 64 * sb.div_ceil(2), 8)
+            .word(cols * 256 * sb.div_ceil(4))
+            .word(cols * 128 * sb.div_ceil(2))
+            .word(cols * 8 * sb)
+            .word(cols * 2 * sb);
     }
     p.word(logits).word(m + 2).with(m + 1, 8)
 }
@@ -338,13 +355,43 @@ mod tests {
         let cases = [
             (HeadReads::F32, rows),
             (HeadReads::Q8x128, rows + q8),
-            (HeadReads::Q5kSel, rows + q8 + 2 * 4 + 2 * 1_000 * 4),
+            (HeadReads::OneExpertSel, rows + q8 + 2 * 4 + 2 * 1_000 * 4),
             (HeadReads::Nvfp4Q8x128, rows + 32 + q8 + 2 * 1_000 * 4),
             (HeadReads::Nvfp4Blocks32, rows + 32 + 10_240 + 2 * 1_000 * 4),
         ];
         for (reads, want) in cases {
             assert_eq!(head_part("h", form(reads), 2).bytes(), want, "{reads:?}");
         }
+    }
+
+    /// Past one launch's rows a head of every form holds its token-major logits, and the quantized rows and
+    /// ids of [`HEAD_GEMV_ROWS`]: sixteen rows of 4,096 values and 1,000 logits, normed, are
+    /// 2·16·4,096·4 B of rows, two logits buffers of 16·1,000·4 B, 4·18 B of readback and 8·17 B of
+    /// keys, and the eight rows' quantized form (`each_form_counts_its_buffers`' two, four times).
+    #[test]
+    fn a_head_past_one_launch_holds_its_turns() {
+        let form = |reads| HeadForm {
+            vocab: 1_000,
+            k: 4_096,
+            normed: true,
+            reads,
+        };
+        let rows = 2 * 16 * 4_096 * 4 + 2 * 16 * 1_000 * 4 + 4 * 18 + 8 * 17;
+        let cases = [
+            (HeadReads::F32, rows),
+            (HeadReads::Q8x128, rows + 4 * 25_856),
+            (HeadReads::OneExpertSel, rows + 4 * 25_856 + 8 * 4),
+            (HeadReads::Nvfp4Q8x128, rows + 4 * 25_856 + 32),
+            (HeadReads::Nvfp4Blocks32, rows + 4 * 10_240 + 32),
+        ];
+        for (reads, want) in cases {
+            let part = layout_part(HeadLayout::One, form(reads), MAX_HEAD_ROWS);
+            assert_eq!(part.bytes(), want, "{reads:?}");
+            assert_eq!(part.name(), "pass head of 16 rows");
+        }
+        // One launch's rows hold no turns: the f32 and q8_1 forms' logits are the argmax's alone.
+        let eight = head_part("h", form(HeadReads::F32), HEAD_GEMV_ROWS).bytes();
+        assert_eq!(eight, 2 * 8 * 4_096 * 4 + 8 * 1_000 * 4 + 4 * 10 + 8 * 9);
     }
 
     /// The type decides the form: Q8_0 and the E4M3 planes read f32 rows, the K-quants q8_1
@@ -365,7 +412,7 @@ mod tests {
         );
         assert_eq!(
             HeadReads::of_type(GgmlType::Q5_K, 4_096),
-            Some(HeadReads::Q5kSel)
+            Some(HeadReads::OneExpertSel)
         );
         assert_eq!(HeadReads::of_type(GgmlType::IQ4_NL, 4_096), None);
     }

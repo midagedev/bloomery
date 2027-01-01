@@ -2,16 +2,20 @@
 //! reads ([`dspark::card_format`]):
 //!
 //! - Q8_0, F32 and the router's bf16 gate (widened to f32) through the GPU
-//!   loader ([`Weights::load_where`]), which refuses and checks every upload
-//!   by `CardFormat`'s arithmetic;
+//!   loader ([`Weights::load_where_as`]), which refuses and checks every upload
+//!   by `CardFormat`'s arithmetic and requantizes a bf16 matrix the kernels
+//!   read as Q8_0 ([`dspark::file_card_format`]);
 //! - the routed MXFP4 stacks through [`MxStack::upload`], in
 //!   `bloomery_gpu::mxfp4`'s two-plane layout;
 //! - the Markov weights as the file's bf16 words ([`CardFormat::Bf16Raw`]),
 //!   which `ds41_markov` widens on the card;
-//! - from the target's file, the head's Q6_K projection (`output.weight`,
-//!   [`Borrow::Copied`]) and one embedding row, the mask token's
+//! - from the target's file, one embedding row, the mask token's
 //!   ([`Borrow::RowSource`]: the block's other rows are read per pass), as
-//!   the file stores it ([`EmbdRows`]: bf16, or Q3_K or Q5_K super-blocks).
+//!   the file stores it ([`EmbdRows`]), and, on a card that does not hold the
+//!   target's head ([`HeadAt::Own`]), a copy of its projection
+//!   (`output.weight`, [`Borrow::Copied`]) in the format its own head reads.
+//!   Beside the target's head the draft reads that one in place
+//!   ([`Borrow::InPlace`]) and loads none of it.
 //!
 //! The file is checked against [`dspark::inventory`] before anything is
 //! uploaded: an absent, misshapen or unread tensor is refused by name.
@@ -20,12 +24,12 @@ use bloomery_gpu::dspark::head::{HeadTail, HeadWeights, MarkovTail};
 use bloomery_gpu::dspark::{EmbedSource, FcWeights, HeadSource, Q8Rows, TargetHead};
 use bloomery_gpu::mxfp4_sel::MxStack;
 use bloomery_gpu::weights::{DevWeight, Weights};
-use bloomery_gpu::{DeviceTensor, GpuError};
+use bloomery_gpu::{DeviceTensor, Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use gguf::quant::GgmlType;
 use model::arch::deepseek41::names as target_names;
-use model::arch::dspark::{self, Borrow, DraftHparams, DraftTensor, Group, names};
+use model::arch::dspark::{self, Borrow, DraftHparams, DraftTensor, Group, HeadAt, names};
 use model::arch::models::shape::{MoeShape, rules, select_router};
 use model::embed::RowLayout;
 use model::placement::CardFormat;
@@ -36,14 +40,13 @@ use crate::markov::MARKOV_ROW_WORDS;
 
 const WHAT: &str = "draft::load";
 
-/// The card format a mask row in `embd`'s format is held in, and its load-table label; `None` for a
-/// format the draft's mask row does not take: no card format holds a Q8_0 row's file bytes as words.
-fn mask_card_format(embd: EmbdRows) -> Option<(CardFormat, &'static str)> {
+/// The load-table label of a mask row in `embd`'s format: the file's row as words.
+fn mask_label(embd: EmbdRows) -> &'static str {
     match embd {
-        EmbdRows::Bf16 => Some((CardFormat::Bf16Raw, "bf16_raw (mask row)")),
-        EmbdRows::Q3K => Some((CardFormat::KQuant, "q3k_row (mask row)")),
-        EmbdRows::Q5K => Some((CardFormat::KQuant, "q5k_row (mask row)")),
-        EmbdRows::Q8_0 => None,
+        EmbdRows::Bf16 => "bf16_raw (mask row)",
+        EmbdRows::Q3K => "q3k_row (mask row)",
+        EmbdRows::Q5K => "q5k_row (mask row)",
+        EmbdRows::Q8_0 => "q8_0_row (mask row)",
     }
 }
 
@@ -70,14 +73,15 @@ pub struct Loaded {
 /// The draft's weights on its card. See the module comment.
 ///
 /// [`owner_inputs`] moves the tensors the common owner holds out of it: fc
-/// and the norms, the target's projection and the Markov tables. What stays
-/// is the layers' own.
+/// and the norms and the Markov tables. What stays is the layers' own, and
+/// the head's copy where the draft holds one.
 pub struct DraftWeights {
     hp: DraftHparams,
     /// Every draft tensor the GPU loader formats, by name.
     dense: Weights,
-    /// The target's `output.weight`.
-    head: Weights,
+    /// The draft's copy of the target's `output.weight` ([`HeadAt::Own`]), which the owner's head
+    /// reads where it stands; `None` where the head reads the target's own ([`HeadAt::Target`]).
+    head: Option<Weights>,
     /// `markov_w1` and `markov_w2`; `None` once the owner holds them.
     markov: Option<(DeviceTensor<u32>, DeviceTensor<u32>)>,
     /// The mask token's embedding row, the file's bytes as words
@@ -125,20 +129,17 @@ pub(super) fn pack_words(b: &[u8], out: &mut [u32]) {
 }
 
 /// The mask token's row `bytes` (one row of `n_embd` values in `embd`'s
-/// format), uploaded as words and checked against its card format's
-/// arithmetic.
+/// format), uploaded as words and checked against `size`, the bytes the
+/// inventory counts for it ([`dspark::Borrowed::card_buffers`]).
 fn upload_mask_row(
     stream: &CudaStream,
     name: &str,
-    bytes: &[u8],
+    (bytes, size): (&[u8], u64),
     embd: EmbdRows,
     n_embd: usize,
 ) -> Result<DeviceTensor<u32>, GpuError> {
     let shape = |detail: String| GpuError::Shape { what: WHAT, detail };
     let words = embd.row_words(n_embd);
-    let size = mask_card_format(embd)
-        .and_then(|(format, _)| format.resident_bytes(embd.ty(), n_embd as u64, 1))
-        .ok_or_else(|| shape(format!("{name}: a row of {n_embd} has no {embd:?} layout")))?;
     if bytes.len() != embd.row_bytes(n_embd) || size != 4 * words as u64 {
         return Err(shape(format!(
             "{name}: a row of {} bytes in {size} card bytes; {embd:?} rows of {n_embd} are {} \
@@ -153,7 +154,7 @@ fn upload_mask_row(
     let t = DeviceTensor::upload(stream, &w, 1, words)?;
     if t.buf().num_bytes() as u64 != size {
         return Err(shape(format!(
-            "{name}: uploaded {} bytes, the row's card format has {size}",
+            "{name}: uploaded {} bytes, the row has {size}",
             t.buf().num_bytes()
         )));
     }
@@ -317,43 +318,40 @@ impl Uploads {
         Ok(())
     }
 
-    /// Borrowed tensor `b`: the head already in `head`, or the mask
+    /// Borrowed tensor `b`: the head's copy already in `head`, the head read
+    /// in place, which takes no buffer and no row of the table, or the mask
     /// token's embedding row, uploaded here.
     fn borrowed(
         &mut self,
         stream: &CudaStream,
         target: &Split,
-        head: &Weights,
+        head: Option<&Weights>,
         b: &dspark::Borrowed,
         mask_token: u32,
     ) -> Result<(), GpuError> {
-        let (format, buffers) = match (b.borrow, b.card_format()) {
-            (Borrow::Copied, Some(f)) => {
+        let (format, buffers) = match b.borrow {
+            Borrow::InPlace => return Ok(()),
+            Borrow::Copied => {
                 let dw = head
-                    .get(&b.name)
+                    .and_then(|w| w.get(&b.name))
                     .ok_or_else(|| missing(b.name.clone(), "resident"))?;
+                let f = CardFormat::of(b.ty)
+                    .ok_or_else(|| missing(b.name.clone(), "a card format for its use"))?;
                 let v = dw.buffer_bytes().into_iter().map(|b| b as u64).collect();
                 (f.label(), v)
             }
-            (Borrow::RowSource, Some(f)) => {
+            Borrow::RowSource => {
                 let n_embd = usize::try_from(b.dims[0]).map_err(|_| GpuError::Shape {
                     what: WHAT,
                     detail: format!("{}: rows of {}", b.name, b.dims[0]),
                 })?;
-                let (embd, label) = EmbdRows::of(b.ty, n_embd)
-                    .and_then(|e| {
-                        mask_card_format(e)
-                            .filter(|&(format, _)| format == f)
-                            .map(|(_, label)| (e, label))
-                    })
-                    .ok_or_else(|| missing(b.name.clone(), "a card format for its use"))?;
-                let (row, _) = embedding_row(target, &b.name, n_embd, mask_token)?;
-                let t = upload_mask_row(stream, &b.name, row, embd, n_embd)?;
+                let (row, embd) = embedding_row(target, &b.name, n_embd, mask_token)?;
+                let size = b.card_buffers().map_err(|e| GpuError::plan(WHAT, e))?;
+                let t = upload_mask_row(stream, &b.name, (row, size.iter().sum()), embd, n_embd)?;
                 let v = vec![t.buf().num_bytes() as u64];
                 self.mask_row = Some((t, embd));
-                (label, v)
+                (mask_label(embd), v)
             }
-            _ => return Err(missing(b.name.clone(), "a card format for its use")),
         };
         self.table.push(Loaded {
             name: b.name.clone(),
@@ -366,7 +364,7 @@ impl Uploads {
 }
 
 /// The weight buffers of `table` in the order the load allocated them: the
-/// GPU loader's tensors in file order, the head, then the Markov weights and
+/// GPU loader's tensors in file order, the head's copy, then the Markov weights and
 /// the MXFP4 stacks in [`dspark::tensors`]' order, and the mask row last. A
 /// tensor with no row in the table is refused by name.
 fn allocation_order(
@@ -375,8 +373,6 @@ fn allocation_order(
     want: &[DraftTensor],
     borrowed: &[dspark::Borrowed],
 ) -> Result<Vec<u64>, GpuError> {
-    let by_loader =
-        |t: &DraftTensor| dspark::card_format(t).is_some_and(|f| CardFormat::of(t.ty) == Some(f));
     let row = |name: &str| {
         table
             .iter()
@@ -386,14 +382,17 @@ fn allocation_order(
     };
     let mut out = Vec::new();
     for (_, f) in draft.iter_tensors() {
-        if want.iter().any(|t| t.name == f.name && by_loader(t)) {
+        if want
+            .iter()
+            .any(|t| t.name == f.name && dspark::by_loader(t))
+        {
             out.extend_from_slice(row(&f.name)?);
         }
     }
     for b in borrowed.iter().filter(|b| b.borrow == Borrow::Copied) {
         out.extend_from_slice(row(&b.name)?);
     }
-    for t in want.iter().filter(|t| !by_loader(t)) {
+    for t in want.iter().filter(|t| !dspark::by_loader(t)) {
         out.extend_from_slice(row(&t.name)?);
     }
     for b in borrowed.iter().filter(|b| b.borrow == Borrow::RowSource) {
@@ -404,26 +403,34 @@ fn allocation_order(
 
 impl DraftWeights {
     /// Check `draft` against the inventory with `target`'s borrowed tensors,
-    /// then upload every tensor the draft reads on `stream`'s card. Refuses,
-    /// before any upload, a file the inventory refuses and a draft whose
-    /// router or Markov rank is not the kernels'. Load-time only.
+    /// then upload every tensor the draft reads on `stream`'s card, the
+    /// target's projection among them where `head` is [`HeadAt::Own`].
+    /// Refuses, before any upload, a file the inventory refuses and a draft
+    /// whose router or Markov rank is not the kernels'. Load-time only.
     pub fn load(
         stream: &CudaStream,
         draft: &Split,
         target: &Split,
+        head: HeadAt,
     ) -> Result<DraftWeights, GpuError> {
         let hp = DraftHparams::read(draft).map_err(|e| GpuError::plan(WHAT, e))?;
-        let inv = dspark::inventory(draft, &hp, target).map_err(|e| GpuError::plan(WHAT, e))?;
+        let inv =
+            dspark::inventory(draft, &hp, target, head).map_err(|e| GpuError::plan(WHAT, e))?;
         inv.check().map_err(|e| GpuError::plan(WHAT, e))?;
         check_kernels(&hp)?;
         stream.context().bind_to_thread()?;
         let want = dspark::tensors(&hp);
-        let by_loader: Vec<&DraftTensor> = want
-            .iter()
-            .filter(|t| dspark::card_format(t).is_some_and(|f| CardFormat::of(t.ty) == Some(f)))
-            .collect();
-        let dense = Weights::load_where(stream, draft, |n| by_loader.iter().any(|t| t.name == n))?;
-        let head = Weights::load_where(stream, target, |n| n == target_names::output())?;
+        let by_loader: Vec<&DraftTensor> = want.iter().filter(|t| dspark::by_loader(t)).collect();
+        let stated = |n: &str| by_loader.iter().find(|t| t.name == n);
+        let dense = Weights::load_where_as(stream, draft, |n| stated(n).is_some(), &|info| {
+            stated(&info.name).and_then(|t| dspark::file_card_format(t, info.ty))
+        })?;
+        let head = match head {
+            HeadAt::Target => None,
+            HeadAt::Own => Some(Weights::load_where(stream, target, |n| {
+                n == target_names::output()
+            })?),
+        };
         let mut up = Uploads {
             table: Vec::with_capacity(want.len() + inv.borrowed.len()),
             w1: None,
@@ -435,7 +442,7 @@ impl DraftWeights {
             up.draft_tensor(stream, draft, &dense, t)?;
         }
         for b in &inv.borrowed {
-            up.borrowed(stream, target, &head, b, hp.mask_token)?;
+            up.borrowed(stream, target, head.as_ref(), b, hp.mask_token)?;
         }
         let experts = std::mem::take(&mut up.stacks)
             .into_iter()
@@ -618,19 +625,6 @@ impl DraftWeights {
         }
     }
 
-    /// The target's Q6_K projection as the loader holds it, moved out.
-    fn take_projection(&mut self) -> Result<DeviceTensor<u32>, GpuError> {
-        let name = target_names::output();
-        match self.head.take(&name) {
-            Some(DevWeight::KQuant {
-                ty: GgmlType::Q6_K,
-                w,
-                ..
-            }) => Ok(w),
-            _ => Err(missing(name, "a resident Q6_K projection")),
-        }
-    }
-
     /// The Markov tables, moved out.
     fn take_markov(&mut self) -> Result<(DeviceTensor<u32>, DeviceTensor<u32>), GpuError> {
         self.markov
@@ -640,27 +634,50 @@ impl DraftWeights {
 }
 
 /// The tensors of the draft the common DSpark owner holds: fc and the hidden
-/// norm, the head's norm, projection and Markov tables.
-fn owner_held() -> [String; 6] {
+/// norm, the head's norm and Markov tables. Its projection it reads where the
+/// target or [`DraftWeights`] holds it.
+fn owner_held() -> [String; 5] {
     [
         names::fc(),
         names::enc_output_norm(),
         names::output_norm(),
         names::markov_w1(),
         names::markov_w2(),
-        target_names::output(),
     ]
 }
 
 /// `w`'s share of the common owner's inputs, moved out of it: fc and the
-/// hidden norm; the head's norm, the target's Q6_K projection and the Markov
-/// tables; the target as the block's embedding source. The tensors stay on
-/// the card once, where the loader put them. A second call finds them gone
-/// and refuses by name. Load-time only.
-pub fn owner_inputs(
+/// hidden norm; the head's norm and the Markov tables; the target as the
+/// block's embedding source. The tensors stay on the card once, where the
+/// loader put them. The head's projection is a window on `output.weight`
+/// where it stands ([`TargetHead::in_place`]): in `w`'s own copy, or in
+/// `target`, the target's weights, where `w` holds none. A second call finds
+/// the moved tensors gone and refuses by name. Load-time only.
+///
+/// # Safety
+///
+/// `target`'s weights stand in `gpu`'s context, and neither they nor `w`'s are moved off the card,
+/// replaced or freed while the returned head runs.
+pub unsafe fn owner_inputs(
+    gpu: &Gpu,
     w: &mut DraftWeights,
+    target: Option<&Weights>,
 ) -> Result<(FcWeights, HeadWeights, EmbedSource), GpuError> {
     let (n_embd, eps) = (w.hp.n_embd, w.hp.rms_eps);
+    let from = match (&w.head, target) {
+        (Some(own), _) => own,
+        (None, Some(target)) => target,
+        (None, None) => {
+            return Err(missing(
+                target_names::output(),
+                "held by the draft's load or by the target the caller hands over",
+            ));
+        }
+    };
+    // SAFETY: this fn's contract, for the target's weights and for `w`'s, whose buffers the load made
+    // in `gpu`'s context.
+    let projection =
+        unsafe { TargetHead::in_place(from, (&target_names::output(), n_embd), gpu.context()) }?;
     let feat = w.hp.target_layers.len() * n_embd;
     let fc = FcWeights {
         fc: w.take_q8(names::fc(), feat, n_embd)?,
@@ -671,7 +688,7 @@ pub fn owner_inputs(
     let head = HeadWeights {
         norm: w.take_f32(names::output_norm(), n_embd)?,
         eps,
-        source: HeadSource::Target(TargetHead::Q6K(w.take_projection()?)),
+        source: HeadSource::Target(projection),
         tail: HeadTail::Markov(MarkovTail {
             markov_w1,
             markov_w2,
@@ -683,8 +700,8 @@ pub fn owner_inputs(
 }
 
 /// Row `id` of the embedding `name` of `split`, `k` values: its file bytes
-/// and their format. The row walk is [`RowLayout`]'s; a type the draft's
-/// mask row does not take ([`mask_card_format`]) is refused by name.
+/// and their format. The row walk is [`RowLayout`]'s; a type the target's
+/// embedding launch does not take ([`EmbdRows`]) is refused by name.
 pub(super) fn embedding_row<'a>(
     split: &'a Split,
     name: &str,
@@ -692,14 +709,12 @@ pub(super) fn embedding_row<'a>(
     id: u32,
 ) -> Result<(&'a [u8], EmbdRows), GpuError> {
     let layout = RowLayout::open(split, name, k)?;
-    let embd = EmbdRows::of(layout.ty(), k)
-        .filter(|&e| mask_card_format(e).is_some())
-        .ok_or_else(|| GpuError::Shape {
-            what: WHAT,
-            detail: format!(
-                "{name} is {}; the draft reads bf16, Q3_K or Q5_K rows of {k}",
-                layout.ty()
-            ),
-        })?;
+    let embd = EmbdRows::of(layout.ty(), k).ok_or_else(|| GpuError::Shape {
+        what: WHAT,
+        detail: format!(
+            "{name} is {}; the draft reads bf16, Q3_K, Q5_K or Q8_0 rows of {k}",
+            layout.ty()
+        ),
+    })?;
     Ok((layout.row(split, id)?, embd))
 }

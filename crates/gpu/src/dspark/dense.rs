@@ -21,7 +21,9 @@
 //! (`q8f32::enqueue_q8_0_gemv_wide`, launches of at most [`NARROW`] columns; K and V one projection each over every key
 //! head's rows, each head's rows then copied out for its append); a block of more than [`NARROW`] rows takes the query,
 //! output and MLP projections to the Q8_0-plane GEMM over the rows' q8 blocks of 32 ([`BlockGemm`]: each weight read once
-//! for the block, the up's SwiGLU in its epilogue), the per-head norms `elem::rms_norm`
+//! for the block, the up's SwiGLU in its epilogue). A prompt call's rows enter a DFlash2 draft's caches up to
+//! [`WIDE`] at once ([`DenseLayers::append_wide`]), their K and V by that GEMM too, whatever the load reads its
+//! blocks as. The per-head norms are `elem::rms_norm`
 //! over `head_dim`-wide vectors, the rotation `elem::rope`, the append `flash::kv_append_pos_buf`, and
 //! the attention `flash_gqa::enqueue_pass_256` (a group of 8 query heads per key head, else the
 //! pack-of-four entry; a DFlash2 draft's heads take `enqueue_pass_p4_ring`), and a DFlash2 draft's
@@ -49,7 +51,8 @@
 //! every pass. A row's key count is the visible rows plus the block rows it may see (its own and the
 //! earlier ones under a causal mask, all `m` otherwise). A layer's cache is preceded by `block` guard rows
 //! no head reads, which let an append that wraps past the ring's end be two fixed-length launches
-//! ([`DenseLayers::stage_kv`]).
+//! ([`DenseLayers::stage_kv`]). A wide append ends at the ring's end instead: its rows are cut there
+//! ([`DraftLayers::wide_room`]).
 //!
 //! # Staging
 //!
@@ -95,7 +98,8 @@ use super::conv::{ConvArgs, ConvKernels, Side};
 use super::kv_planes::{KvPlanes, PlaneRows};
 use super::stage::Inbox;
 use super::w4a16::{self, Cols, Nv4Matrix, Nv4Rows, Out, W4a16};
-use super::{DraftLayers, LayersMark, OwnHeld, Q8Rows, planes_to_card, planes_to_host};
+use super::wide::{WIDE, WideAppend};
+use super::{DraftLayers, LayersContext, LayersMark, OwnHeld, Q8Rows, planes_to_card};
 use crate::flash_gqa::{
     FlashGqaKernels, GROUP, GqaArgs, GqaRingArgs, HEAD, HEAD_256, PACK_4, partials_ms_len,
     partials_v_len, partials_v_len_256,
@@ -107,6 +111,7 @@ use crate::gemm::{
 use crate::graph::capturing;
 use crate::q8f32::{GemvOut, Q8_0GemvMcolArgs};
 use crate::rope_table::{RopeSpec, RopeTable};
+use crate::tensor::Q8ACT_MAX_K;
 use crate::weights::q8_0_planes;
 use crate::{DeviceTensor, Gpu, GpuError, Window, WindowMut};
 
@@ -118,7 +123,8 @@ pub const BLOCK_MAX: usize = 16;
 /// The block rows of every load whose blocks fit the Q8_0 row kernel's eight columns: the speculators
 /// and DFlash drafts, and a DFlash2 draft of blocks up to eight.
 pub const NARROW: usize = 8;
-/// Rows one [`DenseLayers::stage_kv`] stages.
+/// Rows one [`DenseLayers::stage_kv`] stages for the row kernel's append; a wide one
+/// ([`DenseLayers::append_wide`]) stages up to the load's [`DenseLayers::wide_room`].
 pub const APPEND_MAX: usize = NARROW;
 /// Whether the attention takes the tensor-core segment pass.
 const MMA: bool = false;
@@ -496,9 +502,11 @@ impl DenseDims {
         } else {
             0
         };
-        let scratch = 4 * (m * (5 * h + 3 * inter + 4 * n_q * hd + 2 * n_kv * hd)) as u64
+        // The rows the K and V scratch and the append's cos/sin hold: a block's or a wide append's.
+        let kv_rows = m.max(wide_rows(spec, f));
+        let scratch = 4 * (m * (5 * h + 3 * inter + 4 * n_q * hd) + kv_rows * 2 * n_kv * hd) as u64
             + 4 * (partials_v(m, n_q, hd) + partials_ms_len(m, n_q)) as u64
-            + 4 * (2 * m * hd + block_words(n_kv, f) + 2 * n_kv) as u64
+            + 4 * ((m + kv_rows) * hd + block_words(n_kv, f) + 2 * n_kv) as u64
             + conv_scratch
             + embed
             + gemm;
@@ -517,6 +525,13 @@ fn ring_cap(spec: &DenseSpec, f: Features) -> usize {
         None => DenseDims::ring(spec),
         Some(w) => (w - 1).min(spec.ctx) + f.block,
     }
+}
+
+/// Rows a wide append of the load holds at most: [`WIDE`], or the ring where it is shorter; 0 for a load
+/// without one ([`Features::wide`]) or whose ring holds no more than the row kernel's append.
+fn wide_rows(spec: &DenseSpec, f: Features) -> usize {
+    let rows = WIDE.min(ring_cap(spec, f));
+    if f.wide && rows > APPEND_MAX { rows } else { 0 }
 }
 
 /// Words of the block's image: the block append's first rows and the rows' key counts, and under the
@@ -550,6 +565,8 @@ struct Features {
     block: usize,
     /// Whether the projections are NVFP4 ([`Mats::Nv4`]).
     nv4: bool,
+    /// Whether a prompt call's rows are appended by the GEMM ([`DenseLayers::append_wide`]).
+    wide: bool,
 }
 
 impl Features {
@@ -559,6 +576,7 @@ impl Features {
         target_embed: false,
         block: NARROW,
         nv4: false,
+        wide: false,
     };
 }
 
@@ -1388,6 +1406,8 @@ pub struct DenseLayers {
     cap: usize,
     /// Rows of one key head's plane: `cap` and the block's scratch rows.
     planes: usize,
+    /// Rows a wide append holds at most ([`wide_rows`]).
+    wide: usize,
     s: Scratch,
     /// The position of the first context row since the last reset, and the rows appended since.
     base: Option<u32>,
@@ -1557,6 +1577,13 @@ impl DenseLayers {
         Ok(dims.bytes(&spec, features))
     }
 
+    /// Rows a wide append of a DFlash2 GGUF draft's load at `ctx` positions holds at most, 0 for a load
+    /// without one: what the owner's buffers are sized by ([`super::DsparkBody::working_bytes`]).
+    pub fn dflash2_wide_rows(hp: &Hparams, ctx: usize) -> Result<usize, GpuError> {
+        let (_, spec, features) = Self::dflash2_parts(hp, ctx, true, false)?;
+        Ok(wide_rows(&spec, features))
+    }
+
     /// A DFlash2 header's widths, spec and features, refused by name where the stack does not run it
     /// (and, for NVFP4 projections, where a width is off the W4A16 walk's multiples).
     fn dflash2_parts(
@@ -1646,6 +1673,8 @@ impl DenseLayers {
             target_embed,
             block,
             nv4,
+            // The GEMM's quantized rows hold no more values than this; the row kernel takes any.
+            wide: !nv4 && hp.fc_in() <= Q8ACT_MAX_K,
         };
         Ok((dims, spec, features))
     }
@@ -1764,6 +1793,8 @@ impl DenseLayers {
             });
         }
         let m = features.block;
+        let wide = wide_rows(spec, features);
+        let kv_rows = m.max(wide);
         let s = Scratch {
             xn: zeros_f32(gpu, m * h)?,
             q: zeros_f32(gpu, m * n_q * hd)?,
@@ -1777,14 +1808,14 @@ impl DenseLayers {
             u: zeros_f32(gpu, m * inter)?,
             act: zeros_f32(gpu, m * inter)?,
             dn: zeros_f32(gpu, m * h)?,
-            kv: zeros_f32(gpu, m * n_kv * hd)?,
-            kn: zeros_f32(gpu, m * n_kv * hd)?,
+            kv: zeros_f32(gpu, kv_rows * n_kv * hd)?,
+            kn: zeros_f32(gpu, kv_rows * n_kv * hd)?,
             part_v: zeros_f32(gpu, partials_v(m, n_q, hd))?,
             part_ms: zeros_f32(gpu, partials_ms_len(m, n_q))?,
             blk_words: Inbox::from_host(gpu, &vec![1u32; block_words(n_kv, features)])?,
             blk_cs: Inbox::new(gpu, m * hd)?,
             ctx_words: Inbox::new(gpu, 2 * n_kv)?,
-            ctx_cs: Inbox::new(gpu, m * hd)?,
+            ctx_cs: Inbox::new(gpu, kv_rows * hd)?,
             gemm: if !features.nv4 && m > NARROW {
                 Some(BlockGemm::new(gpu, m, (h, n_q * hd, inter))?)
             } else {
@@ -1835,6 +1866,7 @@ impl DenseLayers {
             embed,
             cap,
             planes,
+            wide,
             s,
             base: None,
             count: 0,
@@ -2059,9 +2091,10 @@ impl DraftLayers for DenseLayers {
     }
 
     fn stage_kv(&mut self, gpu: &Gpu, first: u32, n: usize) -> Result<(), GpuError> {
-        if n == 0 || n > APPEND_MAX {
+        let room = APPEND_MAX.max(self.wide_room());
+        if n == 0 || n > room {
             return Err(shape_err(format!(
-                "an append of {n} rows; a stage holds 1..={APPEND_MAX}"
+                "an append of {n} rows; a stage holds 1..={room} here"
             )));
         }
         match self.base {
@@ -2113,7 +2146,7 @@ impl DraftLayers for DenseLayers {
             }
         }
         self.s.ctx_words.upload(stream, 2 * n_kv)?;
-        let cs_len = self.features.block * self.dims.head_dim;
+        let cs_len = self.features.block.max(n) * self.dims.head_dim;
         self.rope
             .write_rows(first, n, &mut self.s.ctx_cs.host_mut()?[..cs_len]);
         self.s.ctx_cs.upload(stream, cs_len)?;
@@ -2197,6 +2230,55 @@ impl DraftLayers for DenseLayers {
                 (&layer.mats, &layer.k_norm),
                 rows,
                 src,
+                (n_kv, hd, eps),
+                store,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn wide_room(&self) -> usize {
+        self.wide.min(self.cap - self.count % self.cap)
+    }
+
+    fn append_wide(&mut self, gpu: &Gpu, x: &WideAppend, n: usize) -> Result<(), GpuError> {
+        if self.staged_rows != Some(n) || self.wide == 0 {
+            return Err(GpuError::State {
+                what: WHAT,
+                missing: "a wide append of the rows stage_kv staged",
+            });
+        }
+        let DenseDims {
+            n_kv, head_dim: hd, ..
+        } = self.dims;
+        let (fault, eps) = (gpu.unlabelled_sink(), self.spec.eps);
+        let Self {
+            layers, s, stores, ..
+        } = self;
+        for layer in layers.iter_mut() {
+            let rows = KvRows {
+                kv: &mut s.kv,
+                kn: &mut s.kn,
+            };
+            // The rows end inside the ring ([`DraftLayers::wide_room`]), so one plane's rows are all of them.
+            let store = KvStore {
+                stores,
+                at: PlaneRows {
+                    words: s.ctx_words.dev(),
+                    firsts: &[0],
+                    heads: n_kv,
+                    head_dim: hd,
+                    m: n,
+                    fault,
+                },
+                kc: &mut layer.kc,
+                vc: &mut layer.vc,
+            };
+            project_kv(
+                gpu,
+                (&layer.mats, &layer.k_norm),
+                rows,
+                (KvInput::Wide(x), None, n, s.ctx_cs.dev()),
                 (n_kv, hd, eps),
                 store,
             )?;
@@ -2600,12 +2682,12 @@ impl DraftLayers for DenseLayers {
         }
     }
 
-    fn mark(&self, gpu: &Gpu, last: Option<LayersMark>) -> Result<Option<LayersMark>, GpuError> {
-        Ok(Some(LayersMark {
-            planes: planes_to_host(gpu, &self.planes(), last)?,
+    fn context(&self) -> Option<LayersContext<'_>> {
+        Some(LayersContext {
             base: self.base,
             count: self.count,
-        }))
+            planes: self.planes(),
+        })
     }
 
     fn put(&mut self, gpu: &Gpu, mark: &LayersMark) -> Result<(), GpuError> {
@@ -2660,14 +2742,16 @@ struct KvStore<'a> {
 }
 
 /// Input activation for [`project_kv`]: either raw f32 rows (exact `gemv` / NVFP4)
-/// or pre-packed BF16 pairs (`q8_0_w8a16`, shared with the Q projection).
+/// or pre-packed BF16 pairs (`q8_0_w8a16`, shared with the Q projection), or a wide append's q8 blocks
+/// (the GEMM of [`WideAppend`]).
 enum KvInput<'a> {
     F32(&'a DeviceBuffer<f32>),
     Bf16(&'a DeviceBuffer<f32>),
+    Wide(&'a WideAppend),
 }
 
 /// A layer's (`mats`, `k_norm`) K and V of the `m` rows of `x` into its caches: each projection one
-/// [`gemv`] or `q8_0_w8a16` over every head's rows (an NVFP4 layer's one W4A16 product of K over V
+/// [`gemv`], `q8_0_w8a16` or wide GEMM over every head's rows (an NVFP4 layer's one W4A16 product of K over V
 /// from `nv`'s columns, which hold `x`'s rows), K's per-head norm and its rotation by the rows'
 /// cos/sin `cs` over every head at once, then one store of both into every plane `store` names
 /// ([`KvPlanes`]).
@@ -2694,6 +2778,12 @@ fn project_kv(
             rotate(kv, kn)?;
             gpu.q8f32()
                 .enqueue_q8_0_w8a16(stream, (&v.qs, &v.d), xb, m, kn)?;
+            stores.enqueue(stream, &at, (kv, kn), (kc, vc))
+        }
+        (Mats::Q8 { k, v, .. }, KvInput::Wide(xq)) => {
+            xq.product(stream, k, kv)?;
+            rotate(kv, kn)?;
+            xq.product(stream, v, kn)?;
             stores.enqueue(stream, &at, (kv, kn), (kc, vc))
         }
         (Mats::Q8 { k, v, .. }, KvInput::F32(xf)) => {
@@ -2752,8 +2842,12 @@ fn gemv(
 
 #[cfg(test)]
 mod tests {
+    use super::super::head::{HeadTail, HeadWeights};
+    use super::super::selector::{self, SelectorTail};
+    use super::super::{DsparkBody, EmbedSource, FcWeights, HeadSource, wide};
     use super::*;
     use crate::rope_table::Direction;
+    use runtime::dspark::append_cut;
 
     #[test]
     fn the_permutation_makes_neox_pair_i_adjacent_pair_i() {
@@ -2819,6 +2913,7 @@ mod tests {
             target_embed: false,
             block: blk,
             nv4: false,
+            wide: false,
         };
         let cap = ring_cap(&spec, f);
         assert_eq!(cap, window - 1 + blk);
@@ -3432,6 +3527,249 @@ mod tests {
         for blk in [NARROW, BLOCK_MAX] {
             dflash2_layers_hold(blk, Arm::Nv4);
         }
+    }
+
+    /// A prompt call's rows appended up to a ring at once ([`DenseLayers::append_wide`]): calls of 5, 50 and 17
+    /// rows, cut as the owner cuts them ([`append_cut`]), into the rings of 31 and 39 rows of loads of 8- and
+    /// 16-row blocks, over f32 and BF16 rows alike. After each call every cached K and V row still in the ring is
+    /// within one f16 step of the host's product of the row its append read: as the quantizer rounds it
+    /// ([`wide::q8_rounded`]) in a wide append, the f32 row itself in the row kernel's. More rows than are left to the
+    /// ring's end are refused by name, and so is a wide append of rows no call staged. The buffers counted are
+    /// the card bytes ([`hw_dflash2_layers_are_the_host_network`]). Mutants: V's product over K's rows; the
+    /// second plane's words as the first's; [`DraftLayers::wide_room`] one row past the ring's end.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_wide_append_is_the_host_product_of_the_rounded_rows() {
+        for blk in [NARROW, BLOCK_MAX] {
+            for bf16 in [false, true] {
+                wide_append_holds(blk, bf16);
+            }
+        }
+    }
+
+    fn wide_append_holds(blk: usize, bf16: bool) {
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let s = gpu.stream();
+        let dir = std::env::temp_dir().join(format!(
+            "bloomery-dflash2-wide-{}-{blk}-{bf16}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.join("draft.gguf");
+        let (w, _) = write_draft(&path);
+        let split = std::sync::Arc::new(Split::open(&path).unwrap_or_else(|e| panic!("{e}")));
+        let table = EmbedTable::new(std::sync::Arc::clone(&split), "token_embd.weight", H)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (hp, ctx) = (hparams(blk), 4096);
+        let mut layers =
+            DenseLayers::load_dflash2(&gpu, &split, &hp, ctx, table).expect("the layers");
+        if bf16 {
+            layers = layers.reading_bf16().expect("the layers over BF16 rows");
+        }
+        let ring = WINDOW - 1 + blk;
+        assert_eq!(layers.ring_rows(), ring);
+        assert_eq!(layers.wide_room(), ring, "a wide append holds the ring");
+        assert_eq!(
+            DenseLayers::dflash2_wide_rows(&hp, ctx).expect("rows"),
+            ring
+        );
+        let mut wide = WideAppend::new(&gpu, ring, (H, H)).expect("the wide append");
+
+        let base = 100u32;
+        let calls = [5usize, 50, 17];
+        let total: usize = calls.iter().sum();
+        let rows = seeded(total * H, 977);
+        // Row `i` as the append that took it read it, and whether that was a wide one.
+        let mut read: Vec<(Vec<f64>, bool)> = Vec::new();
+        let mut wides = 0;
+        for n in calls {
+            let end = read.len() + n;
+            while read.len() < end {
+                let at = read.len();
+                let first = base + u32::try_from(at).expect("a position");
+                let n = append_cut(end - at, APPEND_MAX, layers.wide_room());
+                let new = &rows[at * H..(at + n) * H];
+                let x = DeviceBuffer::from_host(s, new).expect("the rows");
+                layers.stage_kv(&gpu, first, n).expect("stage the rows");
+                if n > APPEND_MAX {
+                    wide.route(&gpu, n).expect("the route");
+                    wide.quantize(&gpu, &x, n).expect("the rows' blocks");
+                    layers.append_wide(&gpu, &wide, n).expect("the append");
+                    wides += 1;
+                } else {
+                    layers.append_kv(&gpu, &x, n).expect("the append");
+                }
+                for row in new.chunks(H) {
+                    read.push(if n > APPEND_MAX {
+                        (wide::q8_rounded(row), true)
+                    } else {
+                        (row.iter().map(|&v| f64::from(v)).collect(), false)
+                    });
+                }
+            }
+            s.synchronize().expect("sync");
+            for (l, (wl, layer)) in w.iter().zip(&layers.layers).enumerate() {
+                let kc = layer.kc.buf().to_host_vec(s).expect("kc");
+                let vc = layer.vc.buf().to_host_vec(s).expect("vc");
+                let pass = HostPass {
+                    w: &w,
+                    caches: &[],
+                    cap: layers.cap,
+                    guard: layers.features.block,
+                    planes: layers.planes,
+                    count: end,
+                    base,
+                    rope: &layers.rope,
+                };
+                for (i, (row, wide)) in read.iter().enumerate().skip(end.saturating_sub(ring)) {
+                    let mut k = rms(&matvec(&wl.k, N_KV * HEAD, row), &wl.k_norm);
+                    neox(&mut k, &pass.cs(i));
+                    let v = matvec(&wl.v, N_KV * HEAD, row);
+                    // The row kernel's append of a BF16 load reads its rows rounded.
+                    let close = |card: &[f64], host: &[f64]| {
+                        if bf16 && !wide {
+                            rel_max(card, host) <= 1.0 / 256.0 + 1.0 / 1024.0
+                        } else {
+                            close16(card, host)
+                        }
+                    };
+                    for kh in 0..N_KV {
+                        let at = kh * HEAD..(kh + 1) * HEAD;
+                        assert!(
+                            close(&pass.cached(&kc, kh, i, true), &k[at.clone()])
+                                && close(&pass.cached(&vc, kh, i, false), &v[at]),
+                            "layer {l}: context row {i} of {end} (wide {wide}, {blk}-row load)"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(wides >= 3, "{wides} wide appends of the calls");
+
+        let room = layers.wide_room();
+        let next = base + u32::try_from(total).expect("a position");
+        let past = room.max(APPEND_MAX) + 1;
+        let e = layers
+            .stage_kv(&gpu, next, past)
+            .expect_err("rows past the ring's end");
+        assert!(
+            e.to_string().contains(&format!("an append of {past} rows")),
+            "{e}"
+        );
+        layers.reset(&gpu).expect("reset");
+        let e = layers
+            .append_wide(&gpu, &wide, 9)
+            .expect_err("nothing staged");
+        assert!(e.to_string().contains("stage_kv staged"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A prompt call through the owner ([`DsparkBody::append_as`], cut by [`DsparkBody::next_append`]) on loads whose
+    /// ring is longer than the window: a window of 24 rows, rings of 31 and 39. Calls of 5 and 50 rows, then one to the
+    /// ring's end and one of a whole ring, are taken row for row, the last as one append; one row more than the ring is
+    /// refused by name with nothing committed. Mutant: the window as a wide load's limit (`26 tapped rows are not
+    /// 1..=24`).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_wide_append_through_the_owner_passes_a_short_window() {
+        for blk in [NARROW, BLOCK_MAX] {
+            owner_appends_past_the_window(blk);
+        }
+    }
+
+    /// [`hw_a_wide_append_through_the_owner_passes_a_short_window`] for a load of `blk`-row blocks.
+    fn owner_appends_past_the_window(blk: usize) {
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let dir = std::env::temp_dir().join(format!(
+            "bloomery-dflash2-owner-{}-{blk}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.join("draft.gguf");
+        let _ = write_draft(&path);
+        let split = std::sync::Arc::new(Split::open(&path).unwrap_or_else(|e| panic!("{e}")));
+        let table = EmbedTable::new(std::sync::Arc::clone(&split), "token_embd.weight", H)
+            .unwrap_or_else(|e| panic!("{e}"));
+        // The selector's kernels are built for one rank and one top-k.
+        let hp = Hparams {
+            selector: dflash2::Selector {
+                rank: selector::RANK,
+                top_k: selector::TOP_K,
+            },
+            ..hparams(blk)
+        };
+        let layers = DenseLayers::load_dflash2(&gpu, &split, &hp, 4096, table).expect("the layers");
+        let q8 = |rows: usize, k: usize, seed: u32| {
+            let bits: Vec<u16> = seeded(rows * k, seed)
+                .iter()
+                .map(|v| (v.to_bits() >> 16) as u16)
+                .collect();
+            Q8Rows::from_bf16(&gpu, &bits, rows, k, &|r| r).expect("Q8_0 rows")
+        };
+        let gain = || DeviceTensor::upload(gpu.stream(), &[1.0f32; H], 1, H).expect("a gain");
+        let fc = FcWeights {
+            fc: q8(H, H, 31),
+            norm: gain(),
+            eps: 1e-6,
+        };
+        let head = HeadWeights {
+            norm: gain(),
+            eps: 1e-6,
+            source: HeadSource::Own(q8(VOCAB, H, 32)),
+            tail: HeadTail::Selector(SelectorTail {
+                hidden: q8(selector::RANK, H, 33),
+                pred: q8(VOCAB, selector::RANK, 34),
+                succ: q8(VOCAB, selector::RANK, 35),
+                top_k: selector::TOP_K,
+            }),
+        };
+        let shape = dflash2::shape(&hp);
+        let mut body = DsparkBody::new(&gpu, &shape, layers, fc, head, EmbedSource::Target)
+            .expect("the owner over the draft");
+        let ring = WINDOW - 1 + blk;
+        assert_eq!(body.append_path(), ("wide", ring));
+
+        let mut widest = 0;
+        let mut feed = |body: &mut DsparkBody<DenseLayers>, rows: usize, seed: u32| {
+            let taps = seeded(rows * H, seed);
+            let mut rest = taps.as_slice();
+            while !rest.is_empty() {
+                let (now, later) = rest.split_at(body.next_append(rest.len() / H) * H);
+                let first = body.committed();
+                let n = body
+                    .append_as(&gpu, first, now)
+                    .unwrap_or_else(|e| panic!("{} rows from {first}: {e}", now.len() / H));
+                assert_eq!(n * H, now.len());
+                widest = widest.max(n);
+                rest = later;
+            }
+        };
+        feed(&mut body, 5, 41);
+        feed(&mut body, 50, 42);
+        // To the ring's end, so the call after it starts at slot 0 and one append holds the whole ring.
+        let left = ring - 55 % ring;
+        feed(&mut body, left, 43);
+        feed(&mut body, ring, 44);
+        assert_eq!(widest, ring, "one append of the whole ring");
+        let fed = 55 + left + ring;
+        assert_eq!(body.layers().count, fed);
+        assert_eq!(usize::try_from(body.committed()).ok(), Some(fed));
+
+        let first = body.committed();
+        let past = seeded((ring + 1) * H, 45);
+        let e = body
+            .append_as(&gpu, first, &past)
+            .expect_err("one row more than the ring");
+        assert!(
+            e.to_string()
+                .contains(&format!("{} tapped rows are not 1..={ring}", ring + 1)),
+            "{e}"
+        );
+        assert_eq!(body.committed(), first, "a refused append commits nothing");
+        gpu.stream().synchronize().expect("the appends ran");
+        let fault = gpu.fault().expect("the fault word");
+        assert!(fault.is_none(), "{fault:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The draft [`dflash2_layers_hold`] loads: the GGUF file, the same reading BF16 rows, or the NVFP4

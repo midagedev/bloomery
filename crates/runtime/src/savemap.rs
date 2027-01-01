@@ -29,6 +29,18 @@ pub enum Per {
 }
 
 impl Per {
+    /// The values of a plane that no position from `n` on writes: the rows of
+    /// the first `n` positions, the whole pools of them, none of a run of
+    /// unknown growth.
+    #[must_use]
+    pub fn settled_at(self, n: usize) -> usize {
+        match self {
+            Per::Whole | Per::Pool { every: 0, .. } => 0,
+            Per::Position { values } => n.saturating_mul(values),
+            Per::Pool { every, values } => (n / every).saturating_mul(values),
+        }
+    }
+
     /// The values a plane holds at `n` positions; [`SaveMapError::Whole`] for
     /// a run of unknown growth, [`SaveMapError::Geometry`] for a pool of no
     /// positions or a count past `usize`.
@@ -79,12 +91,13 @@ impl Run {
 
 /// One 2-D copy of store `run`: `rows` runs of `width` values, the card's
 /// `dev_pitch` values apart and the host's `host_pitch` apart, the host's first
-/// at value `host_off` of the state's rows. The card's first is the store's
-/// own start.
+/// at value `host_off` of the state's rows, the card's at value `dev_off` of the
+/// store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Strip {
     /// Which store of the state's list the copy moves.
     pub run: usize,
+    pub dev_off: usize,
     pub host_off: usize,
     pub width: usize,
     pub rows: usize,
@@ -105,7 +118,7 @@ impl Strip {
         (0..self.rows).map(|p| {
             (
                 self.host_off + p * self.host_pitch,
-                p * self.dev_pitch,
+                self.dev_off + p * self.dev_pitch,
                 self.width,
             )
         })
@@ -126,6 +139,7 @@ fn strip(index: usize, run: &Run, host_off: usize, width: usize) -> Option<Strip
     };
     Some(Strip {
         run: index,
+        dev_off: 0,
         host_off,
         width,
         rows: run.planes,
@@ -175,6 +189,34 @@ pub fn plan_prefix(runs: &[Run], n: usize) -> Result<Vec<Strip>, SaveMapError> {
         at += r.values();
     }
     Ok(out)
+}
+
+/// `strips`, a plan over `runs`, in two parts that together move what it moves:
+/// first the values a position from `n` on writes ([`Per::settled_at`]), then
+/// those below them, which stay as they are while a sequence keeps its first
+/// `n` positions. A store with nothing in a part has no strip there.
+#[must_use]
+pub fn split_at(runs: &[Run], strips: &[Strip], n: usize) -> (Vec<Strip>, Vec<Strip>) {
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    for s in strips {
+        let below = runs[s.run].per.settled_at(n).min(s.width);
+        let part = |from: usize, width: usize| Strip {
+            dev_off: s.dev_off + from,
+            host_off: s.host_off + from,
+            width,
+            // One row's pitch is its own width.
+            dev_pitch: if s.rows == 1 { width } else { s.dev_pitch },
+            host_pitch: if s.rows == 1 { width } else { s.host_pitch },
+            ..*s
+        };
+        if below < s.width {
+            first.push(part(below, s.width - below));
+        }
+        if below > 0 {
+            rest.push(part(0, below));
+        }
+    }
+    (first, rest)
 }
 
 /// A name for what a refused geometry or prefix was.
@@ -399,6 +441,53 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A plan in two parts moves each value the whole plan moves once, to the
+    /// same place, and the second part holds nothing a position from the split
+    /// on writes: of a store by pools the pool the split stands in is in the
+    /// first part, whole, and a store of unknown growth is there too.
+    #[test]
+    fn a_plan_in_two_parts_moves_the_same_values_and_the_rest_is_settled() {
+        let mut runs = runs();
+        runs.push(Run {
+            planes: 2,
+            stride: 300,
+            len: 256,
+            per: Per::Whole,
+        });
+        let moved = |strips: &[Strip]| -> std::collections::BTreeMap<(usize, usize), usize> {
+            strips
+                .iter()
+                .flat_map(|s| {
+                    s.planes()
+                        .flat_map(|(host, card, n)| (0..n).map(move |i| (host + i, card + i)))
+                        .map(|(host, card)| ((s.run, card), host))
+                })
+                .collect()
+        };
+        let whole = plan_whole(&runs).expect("a plan");
+        let want = moved(&whole);
+        for n in [0, 1, 7, 8, 33, 39, 40, 41, 1000] {
+            let (first, rest) = split_at(&runs, &whole, n);
+            let (a, b) = (moved(&first), moved(&rest));
+            assert_eq!(a.len() + b.len(), want.len(), "a value moved twice at {n}");
+            let both: std::collections::BTreeMap<_, _> = a.into_iter().chain(b).collect();
+            assert_eq!(both, want, "at {n}");
+            for s in &rest {
+                let r = &runs[s.run];
+                let settled = match r.per {
+                    Per::Whole => 0,
+                    Per::Position { values } => n * values,
+                    Per::Pool { every, values } => n / every * values,
+                };
+                assert!(
+                    s.dev_off == 0 && s.width <= settled,
+                    "store {} at {n}",
+                    s.run
+                );
+            }
+        }
     }
 
     /// One strip a store moves the very runs, in the very order, the

@@ -32,6 +32,14 @@
 //!   `taken`, so this clause is where that bound is held. A log with no record, more than one, or
 //!   one without `working` or `taken` fails by name.
 //!
+//! - `--drafts-ahead LOG`: opens no card. `LOG` is a `generate_ds41` run under
+//!   `BLOOMERY_DRAFT=dspark BLOOMERY_MTP_WIDTH=fixed` at a serving placement, whose residency machine
+//!   runs: every boundary between two drafted rounds was made under the later round's block, ahead of
+//!   its verify ([`record::drafted_boundaries`]), and there is at least one. A log with no such pair of
+//!   rounds fails, the machine off among its causes, so the clause never passes over nothing.
+//!   FAIL-first: a block draft that waits for its ids without making the boundary leaves every one to
+//!   the verify's launch.
+//!
 //! Every clause is self-consistency (the engine against its own prediction and its own eager
 //! step), so the fixture tier runs both arms; the prompt's ids and the greedy steps are inputs.
 
@@ -96,7 +104,7 @@ mod gate {
     };
     use gguf::Split;
     use model::arch::deepseek41::hparams::Hparams;
-    use model::arch::dspark::SCRATCH_ALLOWANCE;
+    use model::arch::dspark::{HeadAt, SCRATCH_ALLOWANCE};
     use model::placement::workstation;
     use model::placement::{Device, Machine};
     use runtime::swaprule::KeptRows;
@@ -132,15 +140,17 @@ mod gate {
         tap: bool,
         /// `--draft-load LOG`: the log of a `generate_ds41` DSpark run.
         draft_load: Option<String>,
+        /// `--drafts-ahead LOG`: the log of a `generate_ds41` DSpark run whose residency machine ran.
+        drafts_ahead: Option<String>,
     }
 
     fn parse_args() -> Result<Args, GateError> {
-        const USAGE: &str =
-            "usage: gate_deepseek41_dsloop [--structure] [--tap] | --draft-load LOG";
+        const USAGE: &str = "usage: gate_deepseek41_dsloop [--structure] [--tap] | --draft-load LOG | --drafts-ahead LOG";
         let mut a = Args {
             structure: false,
             tap: false,
             draft_load: None,
+            drafts_ahead: None,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -153,10 +163,21 @@ mod gate {
                             .ok_or_else(|| format!("--draft-load takes a log: {USAGE}"))?,
                     );
                 }
+                "--drafts-ahead" => {
+                    a.drafts_ahead = Some(
+                        args.next()
+                            .ok_or_else(|| format!("--drafts-ahead takes a log: {USAGE}"))?,
+                    );
+                }
                 other => return Err(format!("unknown argument {other:?}: {USAGE}").into()),
             }
         }
-        if a.draft_load.is_some() == (a.structure || a.tap) {
+        let modes = [
+            a.structure || a.tap,
+            a.draft_load.is_some(),
+            a.drafts_ahead.is_some(),
+        ];
+        if modes.iter().filter(|&&m| m).count() != 1 {
             return Err(USAGE.into());
         }
         Ok(a)
@@ -202,10 +223,35 @@ mod gate {
         Ok(ok)
     }
 
+    /// `--drafts-ahead` (module doc): the clause on the `residency pass`
+    /// records of `log`.
+    fn drafts_ahead(log: &str) -> Result<bool, GateError> {
+        crate::ds41_tier::sc(
+            "--drafts-ahead: a boundary between two drafted rounds is made under the later one's block",
+        )?;
+        let text = std::fs::read_to_string(log).map_err(|e| format!("{log}: {e}"))?;
+        let passes = Log::of(&text, record::GENERATE_DS41)
+            .named(log)
+            .all(&record::RESIDENCY_PASS)?;
+        let (between, ahead) = record::drafted_boundaries(&passes)?;
+        let ok = between > 0 && ahead == between;
+        println!(
+            "{NAME}: drafts-ahead | {} boundaries, {between} between two drafted rounds, {ahead} of \
+             them made under the later round's block: {}",
+            passes.len(),
+            verdict(ok)
+        );
+        Ok(ok)
+    }
+
     pub fn run() -> Result<(), GateError> {
         let args = parse_args()?;
-        if let Some(log) = &args.draft_load {
-            let ok = draft_load(log)?;
+        let read = match (&args.draft_load, &args.drafts_ahead) {
+            (Some(log), _) => Some(draft_load(log)?),
+            (None, Some(log)) => Some(drafts_ahead(log)?),
+            (None, None) => None,
+        };
+        if let Some(ok) = read {
             println!("{NAME}: {}", tier::tally_line());
             if !ok {
                 return Err(checks_failed());
@@ -223,14 +269,14 @@ mod gate {
         ])?;
         crate::gate_card::init()?;
         let mut cfg = body::OpenCfg::from_levers(&levers)?;
-        let (draft, dhp) = dspark::draft_hparams()?;
-        let layers = dhp.target_layers;
         let path = crate::ds41_tier::model_path()?;
+        let (draft, dhp) = dspark::draft_hparams(std::path::Path::new(&path))?;
+        let layers = dhp.target_layers;
         let split = Split::open(&path).map_err(|e| format!("open {path}: {e}"))?;
         let hp = Hparams::read(&split)?;
         // The draft's run holds its bytes on the gate card, so the plan sets them aside there
         // before any expert; the fixture tier's budget carries them ([`tier::plan_levers`]).
-        let reserve = dspark::draft_bytes(&draft, std::path::Path::new(&path))?;
+        let reserve = dspark::draft_bytes(&draft, std::path::Path::new(&path), HeadAt::Target)?;
         DRAFT_BYTES
             .set(reserve)
             .map_err(|_| "gate_deepseek41_dsloop: the draft's reserve was fixed twice")?;

@@ -1288,8 +1288,9 @@ pub(crate) struct Slot {
     off: bool,
     cache: PromptCache,
     /// Each slot's state copy while it may still run ([`Slot::seal`]): its
-    /// rows are not cut, reset or replaced before it has landed.
-    saving: Vec<Option<Pending>>,
+    /// rows are not cut, reset or replaced before it has landed, but by a
+    /// request that keeps what the copy's front leaves to it ([`Saving`]).
+    saving: Vec<Option<Saving>>,
     /// A seal's state until the next request consumes this slot. A weak
     /// reference leaves the cache free to return its staging.
     sealed: Vec<Option<Weak<dyn Saved>>>,
@@ -1310,6 +1311,10 @@ pub(crate) struct Slot {
     gaps: Vec<cachetail::Gap>,
     /// The rate of the last copy, on the copy stream or on the request path.
     rate: cachetail::Rate,
+    /// Per slot: its last request went on with the conversation the slot held
+    /// (it carried the slot's last prompt whole), as the next one is predicted
+    /// to.
+    goes_on: Vec<bool>,
     /// What a row of prompt costs, as the last prompt calls ran.
     prompt: cachetail::PromptRate,
     /// The requests waiting for a slot when the request that ended last did,
@@ -1331,6 +1336,9 @@ pub(crate) struct Slot {
     /// running a request with this `cache_key`; erased automatically when that
     /// request ends.
     pending_release: Vec<Option<String>>,
+    /// Per slot: what its last request shared with it, and the ids its
+    /// requests fed again for want of a cut ([`Slot::marked_cuts`]).
+    shares: Vec<Shared>,
     /// The time the selected calls of a prompt that fed an image spent in the
     /// engine since it was last taken ([`Slot::take_media_ms`]).
     media_ms: f64,
@@ -1344,6 +1352,28 @@ pub(crate) struct Slot {
     /// ([`Slot::room_from_idle`]); `None` where no slot has memory another
     /// could take (the slots take the engine in turns).
     pub(crate) idle: Option<Box<dyn IdleSlots>>,
+}
+
+/// A slot's state copy that may still run ([`Slot::seal`]).
+#[derive(Clone)]
+struct Saving {
+    copy: Pending,
+    /// The fewest positions a call must keep to run under what is left of the
+    /// copy, once a request has waited for a front of it ([`Pending::front`]).
+    left: Option<usize>,
+    /// What requests waited for its fronts, in ms, which the copy's `Landed`
+    /// note counts.
+    waited_ms: f64,
+}
+
+impl Saving {
+    fn new(copy: Pending) -> Saving {
+        Saving {
+            copy,
+            left: None,
+            waited_ms: 0.0,
+        }
+    }
 }
 
 /// The slots no request and no action uses, as the worker's board has them.
@@ -1508,6 +1538,7 @@ impl Slot {
             tail: cachetail::from_env(),
             gaps: vec![cachetail::Gap::default(); n],
             rate: cachetail::Rate::default(),
+            goes_on: vec![false; n],
             prompt: cachetail::PromptRate::default(),
             queued: 0,
             skipped: 0,
@@ -1515,6 +1546,7 @@ impl Slot {
             from_named: vec![false; n],
             slot_keys: vec![None; n],
             pending_release: vec![None; n],
+            shares: vec![Shared::default(); n],
             media_ms: 0.0,
             clock: Instant::now,
             pace: None,
@@ -2387,9 +2419,11 @@ impl Slot {
         let sealed = self.sealed[self.cur].take();
         let told = std::mem::take(&mut self.told[self.cur]);
         // The slot's own state copy lands before its rows are cut, reset or
-        // replaced; the copies of the other slots that have landed leave
-        // the cache free to evict them.
-        self.settle(self.cur)?;
+        // replaced, or as much of it as reads what the request writes; the
+        // copies of the other slots that have landed leave the cache free to
+        // evict them.
+        let stays = self.stays(req, want, away.as_ref());
+        self.settle_to(self.cur, stays)?;
         self.refresh()?;
         // A state past its time to live is never served, whatever woke the
         // thread: the pick below reads only states still inside it.
@@ -2407,6 +2441,7 @@ impl Slot {
         };
         let last = self.prompts[self.cur];
         let continues = last > 0 && common >= last;
+        self.goes_on[self.cur] = continues;
         let saves_cut = if self.parked.len() > 1 {
             k < self.held.len()
         } else {
@@ -2472,11 +2507,26 @@ impl Slot {
         if k == 0 {
             self.rows()?.reset()?;
         } else if k < held.len() {
-            self.rows()?.cut(k)?;
+            self.rows_past(k)?.cut(k)?;
         }
         self.held = held;
         self.held.truncate(k);
+        self.shares[self.cur].common = common;
         Ok(k)
+    }
+
+    /// How many of the selected slot's first positions a request for `req`
+    /// leaves as they are while the slot's copy runs: what it keeps of them,
+    /// and 0 when its cache comes from elsewhere (a cached state, another
+    /// slot, the state handed back in `away`) or no copy runs.
+    fn stays(&self, req: &Held, want: bool, away: Option<&Arc<dyn Saved>>) -> usize {
+        if self.saving[self.cur].is_none() || away.is_some() || !want {
+            return 0;
+        }
+        let (_, _, k) = self.keep_of(req, want, None);
+        let elsewhere = self.share_pick(req, k).is_some()
+            || (self.cache.enabled() && self.cache.best(req, k).is_some());
+        if elsewhere { 0 } else { k }
     }
 
     /// The other slot whose cache holds the most of `req` the engine can
@@ -2542,7 +2592,16 @@ impl Slot {
     /// ([`Slot::settle`]), so this stands between a missed wait and a copy
     /// that reads rows another call has already rewritten.
     fn rows(&mut self) -> Result<&mut dyn Engine, EngineError> {
-        if !self.off && self.saving[self.cur].is_some() {
+        self.rows_past(0)
+    }
+
+    /// [`Slot::rows`] for a call that leaves the slot's first `n` positions as
+    /// they are: under a copy whose front has landed for them too.
+    pub(crate) fn rows_past(&mut self, n: usize) -> Result<&mut dyn Engine, EngineError> {
+        if !self.off
+            && let Some(s) = &self.saving[self.cur]
+            && !s.left.is_some_and(|from| n >= from)
+        {
             return Err(SaveInFlight { slot: self.cur }.into());
         }
         self.sealed[self.cur] = None;
@@ -2672,8 +2731,9 @@ impl Slot {
     /// `None` for a copy the request would wait for whole. The copy's size is
     /// the engine's snapshot, else the state that covers the rest, near enough;
     /// its time that size at the last copy's rate, which is [`cachetail::STALE`]
-    /// skips old at most; the read of the rows lost is their number at the
-    /// prompt rate.
+    /// skips old at most, or for a copy off the request path what the next
+    /// request waits for of it ([`cachetail::Rate::wait_ms`]); the read of the
+    /// rows lost is their number at the prompt rate.
     ///
     /// A slot whose request started from a named cache and did not ask to keep
     /// its end ([`Slot::set_from_named`]) is asked about on its origin alone
@@ -2713,7 +2773,11 @@ impl Slot {
             Err(StateError::Engine(e)) => return Err(e),
             Err(_) => None,
         };
-        let Some(copy_est_ms) = bytes.and_then(|b| self.rate.estimate_ms(b)) else {
+        let wait_ms = |bytes| match gap_ms {
+            Some(_) => self.rate.wait_ms(bytes, self.goes_on[slot]),
+            None => self.rate.estimate_ms(bytes),
+        };
+        let Some(copy_est_ms) = bytes.and_then(wait_ms) else {
             return Ok(None);
         };
         let ask = cachetail::Ask {
@@ -2883,7 +2947,7 @@ impl Slot {
         if self.held.is_empty() || self.cache.covers(&self.held) || self.tail_skips_seal(slot)? {
             return Ok(());
         }
-        self.settle(slot)?;
+        self.settle_whole(slot)?;
         if !self.snapshot_fits()? {
             return Ok(());
         }
@@ -2992,7 +3056,7 @@ impl Slot {
         }
         if kept {
             self.sealed[slot] = Some(Arc::downgrade(pending.state()));
-            self.saving[slot] = Some(pending);
+            self.saving[slot] = Some(Saving::new(pending));
             Ok(())
         } else {
             self.discard(&pending)
@@ -3015,18 +3079,68 @@ impl Slot {
         }
     }
 
-    /// `slot`'s state copy landed, waited for if it still runs; what the
-    /// request path waited is in the note. Nothing when none runs.
+    /// Nothing of `slot`'s rows is read by its state copy any more: any call
+    /// may cut, reset or replace them. Nothing when no copy runs.
     fn settle(&mut self, slot: usize) -> Result<(), EngineError> {
-        if let Some(p) = self.saving[slot].take() {
-            self.land(&p)?;
+        self.settle_to(slot, 0)
+    }
+
+    /// `slot`'s state copy landed, all of it, waited for if it still runs: a
+    /// slot has one at a time. What the request path waited is in the note.
+    fn settle_whole(&mut self, slot: usize) -> Result<(), EngineError> {
+        if let Some(copy) = self.saving[slot].as_ref().map(|s| s.copy.clone()) {
+            self.land(&copy)?;
         }
         Ok(())
     }
 
-    /// The copies that have landed, settled and noted, none waited for.
+    /// `slot`'s state copy as far as a call that leaves the slot's first `n`
+    /// positions as they are needs it: a front, when the copy has one for
+    /// them ([`Pending::front`]), else all of it. A copy whose front landed
+    /// stays the slot's until all of it has: a later call that keeps less
+    /// waits for more of it.
+    fn settle_to(&mut self, slot: usize, n: usize) -> Result<(), EngineError> {
+        let Some(s) = &self.saving[slot] else {
+            return Ok(());
+        };
+        if s.left.is_some_and(|from| n >= from) {
+            return Ok(());
+        }
+        let copy = s.copy.clone();
+        if let Some((from, front)) = copy.front(n) {
+            let t = Instant::now();
+            let landed = match self.engine.snapshot_poll(&front) {
+                Ok(None) => self.engine.snapshot_wait(&front).map(Some),
+                r => r,
+            };
+            match landed {
+                Ok(_) => {
+                    if let Some(s) = self.saving[slot].as_mut() {
+                        s.left = Some(from);
+                        s.waited_ms += ms_since(t);
+                    }
+                    return Ok(());
+                }
+                Err(StateError::Engine(e)) => return Err(e),
+                // The state's own failure, which the whole copy tells below.
+                Err(_) => {}
+            }
+        }
+        self.land(&copy)?;
+        Ok(())
+    }
+
+    /// The copies that have landed, settled and noted, none waited for: the
+    /// cached states', and a slot's whose state the cache does not hold (one a
+    /// cache file was written from), which gives its staging back here.
     fn refresh(&mut self) -> Result<(), EngineError> {
-        for p in self.cache.in_flight() {
+        let mut running = self.cache.in_flight();
+        for s in self.saving.iter().flatten() {
+            if !running.iter().any(|p| p.is(&s.copy)) {
+                running.push(s.copy.clone());
+            }
+        }
+        for p in running {
             match self.engine.snapshot_poll(&p) {
                 Ok(Some(landed)) => self.landed(&p, landed, 0.0),
                 Ok(None) => {}
@@ -3063,15 +3177,24 @@ impl Slot {
         Ok(Some(waited_ms))
     }
 
-    /// `p`'s copy landed with `landed`, the request path having waited
-    /// `waited_ms`: its entry may leave the cache from here on.
-    fn landed(&mut self, p: &Pending, landed: Landed, waited_ms: f64) {
+    /// `p` runs no more: the slot it was the copy of has none. Returns the ms
+    /// requests waited for its fronts.
+    fn unsave(&mut self, p: &Pending) -> f64 {
+        let mut waited_ms = 0.0;
         for s in &mut self.saving {
-            if s.as_ref().is_some_and(|q| q.is(p)) {
-                *s = None;
+            if let Some(q) = s.take_if(|q| q.copy.is(p)) {
+                waited_ms += q.waited_ms;
             }
         }
-        self.rate.landed(p.state().n_bytes(), landed.copy_ms);
+        waited_ms
+    }
+
+    /// `p`'s copy landed with `landed`, the request path having waited
+    /// `waited_ms` for it here, to which what requests waited for its fronts
+    /// is added: its entry may leave the cache from here on.
+    fn landed(&mut self, p: &Pending, landed: Landed, waited_ms: f64) {
+        let waited_ms = waited_ms + self.unsave(p);
+        self.rate.landed_beside(p.state().n_bytes(), &landed);
         if self.cache.settle(p) {
             self.engine.note(&CacheNote::Landed {
                 positions: p.state().n_tokens(),
@@ -3080,6 +3203,7 @@ impl Slot {
                 copy_ms: landed.copy_ms,
                 alloc_ms: landed.alloc_ms,
                 waited_ms,
+                slot_ms: landed.slot_ms,
             });
         }
     }
@@ -3087,11 +3211,7 @@ impl Slot {
     /// `p`'s copy failed for a reason that is the state's alone: the state
     /// leaves the cache and is noted.
     fn lose(&mut self, p: &Pending, why: &StateError) {
-        for s in &mut self.saving {
-            if s.as_ref().is_some_and(|q| q.is(p)) {
-                *s = None;
-            }
-        }
+        self.unsave(p);
         let pinned = self.cache.pinned_holding(p.state());
         self.cache.settle(p);
         self.cache.remove(p.state());
@@ -3244,29 +3364,39 @@ impl Slot {
     /// The marks of the prompt call `ids[from..to]`, the messages the prompt
     /// opens ([`Tokenizer::user_start`]): its first and its last three inside the
     /// range ([`message_starts`]), and the start and end of each image span of `media` inside it
-    /// ([`image_bounds`]); and where the engine cuts the call into calls among
-    /// them ([`Engine::prefill_splits`]). An answer not among those marks in
-    /// order is the engine's error.
+    /// ([`image_bounds`]); and where the engine cuts the call into calls
+    /// ([`Engine::prefill_splits`]) among those of them that are worth a call
+    /// ([`worth_a_cut`]). An answer not among those in order is the engine's
+    /// error.
+    ///
+    /// Called once a request, after [`Slot::reuse`] brought the slot to
+    /// `from`: the last message start the request shares with what the slot
+    /// held and could not keep adds its ids to the slot's count of ids fed
+    /// again, which a request that shares none ends.
     fn marked_cuts(
-        &self,
+        &mut self,
         ids: &[u32],
         media: &[MediaFeed],
         from: usize,
         to: usize,
     ) -> Result<Marks, EngineError> {
-        let mut marks = message_starts(&ids[..to], &self.vocab.user_start(), from);
-        marks.extend(image_bounds(media, from, to));
+        let starts = message_starts(&ids[..to], &self.vocab.user_start(), from);
+        let bounds: Vec<usize> = image_bounds(media, from, to).collect();
+        let shared = &mut self.shares[self.cur];
+        shared.again = last_shared(&starts, shared.common).map_or(0, |u| shared.again + (u - from));
+        let asked = worth_a_cut(from, &starts, &bounds, self.engine.least_run(), *shared);
+        let mut marks = [starts, bounds].concat();
         marks.sort_unstable();
         marks.dedup();
-        let cuts = if marks.is_empty() {
+        let cuts = if asked.is_empty() {
             Vec::new()
         } else {
-            self.engine.prefill_splits(from, to, &marks)
+            self.engine.prefill_splits(from, to, &asked)
         };
-        if !cuts.iter().all(|u| marks.contains(u)) || !cuts.windows(2).all(|w| w[0] < w[1]) {
+        if !cuts.iter().all(|u| asked.contains(u)) || !cuts.windows(2).all(|w| w[0] < w[1]) {
             return Err(EngineError(format!(
                 "the engine cut the prompt call {from}..{to} at {cuts:?}, not among its marks \
-                 {marks:?} in order"
+                 {asked:?} in order"
             )));
         }
         Ok(Marks { marks, cuts })
@@ -3289,7 +3419,8 @@ impl Slot {
     /// [`Engine::prefill_marked`] of the prompt's positions
     /// `at..at + ids.len()` ([`call_parts`] of them: `media` the prompt's
     /// feeds, `marks` the prompt call's) that books what it fed. `end` is
-    /// where the prompt ends, in this call or past it.
+    /// where the prompt ends, in this call or past it, which the engine is
+    /// told first ([`Engine::prompt_ends`]).
     fn prefill_range(
         &mut self,
         ids: &[u32],
@@ -3301,6 +3432,7 @@ impl Slot {
         let held = std::mem::take(&mut self.held);
         let t = (!feeds.is_empty()).then(Instant::now);
         self.call(&[self.cur], end - at, false, |engine| {
+            engine.prompt_ends(end)?;
             engine.prefill_marked(ids, &feeds, &inside)
         })?;
         self.media_ms += t.map_or(0.0, ms_since);
@@ -3344,6 +3476,7 @@ impl Slot {
     /// be fewer), ahead of anything that saves or continues the sequence.
     pub(crate) fn end_parts(&mut self) -> Result<(), EngineError> {
         let kept = self.engine.keepable(self.held.len());
+        self.settle_to(self.cur, kept)?;
         self.cut_to(kept)
     }
 
@@ -3417,7 +3550,8 @@ impl Slot {
 
     /// The prompt call's last call `ids` at the prompt's positions `at..`
     /// (`media`, the prompt's feeds; `marks`, the prompt call's) and the step
-    /// of its last id as one [`Engine::prefill_next`], every id booked
+    /// of its last id as one [`Engine::prefill_next`], the engine told that the
+    /// prompt ends there ([`Engine::prompt_ends`]), every id booked
     /// ([`Slot::book`]). A prompt call takes the checkpoints of its marks, so
     /// it is never an answer run's [`Engine::next_after`].
     fn close_call(
@@ -3430,6 +3564,7 @@ impl Slot {
         let held = std::mem::take(&mut self.held);
         let t = (!feeds.is_empty()).then(Instant::now);
         let g = self.call(&[self.cur], ids.len(), false, |engine| {
+            engine.prompt_ends(at + ids.len())?;
             engine.prefill_next(ids, &feeds, &inside, logits.as_deref_mut())
         })?;
         self.media_ms += t.map_or(0.0, ms_since);
@@ -3826,7 +3961,7 @@ impl Slot {
         if self.off || self.away.is_some() {
             return Err(SaveRefused::Parked(slot));
         }
-        self.settle(self.cur).map_err(SaveRefused::Fatal)?;
+        self.settle_whole(self.cur).map_err(SaveRefused::Fatal)?;
         if self.held.is_empty() {
             return Err(SaveRefused::Empty(slot));
         }
@@ -3847,7 +3982,7 @@ impl Slot {
             self.discard(&pending).map_err(SaveRefused::Fatal)?;
             return Err(SaveRefused::State(StateError::Format(why)));
         }
-        self.saving[slot] = Some(pending.clone());
+        self.saving[slot] = Some(Saving::new(pending.clone()));
         Ok(Saveable {
             slot: Some(slot),
             id: None,
@@ -4089,8 +4224,8 @@ pub(crate) struct Evicted {
     pub why: &'static str,
 }
 
-/// The marks of a prompt call ([`Slot::marked_cuts`]): its message starts,
-/// ascending, and the engine's cuts among them.
+/// The marks of a prompt call ([`Slot::marked_cuts`]): its message starts and
+/// its images' ends, ascending, and the engine's cuts among them.
 struct Marks {
     marks: Vec<usize>,
     cuts: Vec<usize>,
@@ -4146,6 +4281,63 @@ fn image_bounds(media: &[MediaFeed], from: usize, to: usize) -> impl Iterator<It
         .iter()
         .flat_map(|f| [f.span().at, f.span().end()])
         .filter(move |&e| from < e && e < to)
+}
+
+/// What a slot's requests shared with it and fed again ([`Slot::marked_cuts`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Shared {
+    /// The positions the last request shared with what the slot held, kept or
+    /// not.
+    common: usize,
+    /// The ids up to a message start both hold that the requests in a row
+    /// that shared one fed again, for no state stood there.
+    again: usize,
+}
+
+/// The last of `starts` among the first `common` positions, those a request
+/// shares with the one before it.
+fn last_shared(starts: &[usize], common: usize) -> Option<usize> {
+    starts.iter().copied().rfind(|&u| u <= common)
+}
+
+/// The marks of a prompt call from `from` the engine is asked to cut at
+/// ([`Engine::prefill_splits`]), ascending: both ends of every image
+/// (`bounds`), and a message start (`starts`) whose run from the mark before
+/// it that is asked for, or from the call's start, holds at least `least` ids
+/// ([`Engine::least_run`]).
+///
+/// A cut costs the prompt one call more, and saves a later request that
+/// shares the text up to it and no more the run's ids: below `least` one such
+/// request saves less than the cut cost. The last start the request shares
+/// with the one before it is asked for all the same once the ids fed again for
+/// want of a state there (`shared`, this request's with them) reach `least`:
+/// however many requests in a row share a short head, they pay for about one
+/// cut in ids and one cut, and a head no other request opens with pays for
+/// none.
+///
+/// An image's bounds are asked for whatever they keep: a request that keeps
+/// the image does not encode it again, and each image runs as a call of its
+/// own whichever request feeds it.
+fn worth_a_cut(
+    from: usize,
+    starts: &[usize],
+    bounds: &[usize],
+    least: usize,
+    shared: Shared,
+) -> Vec<usize> {
+    let mut marks = [starts, bounds].concat();
+    marks.sort_unstable();
+    marks.dedup();
+    let again = last_shared(starts, shared.common).filter(|_| shared.again >= least);
+    let mut last = from;
+    marks.retain(|&u| {
+        let asked = u - last >= least || Some(u) == again || bounds.contains(&u);
+        if asked {
+            last = u;
+        }
+        asked
+    });
+    marks
 }
 
 /// Where a save to `path` is written before it is renamed there: a name no
@@ -5173,7 +5365,7 @@ impl Gen {
     /// [`Gen::prompt_whole`]'s do.
     pub(crate) fn plan(
         &mut self,
-        slot: &Slot,
+        slot: &mut Slot,
         mut ids: Vec<u32>,
         media: Vec<MediaFeed>,
         kept: Kept,
@@ -6035,7 +6227,9 @@ mod cache_tests {
 
     use std::sync::atomic::Ordering::SeqCst;
 
-    use super::{GenParams, NAMED_DROPPED, NAMED_KEPT, Outcome, Slot, Timings, generate};
+    use super::{
+        GenParams, NAMED_DROPPED, NAMED_KEPT, Outcome, Shared, Slot, Timings, generate, worth_a_cut,
+    };
     use crate::api::logprobs::Ask;
     use crate::engine::{
         CacheNote, Decoder, Engine, EngineError, Flight, Landed, Pending, SamplingParams,
@@ -6146,6 +6340,8 @@ mod cache_tests {
         off_mark: bool,
         /// Keep the marks [`Engine::prefill_marked`] hands it.
         marked: bool,
+        /// [`Engine::least_run`].
+        least: usize,
         /// Refuse every state it is handed back.
         refuse: bool,
         /// How long each snapshot sleeps.
@@ -6194,6 +6390,7 @@ mod cache_tests {
                 split,
                 off_mark: false,
                 marked: false,
+                least: 0,
                 refuse: false,
                 snapshot_takes: Duration::ZERO,
                 log: Arc::clone(log),
@@ -6310,6 +6507,9 @@ mod cache_tests {
             self.ctx.clone_from(&s.ctx);
             self.calls.clone_from(&s.calls);
             Ok(())
+        }
+        fn least_run(&self) -> usize {
+            self.least
         }
         fn prefill_splits(&self, _first: usize, _end: usize, marks: &[usize]) -> Vec<usize> {
             match (self.split, self.off_mark) {
@@ -6532,6 +6732,114 @@ mod cache_tests {
         assert_eq!(kept, u1, "the system prompt, where the second call starts");
         let (mut fresh, _) = Probe::slot(0, false);
         assert_eq!(run(&mut fresh, &b).1, tb);
+    }
+
+    /// A [`Probe`] that cuts where it is asked and names `least` ids as the
+    /// fewest a cut at a message start keeps.
+    fn least_slot(least: usize) -> (Slot, Arc<Mutex<Log>>) {
+        let log = Arc::new(Mutex::new(Log::default()));
+        let probe = Probe {
+            least,
+            ..Probe::new(0, true, &log)
+        };
+        (Slot::new(Box::new(probe)), log)
+    }
+
+    /// The first prompt call of each request `slot` ran: the log's calls
+    /// drained, all but the steps.
+    fn prompt_calls(log: &Mutex<Log>) -> Vec<usize> {
+        let mut log = log.lock().expect("log");
+        let calls = std::mem::take(&mut log.calls);
+        calls.into_iter().filter(|&n| n > 1).collect()
+    }
+
+    /// A head of fewer ids than the engine's least run is not cut: the prompt
+    /// runs as one call, a request that shares the head alone keeps nothing
+    /// and feeds it again in its own call, and its ids are a fresh slot's. A
+    /// head of just the least run is cut and kept. Mutants: every mark asked
+    /// for (the short head runs as two calls); the bound one higher (the long
+    /// head is not cut).
+    #[test]
+    fn a_head_shorter_than_the_least_run_is_not_cut() {
+        let system = enc("be brief and kind. ");
+        let h = system.len();
+        let ask = |text: &str| [system.clone(), enc("<｜User｜>"), enc(text)].concat();
+        let (a, b) = (ask("the cat sat on the mat"), ask("a dog ran and the "));
+        for (least, cut) in [(h + 1, false), (h, true)] {
+            let (mut slot, log) = least_slot(least);
+            run(&mut slot, &a);
+            let want = if cut {
+                vec![h, a.len() - 1 - h]
+            } else {
+                vec![a.len() - 1]
+            };
+            assert_eq!(prompt_calls(&log), want, "least {least}: the first prompt");
+            let (kept, tb) = run(&mut slot, &b);
+            assert_eq!(kept, if cut { h } else { 0 }, "least {least}");
+            assert_eq!(prompt_calls(&log), [b.len() - 1 - kept], "least {least}");
+            let (mut fresh, _) = Probe::slot(0, false);
+            assert_eq!(run(&mut fresh, &b).1, tb, "least {least}");
+        }
+    }
+
+    /// Requests in a row that share a short head feed it again until the ids
+    /// fed again reach the least run; the prompt that reaches it is cut there
+    /// and every request after keeps the head. One that shares no message
+    /// start between them begins the count again. Mutants: the count not
+    /// kept from request to request (never cut); not ended by the request
+    /// that shares none (cut two requests early after it).
+    #[test]
+    fn a_short_head_is_cut_once_its_ids_were_fed_again_as_often_as_a_cut_costs() {
+        let head = |text: &str| [enc(text), enc("<｜User｜>")].concat();
+        let (system, other) = (head("be brief and kind. "), head("say it in verse: "));
+        let h = system.len() - 1;
+        let ask = |head: &[u32], text: &str| [head, &enc(text)].concat();
+        let (mut slot, log) = least_slot(3 * h);
+        let mut kept = |p: &[u32]| {
+            let (kept, _) = run(&mut slot, p);
+            (kept, prompt_calls(&log).len())
+        };
+        assert_eq!(kept(&ask(&system, "a cat ")), (0, 1));
+        assert_eq!(kept(&ask(&system, "dogs ran ")), (0, 1), "{h} fed again");
+        assert_eq!(kept(&ask(&system, "one bird ")), (0, 1), "twice that");
+        assert_eq!(kept(&ask(&other, "one bird ")), (0, 1), "another head");
+        assert_eq!(
+            kept(&ask(&system, "the fish ")),
+            (0, 1),
+            "the count is at 0"
+        );
+        assert_eq!(kept(&ask(&system, "a mouse ")), (0, 1));
+        assert_eq!(kept(&ask(&system, "my horse ")), (0, 1));
+        assert_eq!(kept(&ask(&system, "his cow ")), (0, 2), "three times: cut");
+        assert_eq!(
+            kept(&ask(&system, "no sheep ")),
+            (h, 1),
+            "kept from here on"
+        );
+        assert_eq!(kept(&ask(&system, "every goat ")), (h, 1));
+    }
+
+    /// The marks worth a call: a message start a least run past the mark asked
+    /// for before it, both ends of an image whatever they keep, and the last
+    /// start the request before shared once its ids were fed again that often.
+    /// Mutants: an image's ends held to the least run (the cut that keeps the
+    /// image is gone); the run measured from the call's start alone (each
+    /// start past the first long one is cut at); every shared start asked for.
+    #[test]
+    fn the_marks_worth_a_call_are_long_runs_and_image_ends() {
+        let none = Shared::default();
+        let asked = |starts: &[usize], bounds: &[usize], least, shared| {
+            worth_a_cut(100, starts, bounds, least, shared)
+        };
+        assert_eq!(asked(&[113, 140, 700], &[], 0, none), [113, 140, 700]);
+        assert_eq!(asked(&[113, 140, 700], &[], 400, none), [700]);
+        assert_eq!(asked(&[500, 560, 900, 960], &[], 400, none), [500, 900]);
+        assert_eq!(asked(&[113, 420], &[120, 400], 400, none), [120, 400]);
+        assert_eq!(asked(&[113, 850], &[120, 400], 400, none), [120, 400, 850]);
+        let shared = |common, again| Shared { common, again };
+        assert_eq!(asked(&[113, 140, 300], &[], 400, shared(143, 400)), [140]);
+        assert_eq!(asked(&[113, 140, 300], &[], 400, shared(143, 399)), [0; 0]);
+        assert_eq!(asked(&[113, 140], &[], 400, shared(112, 400)), [0; 0]);
     }
 
     /// An engine that cuts nowhere and keeps the marks it is handed gets the
@@ -7262,6 +7570,296 @@ mod cache_tests {
         (Slot::with_slots(Box::new(engine), slots), stats, notes)
     }
 
+    /// [`async_slot`] of one slot whose copies read a state's last `tail`
+    /// positions first, a wait for that part taking `front`.
+    fn fronted_slot(
+        copy: Duration,
+        front: Duration,
+        tail: usize,
+    ) -> (Slot, Arc<SaveStats>, Arc<Mutex<Vec<CacheNote>>>) {
+        let (mock, stats) = MockEngine::new(4096)
+            .with_cache_ram(1 << 20)
+            .with_async_snapshots(copy);
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let engine = Noted {
+            inner: mock.with_front(front, tail),
+            notes: Arc::clone(&notes),
+        };
+        (Slot::with_slots(Box::new(engine), 1), stats, notes)
+    }
+
+    /// [`fronted_slot`] whose copies have read the slot whole after `rows`.
+    fn staged_slot(
+        [copy, rows, front]: [Duration; 3],
+        tail: usize,
+    ) -> (Slot, Arc<SaveStats>, Arc<Mutex<Vec<CacheNote>>>) {
+        let (mock, stats) = MockEngine::new(4096)
+            .with_cache_ram(1 << 20)
+            .with_async_snapshots(copy);
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let engine = Noted {
+            inner: mock.with_front(front, tail).with_rows_first(rows),
+            notes: Arc::clone(&notes),
+        };
+        (Slot::with_slots(Box::new(engine), 1), stats, notes)
+    }
+
+    /// The next turn of the conversation `turn` that `reply` answered.
+    fn next_turn(turn: &[u32], reply: &[u32], more: &str) -> Vec<u32> {
+        let mut ids = turn.to_vec();
+        ids.extend(reply);
+        ids.extend(enc(more));
+        ids
+    }
+
+    /// A conversation that goes on while its state is still being copied waits
+    /// for the copy's front alone, then runs under the rest: no call rewrote
+    /// what the copy was reading, the state is copied once at each end, and
+    /// the wait is in the copy's note once it has landed.
+    #[test]
+    fn a_conversation_that_goes_on_waits_for_the_front_of_its_copy_alone() {
+        let copy = Duration::from_millis(400);
+        let front = Duration::from_millis(20);
+        let (mut slot, stats, notes) = fronted_slot(copy, front, 2);
+        let first = enc("<｜User｜>the cat sat on the mat and the ");
+        let a = served(&mut slot, 0, &first);
+        slot.select(0).expect("a select");
+        let b = outcome(&mut slot, &next_turn(&first, &a.tokens, "<｜User｜>then "));
+        assert_eq!(stats.hazards.load(SeqCst), 0, "a write under the front");
+        assert_eq!(stats.sync_snapshots.load(SeqCst), 0);
+        assert_eq!(stats.begun.load(SeqCst), 1, "the state is copied once");
+        let waited = b.timings.cache_ms;
+        assert!(
+            waited >= front.as_secs_f64() * 1e3 && waited < copy.as_secs_f64() * 1e3 / 2.0,
+            "cache_ms {waited}: the front takes 20 ms, the whole copy 400 ms"
+        );
+        assert!(b.timings.cache_n > first.len(), "the turn is kept");
+        assert!(
+            !(notes.lock().expect("notes").iter()).any(|n| matches!(n, CacheNote::Landed { .. })),
+            "the whole copy still runs"
+        );
+        stats.land_copies();
+        slot.seal(0).expect("a seal");
+        assert_eq!(stats.begun.load(SeqCst), 2);
+        let n = notes.lock().expect("notes");
+        let landed: Vec<f64> = (n.iter())
+            .filter_map(|n| match n {
+                CacheNote::Landed { waited_ms, .. } => Some(*waited_ms),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(landed[..], [ms] if ms >= front.as_secs_f64() * 1e3 && ms <= waited),
+            "the front's wait is the copy's note's: {landed:?}, cache_ms {waited}"
+        );
+    }
+
+    /// A request that keeps less than the copy's front leaves to it waits for
+    /// all of the copy, and so does the one after a request that went on
+    /// under the rest.
+    #[test]
+    fn a_request_that_keeps_less_than_the_front_leaves_waits_for_the_whole_copy() {
+        let copy = Duration::from_millis(60);
+        let front = Duration::from_millis(5);
+        let shares = "<｜User｜>the cat sat on the mat and the ";
+        let whole = |t: &Timings| t.cache_ms >= copy.as_secs_f64() * 1e3;
+        // Cut to the shared words, which the front does not hold.
+        let (mut slot, stats, _) = fronted_slot(copy, front, 2);
+        served(&mut slot, 0, &enc(shares));
+        let t = served(&mut slot, 0, &enc("<｜User｜>the cat so a ")).timings;
+        assert!(t.cache_n > 0, "a cut, not a reset");
+        assert!(whole(&t), "cache_ms {} of a deep cut", t.cache_ms);
+        assert_eq!(stats.hazards.load(SeqCst), 0, "a cut under a copy");
+        // On under the rest first, then another conversation before it landed.
+        let (mut slot, stats, _) = fronted_slot(copy, front, 2);
+        let first = enc(shares);
+        let a = served(&mut slot, 0, &first);
+        slot.select(0).expect("a select");
+        outcome(&mut slot, &next_turn(&first, &a.tokens, "<｜User｜>then "));
+        assert_eq!(slot.rows().err().expect("refused").0, IN_FLIGHT.to_string());
+        let t = outcome(&mut slot, &enc("xyz uvw xyz ")).timings;
+        assert!(whole(&t), "cache_ms {} of a new conversation", t.cache_ms);
+        assert_eq!(stats.hazards.load(SeqCst), 0, "a reset under a copy");
+    }
+
+    /// Another conversation on a slot whose state is still being copied waits
+    /// until the copy has read the slot, not for what the copy reads of the
+    /// host after it; one that goes on waits for the front, and another one
+    /// after that for what is left of the slot. The next copy of the slot
+    /// begins once this one has landed, and its note has every wait for it.
+    #[test]
+    fn another_conversation_waits_until_the_copy_has_read_the_slot() {
+        let ms = Duration::from_millis;
+        let times = [ms(400), ms(40), ms(5)];
+        let first = enc("<｜User｜>the cat sat on the mat and the ");
+        let other = enc("xyz uvw xyz ");
+        let landed = |notes: &Mutex<Vec<CacheNote>>| -> Vec<f64> {
+            let notes = notes.lock().expect("notes");
+            let waits = notes.iter().filter_map(|n| match n {
+                CacheNote::Landed { waited_ms, .. } => Some(*waited_ms),
+                _ => None,
+            });
+            waits.collect()
+        };
+        // Another conversation at once.
+        let (mut slot, stats, notes) = staged_slot(times, 2);
+        served(&mut slot, 0, &first);
+        slot.select(0).expect("a select");
+        let new = outcome(&mut slot, &other).timings;
+        assert_eq!(new.cache_n, 0, "another conversation");
+        assert!(
+            new.cache_ms >= 40.0 && new.cache_ms < 200.0,
+            "cache_ms {}: the slot is read in 40 ms, the whole copy takes 400 ms",
+            new.cache_ms
+        );
+        assert_eq!(stats.hazards.load(SeqCst), 0, "a reset under a copy");
+        assert_eq!(stats.sync_snapshots.load(SeqCst), 0);
+        assert!(landed(&notes).is_empty(), "the whole copy still runs");
+        slot.seal(0).expect("a seal");
+        let waits = landed(&notes);
+        assert!(
+            matches!(waits[..], [w] if w >= 440.0),
+            "the next copy waits for this one, whose note has both waits: {waits:?}"
+        );
+        // What a request waits for prices the next save, not the whole copy.
+        let of_copy = |n: &CacheNote| match n {
+            CacheNote::Landed { bytes, .. } => Some(*bytes),
+            _ => None,
+        };
+        let bytes = notes.lock().expect("notes").iter().find_map(of_copy);
+        let bytes = bytes.expect("a landed note");
+        let near = |ms: Option<f64>, want: f64| ms.is_some_and(|ms| (ms - want).abs() < 1e-6);
+        let (off, on) = (
+            slot.rate.wait_ms(bytes, false),
+            slot.rate.wait_ms(bytes, true),
+        );
+        let path = slot.rate.estimate_ms(bytes);
+        assert!(
+            near(off, 40.0) && near(on, 5.0) && near(path, 400.0),
+            "a state as large keeps another conversation {off:?} ms, a turn that goes on {on:?} \
+             and a request that copies it {path:?}"
+        );
+        assert_eq!(stats.begun.load(SeqCst), 2);
+        // One that goes on, then another before the slot is read.
+        let (mut slot, stats, notes) = staged_slot(times, 2);
+        let a = served(&mut slot, 0, &first);
+        slot.select(0).expect("a select");
+        let on = outcome(&mut slot, &next_turn(&first, &a.tokens, "<｜User｜>then ")).timings;
+        assert_eq!(slot.rows().err().expect("refused").0, IN_FLIGHT.to_string());
+        let t = std::time::Instant::now();
+        slot.settle(0).expect("the slot is read");
+        let read_ms = super::ms_since(t);
+        slot.rows().expect("the slot is free");
+        assert!(
+            on.cache_ms >= 5.0 && on.cache_ms < 40.0,
+            "cache_ms {} of the turn that goes on",
+            on.cache_ms
+        );
+        assert!(
+            (40.0..200.0).contains(&read_ms),
+            "{read_ms} ms until any call may take the slot"
+        );
+        assert_eq!(stats.hazards.load(SeqCst), 0, "a write under a copy");
+        assert!(landed(&notes).is_empty(), "the whole copy still runs");
+    }
+
+    /// A request that shares only the start of the conversation whose copy
+    /// runs cuts the slot once the copy has read it; one that takes the copied
+    /// state back waits for all of the copy, which is what it reads.
+    #[test]
+    fn a_cut_waits_for_the_slot_to_be_read_and_a_return_for_the_whole_copy() {
+        let ms = Duration::from_millis;
+        let shares = "<｜User｜>the cat sat on the mat and the ";
+        let (mut slot, stats, notes) = staged_slot([ms(400), ms(40), ms(5)], 2);
+        served(&mut slot, 0, &enc(shares));
+        slot.select(0).expect("a select");
+        let cut = outcome(&mut slot, &enc("<｜User｜>the cat so a ")).timings;
+        assert!(cut.cache_n > 0, "a cut, not a reset");
+        assert!(
+            (40.0..200.0).contains(&cut.cache_ms),
+            "cache_ms {} of a cut: the slot is read in 40 ms",
+            cut.cache_ms
+        );
+        assert_eq!(stats.hazards.load(SeqCst), 0, "a cut under a copy");
+        let back = outcome(&mut slot, &enc(&format!("{shares}dog "))).timings;
+        assert!(back.cache_n > cut.cache_n, "the state is taken back");
+        let of_load = |n: &CacheNote| match n {
+            CacheNote::Load { waited_ms, .. } => Some(*waited_ms),
+            _ => None,
+        };
+        let waited = notes.lock().expect("notes").iter().find_map(of_load);
+        assert!(
+            waited.is_some_and(|ms| ms >= 400.0),
+            "{waited:?} ms waited for the state, which is whole in 400 ms"
+        );
+        assert_eq!(stats.hazards.load(SeqCst), 0, "a state read under its copy");
+    }
+
+    /// The copy of a state the cache does not hold, which a cache file was
+    /// written from, leaves the slot once it has landed: the next turn finds it
+    /// so and waits for nothing, and its staging is free.
+    #[test]
+    fn a_copy_the_cache_does_not_hold_gives_its_staging_back_once_it_landed() {
+        let ms = Duration::from_millis;
+        let (mut slot, stats, _) = fronted_slot(ms(400), ms(5), 2);
+        let mut turn = enc("<｜User｜>the cat sat on the mat and the ");
+        let mut next = |slot: &mut Slot| {
+            slot.select(0).expect("a select");
+            let o = outcome(slot, &turn);
+            turn = next_turn(&turn, &o.tokens, "<｜User｜>then ");
+            o.timings
+        };
+        next(&mut slot);
+        let saved = slot.snapshot_for_save(0).ok().expect("a state");
+        let state = Arc::downgrade(&saved.state);
+        drop(saved);
+        next(&mut slot);
+        assert!(state.upgrade().is_some(), "its copy still runs");
+        stats.land_copies();
+        let t = next(&mut slot);
+        assert!(t.cache_ms < 400.0, "cache_ms {}", t.cache_ms);
+        assert!(state.upgrade().is_none(), "a landed copy nobody reads");
+        assert_eq!(stats.hazards.load(SeqCst), 0);
+    }
+
+    /// A request that keeps enough of the slot to run under its copy's front,
+    /// but that a cached state serves better, replaces the slot: it waits for
+    /// all of the copy.
+    #[test]
+    fn a_request_a_cached_state_serves_better_waits_for_the_whole_copy() {
+        let copy = Duration::from_millis(60);
+        // The replies and the user's words after the first turn are the tail.
+        let (mut slot, stats, notes) = fronted_slot(copy, Duration::from_millis(5), 24);
+        let first = enc("<｜User｜>the cat sat on the mat and the dog sat on the mat and the cat ");
+        let a = served(&mut slot, 0, &first);
+        let long = next_turn(&first, &a.tokens, "<｜User｜>then ");
+        let b = served(&mut slot, 0, &long);
+        stats.land_copies();
+        served(&mut slot, 0, &next_turn(&first, &a.tokens, "<｜User｜>so "));
+        let back = next_turn(&long, &b.tokens, "<｜User｜>and ");
+        let kept = slot.keep_of(&Held::from(back.clone()), true, None).2;
+        let running = slot.saving[0].as_ref().expect("a running copy");
+        assert!(
+            running.copy.front(kept).is_some_and(|(from, _)| from > 0),
+            "the {kept} positions the request shares with the slot reach the front"
+        );
+        slot.select(0).expect("a select");
+        let t = outcome(&mut slot, &back).timings;
+        assert!(
+            t.cache_n > kept,
+            "the cached state's {} positions",
+            t.cache_n
+        );
+        assert!(t.cache_ms >= 60.0, "cache_ms {}", t.cache_ms);
+        assert!(
+            (notes.lock().expect("notes").iter()).any(|n| matches!(n, CacheNote::Load { .. })),
+            "the state was put back"
+        );
+        assert_eq!(stats.hazards.load(SeqCst), 0, "a state put over a copy");
+    }
+
+    const IN_FLIGHT: SaveInFlight = SaveInFlight { slot: 0 };
+
     /// The mock, its notes kept.
     struct Noted {
         inner: MockEngine,
@@ -7966,6 +8564,8 @@ mod media_tests {
         inner: MockEngine,
         pos: usize,
         points: Vec<usize>,
+        /// [`Engine::least_run`].
+        least: usize,
     }
 
     impl Points {
@@ -8014,6 +8614,9 @@ mod media_tests {
             self.points.retain(|&p| p <= n);
             self.inner.cut(n)
         }
+        fn least_run(&self) -> usize {
+            self.least
+        }
         fn prefill_splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
             marks
                 .iter()
@@ -8035,15 +8638,25 @@ mod media_tests {
     /// is kept whole and not fed again, another image at the same place keeps
     /// the text before it and feeds only its own, and each reply is a fresh
     /// slot's. The image is fed as a call of its own; the text around it is
-    /// text calls. Mutants: `marked_cuts` without the image ends keeps 0 for the
-    /// same image and feeds it again; without the starts, another image keeps 0.
+    /// text calls. An engine whose least run is longer than the text and the
+    /// image cuts at both all the same. Mutants: `marked_cuts` without the image
+    /// ends keeps 0 for the same image and feeds it again; without the starts,
+    /// another image keeps 0; an image's ends held to the least run, both.
     #[test]
     fn an_image_start_and_end_are_marks_that_keep_the_text_and_the_image() {
+        for least in [0, 1000] {
+            image_ends_are_kept(least);
+        }
+    }
+
+    /// The clauses above of an engine whose least run is `least`.
+    fn image_ends_are_kept(least: usize) {
         let (mock, log) = MockEngine::new(4096).with_media();
         let engine = Points {
             inner: mock,
             pos: 0,
             points: Vec::new(),
+            least,
         };
         let mut slot = Slot::new(Box::new(engine));
         let image = |held: &Held, key: u8| MediaCall {

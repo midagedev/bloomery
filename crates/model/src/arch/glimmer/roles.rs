@@ -8,11 +8,11 @@
 use gguf::Split;
 
 use super::hparams::Hparams;
-use super::names::{POST_ATTN_NORM, POST_FFW_NORM};
+use super::names::{self, POST_ATTN_NORM, POST_FFW_NORM};
 use crate::arch::classify::{Counts, classify_groups};
 use crate::arch::muse;
 use crate::arch::stems::{self, Stem, join, req};
-use crate::placement::{ModelTensors, PlacementError, Role};
+use crate::placement::{ModelTensor, ModelTensors, PlacementError, Role};
 
 /// The norm on the attention sublayer's output.
 const POST_MIXER: &[Stem] = &[req(POST_ATTN_NORM, Role::Attention)];
@@ -26,11 +26,20 @@ const BLOCK: &[Stem] = &join::<6>(&[POST_MIXER, stems::DENSE, POST_BLOCK]);
 
 /// Every tensor of `split` with its role and header facts.
 pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementError> {
-    classify_groups(
+    let mut model = classify_groups(
         split,
         &[muse::ATTENTION, BLOCK],
         Counts::new(hp.n_layer, 0, 0),
-    )
+    )?;
+    model.bf16_words = bf16_words;
+    Ok(model)
+}
+
+/// Whether the body reads BF16 tensor `t` in its words ([`ModelTensors::bf16_words`]): the token
+/// embedding, whose rows the card's lookup widens as it reads them
+/// (`Q38Kernels::enqueue_embed_lookup`). A widened table has no lookup and holds twice the bytes.
+fn bf16_words(t: &ModelTensor) -> bool {
+    t.name == names::token_embd()
 }
 
 #[cfg(test)]

@@ -33,24 +33,26 @@ use std::sync::OnceLock;
 mod registry;
 use registry::REGISTRY;
 pub use registry::{
-    AUTOTUNE, BULK_PROMPT, BULK_SHARE, BULK_SHARE_MAX, ELASTIC, INK2_DENSE, INK2_LOOPCD,
-    INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES, INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES,
+    AUTOTUNE, BEHIND, BULK_PROMPT, BULK_SHARE, BULK_SHARE_MAX, COLS8, ELASTIC, INK2_DENSE,
+    INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES, INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES,
     INK2_PASSES_MAX, METAL_MX8, MXFP6, NL_WEIGHTS, NL_WEIGHTS_MAX, NL_WEIGHTS_MIN,
-    NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS, PREPARE_Q8, PROJ_ACT,
-    PROMPT_YIELD, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, RESEAT, RESEAT_MAX, ROUTE_CENSUS,
-    ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES,
-    ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP, SLOT_ROWS, SPLIT_WALK, XSTREAM,
+    NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS, PASS_WEIGHTS, PREPARE_Q8,
+    PROJ_ACT, PROMPT_YIELD, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, RESEAT, RESEAT_MAX,
+    ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX,
+    ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP, SLOT_ROWS, SPLIT_WALK,
+    XSTREAM,
 };
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
-    DRAFT_STORE_CAP, ENGRAM_HELPER, EXPERT_RANK, FORCE_IDS, GEN_SLOTS, GEN_SLOTS_MAX, HOST_LANES,
-    HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_FLOOR, KV_HOST,
-    LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH,
-    MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ,
-    OVERLAP, PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_DEFAULT,
-    PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT,
-    PREFILL_GROUP_MAX, PROMPT_ATTENTION, PROMPT_ATTENTION_UNSET, PROMPT_LAST, PROMPT_LAST_UNSET,
-    QWEN3_KV, QWEN38_EXPERTS, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS,
+    DRAFT_STORE_CAP, ENGRAM_HELPER, EXPERT_RANK, FORCE_IDS, FP4_DENSE, GEN_SLOTS, GEN_SLOTS_MAX,
+    HC_AHEAD, HOST_LANES, HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM,
+    KV_BESIDE, KV_FLOOR, KV_HOST, LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT,
+    MTP_HEAD_ROWS, MTP_WIDTH, MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT,
+    NVTIER_MEM, NVTIER_READ, OVERLAP, PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK,
+    PREFILL_BULK_DEFAULT, PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP,
+    PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX, PROMPT_ATTENTION, PROMPT_ATTENTION_UNSET,
+    PROMPT_LAST, PROMPT_LAST_UNSET, QWEN3_KV, QWEN35_FLASH, QWEN35_TILE, QWEN35_TILE_MAX,
+    QWEN38_EXPERTS, QWEN38_HC, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS,
     THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
 };
 
@@ -459,7 +461,7 @@ impl Kind {
             }
             Kind::Residency => {
                 format!(
-                    "off, or mid-p<P>-s<S> or quick-p<P>-s<S>, optionally ending in -unhosted, \
+                    "off, or mid-p<P>-s<S>, quick-p<P>-s<S> or eager-p<P>-s<S>, optionally ending in -unhosted, \
                      with P and S whole numbers ({DIGITS}), S at least 1"
                 )
             }
@@ -488,15 +490,20 @@ pub enum ResidencyWord {
 /// machine's crate holds their values (`gpu::host::swap::Residency::params`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleSet {
-    /// `mid`: every family's serving word.
+    /// `mid`: the serving word of the families the other two do not name.
     Mid,
     /// `quick`: plans at every kept row, admits on a lower count and margin,
-    /// moves more a pass.
+    /// moves more a pass. Mistral 5 Nano's serving word.
     Quick,
+    /// `eager`: plans at every pass and lands a pass later, counts every row a
+    /// pass ran, and keeps its counts from one sequence to the next. The serving
+    /// word of a qwen4exp plan that reads no expert from the drive
+    /// ([`residency38_set`]).
+    Eager,
 }
 
 impl RuleSet {
-    const ALL: [RuleSet; 2] = [RuleSet::Mid, RuleSet::Quick];
+    const ALL: [RuleSet; 3] = [RuleSet::Mid, RuleSet::Quick, RuleSet::Eager];
 
     /// The set's part of a word.
     #[must_use]
@@ -504,6 +511,7 @@ impl RuleSet {
         match self {
             RuleSet::Mid => "mid",
             RuleSet::Quick => "quick",
+            RuleSet::Eager => "eager",
         }
     }
 
@@ -519,7 +527,7 @@ impl RuleSet {
 pub const UNHOSTED_SUFFIX: &str = "-unhosted";
 
 /// `v` in the residency lever's grammar, the one owner of it: `off`, or
-/// a set's name ([`RuleSet`]: `mid` or `quick`) and `-p<P>-s<S>` with `P` and
+/// a set's name ([`RuleSet`]: `mid`, `quick` or `eager`) and `-p<P>-s<S>` with `P` and
 /// `S` whole numbers in base 10 with no sign or leading zero and `S` at least
 /// 1, optionally followed by [`UNHOSTED_SUFFIX`]; `None` for anything else.
 #[must_use]
@@ -700,8 +708,21 @@ pub fn card_budget_value(v: &str) -> Result<CardBudget, Option<String>> {
 pub enum MtpHead<'a> {
     /// `full`: every token of the vocabulary.
     Full,
+    /// `wide`: the shipped list and every id below the model crate's bound.
+    Wide,
     /// The row list at this path.
     List(&'a Path),
+}
+
+/// `BLOOMERY_QWEN35_TILE`: the passes whose low-bit sites run on the BF16 tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen35Tile {
+    /// Unset: the load decides, from its draft and its file's types.
+    Unset,
+    /// `off`: every pass on its q8_1 gemvs.
+    Off,
+    /// The passes of at least this many rows, 2 to [`QWEN35_TILE_MAX`].
+    From(usize),
 }
 
 /// A value its kind took.
@@ -817,6 +838,54 @@ pub enum PassMlp {
     Fused,
     /// One, its blocks ordered by the prompt's rows.
     FusedTiles,
+}
+
+/// The words of `BLOOMERY_PASS_WEIGHTS`'s row: what a long prompt unit's products read of a low-bit
+/// matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassWeights {
+    /// The file's values.
+    File,
+    /// Its NVFP4 rounding, made on the card a unit at a time, under FP4 rows.
+    Fp4,
+    /// That rounding under 8-bit rows: what the weights' rounding alone moves.
+    Fp4Weights,
+    /// The file's values under rows rounded to FP4: what the rows' rounding alone moves.
+    Fp4Rows,
+}
+
+impl PassWeights {
+    /// The word as the row spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PassWeights::File => "file",
+            PassWeights::Fp4 => "fp4",
+            PassWeights::Fp4Weights => "fp4-weights",
+            PassWeights::Fp4Rows => "fp4-rows",
+        }
+    }
+
+    /// Whether a long unit reads NVFP4 made of the low-bit matrices.
+    #[must_use]
+    pub fn encodes(self) -> bool {
+        matches!(self, PassWeights::Fp4 | PassWeights::Fp4Weights)
+    }
+
+    /// The word a load runs, and why an unset one is not `fp4`: `named` is the lever's word and stands as given, for the
+    /// load to refuse by name where it cannot run it; `held` is what keeps the load from NVFP4, one word, `None` where
+    /// nothing does.
+    #[must_use]
+    pub fn settle(
+        named: Option<PassWeights>,
+        held: Option<&'static str>,
+    ) -> (PassWeights, Option<&'static str>) {
+        match (named, held) {
+            (Some(word), _) => (word, None),
+            (None, None) => (PassWeights::Fp4, None),
+            (None, why) => (PassWeights::File, why),
+        }
+    }
 }
 
 /// The words of `BLOOMERY_INK2_PASS_ACT`'s row: which of the Inkling 2 prompt pass's routed-expert
@@ -941,8 +1010,6 @@ pub enum BonusAsk {
 /// What a load found that its family's default bonus does not cover ([`BonusAsk::pick`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BonusDeclined {
-    /// A draft runs: the family's default was measured on plain decode.
-    Draft,
     /// The family states no default: no bonus of its own has been scored.
     NoDefault,
     /// No routed layer keeps some, and not all, of its experts on the stage card: the bonus would
@@ -971,7 +1038,6 @@ impl BonusWhy {
             BonusWhy::Set => "set",
             BonusWhy::Off => "off",
             BonusWhy::Default => "default",
-            BonusWhy::Declined(BonusDeclined::Draft) => "draft",
             BonusWhy::Declined(BonusDeclined::NoDefault) => "no_default",
             BonusWhy::Declined(BonusDeclined::NoHotSubset) => "no_hot_subset",
         }
@@ -1370,9 +1436,23 @@ pub(crate) enum Scope<'a> {
     /// How a card adds to its page words ([`word_ops`]), read where the
     /// owner of a card's words opens, below every binary's `main`.
     WordOps,
-    /// Whether captured kernels are set up early ([`overlap`]), read where the
-    /// first graph is captured, below every binary's `main`.
+    /// How the card's launches of one step meet: whether captured kernels are
+    /// set up early ([`overlap`]), read where the first graph is captured, and
+    /// whether k and v share q's launch ([`kv_beside`]), read where an attention
+    /// scratch is built, both below every binary's `main`.
     Overlap,
+    /// Whether captured experts' products run behind the path beside them
+    /// ([`behind`]), read where the first graph is captured, below every
+    /// binary's `main`.
+    Behind,
+    /// Whether a dense product over five to eight rows reads them side by side
+    /// ([`cols8`]), read where a card's context is opened, below every binary's
+    /// `main`.
+    Cols8,
+    /// Whether the gated hyper-connection mixes have their weights on their way
+    /// before they wait ([`hc_ahead`]), read where the mix's kernels are loaded,
+    /// below every binary's `main`.
+    HcAhead,
     /// How a Hy4 prompt pass runs ([`prompt_attention`], [`prompt_last`]), read
     /// where the pass's shape is picked, below every binary's `main`.
     PromptPass,
@@ -1380,6 +1460,9 @@ pub(crate) enum Scope<'a> {
     /// ([`node_lend`]), read where a placed load builds the machine, below
     /// every binary's `main`.
     NodeLend,
+    /// Whether a one-matrix FP4 product runs in the larger blocks ([`fp4_dense`]), read where the product
+    /// kernels are loaded, below every binary's `main`.
+    Fp4Dense,
     /// Where a node tier link's pump runs ([`link_pump`]): its own lever with
     /// the two it needs to know a node link is asked, [`TIER_NODES`] and
     /// [`TIER_LINK`], read where the worker pool is planned and where the
@@ -1431,9 +1514,13 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
     let nodes = |name: &str| name == TIER_NODES;
     let pump = |name: &str| name == LINK_PUMP;
     let words = |name: &str| name == WORD_OPS;
-    let early = |name: &str| name == OVERLAP;
+    let early = |name: &str| name == OVERLAP || name == KV_BESIDE;
+    let behind = |name: &str| name == BEHIND;
+    let cols8 = |name: &str| name == COLS8;
+    let mixes = |name: &str| name == HC_AHEAD;
     let prompt = |name: &str| name == PROMPT_ATTENTION || name == PROMPT_LAST;
     let lend = |name: &str| name == NODE_LEND;
+    let fp4 = |name: &str| name == FP4_DENSE;
     let hook = |name: &str| name == NEED_HOOK;
     let margin = |name: &str| name == CARD_MARGIN;
     let mut entries = Vec::new();
@@ -1448,8 +1535,12 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
                     || pump(row.name)
                     || words(row.name)
                     || early(row.name)
+                    || behind(row.name)
+                    || cols8(row.name)
+                    || mixes(row.name)
                     || prompt(row.name)
                     || lend(row.name)
+                    || fp4(row.name)
                     || hook(row.name)
                     || margin(row.name)
                     || acts_on.contains(&row.name)
@@ -1471,8 +1562,12 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
             }
             (Site::Parsed { .. }, Scope::WordOps) if words(row.name) => true,
             (Site::Parsed { .. }, Scope::Overlap) if early(row.name) => true,
+            (Site::Parsed { .. }, Scope::Behind) if behind(row.name) => true,
+            (Site::Parsed { .. }, Scope::Cols8) if cols8(row.name) => true,
+            (Site::Parsed { .. }, Scope::HcAhead) if mixes(row.name) => true,
             (Site::Parsed { .. }, Scope::PromptPass) if prompt(row.name) => true,
             (Site::Parsed { .. }, Scope::NodeLend) if lend(row.name) => true,
+            (Site::Parsed { .. }, Scope::Fp4Dense) if fp4(row.name) => true,
             (Site::Parsed { .. }, Scope::CardBudget)
                 if row.name == CARD_BUDGET || margin(row.name) =>
             {
@@ -1852,16 +1947,18 @@ impl Levers {
         }
     }
 
-    /// `BLOOMERY_MTP_HEAD_ROWS`: the MTP draft's head, `full` or a row
-    /// list's path; `None` unset (the shipped list for its tokenizer's
-    /// target, the full head for any other: the model crate's rule).
+    /// `BLOOMERY_MTP_HEAD_ROWS`: the MTP draft's head, `full`, `wide` or a
+    /// row list's path; `None` unset (the shipped list or the widened one for
+    /// its tokenizer's target, the full head for any other: the model crate's
+    /// rule).
     #[must_use]
     pub fn mtp_head_rows(&self) -> Option<MtpHead<'_>> {
         match &self.entry(MTP_HEAD_ROWS).value {
             None => None,
             Some(Value::Word("full")) => Some(MtpHead::Full),
+            Some(Value::Word("wide")) => Some(MtpHead::Wide),
             Some(Value::Path(p)) => Some(MtpHead::List(p)),
-            v => panic!("{MTP_HEAD_ROWS} holds {v:?}, not full or a path"),
+            v => panic!("{MTP_HEAD_ROWS} holds {v:?}, not full, wide or a path"),
         }
     }
 
@@ -1936,6 +2033,34 @@ impl Levers {
     pub fn qwen38_narrow_bf16(&self, trunk: (usize, usize), dflash2: bool) -> bool {
         self.word(QWEN38_NARROW)
             .map_or_else(|| qwen38_narrow_unset(trunk, dflash2), |w| w == "bf16")
+    }
+
+    /// `BLOOMERY_QWEN38_HC`: whether a qwen4exp load asks for its bf16 hyper-connection downs and
+    /// ups in Q8_0 planes.
+    #[must_use]
+    pub fn qwen38_hc_q8(&self) -> bool {
+        self.word(QWEN38_HC) == Some("q8_0")
+    }
+
+    /// `BLOOMERY_QWEN35_FLASH`: whether a load asks for the two-row attention pass of a group of
+    /// six (`rows`); false for `pairs` and unset.
+    #[must_use]
+    pub fn qwen35_row_flash(&self) -> bool {
+        self.word(QWEN35_FLASH) == Some("rows")
+    }
+
+    /// `BLOOMERY_QWEN35_TILE`: the least rows of a pass whose low-bit sites run on the BF16 tile,
+    /// `off`, or unset, which the load decides.
+    #[must_use]
+    pub fn qwen35_tile(&self) -> Qwen35Tile {
+        match self.entry(QWEN35_TILE).value {
+            None => Qwen35Tile::Unset,
+            // The kind's one word.
+            Some(Value::Word(_)) => Qwen35Tile::Off,
+            // At most `QWEN35_TILE_MAX`.
+            Some(Value::Count(n)) => Qwen35Tile::From(n as usize),
+            ref v => panic!("{QWEN35_TILE} holds {v:?}, not a count or a word"),
+        }
     }
 
     /// `BLOOMERY_QWEN3_KV` as set: the K/V planes' format, `f16` or `q8_0`;
@@ -2294,6 +2419,19 @@ impl Levers {
             "fused" => PassMlp::Fused,
             "fused-tiles" => PassMlp::FusedTiles,
             other => panic!("{PASS_MLP} holds {other:?}, a word its row does not take"),
+        })
+    }
+
+    /// `BLOOMERY_PASS_WEIGHTS`: what a long prompt unit's products read of a low-bit matrix; `None`
+    /// unset, which the load settles ([`PassWeights::settle`]).
+    #[must_use]
+    pub fn pass_weights(&self) -> Option<PassWeights> {
+        self.word(PASS_WEIGHTS).map(|w| match w {
+            "file" => PassWeights::File,
+            "fp4" => PassWeights::Fp4,
+            "fp4-weights" => PassWeights::Fp4Weights,
+            "fp4-rows" => PassWeights::Fp4Rows,
+            other => panic!("{PASS_WEIGHTS} holds {other:?}, a word its row does not take"),
         })
     }
 
@@ -3332,6 +3470,19 @@ pub const RESIDENCY38_SPARES: usize = 1;
 /// plan's room moves it ([`residency38_at_plan`]): none.
 const RESIDENCY38_PINNED: usize = 0;
 
+/// The rule's set the Qwen3.8 unset word runs on a plan that reads `paged`
+/// expert bytes from the drive: [`RuleSet::Eager`] where every expert is in
+/// host memory, and [`RuleSet::Mid`] where some are not — an expert admitted
+/// from the drive is not read and copied inside the one pass `eager` lands in,
+/// so the boundary would wait for it.
+#[must_use]
+pub const fn residency38_set(paged: u64) -> RuleSet {
+    match paged {
+        0 => RuleSet::Eager,
+        _ => RuleSet::Mid,
+    }
+}
+
 /// The fewest card experts a layer a plan holds for the Qwen3.8 unset word
 /// to run the machine at all (the least fewest [`room_for`] holds its target
 /// and spares at): the count a context's fit leaves the card its experts for,
@@ -3481,8 +3632,8 @@ impl From<RoomShort> for Residency38Why {
 }
 
 /// The residency a `generate_qwen3moe` load runs with [`RESIDENCY`] unset:
-/// `pinned` seed experts a layer under `mid` with [`RESIDENCY38_SPARES`]
-/// spares, `None` for `off`; and why.
+/// `pinned` seed experts a layer under the plan's set ([`residency38_set`])
+/// with [`RESIDENCY38_SPARES`] spares, `None` for `off`; and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Residency38Pick {
     pub pinned: Option<usize>,
@@ -3502,13 +3653,20 @@ impl Residency38Pick {
         hosting(matches!(self.why, Residency38Why::Unhosted(_)))
     }
 
-    /// The word the load runs by: `off` or `mid-p<P>-s<S>`.
+    /// The word a load runs by under `set` ([`residency38_set`]): `off` or
+    /// the set's with the pick's pinned count.
     #[must_use]
-    pub fn word(&self) -> String {
+    pub fn word_under(&self, set: RuleSet) -> String {
         match self.pinned {
             None => "off".to_string(),
-            Some(p) => format!("mid-p{p}-s{RESIDENCY38_SPARES}"),
+            Some(p) => set.word(p, RESIDENCY38_SPARES),
         }
+    }
+
+    /// [`Residency38Pick::word_under`] `mid`: the word of a plan that pages.
+    #[must_use]
+    pub fn word(&self) -> String {
+        self.word_under(RuleSet::Mid)
     }
 }
 
@@ -3834,6 +3992,40 @@ impl fmt::Display for RungCost {
             f,
             "{head}'s {} B on the card leave a slot {} positions; without {tail} a slot takes {}",
             self.card_bytes, self.with, self.without
+        )
+    }
+}
+
+/// What an unset block draft beside a target with experts on the host takes from
+/// them: the routed experts the cards hold with the draft and without it, at one
+/// context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftSeats {
+    pub with: u64,
+    pub without: u64,
+}
+
+impl DraftSeats {
+    /// `Some` where the draft takes any expert's seat, which it yields to: a round
+    /// verifies two rows or more, each of which then reads on the host what a step
+    /// finds on the card. V4.1's drafted rounds read as slow as the steps they
+    /// save at the best acceptance (`docs/perf-tried.md`). A draft on a card that
+    /// holds none of the experts takes no seat, and a set `BLOOMERY_DRAFT` never
+    /// asks.
+    #[must_use]
+    pub fn of(with: u64, without: u64) -> Option<DraftSeats> {
+        (with < without).then_some(DraftSeats { with, without })
+    }
+}
+
+impl fmt::Display for DraftSeats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "beside the draft the cards hold {} experts, without it {}, and what the others cost a \
+             round is more than it saves (BLOOMERY_DRAFT=dspark drafts all the same; a card of its \
+             own for the draft, BLOOMERY_DSPARK_CARD, takes no expert's room)",
+            self.with, self.without
         )
     }
 }
@@ -4873,11 +5065,89 @@ pub fn overlap() -> Result<bool, LeverError> {
 
 /// [`overlap`] of a reading that holds the row.
 fn overlap_of(levers: &Levers) -> bool {
-    match &levers.entry(OVERLAP).value {
-        None => true,
+    levers.flag(OVERLAP)
+}
+
+/// `BLOOMERY_KV_BESIDE` from the process environment ([`KV_BESIDE`]), read
+/// where [`overlap`] is: whether a layer's Q8_0 k and v run in its low-bit q's
+/// launch, false when unset.
+pub fn kv_beside() -> Result<bool, LeverError> {
+    let env = process_env();
+    Ok(kv_beside_of(&read(&env, Scope::Overlap)?))
+}
+
+/// [`kv_beside`] of a reading that holds the row.
+fn kv_beside_of(levers: &Levers) -> bool {
+    levers.flag(KV_BESIDE)
+}
+
+/// `BLOOMERY_BEHIND` from the process environment ([`BEHIND`]), parsed as
+/// [`at_main`] parses it, and refused when it is set to a value its kind does
+/// not take and when a retired name is set: whether a captured graph's experts'
+/// products larger than the card run behind the path beside them, false when
+/// unset. Nothing else.
+pub fn behind() -> Result<bool, LeverError> {
+    let env = process_env();
+    Ok(behind_of(&read(&env, Scope::Behind)?))
+}
+
+/// [`behind`] of a reading that holds the row.
+fn behind_of(levers: &Levers) -> bool {
+    match &levers.entry(BEHIND).value {
+        None => false,
         Some(Value::Flag(on)) => *on,
-        v => panic!("{OVERLAP} holds {v:?}, not on or off"),
+        v => panic!("{BEHIND} holds {v:?}, not on or off"),
     }
+}
+
+/// `BLOOMERY_HC_AHEAD` from the process environment ([`HC_AHEAD`]), parsed as
+/// [`at_main`] parses it, and refused when it is set to a value its kind does
+/// not take and when a retired name is set: whether the gated hyper-connection
+/// mixes have their weights on their way before they wait, `None` when unset,
+/// which leaves it to the device. Nothing else.
+pub fn hc_ahead() -> Result<Option<bool>, LeverError> {
+    let env = process_env();
+    Ok(hc_ahead_of(&read(&env, Scope::HcAhead)?))
+}
+
+/// [`hc_ahead`] of a reading that holds the row.
+fn hc_ahead_of(levers: &Levers) -> Option<bool> {
+    match &levers.entry(HC_AHEAD).value {
+        None => None,
+        Some(Value::Flag(on)) => Some(*on),
+        v => panic!("{HC_AHEAD} holds {v:?}, not on or off"),
+    }
+}
+
+/// `BLOOMERY_COLS8` from the process environment ([`COLS8`]), parsed as
+/// [`at_main`] parses it, and refused when it is set to a value its kind does
+/// not take and when a retired name is set: how a dense product over two to
+/// eight rows reads them, [`Cols8::Ruled`] when unset. Nothing else.
+pub fn cols8() -> Result<Cols8, LeverError> {
+    let env = process_env();
+    Ok(cols8_of(&read(&env, Scope::Cols8)?))
+}
+
+/// [`cols8`] of a reading that holds the row.
+fn cols8_of(levers: &Levers) -> Cols8 {
+    match levers.word(COLS8) {
+        None | Some("on") => Cols8::Ruled,
+        Some("off") => Cols8::Off,
+        Some("none") => Cols8::Never,
+        Some(other) => panic!("{COLS8} holds {other:?}, a word its row does not take"),
+    }
+}
+
+/// How a dense product over two to eight rows reads them ([`COLS8`]): side by side at two to four but
+/// for [`Cols8::Never`], and at five to eight under [`Cols8::Ruled`] alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cols8 {
+    /// Side by side, the matrix rows a warp walks by the launch's own rule.
+    Ruled,
+    /// One after another.
+    Off,
+    /// One after another, and at two to four rows too.
+    Never,
 }
 
 /// How a Hy4 prompt chunk's latent attention runs ([`PROMPT_ATTENTION`]).
@@ -4974,6 +5244,20 @@ fn prompt_last_of(levers: &Levers) -> PromptLast {
 pub fn node_lend() -> Result<Option<bool>, LeverError> {
     let env = process_env();
     Ok(read(&env, Scope::NodeLend)?.node_lend())
+}
+
+/// `BLOOMERY_FP4_DENSE` from the process environment ([`FP4_DENSE`]), parsed as
+/// [`at_main`] parses it, and refused when it is set to a value its kind does
+/// not take and when a retired name is set: whether a one-matrix FP4 product
+/// runs in the larger blocks, true when unset. Nothing else.
+pub fn fp4_dense() -> Result<bool, LeverError> {
+    let env = process_env();
+    Ok(fp4_dense_of(&read(&env, Scope::Fp4Dense)?))
+}
+
+/// [`fp4_dense`] of a reading that holds the row, whose default is the row's.
+fn fp4_dense_of(levers: &Levers) -> bool {
+    levers.flag(FP4_DENSE)
 }
 
 /// Whether a tier's explicit listen or connect address is on a trusted local network:

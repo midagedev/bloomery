@@ -489,6 +489,27 @@ impl<T: DeviceCopy> PinnedStage<T> {
         Ok(())
     }
 
+    /// The pinned buffer lent out: its elements, for the caller to deal out to other threads,
+    /// and what uploads a part of them handed back, on `stream` alone. Waits for the uploads
+    /// before it.
+    pub fn lend(
+        &mut self,
+        stream: &CudaStream,
+    ) -> Result<(&mut [T], LentUploads<'_, T>), GpuError> {
+        self.copied.synchronize()?;
+        let host = self.host.as_mut_slice();
+        let span = host.as_ptr_range();
+        Ok((
+            host,
+            LentUploads {
+                stream: stream.cu_stream(),
+                span,
+                copied: &self.copied,
+                _loan: PhantomData,
+            },
+        ))
+    }
+
     /// Enqueue an asynchronous copy of the first `len` elements into `dst`
     /// starting at element `dst_off` on `stream` and record the completion event.
     pub fn upload_at(
@@ -542,6 +563,56 @@ impl<T: DeviceCopy> PinnedStage<T> {
         vals: &[T],
     ) -> Result<(), GpuError> {
         self.write_and_upload_at(stream, dst, 0, vals)
+    }
+}
+
+/// The uploads of a [`PinnedStage`] lent out ([`PinnedStage::lend`]).
+pub struct LentUploads<'a, T> {
+    /// The loan's one stream, compared and never called: `copied` holds the last copy's place in
+    /// one stream's order, and says nothing of a copy on another.
+    stream: sys::CUstream,
+    span: std::ops::Range<*const T>,
+    copied: &'a CudaEvent,
+    /// The loan's own lifetime and no shorter one: a part lent on for less than the loan could be
+    /// written again under its copy.
+    _loan: PhantomData<*mut &'a mut [T]>,
+}
+
+impl<'a, T: DeviceCopy> LentUploads<'a, T> {
+    /// Enqueue an asynchronous copy of `part`, elements of the lent buffer, into `dst` from
+    /// element `dst_off` on `stream`, and record the completion event. The part is given up:
+    /// nobody writes it until the buffer is asked for again. Refused by name: a stream that is
+    /// not the loan's, and elements outside the lent buffer.
+    pub fn upload(
+        &self,
+        stream: &CudaStream,
+        part: &'a mut [T],
+        dst: &mut DeviceBuffer<T>,
+        dst_off: usize,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "LentUploads::upload";
+        if stream.cu_stream() != self.stream {
+            return Err(GpuError::shape(
+                WHAT,
+                "a copy on another stream than the buffer was lent for".to_string(),
+            ));
+        }
+        let at = part.as_ptr_range();
+        if at.start < self.span.start || at.end > self.span.end {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{} elements outside the lent buffer", part.len()),
+            ));
+        }
+        let mut win = WindowMut::of_mut(dst, dst_off * size_of::<T>(), part.len())?;
+        // SAFETY: `part` lies in the stage's pinned buffer (checked above) and is borrowed for
+        // as long as the stage is, so nothing writes it before the stage is free again; and the
+        // stage's `host_mut`, `lend` and `Drop` each wait for `copied`, recorded behind the copy
+        // on the stream of every copy of the loan (checked above), before they hand out, write or
+        // free it.
+        unsafe { win.copy_from_host_async_unchecked(stream, part)? };
+        self.copied.record(stream)?;
+        Ok(())
     }
 }
 
@@ -757,6 +828,21 @@ pub unsafe fn htod_2d<D>(
     // caller's.
     let rc = unsafe { sys::cuMemcpy2DAsync_v2(&raw const copy, stream.cu_stream()) };
     cu(rc, "cuMemcpy2DAsync_v2 (host to device)")
+}
+
+/// The 2-D copy `shape` from `src` to the front of `dst`, done when this returns: an upload of
+/// rows that leaves out what lies between them.
+pub fn upload_2d<T: DeviceCopy>(
+    stream: &CudaStream,
+    dst: &mut DeviceBuffer<T>,
+    src: &[T],
+    shape: Pitched,
+) -> Result<(), GpuError> {
+    let (host, len) = (src.as_ptr().cast(), size_of_val(src));
+    // SAFETY: `src` is borrowed until this returns, and the stream has done the copy by then.
+    unsafe { htod_2d(stream, dst, 0, host, len, shape)? };
+    stream.synchronize()?;
+    Ok(())
 }
 
 /// The check of a device-to-device 2-D copy ([`dtod_2d`]): `shape` read with
@@ -1295,6 +1381,21 @@ impl Q8Act {
         self.m
     }
 
+    /// Read as a form of its first `m` columns, 1 to the count it was made with: what the launches
+    /// that take their columns from [`Q8Act::m`] run. The planes hold column after column, so those
+    /// columns are a form of `m` columns'.
+    pub(crate) fn take_cols(&mut self, m: usize) -> Result<(), GpuError> {
+        let made = self.d8.len() / (2 * self.n_sb());
+        if !(1..=made).contains(&m) {
+            return Err(GpuError::shape(
+                "Q8Act::take_cols",
+                format!("{m} columns of a form made with {made}"),
+            ));
+        }
+        self.m = m;
+        Ok(())
+    }
+
     pub(crate) fn k(&self) -> usize {
         self.k
     }
@@ -1615,6 +1716,32 @@ mod tests {
         }
         assert!(DeviceTensor::stack_of(&parent, 16, 7204).is_err());
         assert!(DeviceTensor::stack_of(&parent, 0, 7200).is_err());
+    }
+
+    /// A lent stage's part lands where its upload says, on the stream it was lent for; a copy on
+    /// another stream is refused by name and copies nothing. FAIL-first: `upload` without the
+    /// stream's check takes the second copy.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_lent_stage_uploads_on_its_own_stream_alone() {
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let other = ctx.new_stream().expect("a second stream");
+        let mut stage = PinnedStage::<u32>::new(&ctx, 8).expect("a stage");
+        let mut dst = DeviceBuffer::<u32>::zeroed(&stream, 8).expect("8 words");
+        let (host, uploads) = stage.lend(&stream).expect("the loan");
+        host.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let (a, b) = host.split_at_mut(4);
+        uploads
+            .upload(&stream, b, &mut dst, 0)
+            .expect("the loan's own stream");
+        let refused = uploads
+            .upload(&other, a, &mut dst, 4)
+            .expect_err("another stream");
+        assert!(refused.to_string().contains("another stream"), "{refused}");
+        assert_eq!(
+            dst.to_host_vec(&stream).expect("the words"),
+            [5, 6, 7, 8, 0, 0, 0, 0]
+        );
     }
 
     /// `settle_retirements` returns after the retirement thread freed a

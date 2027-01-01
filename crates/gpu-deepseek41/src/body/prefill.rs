@@ -28,7 +28,9 @@
 //!    order (the host step plan, after the tokens before it), its tokens'
 //!    rows read at once ([`PromptRows`]), each chunk's image built into the
 //!    batch's place, and every image of the group copied to the card in one
-//!    transfer with every token's rope tables ([`AttnBatch::stage_tables`]);
+//!    transfer with every token's rope tables ([`AttnBatch::stage_tables`])
+//!    — a bulk pass reads the engram rows beside its layers instead
+//!    ([`ahead`]), and its images cross without them;
 //!    then per batch the attention piece's gather of each chunk's words into
 //!    its own row, the embedding broadcast;
 //! 2. per layer-batch: the engram step where the layer carries a site, chunk
@@ -138,17 +140,17 @@ use model::arch::deepseek41::names;
 use model::moe::UNION_MAX_COLS;
 use model::placement::parts::Parts;
 
-use bloomery_gpu::COL_GROUP;
 use bloomery_gpu::host::swap::{CallCfg, CallPick, CallReport};
 use bloomery_gpu::hybrid::BatchKey;
 use bloomery_gpu::media::{MediaBody, MediaSpan, check_spans};
 use bloomery_gpu::weights::DevWeight;
+use bloomery_gpu::{COL_GROUP, Pitched, upload_2d};
 
 use super::ced::{Ced, Mode};
 use super::*;
 use crate::chain::attn::{AttnBatch, BatchIo, ChunkCaches, ChunkSource, WideProj};
 use crate::chain::ffn::{BatchLayer, BlockIo, FfnBatch, JoinIo, LEG_PIECE, RouteNorm, STAGE_TIER};
-use crate::chain::glue::{GlueBatch, PromptRows};
+use crate::chain::glue::{GlueBatch, PromptRows, WideRows};
 use crate::chain::nanos;
 use crate::router::N_EXPERT;
 use crate::span::{span, span_mut};
@@ -938,7 +940,8 @@ fn feed(
         let (Some(b), Some(e)) = (rs.first().map(|r| r.start), rs.last().map(|r| r.end)) else {
             break;
         };
-        let headed = head && e == call.end;
+        let ends = e == call.end;
+        let headed = head && ends;
         let ran = m
             .run_rows(e - b, WHAT, |gpu, w, body, head, _| {
                 body.enqueue_group(
@@ -949,6 +952,7 @@ fn feed(
                         ids: &ids[b - at..e - at],
                         runs: rs,
                         batch: g.start - mine.start,
+                        ends,
                         last: headed,
                         media,
                     },
@@ -1075,10 +1079,13 @@ pub(super) fn check_group(group: usize) -> Result<(), GpuError> {
 const GROUP_MAX: usize = bloomery_levers::PREFILL_GROUP_MAX as usize;
 const _: () = assert!(GROUP_MAX as u64 == bloomery_levers::PREFILL_GROUP_MAX);
 
+mod ahead;
 mod bulk;
 pub use bulk::BULK_FROM;
 pub(super) use bulk::{Bulk, check_bulk};
 use model::arch::deepseek41::batch::bulk_room;
+
+use ahead::{RowStage, RowsAhead, SiteRun};
 
 /// `cut`, `BLOOMERY_PREFILL_CUT` — the positions a batch holds at most —
 /// refused by name, with its value, unless it is from 1 to [`T_MAX`], the
@@ -1227,11 +1234,38 @@ struct PlanChunk<'a> {
     media: &'a [bool],
 }
 
+/// Where the engram row ids of a run of chunks go when the images leave the
+/// rows out: `token` ids a token, from the run's first on, and the words an
+/// image has before its rows, its last field.
+struct RowIds<'a> {
+    left: &'a mut [u32],
+    token: usize,
+    image_words: usize,
+}
+
+impl<'a> RowIds<'a> {
+    /// The ids' room of the next `n` tokens.
+    fn take(&mut self, n: usize) -> Result<&'a mut [u32], GpuError> {
+        let left = std::mem::take(&mut self.left);
+        let have = left.len();
+        let (now, rest) =
+            left.split_at_mut_checked(n * self.token)
+                .ok_or_else(|| GpuError::Shape {
+                    what: WHAT,
+                    detail: format!("room for {have} engram row ids, and {n} tokens' to come"),
+                })?;
+        self.left = rest;
+        Ok(now)
+    }
+}
+
 impl PlanSeat {
     /// The images of `chunks`, consecutive positions of a call, into `out`,
     /// an image a chunk: each planned after the tokens before it (`history`,
     /// which holds the chunks' own) with the positions `dead` dead, the rows
-    /// of [`SEAT_CHUNKS`] chunks read together.
+    /// of [`SEAT_CHUNKS`] chunks read together. With `ahead`, a run of ids a
+    /// token of `chunks`, their engram rows' ids go there and the images are
+    /// written up to those rows, which another reads ([`ahead`]).
     fn build(
         &mut self,
         file: &Split,
@@ -1239,6 +1273,7 @@ impl PlanSeat {
         history: (&[u32], &[Range<u32>]),
         chunks: &[PlanChunk<'_>],
         out: &mut [&mut [u32]],
+        mut ahead: Option<RowIds<'_>>,
     ) -> Result<(), GpuError> {
         let (ids, dead) = history;
         for (cs, outs) in chunks.chunks(SEAT_CHUNKS).zip(out.chunks_mut(SEAT_CHUNKS)) {
@@ -1250,15 +1285,22 @@ impl PlanSeat {
                     .map_err(|e| GpuError::plan(WHAT, e))?;
                 media.extend_from_slice(c.media);
             }
-            self.rows
-                .fill_media(file, &self.plans[..cs.len()], &media)?;
+            let plans = &self.plans[..cs.len()];
+            match &mut ahead {
+                Some(a) => {
+                    let tokens: usize = cs.iter().map(|c| c.at.len()).sum();
+                    self.rows.fill_ids(file, plans, a.take(tokens)?)?;
+                }
+                None => self.rows.fill_media(file, plans, &media)?,
+            }
             let mut t = 0;
             for ((plan, c), out) in self.plans.iter().zip(cs).zip(outs) {
                 let at = t..t + c.at.len();
                 t = at.end;
                 self.image
                     .build(plan, self.rows.embd(at.clone())?, self.rows.engram(at)?)?;
-                out.copy_from_slice(self.image.words());
+                let words = ahead.as_ref().map_or(out.len(), |a| a.image_words);
+                out[..words].copy_from_slice(&self.image.words()[..words]);
             }
         }
         Ok(())
@@ -1323,8 +1365,9 @@ pub struct PrefillStats {
     pub layer_batches: u64,
     pub first_layer_batches: u64,
     /// The groups' host half before the launches ([`Body::plan_group`]):
-    /// the plans, the rows, the images and their copy, which waits for the
-    /// stream.
+    /// the plans, the rows — but the engram rows a bulk pass reads beside its
+    /// layers ([`BulkReport::row_wait_us`]) — the images and their copy, which
+    /// waits for the stream.
     pub prologue_ns: u64,
     /// The launches' enqueue with every serve in it.
     pub chain_ns: u64,
@@ -1484,12 +1527,14 @@ impl Batch {
 }
 
 /// One group of a prompt: its ids, its batches' positions, the index of its
-/// first batch in the call, whether it holds the prompt's last position and
-/// runs the head over it, and the call's media — `None` on a text call.
+/// first batch in the call, whether the call ends with it, whether it runs the
+/// head over the prompt's last position, and the call's media — `None` on a text
+/// call.
 struct GroupRun<'a> {
     ids: &'a [u32],
     runs: &'a [Range<usize>],
     batch: usize,
+    ends: bool,
     last: bool,
     media: Option<&'a CallMedia<'a>>,
 }
@@ -2280,9 +2325,11 @@ impl Body {
     }
 
     /// Time each layer-batch's card work with events from the next group on
-    /// ([`PrefillStats`]); off, no event is recorded. Refused before the
-    /// batch's buffers are made ([`prepare_prefill`]).
+    /// ([`PrefillStats`]), and a bulk pass's routed experts ([`bulk::ExpertTimes`]);
+    /// off, no event is recorded. Refused before the batch's buffers are made
+    /// ([`prepare_prefill`]).
     pub fn set_prefill_card_timing(&mut self, gpu: &Gpu, on: bool) -> Result<(), GpuError> {
+        self.time_bulk_experts(gpu, on)?;
         let batch = self.batch_mut()?;
         batch.card_timing = on;
         let layer_batches = batch.card_served.len();
@@ -2383,7 +2430,7 @@ impl Body {
     #[must_use]
     pub fn part_ids(&self) -> Option<usize> {
         let ids = match self.levers.bulk.named() {
-            0 => self.levers.bulk_from.max(self.bulk_least()),
+            0 => self.levers.bulk_from_ids().max(self.bulk_least()),
             rows => rows,
         };
         (self.levers.prefill == PrefillMode::Batch).then_some(ids)
@@ -2600,6 +2647,7 @@ impl Body {
             ids,
             runs,
             batch,
+            ends,
             last,
             media,
         } = run;
@@ -2665,7 +2713,8 @@ impl Body {
             })
             .collect();
         let t0 = Instant::now();
-        self.plan_group(stream, ids, &members, media)?;
+        let ahead = media.is_none() && self.rows_ahead(w)?;
+        self.plan_group(stream, ids, &members, media, ahead)?;
         let prologue = nanos(t0.elapsed());
         for p in b..end {
             self.seq.holds.wrote(p);
@@ -2674,6 +2723,7 @@ impl Body {
             tap.pos = [None; PAIR_ROWS];
         }
         let excluded0 = self.hybrid.stats().batch_excluded_slots;
+        self.bulk_ends(ends);
         let t1 = Instant::now();
         let chained = self.enqueue_group_chain(gpu, w, head, &mut members, last, observe);
         let chain = nanos(t1.elapsed());
@@ -2776,7 +2826,9 @@ impl Body {
     /// history's media positions dead, each batch's rows read and its chunks'
     /// images built into its own place, then every batch's images copied to
     /// the card in one transfer and its rope tables in another, each of which
-    /// synchronizes the stream. On a media call each batch's media rows are
+    /// synchronizes the stream. A group whose engram rows a bulk pass reads
+    /// beside its layers ([`Body::rows_ahead`]) leaves their ids to it, and its
+    /// images cross without the rows. On a media call each batch's media rows are
     /// packed at their tokens' places and copied to the card in one transfer
     /// a batch that holds any. The call's first group records the call's
     /// hole once the history holds the group's positions: a hole always
@@ -2788,6 +2840,7 @@ impl Body {
         ids: &[u32],
         members: &[Member],
         media: Option<&CallMedia<'_>>,
+        ahead: bool,
     ) -> Result<(), GpuError> {
         let Body {
             batch,
@@ -2795,6 +2848,7 @@ impl Body {
             seq: Seq { history, holes, .. },
             file,
             need,
+            bulk,
             ..
         } = self;
         let batch = batch.as_deref_mut().ok_or(GpuError::State {
@@ -2803,6 +2857,23 @@ impl Body {
         })?;
         let first = members.first().map_or(0, |m| m.b);
         let words = batch.layout.words();
+        // An image's words before its engram rows, its last field.
+        let front = batch.layout.engram_at(0);
+        let mut stage = bulk.as_deref_mut().and_then(|k| k.row_stage());
+        let mut row_ids = match &mut stage {
+            Some(s) if ahead => Some((s.token_ids(), s.ids_mut(ids.len())?)),
+            Some(s) => {
+                s.plan(0);
+                None
+            }
+            None if ahead => {
+                return Err(GpuError::State {
+                    what: WHAT,
+                    missing: "the room of the engram rows the images leave out",
+                });
+            }
+            None => None,
+        };
         history.extend(ids);
         let mut chunks = Vec::with_capacity(members.len() * CHUNKS_MAX);
         let mut rows = Vec::with_capacity(chunks.capacity());
@@ -2834,7 +2905,20 @@ impl Body {
         let each = chunks.len().div_ceil(batch.seats.len()).max(1);
         let jobs: Vec<_> = chunks
             .chunks(each)
-            .zip(outs.chunks_mut(each).map(Mutex::new))
+            .zip(outs.chunks_mut(each))
+            .map(|(cs, out)| {
+                let tokens: usize = cs.iter().map(|c| c.at.len()).sum();
+                let ids = row_ids.as_mut().map(|(token, left)| {
+                    let (now, rest) = std::mem::take(left).split_at_mut(tokens * *token);
+                    *left = rest;
+                    RowIds {
+                        left: now,
+                        token: *token,
+                        image_words: front,
+                    }
+                });
+                (cs, Mutex::new((out, ids)))
+            })
             .zip(&batch.seats)
             .collect();
         let failed = Mutex::new(None);
@@ -2843,7 +2927,9 @@ impl Body {
             for ((cs, out), seat) in &jobs[r] {
                 let mut seat = seat.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Err(e) = seat.build(file, planner, (seq_ids, dead), cs, &mut out) {
+                let (out, ids) = &mut *out;
+                let built = seat.build(file, planner, (seq_ids, dead), cs, out, ids.take());
+                if let Err(e) = built {
                     let mut first = failed.lock().unwrap_or_else(PoisonError::into_inner);
                     first.get_or_insert(e);
                 }
@@ -2872,8 +2958,23 @@ impl Body {
                 holes.push(hole);
             }
         }
+        let images = &batch.images[..used * words];
         let mut dst = span_mut(WHAT, &mut batch.params, 0, used * words)?;
-        dst.copy_from_host(stream, &batch.images[..used * words])?;
+        if ahead {
+            let pitch = size_of::<u32>() * words;
+            let fronts = Pitched {
+                width: size_of::<u32>() * front,
+                rows: used,
+                dev_pitch: pitch,
+                host_pitch: pitch,
+            };
+            upload_2d(stream, &mut *dst, images, fronts)?;
+            if let Some(s) = stage {
+                s.plan(ids.len());
+            }
+        } else {
+            dst.copy_from_host(stream, images)?;
+        }
         batch.proj.upload_tables(stream, members.len())
     }
 
@@ -2951,15 +3052,17 @@ impl Body {
             sums: PrefillStats::default(),
             tally: Tally::new(first, members.len(), layers.clone()),
         };
-        for m in members.iter_mut() {
-            cx.front(m, observe)?;
-        }
         let g = members.len();
-        // The layers the group runs in bulk come first; the rest are this
-        // walk's.
+        // The layers the group runs in bulk come first, behind the batches'
+        // first steps; the rest are this walk's.
         let bulked = match bulk.as_deref_mut().filter(|k| k.is_open()) {
             Some(k) => cx.run_bulk(k, members, observe)?,
-            None => 0,
+            None => {
+                for m in members.iter_mut() {
+                    cx.front(m, observe)?;
+                }
+                0
+            }
         };
         let items: Vec<(usize, usize)> = (bulked..layers.len())
             .flat_map(|i| (0..g).map(move |j| (i, j)))
@@ -3057,6 +3160,13 @@ struct GroupCx<'a> {
     bulk: bool,
     sums: PrefillStats,
     tally: Tally,
+}
+
+/// What a bulk pass lends a layer-batch whose projections run batch-wide: their
+/// buffers, and the group's engram rows where its images leave them out.
+struct Wide<'k, 'b> {
+    proj: &'k mut WideProj,
+    rows: Option<&'k RowsAhead<'b>>,
 }
 
 /// The host tier a group's layer-batch reaches; refused by name while it is lent.
@@ -3172,7 +3282,7 @@ impl<'a> GroupCx<'a> {
         &mut self,
         m: &mut Member,
         i: usize,
-        wide: Option<&mut WideProj>,
+        wide: Option<Wide<'_, '_>>,
         observe: &mut BatchObserver<'_>,
     ) -> Result<Routed<'a>, GpuError> {
         let (gpu, w) = (self.gpu, self.w);
@@ -3189,9 +3299,9 @@ impl<'a> GroupCx<'a> {
         // The layer runs a suffix of the chunks: its latent part from
         // `run`, its block from `full`.
         let (run, full) = lb_starts(self.need, i, &m.cuts);
-        let mut wide = wide;
+        let (mut wide, ahead) = wide.map_or((None, None), |k| (Some(k.proj), k.rows));
         if step.engram {
-            self.engram(m, i, run, wide.as_deref_mut(), observe)?;
+            self.engram(m, i, run, (wide.as_deref_mut(), ahead), observe)?;
         }
         let batch = &mut *self.batch;
         let row0 = m.set * CHUNKS_MAX;
@@ -3371,14 +3481,14 @@ impl<'a> GroupCx<'a> {
 
     /// Layer index `i`'s engram step over the batch `m`'s chunks from chunk
     /// `run` on, chunk by chunk, or with `wide`, a bulk pass's buffers, over
-    /// all of them at once where the site's formats allow it. Shows `observe`
-    /// its seam.
+    /// all of them at once where the site's formats allow it: with `ahead` the
+    /// rows come from it, and the images hold none. Shows `observe` its seam.
     fn engram(
         &mut self,
         m: &mut Member,
         i: usize,
         run: usize,
-        wide: Option<&mut WideProj>,
+        (wide, ahead): (Option<&mut WideProj>, Option<&RowsAhead<'_>>),
         observe: &mut BatchObserver<'_>,
     ) -> Result<(), GpuError> {
         let (gpu, w, n) = (self.gpu, self.w, self.n);
@@ -3395,14 +3505,22 @@ impl<'a> GroupCx<'a> {
             detail: format!("layer {l} carries no engram site"),
         })?;
         let wkv_q8 = reads_q8(w, wkv);
+        let at = m.token(run);
+        let t = u - at;
         let wide = match wide {
-            Some(k) if self.glue.wide_engram(w, l)? => Some(k),
+            // A batch whose tokens all end below this layer has no rows to run: only its streams
+            // turn, as a chunk walk of none leaves them.
+            Some(k) if self.glue.wide_engram(w, l)? => (t > 0).then_some(k),
+            _ if ahead.is_some() => {
+                return Err(GpuError::State {
+                    what: WHAT,
+                    missing: "a batch-wide engram step for the rows the group's images leave out",
+                });
+            }
             _ => None,
         };
         let chunked = if wide.is_some() { m.cuts.len() } else { run };
         if let Some(k) = wide {
-            let at = m.token(run);
-            let t = u - at;
             let images: Vec<(usize, usize)> = m
                 .cuts
                 .iter()
@@ -3416,14 +3534,26 @@ impl<'a> GroupCx<'a> {
             let mut out = span_mut(WHAT, hout, at * s4, t * s4)?;
             let pre = span(WHAT, batch.ffn.hc(m.set)?, at * HC_MIX, t * HC_MIX)?;
             let mut input = span_mut(WHAT, &mut own.folds, at * n, t * n)?;
+            let (at_layer, params) = ((l, m.set), &batch.params);
+            let mut put = ahead.map(|rows| {
+                move |stream: &CudaStream, dst: &mut DeviceBuffer<u32>| {
+                    rows.put(stream, at_layer, t, dst)
+                }
+            });
+            let from = match &mut put {
+                Some(put) => WideRows::Host { tokens: t, put },
+                None => WideRows::Images {
+                    images: params,
+                    chunks: &images,
+                },
+            };
             let entries = self.glue.enqueue_wide_engram(
                 gpu,
                 w,
                 &batch.glue,
                 scratch,
                 l,
-                &batch.params,
-                &images,
+                from,
                 EngramStep {
                     streams: &streams,
                     pre: &pre,
@@ -3465,7 +3595,6 @@ impl<'a> GroupCx<'a> {
             )?;
         }
         spare.trade(own, false);
-        let at = m.token(run);
         observe(
             gpu,
             BatchSeam {
@@ -3473,7 +3602,7 @@ impl<'a> GroupCx<'a> {
                 layer: l,
                 first: (b + at) as u32,
                 at,
-                tokens: u - at,
+                tokens: t,
                 streams: &own.hc,
                 fold: Some(&own.folds),
                 attn: None,
@@ -3873,7 +4002,7 @@ mod tests {
             prefill: PrefillMode::Batch,
             group: 2,
             bulk: PrefillBulk::Off,
-            bulk_from: BULK_FROM,
+            bulk_from: None,
             cut,
             rows: RowsLevers {
                 helper: true,

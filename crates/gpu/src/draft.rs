@@ -601,7 +601,11 @@ where
     /// round: each `(slot, refresh, own)` the chain the program runs on that
     /// slot alone, the chains' walks of each depth run as one walk over
     /// every slot's rows, its attention each slot's over its own store, and
-    /// each slot's proposal and store come out as its own chain leaves them.
+    /// each slot's store comes out as its own chain leaves it, its proposal
+    /// too where the slots' heads score the same rows. A head of two lists
+    /// (`Mtp38`) scores the longer one for every slot of a round that holds a
+    /// slot on it, so a slot on the shorter one may be proposed an id it
+    /// would not have been alone.
     /// Chains past one walk's rows (the program's [`WalkBounds::WALK_ROWS`])
     /// or readback ([`SlotDraft::ROUND_PAIRS`]) run in rounds of them
     /// (`round_len`), in order, and more chains than one call binds

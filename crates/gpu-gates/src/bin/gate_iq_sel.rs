@@ -1,28 +1,29 @@
 //! GPU gate for the i-quant expert-select entries over raw blocks
 //! (`bloomery_gpu::iq_sel`) on one card: the IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S,
-//! IQ1_M, IQ3_XXS, IQ3_S and IQ4_XS
+//! IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS, Q1_0, Q2_K and Q2_0 (clause 17)
 //! gate·ups (IQ2_XXS's through its shared table, Muse Spark's gated
 //! experts), the IQ4_NL down `_sel32` (Qwen3.8 UD-Q3_K_XL's card-leg formats),
-//! the IQ2_XS, IQ2_S, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S and IQ4_XS downs over `Q8Act`
+//! the IQ2_XS, IQ2_S, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS, Q1_0 and Q2_K downs over `Q8Act`
 //! (GLM-5.3-Flash UD-Q2_K_XL's and UD-IQ4_XS's, the V4.1 sets' IQ1_M and
-//! Unsloth's UD-IQ1_S / UD-IQ2_M), and IQ2_XXS's one-stack
-//! entry, Nemotron 3.5 Bolt's routed up and down (clauses 10, 12 and 13).
+//! Unsloth's UD-IQ1_S / UD-IQ2_M), IQ2_XXS's one-stack
+//! entry, Nemotron 3.5 Bolt's routed up and down (clauses 10, 12 and 13), and
+//! the same entries over one expert, a dense projection's gemv (clause 16).
 //!
-//! IQ3_S, IQ2_S, IQ1_S and IQ1_M have no plane kernels
+//! IQ3_S, IQ2_S, IQ1_S, IQ1_M and Q1_0 have no plane kernels
 //! (`IqFormat::has_planes`), so clause 2 and the plane half of clause 10 do not
 //! apply to them. Their rule is held by clause 1 (`iq.rs`'s host rule, written
 //! from the layout: for IQ3_S index, high bit, raw sign byte and scale nibble;
 //! for IQ2_S the same with a 10-bit index; for IQ1_S and IQ1_M the `qh`
 //! halfword's index bits, delta bit and scale bits, and IQ1_M's `d` spread over
-//! the scale halfwords), clause 3 (`bloomery_gpu_gates::iq_rows::ref_dequant`:
-//! `gguf::dequant_row` for IQ3_S, ggml's decode, and for IQ2_S, IQ1_S and IQ1_M
+//! the scale halfwords; for Q1_0 a sign bit a value and a `d` each 128), clause 3 (`bloomery_gpu_gates::iq_rows::ref_dequant`:
+//! `gguf::dequant_row` for IQ3_S and Q1_0, ggml's decode, and for IQ2_S, IQ1_S and IQ1_M
 //! the gate's own port of ggml's `dequantize_row_*`, which `dequant_row` does
 //! not have) and the rest, each at K = 4,096 and 2,304.
 //!
 //! Weights. The gate·up formats take the synthetic rows `dequant_ref
 //! --synthetic` writes (`$BLOOMERY_DATA/ref-synth/<type>.blocks`: 64 rows
 //! ggml-quantized then 16 rows of random codes, 4096 values each; IQ2_XXS,
-//! which the harness does not write, and IQ2_S, IQ1_S and IQ1_M likewise, 80
+//! which the harness does not write, and IQ2_S, IQ1_S, IQ1_M and Q1_0 likewise, 80
 //! rows of seeded blocks:
 //! `bloomery_gpu_gates::iq_rows`) cut to ten
 //! super-blocks (K = 2,560, Qwen3.8's gate width) and to nine (K = 2,304, a
@@ -85,7 +86,7 @@
 //!    short `sel` or `y`, a down's activation with fewer columns than slots:
 //!    each an `Err(Shape)` of its launcher naming the case.
 //! 10. **`Q8Act` downs** (`iq2_xxs_gemv_sel`, `iq2_xs_gemv_sel`,
-//!     `iq3_xxs_gemv_sel`, `iq3_s_gemv_sel`, `iq4_xs_gemv_sel`) at K = 2,048 (GLM's down width) and K = 2,304 (a
+//!     `iq3_xxs_gemv_sel`, `iq3_s_gemv_sel`, `iq4_xs_gemv_sel`, `q1_0_gemv_sel`, `q2_k_gemv_sel`) at K = 2,048 (GLM's down width) and K = 2,304 (a
 //!     partial last lane iteration), 8 slots with one column a slot: the rows
 //!     equal the host rule bit for bit (`lane_partial_host` per lane plus the
 //!     butterfly), the plane entry over `IqFormat::repack` of the same rows,
@@ -94,7 +95,9 @@
 //!     bit-identical. An id past the stack raises `ExpertId` and leaves its
 //!     rows at the sentinel; a NaN `d` block and an inf-`d` row make exactly
 //!     their rows NaN. One 2 × 4,096-row case (GLM's down rows) carries the
-//!     host-rule bits. The IQ2_XS gate·up carries clauses 1-6 at K = 4,096 (GLM's
+//!     host-rule bits. At K = 512, where a warp takes two rows, experts of 82
+//!     rows (the last block part full) and of 81 (a warp a row) carry the first
+//!     sentence's checks. The IQ2_XS gate·up carries clauses 1-6 at K = 4,096 (GLM's
 //!     gate width) and K = 2,304, and IQ3_XXS at K = 4,096 too.
 //! 11. (removed) **Wide activation, gate·up.**
 //!     PIN(2026-10-11): removed. The clause held a launch over a 16-column
@@ -148,6 +151,30 @@
 //!     bound below; an id past the stack raises `ExpertId` with its rows left
 //!     at the sentinel; a NaN `d` makes exactly one row NaN; a K that is not a
 //!     multiple of 64 and another row width are refused by name.
+//!
+//! 16. **One expert, a dense projection**
+//!     (`QuantSelKernels::enqueue_gemv_one_expert`, `site::kgemv`'s and the
+//!     head's launch): one stack of 643 rows (a last block of three warps) at K =
+//!     2,304 and 2,560 for every raw-block type a dense site takes (the nine of
+//!     clause 10 and Q2_0, whose `q2_0_gemv_sel` reads the 128-value
+//!     activation), over one column and over three, column `c`'s rows at
+//!     `y[c · rows ..]`: the host rule bit for bit (`dot_host`;
+//!     [`dot_host_q2_0`] for Q2_0), a rerun bit-identical, every output within
+//!     clause 3's gate·up bound of the f64 dot of `gguf::dequant_row`'s row
+//!     (itself `iq_rows::ref_dequant`'s bit for bit, for the nine),
+//!     and a NaN `d` in row 5 making exactly that row NaN in every column. At
+//!     one column an id past the one expert raises `ExpertId` and leaves its
+//!     column at the sentinel, and at three too for a type outside
+//!     `narrow::INTERLEAVED` (Q1_0); a type on that list is read once for all
+//!     three (`cols4.rs`), no id is read and the rows stand. A type with no such
+//!     launch (Q4_K) is refused.
+//!
+//! 17. **The Q2_0 gate·up** (`q2_0_gate_up_sel`, Qwen3.8 and Qwen4 files' low-bit layers) over the
+//!     128-value activation the other gate·ups read: 3 experts of 80 rows at K = 2,560 and 2,304, m
+//!     ∈ {1, 8} columns × 10 slots with clause 1's ids. The rows equal `act::apply` of the host
+//!     rule's two dots ([`dot_host_q2_0`]) bit for bit, a rerun is bit-identical, `HOST` rows stay
+//!     at the sentinel, every row lies in clause 3's composed band of the f64 reference, and an id
+//!     past the stack raises `ExpertId` with its rows NaN and every other slot the clean launch's.
 //!
 //! `--bench-kernels [--bench-arm <op>|iq2xxs]` runs no clause: it prices the
 //! IQ2_XXS launches at Bolt's shapes (the `bench` module below), lead-only
@@ -222,6 +249,7 @@ mod gate {
     use gguf::Split;
     use gguf::iq_tables::KVALUES_IQ4NL;
     use gguf::quant::{GgmlType, dequant_row, half_to_f32};
+    use model::placement::kernels::narrow;
     use runtime::words::stream_words;
 
     /// Slots a column: a token's run (Qwen3.8 routes ten).
@@ -240,27 +268,34 @@ mod gate {
     /// The `Q8Act` downs' widths: GLM's down K and a partial last lane
     /// iteration (nine super-blocks).
     const KS_DOWN: [usize; 2] = [2048, 2304];
+    /// The down width at which a warp takes two rows (`iq_sel`'s `down_warp_rows`:
+    /// two super-blocks a row).
+    const K_PAIRS: usize = 512;
     /// The formats of the gate·ups.
-    const GU_FMTS: [IqFormat; 8] = [
+    const GU_FMTS: [IqFormat; 10] = [
         IqFormat::Iq2Xxs,
         IqFormat::Iq2Xs,
         IqFormat::Iq2S,
         IqFormat::Iq1S,
         IqFormat::Iq1M,
+        IqFormat::Q1_0,
+        IqFormat::Q2K,
         IqFormat::Iq3Xxs,
         IqFormat::Iq3S,
         IqFormat::Iq4Xs,
     ];
     /// The formats of the `Q8Act` downs.
-    const Q8_FMTS: [IqFormat; 8] = [
+    const Q8_FMTS: [IqFormat; 10] = [
         IqFormat::Iq2Xxs,
         IqFormat::Iq2Xs,
         IqFormat::Iq2S,
         IqFormat::Iq1S,
         IqFormat::Iq1M,
+        IqFormat::Q1_0,
         IqFormat::Iq3Xxs,
         IqFormat::Iq3S,
         IqFormat::Iq4Xs,
+        IqFormat::Q2K,
     ];
     /// The down's clause-3 row sampling (every 128th row of its stacks).
     const NL_BAND_STRIDE: usize = 128;
@@ -288,7 +323,17 @@ mod gate {
     /// (IQ2_S), 1.1811e-2 and 8.7798e-3 (IQ1_S), 7.5881e-3 and 7.2450e-3
     /// (IQ1_M) rounded up the way the rows above were; the assertion is the
     /// composed bound.
-    const REL_PIN_GU: [(IqFormat, usize, f64); 17] = [
+    /// PIN(2026-12-31): the two Q1_0 rows are DERIVED off the card from this
+    /// gate's own rows, columns and ids by the module rule in f64: 5.698e-3 (K =
+    /// 4,096) and 6.829e-3 (2,304), rounded up. The two Q2_K rows are DERIVED
+    /// from rows of the harness's kinds (64 quantized, 16 of random codes) of
+    /// three seeds, 5.9e-3 to 1.10e-2 over both K, rounded up.
+    /// PIN(2026-12-31): Q2_K at K = 2,304, from the first run on the harness's own
+    /// rows: 1.6005e-2 against the 1.3e-2 the three seeds gave, which did not hold
+    /// those rows. The card's values equal the module rule's on the host bit for bit
+    /// (`host_rule_bits`) and lie in the f64 band, so the value is the rule's on these
+    /// rows, not the kernel's error; rounded up. The assertion is the composed bound.
+    const REL_PIN_GU: [(IqFormat, usize, f64); 21] = [
         (IqFormat::Iq3Xxs, 2560, 1.2e-2),
         (IqFormat::Iq3Xxs, 2304, 2.0e-2),
         (IqFormat::Iq3Xxs, 4096, 1.4e-2),
@@ -306,6 +351,10 @@ mod gate {
         (IqFormat::Iq1S, 2304, 9.5e-3),
         (IqFormat::Iq1M, 4096, 8.0e-3),
         (IqFormat::Iq1M, 2304, 8.0e-3),
+        (IqFormat::Q1_0, 4096, 7.0e-3),
+        (IqFormat::Q1_0, 2304, 8.0e-3),
+        (IqFormat::Q2K, 4096, 1.3e-2),
+        (IqFormat::Q2K, 2304, 1.7e-2),
     ];
     /// PIN(2026-10-06): the down's, both K, the dot-level 0.4 % class
     /// widened by the sampled rows' spread.
@@ -2309,10 +2358,15 @@ mod gate {
             // Muse's gate width and the partial-lane tail; Bolt's gate-less
             // IQ2_XXS stacks stay clause 13's.
             IqFormat::Iq2Xxs => &[4096, 2304],
-            IqFormat::Iq2Xs | IqFormat::Iq2S | IqFormat::Iq1S | IqFormat::Iq1M => &[4096, 2304],
+            IqFormat::Iq2Xs
+            | IqFormat::Iq2S
+            | IqFormat::Iq1S
+            | IqFormat::Iq1M
+            | IqFormat::Q1_0
+            | IqFormat::Q2K => &[4096, 2304],
             IqFormat::Iq3Xxs => &[2560, 2304, 4096],
             IqFormat::Iq3S => &[4096, 2304],
-            IqFormat::Iq4Xs | IqFormat::Q2K => &KS,
+            IqFormat::Iq4Xs => &KS,
         }
     }
 
@@ -2711,6 +2765,313 @@ mod gate {
             verdict(pass),
         );
         Ok(pass)
+    }
+
+    /// Rows of clause 16's matrix: past a whole count of the entries' eight-row
+    /// blocks.
+    const DENSE_ROWS: usize = 643;
+    /// Clause 16's widths: a partial last lane iteration, and ten super-blocks.
+    const KS_DENSE: [usize; 2] = [2304, 2560];
+
+    /// One Q2_0 row's dot with a 128-value q8_1 column by the entry's rule: a
+    /// lane's term a 32-value half block, `fma(d·d_x, Σ (code − 1)·q, f)`, then
+    /// the butterfly.
+    fn dot_host_q2_0(row: &[u8], col: &Col) -> f32 {
+        butterfly(std::array::from_fn(|lane| {
+            let mut f = 0.0f32;
+            for b in (lane..col.0.len() / 32).step_by(32) {
+                let (d, i) = q2_0_half_sum(row, b, &col.0);
+                f = (d * col.1[b / 4]).mul_add(i as f32, f);
+            }
+            f
+        }))
+    }
+
+    /// Half block `b` (32 values) of a Q2_0 row: its `d` and the exact sum of
+    /// its values `code − 1` times the column's codes.
+    fn q2_0_half_sum(row: &[u8], b: usize, xq: &[i8]) -> (f32, i32) {
+        let blk = &row[b / 2 * Q2_0_BLOCK_BYTES..][..Q2_0_BLOCK_BYTES];
+        let i = (0..32)
+            .map(|j| {
+                let code = i32::from((blk[2 + 8 * (b % 2) + j / 4] >> (2 * (j % 4))) & 3) - 1;
+                code * i32::from(xq[32 * b + j])
+            })
+            .sum();
+        (half_to_f32(u16::from_le_bytes([blk[0], blk[1]])), i)
+    }
+
+    /// Clause 16's reference for one Q2_0 row: the f64 dot of the dequantized
+    /// row `w` with `x` and [`dot_ref`]'s bound over the rule's own lane terms.
+    fn dot_ref_q2_0(row: &[u8], w: &[f32], x: &[f32], col: &Col) -> (f64, f64) {
+        let (mut exact, mut quant, mut mag) = (0.0f64, 0.0f64, 0.0f64);
+        for (b, (wb, xb)) in w.chunks(128).zip(x.chunks(128)).enumerate() {
+            let sw: f64 = wb.iter().map(|&v| f64::from(v).abs()).sum();
+            exact += wb
+                .iter()
+                .zip(xb)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum::<f64>();
+            quant += f64::from(col.1[b]) / 2.0 * (1.0 + 256.0 * U) * sw;
+        }
+        let halves = w.len() / 32;
+        for b in 0..halves {
+            let (d, i) = q2_0_half_sum(row, b, &col.0);
+            mag += (f64::from(d) * f64::from(col.1[b / 4]) * f64::from(i)).abs();
+        }
+        (exact, quant + gamma(2 * halves.div_ceil(32) + 6) * mag)
+    }
+
+    /// Clause 16 (module doc) for the type of `fmt`, `None` Q2_0, at width `k`.
+    fn check_dense(c: &Ctx, fmt: Option<IqFormat>, k: usize) -> Result<bool, GateError> {
+        let s = c.gpu.stream();
+        let ty = fmt.map_or(GgmlType::Q2_0, IqFormat::ggml);
+        let bytes = match fmt {
+            Some(f) => gu_stack(f, k, 1, DENSE_ROWS)?.g,
+            None => q2_0_stack(k / 32, 1, DENSE_ROWS, 0x51ce_0031 + k as u64).bytes,
+        };
+        let rb = bytes.len() / DENSE_ROWS;
+        let upload = |bytes: &[u8]| -> Result<DeviceTensor<u32>, GateError> {
+            let words = stream_words_of(bytes, DENSE_ROWS)?;
+            let cols = words.len() / DENSE_ROWS;
+            Ok(DeviceTensor::upload(s, &words, DENSE_ROWS, cols)?)
+        };
+        let launch = |ty: GgmlType,
+                      w: &DeviceTensor<u32>,
+                      act: &Q8Act,
+                      one: &[u32]|
+         -> Result<(Vec<f32>, Option<Fault>), GateError> {
+            let one = DeviceBuffer::from_host(s, one)?;
+            let mut y = DeviceBuffer::from_host(s, &vec![SENT; act.m() * DENSE_ROWS])?;
+            let sink = c.gpu.unlabelled_sink();
+            c.iqsel
+                .enqueue_gemv_one_expert(s, ty, (w, act, &one), sink, &mut y)?;
+            s.synchronize()?;
+            Ok((y.to_host_vec(s)?, c.gpu.take_fault()?))
+        };
+        let w = upload(&bytes)?;
+        // The poisoned copy: row 5's super-block 1 (Q2_0: block 1).
+        const POISONED: usize = 5;
+        let mut bad = bytes.clone();
+        match fmt {
+            Some(f) => set_d(
+                f,
+                &mut bad[POISONED * rb + f.block_bytes()..][..f.block_bytes()],
+                0x7e00,
+            ),
+            None => bad[POISONED * rb + Q2_0_BLOCK_BYTES..][..2]
+                .copy_from_slice(&0x7e00u16.to_le_bytes()),
+        }
+        let w_bad = upload(&bad)?;
+        let mut ok = true;
+        for m in [1usize, 3] {
+            let x = seeded(m * k, 9601 + (k + m) as u32, -2.0, 4.0);
+            let xd = DeviceBuffer::from_host(s, &x)?;
+            let mut act = Q8Act::with_k(s, m, k)?;
+            c.gpu.enqueue_quantize_q8_1_cols(&xd, &mut act, m, 0)?;
+            s.synchronize()?;
+            let cols = act_cols(&act, s)?;
+            let one = vec![0u32; m];
+            let (y, fault) = launch(ty, &w, &act, &one)?;
+            let (again, fault2) = launch(ty, &w, &act, &one)?;
+            let mut host = vec![0.0f32; m * DENSE_ROWS];
+            let (mut out_of_band, mut worst) = (0usize, 0.0f64);
+            let (mut wv, mut port) = (vec![0.0f32; k], vec![0.0f32; k]);
+            let mut decode = true;
+            for r in 0..DENSE_ROWS {
+                let row = &bytes[r * rb..][..rb];
+                dequant_row(ty, row, &mut wv)?;
+                if let Some(f) = fmt {
+                    ref_dequant(f, row, &mut port)?;
+                    decode &= bits_equal(&wv, &port);
+                }
+                for (col, xc) in x.chunks(k).enumerate() {
+                    let at = col * DENSE_ROWS + r;
+                    let (bits, (exact, bound)) = match fmt {
+                        Some(f) => (
+                            dot_host(f, row, &cols[col]),
+                            dot_ref(f, row, &wv, xc, &cols[col]),
+                        ),
+                        None => (
+                            dot_host_q2_0(row, &cols[col]),
+                            dot_ref_q2_0(row, &wv, xc, &cols[col]),
+                        ),
+                    };
+                    host[at] = bits;
+                    let err = (f64::from(y[at]) - exact).abs();
+                    // A NaN output is out of the band, not beside it.
+                    if !y[at].is_finite() || err > bound {
+                        out_of_band += 1;
+                    }
+                    worst = worst.max(err / bound);
+                }
+            }
+            let bits = bits_equal(&y, &host);
+            let rerun = bits_equal(&y, &again);
+            let (y_bad, fault3) = launch(ty, &w_bad, &act, &one)?;
+            let nan = y_bad.iter().zip(&y).enumerate().all(|(i, (b, a))| {
+                if i % DENSE_ROWS == POISONED {
+                    b.is_nan()
+                } else {
+                    a.to_bits() == b.to_bits()
+                }
+            });
+            let clean = fault.is_none() && fault2.is_none() && fault3.is_none();
+            // An id past the one expert in the last column: the `_sel` launch names it. A type of the
+            // interleaved list past one column is read once for all of them and no id is read, so the rows
+            // stand.
+            let mut past = one.clone();
+            past[m - 1] = 1;
+            let (y_past, fault4) = launch(ty, &w, &act, &past)?;
+            let split = (m - 1) * DENSE_ROWS;
+            let named = fault4.as_ref().is_some_and(|f| {
+                GpuError::fault("gate_iq_sel", *f)
+                    .to_string()
+                    .contains("expert_id")
+            });
+            let ids = if m == 1 || !narrow::INTERLEAVED.contains(&ty) {
+                named
+                    && y_past[split..]
+                        .iter()
+                        .all(|v| v.to_bits() == SENT.to_bits())
+            } else {
+                fault4.is_none() && bits_equal(&y_past, &y)
+            };
+            let pass = decode && bits && rerun && out_of_band == 0 && nan && clean && ids;
+            ok &= pass;
+            println!(
+                "dense[{} k={k} rows={DENSE_ROWS} m={m}] dequant_is_port={} host_rule_bits={} rerun={} f64_band={} \
+                 worst_err_over_band={worst:.3} nan_d_row_only={} past_expert_rule={} fault=\"{}\" {}{}",
+                ty.name().unwrap_or("?"),
+                verdict(decode),
+                verdict(bits),
+                verdict(rerun),
+                verdict(out_of_band == 0),
+                verdict(nan),
+                verdict(ids),
+                shown(&fault),
+                verdict(pass),
+                mismatch(" host_rule", &y, &host),
+            );
+        }
+        let xd = DeviceBuffer::from_host(s, &seeded(k, 9701, -2.0, 4.0))?;
+        let mut act = Q8Act::with_k(s, 1, k)?;
+        c.gpu.enqueue_quantize_q8_1_cols(&xd, &mut act, 1, 0)?;
+        let refused = launch(GgmlType::Q4_K, &w, &act, &[0]).is_err();
+        println!(
+            "dense[{} k={k}] q4_k_refused={}",
+            ty.name().unwrap_or("?"),
+            verdict(refused)
+        );
+        Ok(ok && refused)
+    }
+
+    /// Clause 17 (module doc) at width `k`.
+    fn check_gu_q2_0(c: &Ctx, k: usize) -> Result<bool, GateError> {
+        const EXPERTS: usize = 3;
+        const RPE: usize = 80;
+        let s = c.gpu.stream();
+        let [g, u] = [0x51ce_0041u64, 0x51ce_0042]
+            .map(|seed| q2_0_stack(k / 32, EXPERTS, RPE, seed + k as u64));
+        let (wg, wu) = (g.upload(s)?, u.upload(s)?);
+        let rb = g.bytes.len() / (EXPERTS * RPE);
+        let (code, limit) = CLAMP0.code("gate_iq_sel")?;
+        let mut ok = true;
+        for m in [1usize, 8] {
+            let x = seeded(m * k, 9801 + (k + m) as u32, -2.0, 4.0);
+            let xd = DeviceBuffer::from_host(s, &x)?;
+            let mut act = Q8Act::with_k(s, m, k)?;
+            c.gpu.enqueue_quantize_q8_1_cols(&xd, &mut act, m, 0)?;
+            s.synchronize()?;
+            let cols = act_cols(&act, s)?;
+            let launch = |sel: &[u32]| -> Result<(Vec<f32>, Option<Fault>), GateError> {
+                let sel_dev = DeviceBuffer::from_host(s, sel)?;
+                let mut h = DeviceBuffer::from_host(s, &vec![SENT; sel.len() * RPE])?;
+                c.iqsel.enqueue_gate_up(
+                    s,
+                    &IqGateUp {
+                        ty: GgmlType::Q2_0,
+                        wg: &wg,
+                        wu: &wu,
+                        act: &act,
+                        sel: &sel_dev,
+                        n_slots: sel.len(),
+                        rows_per_expert: RPE,
+                        slots_per_col: SLOTS,
+                        rule: CLAMP0,
+                    },
+                    c.gpu.unlabelled_sink(),
+                    &mut h,
+                )?;
+                s.synchronize()?;
+                Ok((h.to_host_vec(s)?, c.gpu.take_fault()?))
+            };
+            let sel = sel_of(m, EXPERTS);
+            let (h, fault) = launch(&sel)?;
+            let (again, fault2) = launch(&sel)?;
+            let mut host = vec![SENT; h.len()];
+            let (mut out_of_band, mut worst) = (0usize, 0.0f64);
+            let mut w = vec![0.0f32; k];
+            for (si, &id) in sel.iter().enumerate().filter(|&(_, &id)| id != u32::MAX) {
+                let col = si / SLOTS;
+                for r in 0..RPE {
+                    let at = (id as usize * RPE + r) * rb;
+                    let mut dot = |st: &NlStack| -> Result<(f32, (f64, f64)), GateError> {
+                        let row = &st.bytes[at..][..rb];
+                        dequant_row(GgmlType::Q2_0, row, &mut w)?;
+                        let exact = dot_ref_q2_0(row, &w, &x[col * k..][..k], &cols[col]);
+                        Ok((dot_host_q2_0(row, &cols[col]), exact))
+                    };
+                    let (gh, (g64, eg)) = dot(&g)?;
+                    let (uh, (u64v, eu)) = dot(&u)?;
+                    host[si * RPE + r] = act::apply(code, limit, gh, uh);
+                    let hv = f64::from(h[si * RPE + r]);
+                    let bound = 1.1 * eg * u64v.abs()
+                        + silu64(g64).abs() * eu
+                        + 16.0 * U * (g64 * u64v).abs().max(hv.abs());
+                    let err = (hv - silu64(g64) * u64v).abs();
+                    // A NaN output is out of the band, not beside it.
+                    if !hv.is_finite() || err > bound {
+                        out_of_band += 1;
+                    }
+                    worst = worst.max(err / bound);
+                }
+            }
+            let bits = bits_equal(&h, &host);
+            let rerun = bits_equal(&h, &again);
+            let sentinel = host_slots_sent(&sel, &h, RPE);
+            const STRAY: usize = 3;
+            let mut past = sel.clone();
+            past[STRAY] = EXPERTS as u32;
+            let (h_past, fault3) = launch(&past)?;
+            let ids = fault3.as_ref().is_some_and(|f| {
+                GpuError::fault("gate_iq_sel", *f)
+                    .to_string()
+                    .contains("expert_id")
+            }) && h_past.iter().zip(&h).enumerate().all(|(i, (b, a))| {
+                if i / RPE == STRAY {
+                    b.is_nan()
+                } else {
+                    a.to_bits() == b.to_bits()
+                }
+            });
+            let clean = fault.is_none() && fault2.is_none();
+            let pass = bits && rerun && sentinel && out_of_band == 0 && ids && clean;
+            ok &= pass;
+            println!(
+                "gu[q2_0 k={k} experts={EXPERTS} rpe={RPE} m={m}] host_rule_bits={} rerun={} \
+                 host_slots_sentinel={} f64_band={} worst_err_over_band={worst:.3} \
+                 past_stack_nan_named={} fault=\"{}\" {}{}",
+                verdict(bits),
+                verdict(rerun),
+                verdict(sentinel),
+                verdict(out_of_band == 0),
+                verdict(ids),
+                shown(&fault),
+                verdict(pass),
+                mismatch(" host_rule", &h, &host),
+            );
+        }
+        Ok(ok)
     }
 
     /// Bolt's routed (expert count, width) pairs clause 13 runs: every width
@@ -3203,10 +3564,25 @@ mod gate {
                 let w = st.upload(s, false)?;
                 ok &= check_q8_down(&c, &st, &w, fmt.has_planes())?;
             }
+            // Two rows a warp, the last block part full, and an odd expert, whose
+            // rows keep a warp each.
+            for rpe in [82, 81] {
+                let st = gu_stack(fmt, K_PAIRS, 4, rpe)?;
+                let w = st.upload(s, false)?;
+                ok &= check_q8_down(&c, &st, &w, fmt.has_planes())?;
+            }
             // GLM's down rows (4,096 an expert) beside the dots above.
             let st = gu_stack(fmt, KS_DOWN[0], 2, 4096)?;
             let w = st.upload(s, false)?;
             ok &= check_q8_down(&c, &st, &w, false)?;
+        }
+        for fmt in Q8_FMTS.into_iter().map(Some).chain([None]) {
+            for k in KS_DENSE {
+                ok &= check_dense(&c, fmt, k)?;
+            }
+        }
+        for k in KS {
+            ok &= check_gu_q2_0(&c, k)?;
         }
         let mut bolt_rel = [0.0f64; 2];
         for (n, w) in BOLT_PAIRS {

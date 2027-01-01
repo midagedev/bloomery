@@ -1,0 +1,28 @@
+# gsqdraft-rowflash27: the 27B's attention on the tensor-core pass that takes two rows of a pass a block.
+# 16 attention layers of 24 query heads over 4 key heads, K and V of 8,400 keys = 34.4 MB a layer. The scalar pass takes
+# two heads a block: a row stages those bytes three times (103 MB), a verify of four rows twelve (413 MB). A block holds
+# 35 KB of shared memory, so an SM runs three, six warps.
+# Measured: a plain step is 8.71 ms at 8.4k ids against 8.15 near zero, 35 us a layer; a round of four rows 14.6 ms
+# against 12.8, 112 us a layer.
+# The new pass stages a layer once for every two rows: 34.4 MB a step, 23 us at 1.5 TB/s and 25 to 30 us with its scores
+# and folds; 69 MB a verify of four rows, the second pair out of the L2 where the two run side by side, 35 to 50 us
+# [derived]. A layer saves 62 to 77 us of a verify and 5 to 10 us of a step: 16 layers, 1.0 to 1.23 ms and 0.08 to 0.16.
+#   8.4k      14.6 -> 13.4 to 13.6 ms a round, 184 -> 197 to 201 tok/s, +7.3 to +9.2 %; plain 114.8 -> 116 to 117
+#   prose     -0.1 to 0 ms (300 keys a row: five segments, 1.2 MB a layer)
+#   32k       134 MB a layer: a step's 137 us [derived from the 8.4k slope] -> 90 to 100, -0.6 to -0.75 ms of 10.3;
+#             a verify of four 437 -> 140 to 200, -3.8 to -4.8 ms of 19.8 [derived]
+kind: ab
+question: does one staging of K and V for two rows of a verify take the 8.4k term off the 27B's round?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, the 8.4k-id summary, bloomery-serve on Qwen3.8-27B
+  IQ3_XXS-mtp, 32,768 positions, RTX 5090, BLOOMERY_QWEN35_TILE=3 in both arms and one head list; changed arm
+  BLOOMERY_QWEN35_FLASH=rows, base arm unset, one binary
+unit: %
+predict: 5..11
+rounds: 6
+condition: one lease, the 5090 alone; the changed arm's load prints `load row_flash_layers=16`, the base arm's does not;
+  the arms' texts may part (the queries round to f16), so accepted ids a round are read beside ms a round; no row is
+  [cpu-busy], [other-busy] or [cold]
+decide-in: the fixture gate's G6 and the kernel's hardware tests, then the KLD of the two arms, then `rows` as the default
+decide-below: ms a round first. Fallen by 1 ms: the text parted, so compare ms alone. Not fallen: one nsys window of
+  `gqa_flash_seg_mma_256_r2g6` at four rows against 50 us; past it the two pairs do not meet in the L2, so four rows a block
+decide-above: the scalar pass was latency-bound further than its bytes say: the same form for the 9B's and the 35B's groups

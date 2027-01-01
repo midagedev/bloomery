@@ -1,6 +1,7 @@
 //! The Qwen3.8-Flash-Next MTP draft program's gate: the target opened by
 //! its placement on the gate card with the shared draft file beside it
-//! (`Body38::open_placed_mtp`, the head a list of every sixth id), the
+//! (`Body38::open_placed_mtp`, the head a list of every sixth id, or the
+//! full head where no row-list launch reads the target's `output`), the
 //! draft's load held to its plan, and the draft's walks
 //! (`GpuModel::mtp_draft`) held against ik's MTP draft set (refset family
 //! `mtp-qwen4exp`) and against themselves.
@@ -16,9 +17,12 @@
 //!   Mixed BF16/F32 router parts in either order are planned, uploaded and
 //!   joined as F32, with the joined values and resident bytes checked.
 //! - (u) before the load: the head `BLOOMERY_MTP_HEAD_ROWS` unset picks on
-//!   this target (`head_list::head_rows_of`) is the shipped list — its
-//!   76,000 rows, its first line naming the target tokenizer's digest, the
-//!   pick `shipped` — and `full` is the full head.
+//!   this target (`head_list::head_rows_of`) is the one this gate states for
+//!   the type of its `output` ([`unset_want`]): the shipped list's 76,000
+//!   rows led by the 45,829 of the leading one, the pick `shipped`; over a Q4_K, Q5_K or IQ4_XS one every id below
+//!   100,000 and the list's from there, 132,956 rows, the pick `wide`; or the
+//!   full head, the pick naming the type. The list's first line names the
+//!   target tokenizer's digest, and `full` is the full head.
 //! - (q) `Mtp38::open` refuses by name, beside the loaded model: a draft
 //!   read as carrying its own matrices, and a plan whose row map is not the
 //!   one the load makes (after the draft's uploads, which it frees).
@@ -50,13 +54,19 @@
 //!   bit), `l_out` (the head site's combine), the head site's mix and, on
 //!   ik's head rows, the full head's logits. A dot's bound is `γ(k/32 +
 //!   5)·Σ|w·x|` ([`dot_depth`]), a mix's the hyper-connection gate's
-//!   `MIXED_BAND`, a combine's its weight's `LO_BAND` and one rounding.
+//!   `MIXED_BAND`, a combine's its weight's `LO_BAND` and one rounding; the
+//!   logits of a head whose launch reads q8_1 rows lie within `KERNEL_BAND`
+//!   of the dots with the row that quantizer makes (`HostHead::distance`).
 //! - (r) the row-list head (`q8_0_gemv_ids` and `_mcol`, the list's rows of
 //!   `output` read in place) against the full head over one walk's rows and
 //!   over a walk of its last row alone: each list row's logits the full
 //!   head's row of its id, bit for bit; each
 //!   row's token the id of the list's argmax; each head's probability the
 //!   host's softmax maximum over its rows within the sum's rounding bound.
+//!   Over an `output` no row-list launch reads (this target's header with a
+//!   Q3_K one: [`list_refused`]) a list is refused by name and the unset head
+//!   is the full one. A target that holds such a type itself takes the full
+//!   head in every load and walk of this gate (`scored`).
 //! - (t) the pairing: after the set's prompt through the target by passes,
 //!   the target's streams at position `q` lie within [`FREE_BAND`] of ik's
 //!   warmup hidden row at position `q + 1` — ik's MTP row `p` reads the
@@ -71,8 +81,11 @@
 //!   [`GRAPH_NODES`] nodes; two own rows (`DraftFeed::Own`) in a row, captured
 //!   then replayed, equal them eager, and the first equals a host walk of
 //!   the previous walk's last token and streams; a window's chain
-//!   (`GpuModel::mtp_chain`: a refresh and two own walks, one readback)
-//!   reads back each walk's last id and probability, bit for bit.
+//!   (`GpuModel::mtp_chain`: a refresh of 1 to 4 rows and two own walks, one
+//!   readback) reads back each walk's last id and probability, bit for bit
+//!   — a walk of a chain computes its last row alone past the append
+//!   (`RowsOut::Last`), the walks beside it every row — and leaves that
+//!   row's streams and logits.
 //! - (f) the walk's refusals by name — its own row before any walk and
 //!   after a reset, no rows, nine rows eager, five captured, rows past the
 //!   store, a walk past the positions the store holds for the sequence, a
@@ -211,6 +224,15 @@
 //!   windows diverge from position 0 on (the deep prompt read past the
 //!   set's own whole length), so no per-sequence state the two share by
 //!   content can pass for one the slots exchanged.
+//! - (ls) a head of two lists over a plan of two sequences: the leading list
+//!   scores a sequence until eight of its last 64 ids are ones the list lacked,
+//!   the longer one from there, and the leading one again once the ids are back
+//!   in it. At each step the list [`Mtp38::head_now`] names is the one stated, a
+//!   walk scores its rows and tail (the map read from the card), each logit the
+//!   full head's of that id bit for bit, and an id a list lacked is in its tail.
+//!   Another slot has its own text; a round of both slots' chains scores the longer
+//!   list for both, and the switched slot's proposal is its chain's alone. A walk
+//!   captured on either list is the eager one. A reset starts on the leading list.
 //! - (iv) MTP refuses target hidden rows outside the last layer's completed range
 //!   (a tapped call that failed past its launch leaves none), and an own row after a
 //!   state adoption, reset, store walk, slot exchange or cut until a Rows refresh, or
@@ -297,16 +319,17 @@ mod gate {
     use bloomery_gpu::GpuError;
     use bloomery_gpu::arch::qwen3moe::{
         Body38, CHECKPOINT_EVERY, MTP_GRAPH_ROWS, MTP_ROWS, MTP_STORE_ROWS_LEAST,
-        MTP_STORE_ROWS_MOST, Mtp38, MtpNode, MtpTaps, Prompt38, Qwen38Model, Seq38, SplitWalk,
-        Store38Host, TargetRows, checkpoint_bytes, seq_positional_bytes, seq38_bytes,
+        MTP_STORE_ROWS_MOST, Mtp38, MtpNode, MtpTaps, Prompt38, Qwen38Model, RowsOut, Seq38,
+        SplitWalk, Store38Host, TargetRows, checkpoint_bytes, seq_positional_bytes, seq38_bytes,
     };
     use bloomery_gpu::checkpoint::bytes::Put;
     use bloomery_gpu::draft::{DraftFeed, DraftHead, Feed, Hidden, Proposal, WalkMode};
     use bloomery_gpu::fault::FaultSite;
     use bloomery_gpu::kv_format::KvQ8;
     use bloomery_gpu::media::CallRows;
+    use bloomery_gpu::site::{Order, SiteTy, kgemv_order};
     use bloomery_gpu::weights::DevWeight;
-    use bloomery_gpu_gates::act_rule::{Arm, site_rel};
+    use bloomery_gpu_gates::act_rule::{Arm, q8_1_exact, site_rel};
     use bloomery_gpu_gates::flip::{self, Flip};
     #[cfg(all(test, feature = "checkpoint"))]
     use bloomery_gpu_gates::prefill_gate::{Closed, closed_run};
@@ -314,14 +337,17 @@ mod gate {
     use bloomery_gpu_gates::rounding::{U, gamma, q8_32_rel};
     use bloomery_gpu_gates::slots_gate;
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
-    use bloomery_gpu_gates::{GateError, RefManifest, checks_failed, ref_model_path, verdict};
+    use bloomery_gpu_gates::{
+        GateError, KERNEL_BAND, RefManifest, checks_failed, ref_model_path, row_bytes, verdict,
+    };
     use bloomery_levers::{CARD_BUDGET, CardBudget, HostCfg, Levers};
     use gguf::digest::hex;
-    use gguf::quant::{GgmlType, half_to_f32};
+    use gguf::quant::{GgmlType, QuantError, dequant_row, half_to_f32};
     use gguf::{Gguf, Split};
     use model::arch::models::headpick::{HeadSet, vocab_sha256};
     use model::arch::models::{Borrows, MtpSource};
-    use model::arch::qwen35moe::head_list::{HeadWhy, SHIPPED, head_rows_of};
+    use model::arch::qwen35moe::head_list::{HeadWhy, LEAD, SHIPPED, head_rows_of};
+    use model::arch::qwen35moe::mtp::{BorrowedHead, head_kind, output_form};
     use model::arch::qwen35moe::place::{
         Experts, MtpInputs, MtpPlan, PlaceError, PlanInputs, StoreRows, StoreWhy, machine,
         machine_for_experts,
@@ -361,6 +387,16 @@ mod gate {
 
     fn cfg() -> &'static Cfg {
         CFG.get().expect("init runs before any clause")
+    }
+
+    static SCORED: std::sync::OnceLock<DraftHead> = std::sync::OnceLock::new();
+
+    /// The head this run's loads open for the draft, which every walk below asks for: the
+    /// [`LIST_ROWS`] list, or the full head where no row-list launch reads the target's `output`
+    /// ([`unset_want`]; `run` records it off the target's header). A run that records
+    /// none (the `hw_` tests) opens a list.
+    fn scored() -> DraftHead {
+        SCORED.get().copied().unwrap_or(DraftHead::Rows)
     }
 
     /// The draft layer's index in the draft file: the target's layer count,
@@ -490,8 +526,13 @@ mod gate {
     const CTX: u64 = 3072;
     /// The head's rows: every sixth id, 0 to 245,754.
     const LIST_ROWS: u32 = 40_960;
-    /// The shipped list's rows ([`SHIPPED`]'s first line).
+    /// The shipped list's rows ([`SHIPPED`]'s first line), and the ones of the list that leads it
+    /// ([`LEAD`]'s).
     const SHIPPED_ROWS: usize = 76_000;
+    const LEAD_ROWS: usize = 45_829;
+    /// The widened list: every id below the first, then the shipped list's from it on, 32,956 of them.
+    const WIDE_FROM: u32 = 100_000;
+    const WIDE_ROWS: usize = 132_956;
     /// Streams of a hidden row, and the values of one.
     const STREAMS: usize = 4;
     const HIDDEN: usize = 2560;
@@ -570,6 +611,21 @@ mod gate {
     /// head — its mix (3), the projection, the argmax (5); the two copies of
     /// the last row (2). 35 + ⌈4m/8⌉.
     const GRAPH_NODES: [usize; 4] = [36, 36, 37, 37];
+
+    /// The launches a captured walk of `m` rows with the head `head` holds past [`GRAPH_NODES`] for
+    /// the target's `output` of type `ty`: a head read as q8_1 columns quantizes its rows first (one),
+    /// and a full head whose matmul writes a column after another has its rows copied into the head's
+    /// order past one column (one). A list's launch writes them in that order.
+    fn head_nodes(ty: GgmlType, head: DraftHead, m: usize) -> usize {
+        match output_form(ty) {
+            Some(BorrowedHead::Site(ty)) => {
+                let tokens = SiteTy::of_ggml(ty).and_then(kgemv_order) == Some(Order::TokenMajor);
+                1 + usize::from(tokens && m > 1 && head == DraftHead::Full)
+            }
+            Some(BorrowedHead::Q6K) => 1,
+            _ => 0,
+        }
+    }
 
     /// PIN(2026-09-30): [provisional — backlog] the target's last-layer
     /// streams after the prompt by passes against ik's hidden rows, the e2e
@@ -870,6 +926,120 @@ mod gate {
         }
     }
 
+    /// A matrix's rows on the host in the file's bytes, of any type [`dequant_row`] reads.
+    struct HostRows<'a> {
+        ty: GgmlType,
+        bytes: &'a [u8],
+        k: usize,
+        row_bytes: usize,
+    }
+
+    impl<'a> HostRows<'a> {
+        fn open(file: &'a Split, name: &str) -> Result<HostRows<'a>, GateError> {
+            let (sh, t) = file.find(name).ok_or_else(|| format!("no tensor {name}"))?;
+            let g = file
+                .shard(sh)
+                .ok_or_else(|| format!("{name}: shard {sh}"))?;
+            let bytes = g.data(t)?;
+            let (k, rows) = match t.dims[..] {
+                [k, rows] => (usize::try_from(k)?, usize::try_from(rows)?),
+                _ => return Err(format!("{name} is {:?}, not a matrix", t.dims).into()),
+            };
+            if rows == 0 || !bytes.len().is_multiple_of(rows) {
+                return Err(format!("{name} is {:?}, {} bytes", t.dims, bytes.len()).into());
+            }
+            Ok(HostRows {
+                ty: t.ty,
+                bytes,
+                k,
+                row_bytes: bytes.len() / rows,
+            })
+        }
+
+        /// Row `r` dequantized.
+        fn row(&self, r: usize) -> Result<Vec<f32>, GateError> {
+            let mut v = vec![0.0f32; self.k];
+            let at = r * self.row_bytes;
+            let row = self.bytes.get(at..at + self.row_bytes);
+            dequant_row(self.ty, row.ok_or("a row past the matrix")?, &mut v)?;
+            Ok(v)
+        }
+
+        /// Every row against `x` in f64 over the dequantized values, split over the host's cores.
+        fn apply(&self, x: &[f64]) -> Result<Vec<f64>, GateError> {
+            let mut y = vec![0.0f64; self.bytes.len() / self.row_bytes];
+            let lanes = std::thread::available_parallelism().map_or(1, |p| p.get());
+            let chunk = y.len().div_ceil(lanes).max(1);
+            std::thread::scope(|s| {
+                let lane = |part: &mut [f64], rows: &[u8]| -> Result<(), QuantError> {
+                    let mut w = vec![0.0f32; self.k];
+                    for (o, row) in part.iter_mut().zip(rows.chunks(self.row_bytes)) {
+                        dequant_row(self.ty, row, &mut w)?;
+                        *o = w.iter().zip(x).map(|(&w, x)| f64::from(w) * x).sum();
+                    }
+                    Ok(())
+                };
+                let lanes: Vec<_> = y
+                    .chunks_mut(chunk)
+                    .zip(self.bytes.chunks(chunk * self.row_bytes))
+                    .map(|(part, rows)| s.spawn(move || lane(part, rows)))
+                    .collect();
+                lanes
+                    .into_iter()
+                    .try_for_each(|l| -> Result<(), GateError> {
+                        Ok(l.join().map_err(|_| "a lane of the rows panicked")??)
+                    })
+            })?;
+            Ok(y)
+        }
+    }
+
+    /// The target's head on the host, as the draft's projection reads it.
+    enum HostHead<'a> {
+        /// Q8_0 planes over the f32 row.
+        F32(HostQ8<'a>),
+        /// The file's rows over the row's q8_1 blocks of 128 values.
+        Q8x128(HostRows<'a>),
+    }
+
+    impl<'a> HostHead<'a> {
+        fn open(file: &'a Split) -> Result<HostHead<'a>, GateError> {
+            const HEAD: &str = "output.weight";
+            let ty = output_ty(file)?;
+            if ty == GgmlType::Q8_0 {
+                return Ok(HostHead::F32(HostQ8::open(file, HEAD)?));
+            }
+            if site_rel(ty, Arm::Gemv).is_none_or(|r| r.ours == 0.0) {
+                return Err(
+                    format!("{HEAD} is {ty}: no launch of the head reads q8_1 rows").into(),
+                );
+            }
+            Ok(HostHead::Q8x128(HostRows::open(file, HEAD)?))
+        }
+
+        /// Our logits `ours` of the row `x` against the head's in f64: the distance and its bound.
+        ///
+        /// Over the f32 row it is [`dot_pin`]'s, the bound `γ(dot_depth)` of the absolute sums. A
+        /// launch over q8_1 blocks is held to the f64 dots of the dequantized rows with the values
+        /// its own quantizer makes of `x` ([`q8_1_exact`]) at the `_sel` kernels' [`KERNEL_BAND`],
+        /// `max|ours − y| / max|y|`: a row's minimums cancel against its scaled codes, so the
+        /// absolute sums of its values bound no rounding of the two.
+        fn distance(&self, x: &[f32], ours: &[f32]) -> Result<(f64, f64), GateError> {
+            match self {
+                HostHead::F32(h) => {
+                    let x: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+                    let (y, abs) = h.apply_abs(&x, 0..h.rows);
+                    let (d, a) = dot_pin(ours, &y, &abs);
+                    Ok((d, gamma(dot_depth(HIDDEN)) * a))
+                }
+                HostHead::Q8x128(h) => {
+                    let y = h.apply(&q8_1_exact(x))?;
+                    Ok((max_rel(ours, &y), f64::from(KERNEL_BAND)))
+                }
+            }
+        }
+    }
+
     /// PIN(2026-09-30): the rounding path of one output of the q8f32 Q8_0
     /// dot over `k` values (`q8_0_lane_partial_1col`, which the gemv, the
     /// token-major mcol gemv and the selecting gemv all run): a lane's `k/32`
@@ -930,14 +1100,14 @@ mod gate {
     /// The draft layer's weights the node-local pins read, the target's
     /// embedding and head, and the model's norm epsilon.
     struct Host<'a> {
-        embd: HostQ8<'a>,
+        embd: HostRows<'a>,
         enorm: Vec<f32>,
         hnorm: Vec<f32>,
         eh: HostQ8<'a>,
         out: HostQ8<'a>,
         down_e: HostQ8<'a>,
         down_s: HostQ8<'a>,
-        head: HostQ8<'a>,
+        head: HostHead<'a>,
         attn: HostSite,
         ffn: HostSite,
         head_site: HostSite,
@@ -957,14 +1127,14 @@ mod gate {
                 )
             };
             Ok(Host {
-                embd: HostQ8::open(file, "token_embd.weight")?,
+                embd: HostRows::open(file, "token_embd.weight")?,
                 enorm: f("nextn.enorm", HIDDEN)?,
                 hnorm: f("nextn.hnorm", WIDE)?,
                 eh: o("nextn.eh_proj")?,
                 out: o("attn_output")?,
                 down_e: o("ffn_down_exps")?,
                 down_s: o("ffn_down_shexp")?,
-                head: HostQ8::open(file, "output.weight")?,
+                head: HostHead::open(file)?,
                 attn: HostSite::open(draft, "hc_attn", true)?,
                 ffn: HostSite::open(draft, "hc_ffn", true)?,
                 head_site: HostSite::open(draft, "nextn.hc_head", false)?,
@@ -1206,7 +1376,7 @@ mod gate {
         t: usize,
         l_out: &[f32],
         p: &mut Pins,
-    ) {
+    ) -> Result<(), GateError> {
         let label = || format!("{} row {at}", g.label());
         let node = |n: MtpNode| {
             let wd = n.width();
@@ -1216,7 +1386,7 @@ mod gate {
 
         // eh_proj: the pack `[e·r_e·enorm | h_s·r_h·hnorm_s]` a stream, then
         // the projection of its 5,120 values.
-        let e = h.embd.row(g.tokens[at] as usize);
+        let e = h.embd.row(g.tokens[at] as usize)?;
         let hid = &g.states[at * WIDE..(at + 1) * WIDE];
         let inv_rms = |v: &[f32]| {
             1.0 / (v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / v.len() as f64
@@ -1330,15 +1500,21 @@ mod gate {
             mix_band(),
             &label,
         );
+        Ok(())
     }
 
     /// The logits pin of one head row: our logits `ours` against the full
-    /// head's projection of our `HeadIn` row `x`.
-    fn pin_logits(h: &Host<'_>, x: &[f32], ours: &[f32], p: &mut Pin, label: &dyn Fn() -> String) {
-        let x: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
-        let (y, abs) = h.head.apply_abs(&x, 0..h.head.rows);
-        let (d, a) = dot_pin(ours, &y, &abs);
-        p.hold(d, gamma(dot_depth(HIDDEN)) * a, label);
+    /// head's projection of our `HeadIn` row `x` ([`HostHead::distance`]).
+    fn pin_logits(
+        h: &Host<'_>,
+        x: &[f32],
+        ours: &[f32],
+        p: &mut Pin,
+        label: &dyn Fn() -> String,
+    ) -> Result<(), GateError> {
+        let (d, bound) = h.head.distance(x, ours)?;
+        p.hold(d, bound, label);
+        Ok(())
     }
 
     /// The worst of each clause over the replay, and the counts.
@@ -1506,7 +1682,7 @@ mod gate {
                     );
                 }
                 let l_out = &w.l_out[t * WIDE..(t + 1) * WIDE];
-                pin_row(host, g, at, &taps, t, l_out, &mut r.pins);
+                pin_row(host, g, at, &taps, t, l_out, &mut r.pins)?;
                 if vs_ik && !*flipped_t {
                     r.l_out_held += 1;
                     let d = rel(l_out, &g.l_out[span]);
@@ -1550,7 +1726,7 @@ mod gate {
                 let head_in = &taps.nodes[node_at(MtpNode::HeadIn)].1[c * HIDDEN..(c + 1) * HIDDEN];
                 pin_logits(host, head_in, &ours, &mut r.pins.logits, &|| {
                     format!("{} row {o}", g.label())
-                });
+                })?;
                 if !vs_ik {
                     continue;
                 }
@@ -1609,6 +1785,67 @@ mod gate {
         Ok(())
     }
 
+    /// The type the target `file` stores its `output` in.
+    fn output_ty(file: &Split) -> Result<GgmlType, GateError> {
+        let (_, t) = file
+            .find("output.weight")
+            .ok_or("no tensor output.weight")?;
+        Ok(t.ty)
+    }
+
+    /// The type of a head no row-list launch reads, for [`list_refused`].
+    const NO_LIST: GgmlType = GgmlType::Q3_K;
+
+    /// The header of `target` with its `output` stored as `ty`, holding no tensor's bytes.
+    fn output_as(target: &Split, ty: GgmlType) -> Result<Split, GateError> {
+        let mut decls = Vec::new();
+        for (_, t) in target.iter_tensors() {
+            let (ty, nbytes) = if t.name == "output.weight" {
+                let rows: u64 = t.dims[1..].iter().product();
+                (
+                    ty,
+                    rows * row_bytes(ty, usize::try_from(t.dims[0])?)? as u64,
+                )
+            } else {
+                (t.ty, t.nbytes)
+            };
+            decls.push(gguf::write::TensorDecl {
+                name: t.name.clone(),
+                dims: t.dims.clone(),
+                type_id: ty.as_u32(),
+                nbytes,
+            });
+        }
+        let layout = gguf::write::Layout::new(target.keys(), decls)?;
+        let path = target.shard_path(0).ok_or("no first shard")?.to_owned();
+        Ok(Split::header_only(path, &layout)?)
+    }
+
+    /// (r) over an `output` no row-list launch reads, `target`'s header with a [`NO_LIST`] one: a list
+    /// handed to the draft's read is refused naming the matrix, its type and the setting that reads
+    /// it, and the unset head is the full one ([`unset_head`]).
+    fn list_refused(
+        (target, draft): (&Split, &Split),
+        inputs: &PlanInputs,
+        list: HeadSet,
+    ) -> Result<bool, GateError> {
+        let target = output_as(target, NO_LIST)?;
+        let told = MtpInputs::read(draft, &target, inputs, list)
+            .err()
+            .map_or("read".to_string(), |e| e.to_string());
+        let named = [
+            format!("output.weight: is {NO_LIST}"),
+            "no row-list launch".into(),
+            "BLOOMERY_MTP_HEAD_ROWS=full".into(),
+        ];
+        let refused = named.iter().all(|w| told.contains(w.as_str()));
+        println!(
+            "(r) a row list over a {NO_LIST} output: {told} {}",
+            verdict(refused)
+        );
+        Ok(unset_head("(r)", &target, inputs.spec.vocab)? && refused)
+    }
+
     /// (r): the list head against the full head over the rows of `g`'s last
     /// run, as one walk of all of them (the m-column entry) and as one walk
     /// of its last row (the one-column entry).
@@ -1625,54 +1862,235 @@ mod gate {
             });
             let full = walk(m, feed, DraftHead::Full, WalkMode::Eager)?;
             let list = walk(m, feed, DraftHead::Rows, WalkMode::Eager)?;
-            let mut ok = list.rows == ids.len();
-            let mut differ = 0usize;
-            let (mut p_worst, mut p_bad) = (0.0f64, 0usize);
-            for c in 0..rows {
-                let lc = column(&list.logits, rows, c);
-                let fc = column(&full.logits, rows, c);
-                differ += lc
-                    .iter()
-                    .zip(ids)
-                    .filter(|&(v, &id)| v.to_bits() != fc[id as usize].to_bits())
-                    .count();
-                let (top, _) = top2(&lc);
-                let token_ok = list.draft.tokens[c] == ids[top];
-                ok &= token_ok;
-                if !token_ok {
-                    println!(
-                        "(r) row {c}: the list head names {}, its argmax row {top} is id {} FAIL",
-                        list.draft.tokens[c], ids[top]
-                    );
-                }
-                for (w, v) in [(&list, &lc), (&full, &fc)] {
-                    let want = p_max(v);
-                    let e = (f64::from(w.draft.p[c]) - want).abs() / want;
-                    p_worst = p_worst.max(e / p_bound(v.len()));
-                    if e > p_bound(v.len()) {
-                        p_bad += 1;
-                        println!(
-                            "(r) row {c}: p {} against the host's {want:.9} over {} rows, {e:.3e} \
-                             past {:.3e} FAIL",
-                            w.draft.p[c],
-                            v.len(),
-                            p_bound(v.len())
-                        );
-                    }
-                }
-            }
-            ok &= differ == 0 && p_bad == 0;
-            println!(
-                "(r) a walk of {rows} rows of {} ({}): list logits = the full head's rows of their \
-                 ids, {differ} differ; tokens mapped; p within its bound (worst {p_worst:.2} of it) \
-                 {}",
-                g.label(),
-                list.rows,
-                verdict(ok)
+            all &= listed(
+                "(r)",
+                &format!("of {}", g.label()),
+                (&list, &full),
+                rows,
+                ids,
             );
-            all &= ok;
         }
         Ok(all)
+    }
+
+    /// A walk of `rows` rows over the list `ids` against the full head's walk of the same rows: each
+    /// logit the full head's of its row's id bit for bit, each token the id of the list's largest, each
+    /// probability within its bound. `at` is the clause, `what` the rows.
+    fn listed(
+        at: &str,
+        what: &str,
+        (list, full): (&Walk, &Walk),
+        rows: usize,
+        ids: &[u32],
+    ) -> bool {
+        let mut ok = list.rows == ids.len();
+        let mut differ = 0usize;
+        let (mut p_worst, mut p_bad) = (0.0f64, 0usize);
+        for c in 0..rows {
+            let lc = column(&list.logits, rows, c);
+            let fc = column(&full.logits, rows, c);
+            differ += lc
+                .iter()
+                .zip(ids)
+                .filter(|&(v, &id)| v.to_bits() != fc[id as usize].to_bits())
+                .count();
+            let (top, _) = top2(&lc);
+            let token_ok = list.draft.tokens.get(c) == ids.get(top);
+            ok &= token_ok;
+            if !token_ok {
+                println!(
+                    "{at} row {c}: the list head names {:?}, its argmax row {top} is id {:?} FAIL",
+                    list.draft.tokens.get(c),
+                    ids.get(top)
+                );
+            }
+            for (w, v) in [(list, &lc), (full, &fc)] {
+                let want = p_max(v);
+                let e = (f64::from(w.draft.p[c]) - want).abs() / want;
+                p_worst = p_worst.max(e / p_bound(v.len()));
+                if e > p_bound(v.len()) {
+                    p_bad += 1;
+                    println!(
+                        "{at} row {c}: p {} against the host's {want:.9} over {} rows, {e:.3e} \
+                         past {:.3e} FAIL",
+                        w.draft.p[c],
+                        v.len(),
+                        p_bound(v.len())
+                    );
+                }
+            }
+        }
+        ok &= differ == 0 && p_bad == 0;
+        println!(
+            "{at} a walk of {rows} rows {what} ({}): list logits = the full head's rows of their \
+             ids, {differ} differ; tokens mapped; p within its bound (worst {p_worst:.2} of it) {}",
+            list.rows,
+            verdict(ok)
+        );
+        ok
+    }
+
+    /// The ids list `i` of the live head scores, its tail with them, as the card's map holds them.
+    fn map_of(m: &Qwen38Model, i: usize) -> Result<Vec<u32>, GateError> {
+        let d = m.body("lists")?.mtp().ok_or("the load opened no draft")?;
+        let (map, _) = d.head_map().ok_or("the load opened no row list")?;
+        let span = d.head_spans().get(i).ok_or("the head has no such list")?;
+        Ok(map.to_host_vec(m.gpu().stream())?[span.clone()].to_vec())
+    }
+
+    /// (ls) (module doc). The lists are every sixth id, led by it, and every third: an id 3 mod 6 is
+    /// the longer list's alone, one 1 mod 3 neither's. Mutants: a walk that copies no tail (the card's
+    /// map lacks the ids taken), a slot exchange that leaves the text (the other slot starts on the
+    /// longer list), a round of the first block's list (the switched slot's probabilities are the
+    /// leading list's), a rule that never comes back.
+    fn list_switch(inputs: &PlanInputs, ub: usize) -> Result<bool, GateError> {
+        use runtime::reach::{Rows, TAIL};
+        const AT: &str = "(ls)";
+        let (file, draft_file) = (open_target()?, open_draft()?);
+        let every = |k: u32, n: u32| (0..n).map(|i| i * k).collect::<Vec<u32>>();
+        let (lead, longer) = (every(6, LIST_ROWS), every(3, 2 * LIST_ROWS));
+        let lens = [lead.len() + TAIL, longer.len() + TAIL];
+        let rows = HeadSet::List {
+            ids: longer.into(),
+            digest: vocab_sha256(&file)?,
+            lead: Some(lead.into()),
+        };
+        let mtp = MtpInputs::read(&draft_file, &file, inputs, rows)?;
+        let machine = machine(card()?, inputs.stack(), u64::try_from(ub)?);
+        let plan = inputs.plan_mtp_with_slots(
+            &machine,
+            (CTX, u64::try_from(ub)?),
+            &plan_levers(mtp.card_bytes_of(CTX, 2)?)?,
+            &mtp,
+            Experts::Host,
+            2,
+        )?;
+        let host = cfg().host;
+        let mut m =
+            Body38::open_placed_mtp_slots(file, &plan, inputs, 0, host, ub, &draft_file, &mtp, 2)?;
+        m.add_slots(2)?;
+        let zeros = vec![0.0f32; MTP_ROWS * WIDE];
+        let feed = |tokens: &'static [u32], pos0: u32| Feed {
+            tokens,
+            pos0,
+            hidden: Hidden::Host(&zeros[..tokens.len() * WIDE]),
+            media: None,
+        };
+        // The ids of one text, a run a walk: what it is, the run, the list stated after it, and
+        // the ids each list lacked until it, which its tail holds from there.
+        type Run = (&'static str, &'static [u32], usize, [&'static [u32]; 2]);
+        static MORE: [u32; 8] = [
+            100_001, 100_004, 100_007, 100_010, 100_013, 100_016, 100_019, 100_022,
+        ];
+        static LEADS: [u32; 8] = [6, 12, 18, 24, 30, 36, 42, 48];
+        static LONGS: [u32; 8] = [
+            150_003, 150_009, 150_015, 150_021, 150_027, 150_033, 150_039, 150_045,
+        ];
+        static NONES: [u32; 8] = [
+            200_002, 200_005, 200_008, 200_011, 200_014, 200_017, 200_020, 200_023,
+        ];
+        let text: [Run; 5] = [
+            ("in both lists", &LEADS[..4], 0, [&[], &[]]),
+            (
+                "seven the leading list lacks",
+                &LONGS[..7],
+                0,
+                [&LONGS[..7], &[]],
+            ),
+            ("an eighth", &LONGS[7..], 1, [&LONGS, &[]]),
+            ("eight both lack", &NONES, 1, [&NONES, &NONES]),
+            ("one it has by now", &LONGS[..1], 1, [&LONGS, &NONES]),
+        ];
+        let mut ok = true;
+        let now = |m: &Qwen38Model| -> Result<Rows, GateError> {
+            let d = m.body("lists")?.mtp().ok_or("the load opened no draft")?;
+            Ok(d.head_now())
+        };
+        let state = |what: &str, got: Rows, want: usize| {
+            let same = got == Rows::List(want);
+            println!("{AT} {what}: {got:?}, want list {want} {}", verdict(same));
+            same
+        };
+        ok &= state("a text of nothing", now(&m)?, 0);
+        let mut pos = 0;
+        for (what, ids, want, lacked) in text {
+            let f = feed(ids, pos);
+            let list = walk(&mut m, DraftFeed::Rows(f), DraftHead::Rows, WalkMode::Eager)?;
+            ok &= state(what, now(&m)?, want);
+            let map = map_of(&m, want)?;
+            let full = walk(&mut m, DraftFeed::Rows(f), DraftHead::Full, WalkMode::Eager)?;
+            ok &= map.len() == lens[want];
+            ok &= listed(AT, what, (&list, &full), ids.len(), &map);
+            for (i, lacked) in lacked.iter().enumerate() {
+                let map = map_of(&m, i)?;
+                let held = lacked.iter().all(|id| map[map.len() - TAIL..].contains(id));
+                println!(
+                    "{AT} {what}: list {i}'s tail holds the {} ids it lacked {}",
+                    lacked.len(),
+                    verdict(held)
+                );
+                ok &= held;
+            }
+            pos += u32::try_from(ids.len())?;
+        }
+        // The switched text's chain alone, then in a round beside a text of the leading list.
+        let last = feed(&LONGS[..1], pos - 1);
+        let chain = |m: &mut Qwen38Model, f: Feed<'_, TargetRows>, mode| {
+            m.mtp_chain(DraftFeed::Rows(f), 1, DraftHead::Rows, mode)
+        };
+        let bits = |p: &Proposal| (p.tokens.clone(), p.p.iter().map(|p| p.to_bits()).collect());
+        let same = |a: &Proposal, b: &Proposal| -> bool {
+            let (a, b): ((_, Vec<u32>), (_, Vec<u32>)) = (bits(a), bits(b));
+            a == b
+        };
+        let alone = chain(&mut m, last, WalkMode::Eager)?;
+        let captured = chain(&mut m, last, WalkMode::Graph)?;
+        m.select_slot(1)?;
+        ok &= state("the other slot", now(&m)?, 0);
+        let first = feed(&LEADS[..1], 0);
+        let other = chain(&mut m, first, WalkMode::Eager)?;
+        let other_captured = chain(&mut m, first, WalkMode::Graph)?;
+        m.select_slot(0)?;
+        ok &= state("the first slot again", now(&m)?, 1);
+        let captures = same(&alone, &captured) && same(&other, &other_captured);
+        println!(
+            "{AT} a captured chain on either list = the eager one {}",
+            verdict(captures)
+        );
+        let round = m.draft_chain_slots(
+            &[(1, first, 1), (0, last, 1)],
+            DraftHead::Rows,
+            WalkMode::Eager,
+        )?;
+        let (wide, kept) = (!same(&round[0], &other), same(&round[1], &alone));
+        println!(
+            "{AT} a round of both slots: the switched one's proposal its chain's alone {kept}, the \
+             other's over the longer list {wide} {}",
+            verdict(kept && wide)
+        );
+        ok &= captures && wide && kept;
+        // Back: the sixteen ids it lacked end one id before the last, so seven of them are among the
+        // last 64 after 56 more ids, and fifteen after 48.
+        let store = |m: &mut Qwen38Model, ids: &'static [u32], at: u32| {
+            m.mtp_walk(
+                DraftFeed::Rows(feed(ids, at)),
+                DraftHead::Rows,
+                WalkMode::Store,
+            )
+        };
+        for n in [0, 8, 16, 24, 32, 40, 48] {
+            ok &= state(&format!("{n} ids of the leading list"), now(&m)?, 1);
+            store(&mut m, &LEADS, pos + n)?;
+        }
+        pos += 56;
+        ok &= state("56 ids of the leading list", now(&m)?, 0);
+        store(&mut m, &NONES, pos)?;
+        ok &= state("eight ids its tail holds", now(&m)?, 0);
+        store(&mut m, &MORE, pos + 8)?;
+        ok &= state("eight new ones", now(&m)?, 1);
+        m.reset()?;
+        ok &= state("a reset", now(&m)?, 0);
+        Ok(ok)
     }
 
     /// The word a fixture clause prints for its outcome where it holds the rows off every flip:
@@ -1970,7 +2388,7 @@ mod gate {
                 hidden: Hidden::Host(&ours),
                 media: None,
             }),
-            DraftHead::Rows,
+            scored(),
             WalkMode::Eager,
         );
         let place = walk(
@@ -1984,7 +2402,7 @@ mod gate {
                 },
                 media: None,
             }),
-            DraftHead::Rows,
+            scored(),
             WalkMode::Eager,
         );
         let same = match (&host, &place) {
@@ -2015,7 +2433,7 @@ mod gate {
             })
         };
         let mut shapes: Vec<(usize, DraftHead)> =
-            (1..=MTP_GRAPH_ROWS).map(|k| (k, DraftHead::Rows)).collect();
+            (1..=MTP_GRAPH_ROWS).map(|k| (k, scored())).collect();
         shapes.push((1, DraftHead::Full));
         for (k, head) in shapes {
             let e = walk(m, rows_of(k), head, WalkMode::Eager)?;
@@ -2030,17 +2448,17 @@ mod gate {
         }
         let pos1 = g.pos[0] + 1;
         let own = |p: u32| DraftFeed::Own { pos0: p };
-        let x = walk(m, rows_of(1), DraftHead::Rows, WalkMode::Eager)?;
+        let x = walk(m, rows_of(1), scored(), WalkMode::Eager)?;
         let own_e = [
-            walk(m, own(pos1), DraftHead::Rows, WalkMode::Eager)?,
-            walk(m, own(pos1 + 1), DraftHead::Rows, WalkMode::Eager)?,
+            walk(m, own(pos1), scored(), WalkMode::Eager)?,
+            walk(m, own(pos1 + 1), scored(), WalkMode::Eager)?,
         ];
-        walk(m, rows_of(1), DraftHead::Rows, WalkMode::Eager)?;
+        walk(m, rows_of(1), scored(), WalkMode::Eager)?;
         let own_g = [
-            walk(m, own(pos1), DraftHead::Rows, WalkMode::Graph)?,
-            walk(m, own(pos1 + 1), DraftHead::Rows, WalkMode::Graph)?,
+            walk(m, own(pos1), scored(), WalkMode::Graph)?,
+            walk(m, own(pos1 + 1), scored(), WalkMode::Graph)?,
         ];
-        walk(m, rows_of(1), DraftHead::Rows, WalkMode::Eager)?;
+        walk(m, rows_of(1), scored(), WalkMode::Eager)?;
         let host = walk(
             m,
             DraftFeed::Rows(Feed {
@@ -2049,7 +2467,7 @@ mod gate {
                 hidden: Hidden::Host(&x.l_out),
                 media: None,
             }),
-            DraftHead::Rows,
+            scored(),
             WalkMode::Eager,
         )?;
         let chain_ok = same_bits(&own_e[0], &own_g[0]) && same_bits(&own_e[1], &own_g[1]);
@@ -2061,55 +2479,81 @@ mod gate {
             verdict(chain_ok),
             verdict(host_ok)
         );
-        // A window's chain — a refresh of two rows, then two own walks, one
-        // readback — against the same walks one by one: each walk's last id
-        // and probability, bit for bit.
-        let chain = m.mtp_chain(rows_of(2), 2, DraftHead::Rows, WalkMode::Graph)?;
-        let one = [
-            walk(m, rows_of(2), DraftHead::Rows, WalkMode::Eager)?,
-            walk(m, own(g.pos[0] + 2), DraftHead::Rows, WalkMode::Eager)?,
-            walk(m, own(g.pos[0] + 3), DraftHead::Rows, WalkMode::Eager)?,
-        ];
-        let want: Vec<(u32, u32)> = one
-            .iter()
-            .map(|w| {
-                let last = w.draft.tokens.len() - 1;
-                (w.draft.tokens[last], w.draft.p[last].to_bits())
-            })
-            .collect();
-        let got: Vec<(u32, u32)> = chain
-            .tokens
-            .iter()
-            .zip(&chain.p)
-            .map(|(&t, p)| (t, p.to_bits()))
-            .collect();
-        let chain_walks = got == want;
-        ok &= chain_walks;
-        println!(
-            "(g) a chain of two rows and two own walks = its walks one by one: ids {:?} {}",
-            chain.tokens,
-            verdict(chain_walks)
-        );
+        // A window's chain — a refresh, then two own walks, one readback —
+        // against the same walks one by one: each walk's last id and
+        // probability, bit for bit. The chain's refresh computes its last row
+        // alone past the append, the walk beside it every row. Then a chain
+        // of the refresh alone, whose last walk is that row's: its streams and
+        // logits are the last row's of the walk.
+        for k in 1..=MTP_GRAPH_ROWS {
+            let after = g.pos[0] + u32::try_from(k)?;
+            for mode in [WalkMode::Graph, WalkMode::Eager] {
+                let chain = m.mtp_chain(rows_of(k), 2, scored(), mode)?;
+                let one = [
+                    walk(m, rows_of(k), scored(), WalkMode::Eager)?,
+                    walk(m, own(after), scored(), WalkMode::Eager)?,
+                    walk(m, own(after + 1), scored(), WalkMode::Eager)?,
+                ];
+                let want: Vec<(u32, u32)> = one
+                    .iter()
+                    .map(|w| {
+                        let last = w.draft.tokens.len() - 1;
+                        (w.draft.tokens[last], w.draft.p[last].to_bits())
+                    })
+                    .collect();
+                let got: Vec<(u32, u32)> = chain
+                    .tokens
+                    .iter()
+                    .zip(&chain.p)
+                    .map(|(&t, p)| (t, p.to_bits()))
+                    .collect();
+                let chain_walks = got == want;
+                m.mtp_chain(rows_of(k), 0, scored(), mode)?;
+                let (l_out, (logits, _)) = (m.mtp_l_out()?, m.mtp_logits()?);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                let row: Vec<f32> = (one[0].logits.iter().skip(k - 1).step_by(k))
+                    .copied()
+                    .collect();
+                let last_row = bits(&l_out) == bits(&one[0].l_out[(k - 1) * WIDE..])
+                    && bits(&logits) == bits(&row);
+                ok &= chain_walks && last_row;
+                println!(
+                    "(g) a chain of {k} rows and two own walks, {mode:?} = its walks one by one: \
+                     ids {:?} {}; its refresh's one row of streams and logits = the walk's last {}",
+                    chain.tokens,
+                    verdict(chain_walks),
+                    verdict(last_row)
+                );
+            }
+        }
         let nodes = m
             .body("graphs")?
             .mtp()
             .map(|d| d.graph_nodes())
             .unwrap_or_default();
-        for (rows, own, head, n) in &nodes {
-            let want = GRAPH_NODES.get(rows - 1).copied().unwrap_or(0);
+        let output = output_ty(&open_target()?)?;
+        for (rows, own, head, out, n) in &nodes {
+            let read = if *out == RowsOut::Last { 1 } else { *rows };
+            let want = GRAPH_NODES
+                .get(rows - 1)
+                .map_or(0, |n| n + head_nodes(output, *head, read));
             let fits = *n == want;
             ok &= fits;
             println!(
-                "(g) capture rows={rows} own={own} head={head:?}: {n} nodes (want {want}) {}",
+                "(g) capture rows={rows} own={own} head={head:?} out={out:?}: {n} nodes (want {want}) {}",
                 verdict(fits)
             );
         }
-        let all = nodes.len() == MTP_GRAPH_ROWS + 2;
+        // The opened head's walks of 1 to `MTP_GRAPH_ROWS` rows and its own walk, the chains' of 2 rows
+        // and more, and beside a list the full head's walk of one row.
+        let last = nodes.iter().filter(|n| n.3 == RowsOut::Last).count();
+        ok &= last == MTP_GRAPH_ROWS - 1;
+        let want = 2 * MTP_GRAPH_ROWS + usize::from(scored() != DraftHead::Full);
+        let all = nodes.len() == want;
         ok &= all;
         println!(
-            "(g) {} captures (want {}) {}",
+            "(g) {} captures (want {want}) {}",
             nodes.len(),
-            MTP_GRAPH_ROWS + 2,
             verdict(all)
         );
         Ok(ok)
@@ -2140,7 +2584,7 @@ mod gate {
                 media: None,
             })
         };
-        let (h, e) = (DraftHead::Rows, WalkMode::Eager);
+        let (h, e) = (scored(), WalkMode::Eager);
         let mut ok = true;
         ok &= refused("no rows", m.mtp_draft(feed(0, 0), h, e), "a walk of 0 rows");
         ok &= refused(
@@ -2334,7 +2778,7 @@ mod gate {
                 hidden: Hidden::Host(&zeros[..warm_rows * WIDE]),
                 media: None,
             }),
-            DraftHead::Rows,
+            scored(),
             WalkMode::Store,
         )?;
         m.mtp_walk(
@@ -2344,7 +2788,7 @@ mod gate {
                 hidden: Hidden::Host(&zeros[..WIDE]),
                 media: None,
             }),
-            DraftHead::Rows,
+            scored(),
             WalkMode::Store,
         )?;
         fn feed(tokens: &[u32], pos0: u32, at: usize) -> DraftFeed<'_, TargetRows> {
@@ -2358,7 +2802,7 @@ mod gate {
                 media: None,
             })
         }
-        let (h, e) = (DraftHead::Rows, WalkMode::Eager);
+        let (h, e) = (scored(), WalkMode::Eager);
         let mut ok = refused(
             "the Pass arena's rows read as the position before their first",
             m.mtp_draft(feed(&prompt[..1], first, 0), h, e),
@@ -2419,7 +2863,7 @@ mod gate {
     fn completed_rows(m: &mut Qwen38Model, prompt: &[u32]) -> Result<bool, GateError> {
         let ids = &prompt[..4];
         let zeros = vec![0.0; 5 * WIDE];
-        let (h, e) = (DraftHead::Rows, WalkMode::Eager);
+        let (h, e) = (scored(), WalkMode::Eager);
         let feed = |walk, first, pos0| {
             DraftFeed::Rows(Feed {
                 tokens: &ids[..1],
@@ -2507,7 +2951,7 @@ mod gate {
         const REFRESH: &str = "Rows refresh required";
         m.add_slots(2)?;
         let zeros = vec![0.0; WIDE];
-        let (h, e) = (DraftHead::Rows, WalkMode::Eager);
+        let (h, e) = (scored(), WalkMode::Eager);
         let refresh = |m: &mut Qwen38Model, token| {
             m.mtp_walk(
                 DraftFeed::Rows(Feed {
@@ -2658,7 +3102,7 @@ mod gate {
                         hidden: Hidden::Host(&hidden[from * WIDE..(from + tokens.len()) * WIDE]),
                         media: None,
                     }),
-                    DraftHead::Rows,
+                    scored(),
                     WalkMode::Store,
                 )?;
             }
@@ -2765,6 +3209,7 @@ mod gate {
             HeadSet::List {
                 ids: (0..64).collect::<Vec<_>>().into(),
                 digest: vocab_sha256(&f.header)?,
+                lead: None,
             },
         )?;
         let census = bloomery_gpu::census()?;
@@ -2864,6 +3309,7 @@ mod gate {
             HeadSet::List {
                 ids: (0..64).collect::<Vec<_>>().into(),
                 digest: vocab_sha256(&file)?,
+                lead: None,
             },
         )?;
         let (cut, at, ctx) = (
@@ -2977,14 +3423,14 @@ mod gate {
                     media: None,
                 };
                 if entry == "slots" {
-                    m.draft_store_slots(&[(0, feed)], DraftHead::Rows)?;
+                    m.draft_store_slots(&[(0, feed)], scored())?;
                 } else {
                     let mode = match entry {
                         "eager" => WalkMode::Eager,
                         "graph" => WalkMode::Graph,
                         _ => WalkMode::Store,
                     };
-                    m.mtp_walk(DraftFeed::Rows(feed), DraftHead::Rows, mode)?;
+                    m.mtp_walk(DraftFeed::Rows(feed), scored(), mode)?;
                 }
                 let rewritten = store_of(&m, at)?;
                 assert!(
@@ -3556,7 +4002,7 @@ mod gate {
                 hidden: Hidden::Host(&zeros[..WIDE]),
                 media: None,
             }),
-            DraftHead::Rows,
+            scored(),
             WalkMode::Store,
         )?;
         ok &= w_ok;
@@ -3572,7 +4018,7 @@ mod gate {
                     },
                     media: None,
                 }),
-                DraftHead::Rows,
+                scored(),
                 WalkMode::Eager,
             ),
             &format!(
@@ -3650,7 +4096,7 @@ mod gate {
                 },
                 media: None,
             }),
-            DraftHead::Rows,
+            scored(),
             WalkMode::Eager,
         );
         Ok(match r {
@@ -4100,7 +4546,7 @@ mod gate {
                     hidden: Hidden::Host(&zeros[..run.len() * WIDE]),
                     media: None,
                 }),
-                DraftHead::Rows,
+                scored(),
                 WalkMode::Store,
             )?;
         }
@@ -4180,7 +4626,7 @@ mod gate {
                         hidden: Hidden::Host(&hidden[at * WIDE..end * WIDE]),
                         media: None,
                     }),
-                    DraftHead::Rows,
+                    scored(),
                     WalkMode::Store,
                 )?;
                 at = end;
@@ -4810,7 +5256,7 @@ mod gate {
             };
             m.prompt38_with(prompt, path, Some(&mut sink))?;
         }
-        let (h, e) = (DraftHead::Rows, WalkMode::Eager);
+        let (h, e) = (scored(), WalkMode::Eager);
         let zeros = vec![0.0f32; WIDE];
         // Position 0 beside a zero row, then each unit's rows from its second
         // position on, each beside the hidden row of the position before it,
@@ -5594,37 +6040,34 @@ mod gate {
         Ok((m, ok))
     }
 
-    /// A Q8_0 weight's two planes' device addresses.
     /// The addresses a borrowed matrix's form holds: a Q8_0 weight's two
-    /// planes, a Q6_K one's word plane and a zero.
+    /// planes, a K-quant one's word plane and a zero.
     fn planes(dw: Option<&DevWeight>) -> Option<[u64; 2]> {
         match dw {
             Some(DevWeight::Q8_0 { qs, d, .. }) => {
                 Some([qs.buf().cu_deviceptr(), d.buf().cu_deviceptr()])
             }
-            Some(DevWeight::KQuant {
-                ty: GgmlType::Q6_K,
-                w,
-                ..
-            }) => Some([w.buf().cu_deviceptr(), 0]),
+            Some(DevWeight::KQuant { w, .. }) => Some([w.buf().cu_deviceptr(), 0]),
             _ => None,
         }
     }
 
     /// (d) the head's map holds one word a vocabulary id, its first `ids`
     /// and the rest 0: the head reads the list's rows of the target's
-    /// `output` through it, in place.
+    /// `output` through it, in place. A load of the full head holds no map.
     fn head_rows(m: &Qwen38Model, mtp: &Mtp38, ids: &[u32]) -> Result<bool, GateError> {
         let stream = m.gpu().stream();
+        if scored() == DraftHead::Full {
+            let none = mtp.head_map().is_none();
+            println!("(d) the full head holds no head map {}", verdict(none));
+            return Ok(none);
+        }
         let Some((map, n)) = mtp.head_map() else {
             println!("(d) the draft has no head map FAIL");
             return Ok(false);
         };
         let map = map.to_host_vec(stream)?;
-        let vocab = m.weights().get("output.weight").map_or(0, |dw| match dw {
-            DevWeight::Q8_0 { d, .. } => d.rows(),
-            _ => 0,
-        });
+        let vocab = m.weights().get("output.weight").map_or(0, DevWeight::rows);
         let ok = n == ids.len()
             && map.len() == vocab
             && map.get(..n) == Some(ids)
@@ -5815,29 +6258,88 @@ mod gate {
         Ok(ok)
     }
 
-    /// (u) the head a drafted load of this target picks with
-    /// `BLOOMERY_MTP_HEAD_ROWS` unset is the shipped list: its rows, its
-    /// first line naming the target tokenizer's digest, the pick's reason
-    /// `shipped`; `full` set is the full head.
-    fn shipped_head(file: &Split, vocab: u32) -> Result<bool, GateError> {
-        let want = vocab_sha256(file)?;
-        let first = SHIPPED.text.lines().next().unwrap_or_default();
-        let line_ok = first.contains(&format!(" rows={SHIPPED_ROWS} "))
-            && first.ends_with(&format!(" vocab_sha256={}", hex(&want)));
+    /// The head `BLOOMERY_MTP_HEAD_ROWS` unset picks over an `output` of type `ty` for a target of the
+    /// shipped list's tokenizer: the list's rows, `None` the full head, and the pick's reason. The
+    /// gate's own table, by type, so a rule that moves a type to another head is a red of (u).
+    fn unset_want(ty: GgmlType) -> Result<(Option<usize>, HeadWhy), GateError> {
+        Ok(match ty {
+            GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::BF16 => {
+                (Some(SHIPPED_ROWS), HeadWhy::Shipped)
+            }
+            GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::IQ4_XS => (Some(WIDE_ROWS), HeadWhy::Wide),
+            GgmlType::Q3_K | GgmlType::IQ3_S | GgmlType::NVFP4 => (None, HeadWhy::WholeOutput(ty)),
+            _ => {
+                return Err(format!("no unset head is stated for an output.weight of {ty}").into());
+            }
+        })
+    }
+
+    /// Whether the unset head over `file`'s `output` is the one [`unset_want`] states, its list the
+    /// shipped one's ids, or every id below [`WIDE_FROM`] and the shipped ones from there. `at` is the
+    /// clause.
+    fn unset_head(at: &str, file: &Split, vocab: u32) -> Result<bool, GateError> {
+        let ty = output_ty(file)?;
+        let (rows, why) = unset_want(ty)?;
+        let digest = vocab_sha256(file)?;
+        let ids_of = |text: &str| -> Result<Vec<u32>, std::num::ParseIntError> {
+            let lines = text.lines().filter(|l| !l.starts_with('#'));
+            lines.map(str::parse).collect()
+        };
+        let shipped = ids_of(SHIPPED.text)?;
+        let lead = match why {
+            HeadWhy::Shipped => Some(ids_of(LEAD.text)?),
+            _ => None,
+        };
+        if let Some(n) = lead.as_ref().map(Vec::len).filter(|&n| n != LEAD_ROWS) {
+            return Err(format!("the leading list has {n} rows, not {LEAD_ROWS}").into());
+        }
+        let ids: Vec<u32> = match why {
+            HeadWhy::Wide => (0..WIDE_FROM)
+                .chain(shipped.into_iter().filter(|&id| id >= WIDE_FROM))
+                .collect(),
+            _ => shipped,
+        };
+        let want = match rows {
+            Some(n) if n != ids.len() => {
+                return Err(format!("the shipped list makes {} rows, not {n}", ids.len()).into());
+            }
+            Some(_) => HeadSet::List {
+                ids: ids.into(),
+                digest,
+                lead: lead.map(Into::into),
+            },
+            None => HeadSet::Full,
+        };
         let pick = head_rows_of(None, file, vocab)?;
-        let rows_ok = matches!(&pick.rows, HeadSet::List { ids, digest }
-            if ids.len() == SHIPPED_ROWS && *digest == want);
-        let unset_ok = line_ok && rows_ok && pick.why == HeadWhy::Shipped;
+        let ok = pick.rows == want && pick.why == why;
         println!(
-            "(u) unset: head {} of {} rows from {} ({}); the list's first line {first:?}, the \
-             target's tokenizer {} {}",
+            "{at} unset over a {ty} output: head {} of {} rows led by {:?} from {} ({}), want {} \
+             rows from {} {}",
             pick.head_word(),
             pick.rows_of(vocab),
+            pick.lead_of(),
             pick.why.from_word(),
             pick.why,
-            hex(&want),
-            verdict(unset_ok)
+            rows.unwrap_or(vocab as usize),
+            why.from_word(),
+            verdict(ok)
         );
+        Ok(ok)
+    }
+
+    /// (u) the head a drafted load of this target picks with `BLOOMERY_MTP_HEAD_ROWS` unset is the one
+    /// its `output`'s type takes ([`unset_head`]), the shipped list's first line naming its rows and
+    /// the target tokenizer's digest; `full` set is the full head.
+    fn shipped_head(file: &Split, vocab: u32) -> Result<bool, GateError> {
+        let digest = hex(&vocab_sha256(file)?);
+        let first = SHIPPED.text.lines().next().unwrap_or_default();
+        let line_ok = first.contains(&format!(" rows={SHIPPED_ROWS} "))
+            && first.ends_with(&format!(" vocab_sha256={digest}"));
+        println!(
+            "(u) the list's first line {first:?}, the target's tokenizer {digest} {}",
+            verdict(line_ok)
+        );
+        let unset_ok = unset_head("(u)", file, vocab)? && line_ok;
         let full = head_rows_of(Some(bloomery_levers::MtpHead::Full), file, vocab)?;
         let full_ok = full.rows == HeadSet::Full && full.why == HeadWhy::SetFull;
         println!(
@@ -7558,14 +8060,28 @@ mod gate {
         let (file, draft) = (open_target()?, open_draft()?);
         let t = Instant::now();
         let inputs = PlanInputs::describe(&file)?;
+        let head = head_kind(&file, u32::try_from(HIDDEN)?, inputs.spec.vocab)?;
+        let own = match unset_want(output_ty(&file)?)?.0 {
+            Some(_) => DraftHead::Rows,
+            None => DraftHead::Full,
+        };
+        if SCORED.set(own).is_err() {
+            return Err("the run's head was read twice".into());
+        }
+        println!("the target's output reads as {head:?}: the draft's walks take the {own:?} head");
         tier::sc(
-            "(u) the unset head is the shipped list of the target's tokenizer (copied into a fixture)",
+            "(u) the unset head is the one the output's type takes, of the target's tokenizer (copied into a fixture)",
         )?;
         let shipped_ok = shipped_head(&file, inputs.spec.vocab)?;
         let ids: Vec<u32> = (0..LIST_ROWS).map(|i| i * 6).collect();
-        let rows = HeadSet::List {
+        let list = HeadSet::List {
             ids: ids.clone().into(),
             digest: vocab_sha256(&file)?,
+            lead: None,
+        };
+        let rows = match own {
+            DraftHead::Full => HeadSet::Full,
+            DraftHead::Rows => list.clone(),
         };
         let mtp = MtpInputs::read(&draft, &file, &inputs, rows)?;
         let ub = bloomery_gpu::arch::qwen3moe::ubatch::ubatch_for(usize::try_from(CTX)?)?;
@@ -7608,7 +8124,7 @@ mod gate {
         ok &= draft_budget(&inputs, &mtp, ub)?;
         ok &= refused(
             "the draft's own row before any walk",
-            m.mtp_draft(DraftFeed::Own { pos0: 0 }, DraftHead::Rows, WalkMode::Eager),
+            m.mtp_draft(DraftFeed::Own { pos0: 0 }, scored(), WalkMode::Eager),
             "a walk before the draft's own row",
         );
 
@@ -7699,20 +8215,24 @@ mod gate {
             n_ok &= p.ok();
         }
         ok &= e_ok && l_ok && h_ok && n_ok;
-        let map = m
-            .body("list")?
-            .mtp()
-            .and_then(|d| d.head_map())
-            .map(|(map, n)| -> Result<Vec<u32>, GateError> {
-                let mut v = map.to_host_vec(m.gpu().stream())?;
-                v.truncate(n);
-                Ok(v)
-            })
-            .transpose()?
-            .ok_or("the load opened no row list")?;
-        tier::sc("(r) the row-list head against the full head")?;
-        ok &= map == ids;
-        ok &= list_head(&mut m, &last, &map)?;
+        tier::sc("(r) a row list over an output no row-list launch reads is refused")?;
+        ok &= list_refused((&head_file, &draft), &inputs, list)?;
+        if own == DraftHead::Rows {
+            let map = m
+                .body("list")?
+                .mtp()
+                .and_then(|d| d.head_map())
+                .map(|(map, n)| -> Result<Vec<u32>, GateError> {
+                    let mut v = map.to_host_vec(m.gpu().stream())?;
+                    v.truncate(n);
+                    Ok(v)
+                })
+                .transpose()?
+                .ok_or("the load opened no row list")?;
+            tier::sc("(r) the row-list head against the full head")?;
+            ok &= map == ids;
+            ok &= list_head(&mut m, &last, &map)?;
+        }
         m.set_mtp_taps(false)?;
         tier::sc(
             "(t) the pairing: the draft's walk fed the target's rows in place = from the host",
@@ -7772,6 +8292,10 @@ mod gate {
         let deep = deep_prompt()?;
         tier::sc("(y)(z) two drafted sequences resident: interleaved and as one pass")?;
         ok &= slots_windows(&inputs, &mtp, ub, &prompt, &deep[1000..])?;
+        if own == DraftHead::Rows {
+            tier::sc("(ls) a head of two lists: the switch, the tails, two slots")?;
+            ok &= list_switch(&inputs, ub)?;
+        }
         tier::sc("(pg) a set draft on a paged plan: the ids the plain load's, the arena's fills")?;
         ok &= drafted_paged_run(&inputs, &mtp, ub, &prompt)?;
         println!("{}", tier::tally_line());

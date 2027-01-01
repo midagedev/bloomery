@@ -5,7 +5,8 @@
 //! new slots. Three entries run the same conv, norm and ring rule: the decay
 //! of each value head (`gdn_conv_prep`, Gated DeltaNet), or of each (value
 //! head, key channel) (`kda_conv_prep`, Kimi Delta Attention as GLM-5.3-Flash
-//! runs it, and `kda_conv_prep_sp2`, as Solar-Open2 runs it).
+//! runs it, and `kda_conv_prep_sp2`, as Solar-Open2 runs it). A call of few
+//! tokens of a Gated DeltaNet layer is [`super::conv_rows`]'s launch.
 //! `gdn_conv_prep_bf16` is `gdn_conv_prep` over channels held as BF16 words
 //! (a ubatch walk's projection stores them so), each value widened as it is
 //! read: its outputs are the F32 entry's rule over the widened values.
@@ -30,11 +31,15 @@
 //! its head; in `gdn_conv_prep_bf16` the two channel pairs `2l, 2l + 1` and
 //! `64 + 2l, 65 + 2l` ([`pair_channel`]), each pair one word it loads once
 //! and one 8-byte store of `y`, so the warp's loads and stores stay whole
-//! 128- and 256-byte lines. Unit 0 is tokens `0 .. min(m, 3)` — every
-//! token that reads the ring — and afterwards writes the ring; unit
-//! `u >= 1` is token `u + 2`,
-//! whose predecessors are all the call's rows. The ring is touched by unit 0
-//! alone, each channel by one lane, its reads before its writes. A value
+//! 128- and 256-byte lines. A unit is a token ([`unit_tokens`]). In a call of
+//! at most [`RING_ROWS`]` − `[`CONV_ROWS`] tokens it writes its own token's
+//! ring slot, which no token of the call reads: the slots read are the
+//! `CONV_ROWS` positions before the call, the slots written its own
+//! positions', and together they are at most `RING_ROWS` positions in a row.
+//! A longer call writes slots its first tokens read, so there unit 0 is
+//! tokens `0 .. CONV_ROWS` — every token that reads the ring — and afterwards
+//! writes the ring, and the units of tokens 1 and 2 are idle. Either way each
+//! channel of a slot is one lane's, its reads before its writes. A value
 //! head's lane 0 computes that head's β for its token, and its decay
 //! (`gdn_conv_prep`); in the KDA entries lane `l` computes the decay of key
 //! channels `l + 32·i` of the head.
@@ -69,6 +74,7 @@
 //! finite. `max(NaN, eps)` would otherwise turn an overflowed norm into a
 //! zero head.
 
+use super::conv_rows::{self, ConvRowsArgs, ConvRowsKernels};
 use super::{BLOCK, CONV_ROWS, CONV_TAPS, HEAD, LinearShape, Q_SCALE, RING_ROWS, ring_input};
 use super::{DECAY_HEAD, DECAY_KEY, KDA_BETA_X1, KDA_BETA_X2, KDA_GATE_SIGMOID, KDA_GATE_SOFTPLUS};
 use super::{expf_ik, sigmoid, silu, softplus};
@@ -88,12 +94,28 @@ use std::sync::Arc;
 
 const _: () = assert!(HEAD == 128 && CONV_TAPS == 4 && BLOCK == 128 && RING_ROWS == 11);
 
-/// The warps of a call of `m` tokens per conv head: unit 0 takes the first
-/// `min(m, CONV_ROWS)` tokens, every later token a unit of its own.
+/// The warps of a call of `m` tokens per conv head: a unit a token, which
+/// [`unit_tokens`] gives its tokens.
 #[inline(always)]
 #[must_use]
 pub fn units(m: usize) -> usize {
-    m.max(CONV_ROWS) - (CONV_ROWS - 1)
+    m
+}
+
+/// What unit `u` of a call of `m > u` tokens takes: the tokens it convolves
+/// and the tokens whose inputs it then writes into the ring, `(from, to)`
+/// each (module doc, Geometry).
+#[inline(always)]
+fn unit_tokens(u: usize, m: usize) -> ((usize, usize), (usize, usize)) {
+    if m <= RING_ROWS - CONV_ROWS {
+        ((u, u + 1), (u, u + 1))
+    } else if u == 0 {
+        ((0, CONV_ROWS), (m.saturating_sub(RING_ROWS), m))
+    } else if u < CONV_ROWS {
+        ((0, 0), (0, 0))
+    } else {
+        ((u, u + 1), (0, 0))
+    }
 }
 
 /// Where one warp writes: the call's outputs.
@@ -219,18 +241,20 @@ trait ConvIn: Copy {
         y: *mut f32,
     ) -> bool;
 
-    /// The ring's new slots of head `hp` on this lane's channels.
+    /// The ring's slots of tokens `t0 .. t1` for head `hp` on this lane's
+    /// channels.
     ///
     /// # Safety
     ///
     /// `ch = (2·n_k + n_v)·HEAD`, `hp < 2·n_k + n_v`, `lane < 32`;
-    /// `pos` holds `m` positions and the input holds `m·ch` values (F32)
-    /// or `m·ch / 2` words (BF16). `ring` addresses `RING_ROWS·ch` writable
-    /// f32s whose head `hp` this warp owns, after all ring readers finish.
+    /// `pos` holds `t1` positions and the input holds `t1·ch` values (F32)
+    /// or `t1·ch / 2` words (BF16). `ring` addresses `RING_ROWS·ch` writable
+    /// f32s; head `hp` of the tokens' slots is this warp's, and no other warp
+    /// reads it in this launch.
     unsafe fn store_ring(
         self,
         pos: &[u32],
-        m: usize,
+        tokens: (usize, usize),
         ch: usize,
         hp: usize,
         lane: usize,
@@ -302,22 +326,21 @@ impl ConvIn for &[f32] {
     unsafe fn store_ring(
         self,
         pos: &[u32],
-        m: usize,
+        (mut t, t1): (usize, usize),
         ch: usize,
         hp: usize,
         lane: usize,
         ring: *mut f32,
     ) {
-        let mut t = m.saturating_sub(RING_ROWS);
-        while t < m {
-            // SAFETY: t < m <= pos.len().
+        while t < t1 {
+            // SAFETY: t < t1 <= pos.len().
             let slot = unsafe { *pos.get_unchecked(t) } as usize % RING_ROWS;
             for i in 0usize..4 {
                 cuda_device::thread::__unroll_config::<0>();
                 let c = hp * HEAD + lane + 32 * i;
                 // SAFETY: slot < RING_ROWS and c < ch: inside the ring
-                // (RING_ROWS·ch values) and row t of self (m·ch values);
-                // channel c of the ring is this lane's alone.
+                // (RING_ROWS·ch values) and row t of self (t1·ch values);
+                // channel c of the slot is this lane's alone.
                 unsafe { *ring.add(slot * ch + c) = *self.get_unchecked(t * ch + c) };
             }
             t += 1;
@@ -407,23 +430,22 @@ impl ConvIn for Bf16Words<'_> {
     unsafe fn store_ring(
         self,
         pos: &[u32],
-        m: usize,
+        (mut t, t1): (usize, usize),
         ch: usize,
         hp: usize,
         lane: usize,
         ring: *mut f32,
     ) {
         let words = ch / 2;
-        let mut t = m.saturating_sub(RING_ROWS);
-        while t < m {
-            // SAFETY: t < m <= pos.len().
+        while t < t1 {
+            // SAFETY: t < t1 <= pos.len().
             let slot = unsafe { *pos.get_unchecked(t) } as usize % RING_ROWS;
             for half in 0usize..2 {
                 cuda_device::thread::__unroll_config::<0>();
                 let c = hp * HEAD + pair_channel(lane, 2 * half);
                 // SAFETY: slot < RING_ROWS and c + 1 < ch, c even: inside the
                 // ring (RING_ROWS·ch values), and word c / 2 of row t inside self.0
-                // (m·ch / 2 words); channels c and c + 1 of the ring are this
+                // (t1·ch / 2 words); channels c and c + 1 of the slot are this
                 // lane's alone.
                 unsafe {
                     let word = *self.0.get_unchecked(t * words + c / 2);
@@ -696,11 +718,7 @@ unsafe fn conv_warp<const DECAY: u32, const GATE: u32, const BETA: u32, X: ConvI
         n_v: n_v as usize,
         ba_pitch: ba_pitch as usize,
     };
-    let (t0, t1) = if u == 0 {
-        (0, m.min(CONV_ROWS))
-    } else {
-        (u + CONV_ROWS - 1, u + CONV_ROWS)
-    };
+    let ((t0, t1), stored) = unit_tokens(u, m);
     // SAFETY: pos holds m >= 1 words by the contract.
     let p0 = unsafe { *pos.get_unchecked(0) } as u64;
     let mut ok = true;
@@ -710,9 +728,10 @@ unsafe fn conv_warp<const DECAY: u32, const GATE: u32, const BETA: u32, X: ConvI
         let p = unsafe { *pos.get_unchecked(t) };
         // SAFETY: t < m and hp < heads by the guard, lane < 32; the
         // contract's lengths, per key under DECAY_KEY for decay_raw,
-        // dt_bias and decay; the ring is read only by unit 0, whose tokens
-        // these are when t < CONV_ROWS, and written below by the same lanes
-        // after these reads; (t, hp) is this warp's own.
+        // dt_bias and decay; the ring is read only when t < CONV_ROWS, at
+        // slots no other warp writes: none of the call's in a call of a unit
+        // a token, else those this warp writes below, after these reads;
+        // (t, hp) is this warp's own.
         ok &= unsafe {
             prep_token::<DECAY, GATE, BETA, X>(
                 t,
@@ -727,11 +746,10 @@ unsafe fn conv_warp<const DECAY: u32, const GATE: u32, const BETA: u32, X: ConvI
         };
         t += 1;
     }
-    if u == 0 {
-        // SAFETY: hp < heads and lane < 32; the contract's lengths; the
-        // ring's channels of head hp are this warp's, read above.
-        unsafe { x.store_ring(pos, m, ch, hp, lane, ring) };
-    }
+    // SAFETY: hp < heads and lane < 32; the contract's lengths, `stored`
+    // ending at most at m; the channels of head hp in those slots are this
+    // warp's, and no other warp reads them (`unit_tokens`).
+    unsafe { x.store_ring(pos, stored, ch, hp, lane, ring) };
     if !ok {
         fault.raise(FaultSite::LinearConv);
     }
@@ -1193,6 +1211,7 @@ fn check_rows(
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.
 pub struct ConvKernels {
     module: conv_kernels::LoadedModule,
+    rows: ConvRowsKernels,
 }
 
 impl ConvKernels {
@@ -1201,14 +1220,17 @@ impl ConvKernels {
         // SAFETY: this package owns the embedded device bundle produced for
         // the module above; the launcher checks its launch contract.
         let module = unsafe { crate::shared_module!(conv_kernels, ctx)? };
-        Ok(ConvKernels { module })
+        let rows = ConvRowsKernels::load(ctx)?;
+        Ok(ConvKernels { module, rows })
     }
 
     /// Enqueue the conv and prep of `args.m` tokens: `⌈units(m)·H / 4⌉`
     /// blocks of 128 threads, `H = 2·n_k + n_v`, the ring read and written
-    /// in place; BF16 channels by `gdn_conv_prep_bf16`, bit for bit the F32
-    /// rule over their widened values on that entry's lanes, refused by name
-    /// when `y` is not 8-byte aligned. Asynchronous, allocation-free,
+    /// in place; at most [`conv_rows::ROWS`] tokens of F32 channels by
+    /// `gdn_conv_rows`, the same values from as many blocks
+    /// ([`super::conv_rows`]); BF16 channels by `gdn_conv_prep_bf16`, bit for
+    /// bit the F32 rule over their widened values on that entry's lanes,
+    /// refused by name when `y` is not 8-byte aligned. Asynchronous, allocation-free,
     /// capturable.
     pub fn enqueue_conv_prep(
         &self,
@@ -1264,6 +1286,30 @@ impl ConvKernels {
             ));
         }
         let nv = shape.n_v;
+        if let ConvRows::F32(x) = x
+            && m <= conv_rows::ROWS
+        {
+            let a = ConvRowsArgs {
+                x,
+                w,
+                b_raw,
+                a_raw,
+                dt_bias,
+                ssm_a,
+                pos,
+                eps,
+                n_k: shape.n_k,
+                n_v: nv,
+                ba_pitch,
+                m,
+                fault,
+                y,
+                beta,
+                decay,
+                ring,
+            };
+            return self.rows.enqueue(stream, a);
+        }
         let grid = launch_u32(what, "grid", (units(m) * shape.conv_heads()).div_ceil(4))?;
         let n_k = launch_u32(what, "n_k", shape.n_k)?;
         let n_v = launch_u32(what, "n_v", nv)?;
@@ -1807,8 +1853,11 @@ pub fn kda_conv_prep_host(
 
 #[cfg(test)]
 mod tests {
-    use super::{KdaBetaScale, KdaGateRule, conv_prep_host, kda_conv_prep_host, kda_decay_host};
-    use crate::linear::{CONV_TAPS, HEAD, KHeadMap, LinearShape};
+    use super::{
+        KdaBetaScale, KdaGateRule, conv_prep_host, kda_conv_prep_host, kda_decay_host, unit_tokens,
+        units,
+    };
+    use crate::linear::{CONV_ROWS, CONV_TAPS, HEAD, KHeadMap, LinearShape, RING_ROWS};
 
     /// Knuth's MMIX LCG, the high 24 bits as a float in `[lo, hi)`.
     fn fill(seed: &mut u64, n: usize, lo: f32, hi: f32) -> Vec<f32> {
@@ -1824,6 +1873,49 @@ mod tests {
 
     fn bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// At every call length the units convolve each token once and write the
+    /// slots of the call's last [`RING_ROWS`] tokens once each, and no unit
+    /// reads a slot that another writes: the entry orders nothing between warps.
+    ///
+    /// Mutants: a unit a token at one more token than the ring leaves room for;
+    /// the ring written by every unit of a long call.
+    #[test]
+    fn a_calls_units_never_read_a_slot_another_unit_writes() {
+        for m in 1..=3 * RING_ROWS {
+            let (mut conv, mut stored) = (vec![0u32; m], vec![0u32; m]);
+            // (unit, slot) of each ring read and write, at every phase of the ring.
+            for p0 in 100..100 + RING_ROWS {
+                let (mut reads, mut writes) = (Vec::new(), Vec::new());
+                for u in 0..units(m) {
+                    let ((t0, t1), (s0, s1)) = unit_tokens(u, m);
+                    for (t, n) in conv.iter_mut().enumerate().take(t1).skip(t0) {
+                        *n += 1;
+                        reads.extend((t + 1..=CONV_ROWS).map(|d| (u, (p0 + t - d) % RING_ROWS)));
+                    }
+                    for (t, n) in stored.iter_mut().enumerate().take(s1).skip(s0) {
+                        *n += 1;
+                        writes.push((u, (p0 + t) % RING_ROWS));
+                    }
+                }
+                for &(u, slot) in &reads {
+                    assert!(
+                        writes.iter().all(|&(by, at)| by == u || at != slot),
+                        "{m} tokens from {p0}: unit {u} reads slot {slot}, which another writes"
+                    );
+                }
+            }
+            let phases = RING_ROWS as u32;
+            assert!(conv.iter().all(|&n| n == phases), "{m} tokens: {conv:?}");
+            assert!(
+                stored
+                    .iter()
+                    .enumerate()
+                    .all(|(t, &n)| n == if t + RING_ROWS >= m { phases } else { 0 }),
+                "{m} tokens: slots written {stored:?}"
+            );
+        }
     }
 
     /// The two preps share the conv, the norm, β and the ring: on the same

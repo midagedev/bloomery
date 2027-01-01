@@ -4,7 +4,8 @@
 //!
 //! A row of the draft at position `p` reads the token after `p` and the trunk's readout row at `p`
 //! (the final-normed row the head reads): `x = eh_proj([enorm(embed(t_{p+1})) | hnorm(h_p)])`
-//! (the common input pack, [`MtpKernels::enqueue_mtp_input`]), then one block of the crate's block
+//! (the common input pack, [`MtpKernels::enqueue_mtp_input`], or for a few rows of Nano's width its lane
+//! form, [`crate::wide::WideKernels::enqueue_pack`]), then one block of the crate's block
 //! program on one plain stream (a reader of factor 1, a writer of factors 1 and 1, so
 //! `x <- x + update`): the attention norm and its own DSA mixer and cache, the FFN norm, the shortcut
 //! pre-norm of the block's input feeding the routed experts (all 512 on the card; a header whose
@@ -34,10 +35,13 @@ use bloomery_gpu::checkpoint::saved::Spans;
 use bloomery_gpu::draft::DraftHead;
 use bloomery_gpu::head::{Head, HeadNorm};
 use bloomery_gpu::host::swap::BoundaryAt;
-use bloomery_gpu::model::HostServed;
+use bloomery_gpu::joined::Joins;
+use bloomery_gpu::model::{HostServed, StepMode};
 use bloomery_gpu::mtp::{MtpInputArgs, MtpKernels};
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{Gpu, GpuError, GpuModel, PinnedStage, Pitched, dtod_2d, to_host};
+use bloomery_gpu::{
+    Branch, Gpu, GpuError, GpuModel, Graph, PinnedStage, Pitched, dtod_2d, to_host,
+};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::{GgmlType, Split};
 use model::arch::mistral5::hparams::Hparams;
@@ -55,9 +59,10 @@ use super::{Body, card_of};
 use crate::block::{BlockIn, FfnIn, FfnSites, MoeSites, Program, ReaderIn, WriterIn};
 use crate::body::card_space;
 use crate::draft_rows::RowHead;
+use crate::lin::GEMV_COLS;
 use crate::mixer::{Dims, LayerIn, MixerCall, Mixers, WordsAt, attn_qkv, gdp_shape, indexer_kw};
 use crate::moe::{MoeSpec, N_EXPERT};
-use crate::wide::WideSpec;
+use crate::wide::{Pack, WideSpec, in_lanes};
 
 #[path = "bulk_draft.rs"]
 mod bulk;
@@ -65,11 +70,19 @@ mod bulk;
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Draft";
 
-/// A read logit whose factor is 1: `sigmoid(30)` is 1 in f32 (`1 + 9.4e-14` rounds to 1), and so
-/// in bf16. With a write logit of 0 (`2 sigmoid(0) = 1`) and no forgetting (`max_forget` 0, a keep
-/// factor of 1) the one-stream wide residual is the draft's plain `x <- x + update`.
-const PLAIN_READ: [f32; 1] = [30.0];
-const PLAIN_WRITE: [f32; 1] = [0.0];
+/// The factors of a one-stream wide residual that is the draft's plain `x <- x + update`: every
+/// read, write and keep factor 1.
+const PLAIN: [f32; 1] = [1.0];
+
+/// What one pass of the draft reads and leaves ([`Draft::rows`]).
+struct Pass<'a> {
+    /// The id after each row's position.
+    tokens: &'a [u32],
+    /// Whether the head runs over the last row.
+    head: bool,
+    /// Whether a captured pass may stand for the launches.
+    replay: bool,
+}
 
 /// A gate's FAIL-first: a defect of the draft's inputs, each of which the draft's clauses must
 /// turn red.
@@ -81,6 +94,8 @@ pub enum Mutant {
     NoInputNorms,
     /// A draft step past the first reads the trunk's last kept row again, not the draft's output.
     TrunkDepth,
+    /// A pass of several rows launches the captured pass of one row fewer.
+    ShortReplay,
 }
 
 /// The draft block on the card and its sequence state.
@@ -102,6 +117,14 @@ pub struct Draft {
     row_head: Option<RowHead>,
     /// The head a draft's id comes from.
     head_of: DraftHead,
+    /// The stream the block's mixer and shared expert run on beside its experts.
+    branch: Branch,
+    /// The launches of a pass of `i + 1` rows with the head `replay_head`, captured
+    /// ([`Draft::capture`]); a pass past them is enqueued launch by launch.
+    replays: Vec<Graph>,
+    replay_head: DraftHead,
+    /// Every pass launch by launch, a gate's arm ([`Draft::set_eager`]).
+    eager: bool,
     eh_proj: String,
     dim: usize,
     eps: f32,
@@ -444,14 +467,19 @@ impl Draft {
     /// hidden row `hidden.1 + i` of `hidden.0` (the hidden row of a step past the first is the
     /// draft's own output, copied to row 0 of its rows first). With `head`, the shared head over
     /// the last row, whose argmax [`Draft::token`] reads. The embedding rows come from the host's
-    /// table (`embed`). Nothing here waits for the card.
+    /// table (`embed`). The launches are a replay where `replay` allows one and a pass of these rows
+    /// is captured ([`Draft::capture`]). Nothing here waits for the card.
     fn rows(
         &mut self,
         (gpu, w_head): (&Gpu, &Weights),
         embed: &mut HostEmbed,
         hidden: (Option<&DeviceBuffer<f32>>, usize),
         pos: u32,
-        (tokens, head): (&[u32], bool),
+        Pass {
+            tokens,
+            head,
+            replay,
+        }: Pass<'_>,
     ) -> Result<(), GpuError> {
         let m = tokens.len();
         let d = self.dim;
@@ -490,47 +518,130 @@ impl Draft {
         self.mixers.fill_words(tokens, pos, &mut host[..len])?;
         self.stage
             .upload_into(stream, self.mixers.words_mut(), len)?;
+        if let (true, Some(rows)) = (head, self.row_head.as_mut()) {
+            rows.upload_noted(stream)?;
+        }
+        self.prog.begin(gpu, m)?;
+        let same = replay && head && self.head_of == self.replay_head && !self.eager;
+        let captured = match self.mutant {
+            None => Some(m - 1),
+            Some(Mutant::ShortReplay) => Some(m.saturating_sub(2)),
+            // The defect is one of the launches or of their input, so they run.
+            Some(_) => None,
+        };
+        match captured.filter(|_| same).and_then(|i| self.replays.get(i)) {
+            Some(graph) => graph.launch(stream)?,
+            None => self.launches(gpu, w_head, (m, head))?,
+        }
+        match (self.head_of, self.row_head.as_mut()) {
+            (DraftHead::Rows, Some(rows)) if head => rows.send(gpu),
+            _ => Ok(()),
+        }
+    }
+
+    /// Capture the passes of 1 ..= `rows` rows that draft an id, those not captured yet, over the
+    /// head the draft scores with; how many it captured. At most [`GEMV_COLS`] rows: a longer pass
+    /// fills a route table of its own row count first ([`Program::begin`]). Every buffer the launches
+    /// address is the draft's or the trunk's from the load on. Load-time only.
+    fn capture(&mut self, gpu: &Gpu, w_head: &Weights, rows: usize) -> Result<usize, GpuError> {
+        if rows > GEMV_COLS {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("a captured draft pass of {rows} rows: at most {GEMV_COLS}"),
+            ));
+        }
+        if self.replay_head != self.head_of {
+            self.replays.clear();
+            self.replay_head = self.head_of;
+        }
+        let before = self.replays.len();
+        for m in before + 1..=rows {
+            self.prog.begin(gpu, m)?;
+            let graph = gpu.capture(|_| self.launches(gpu, w_head, (m, true)))?;
+            self.replays.push(graph);
+        }
+        Ok(self.replays.len() - before)
+    }
+
+    /// The launches of a pass of `m` rows over the input rows and words [`Draft::rows`] wrote, the
+    /// program begun: the input pack, its projection, the block, the readout and, with `head`, the
+    /// head over the last row. They name no position and no id, so a capture of them is any pass of
+    /// `m` rows. Asynchronous, allocation-free.
+    fn launches(
+        &mut self,
+        gpu: &Gpu,
+        w_head: &Weights,
+        (m, head): (usize, bool),
+    ) -> Result<(), GpuError> {
+        let (d, stream) = (self.dim, gpu.stream());
         let gains = if self.mutant == Some(Mutant::NoInputNorms) {
             (&self.ones, &self.ones)
         } else {
             (&self.enorm, &self.hnorm)
         };
-        self.k.enqueue_mtp_input(
-            stream,
-            MtpInputArgs {
+        if in_lanes(d, m) {
+            let pack = Pack {
                 e: &self.emb,
                 h: &self.hid,
                 enorm: gains.0,
                 hnorm: gains.1,
-                hidden: d,
-                eps: self.eps,
                 m,
-                streams: 1,
-                fault: gpu.unlabelled_sink(),
-                out: &mut self.pack,
-            },
-        )?;
-        self.prog.begin(gpu, m)?;
+                eps: self.eps,
+            };
+            let fault = gpu.unlabelled_sink();
+            self.prog
+                .wide()
+                .enqueue_pack(stream, &pack, &mut self.pack, fault)?;
+        } else {
+            self.k.enqueue_mtp_input(
+                stream,
+                MtpInputArgs {
+                    e: &self.emb,
+                    h: &self.hid,
+                    enorm: gains.0,
+                    hnorm: gains.1,
+                    hidden: d,
+                    eps: self.eps,
+                    m,
+                    streams: 1,
+                    fault: gpu.unlabelled_sink(),
+                    out: &mut self.pack,
+                },
+            )?;
+        }
+        let site = (&self.w, self.eh_proj.as_str());
+        let fault = gpu.unlabelled_sink();
         self.prog
             .lin()
-            .enqueue(gpu, (&self.w, &self.eh_proj), &self.pack, m, &mut self.x)?;
-        self.prog.enqueue_block(
-            gpu,
-            &self.w,
-            0,
-            Some(&self.x),
-            &mut MixerCall {
-                mixers: &mut self.mixers,
-                w: &self.w,
-            },
-        )?;
+            .enqueue(gpu, site, fault, &self.pack, m, &mut self.x)?;
+        let mut mixer = MixerCall {
+            mixers: &mut self.mixers,
+            w: &self.w,
+        };
+        let x = Some(&self.x);
+        if m <= GEMV_COLS {
+            self.prog
+                .enqueue_block_beside(gpu, &self.w, 0, x, &mut mixer, &mut self.branch)?;
+        } else {
+            self.prog.enqueue_block(gpu, &self.w, 0, x, &mut mixer)?;
+        }
         self.prog.enqueue_readout(gpu)?;
         if !head {
             return Ok(());
         }
+        let mut listed = match self.head_of {
+            DraftHead::Rows => self.row_head.as_mut(),
+            DraftHead::Full => None,
+        };
+        let w_out = (w_head, names::output());
+        let readout = self.prog.taps().readout;
+        if let (Some(rows), 1) = (&mut listed, m) {
+            // The one row is the readout's first, which the listed rows read in place.
+            return rows.enqueue(gpu, &self.k, (w_out.0, &w_out.1), readout);
+        }
         dtod_2d(
             stream,
-            (self.prog.taps().readout, (m - 1) * d * 4),
+            (readout, (m - 1) * d * 4),
             (self.head.input_mut(), 0),
             Pitched {
                 width: d * 4,
@@ -539,19 +650,17 @@ impl Draft {
                 host_pitch: d * 4,
             },
         )?;
-        match (self.head_of, self.row_head.as_mut()) {
-            (DraftHead::Rows, Some(rows)) => {
-                rows.enqueue(gpu, &self.k, (w_head, &names::output()), self.head.input())
-            }
-            _ => self.head.enqueue(gpu, w_head),
+        match listed {
+            Some(rows) => rows.enqueue(gpu, &self.k, (w_out.0, &w_out.1), self.head.input()),
+            None => self.head.enqueue(gpu, w_head),
         }
     }
 
     /// The argmax of the head the last [`Draft::rows`] enqueued and, off the listed head, its
     /// probability: waits for the card.
     fn token(&mut self, gpu: &Gpu) -> Result<(u32, Option<f32>), GpuError> {
-        if let (DraftHead::Rows, Some(rows)) = (self.head_of, self.row_head.as_ref()) {
-            let (id, p) = rows.token(gpu)?;
+        if let (DraftHead::Rows, Some(rows)) = (self.head_of, self.row_head.as_mut()) {
+            let (id, p) = rows.token()?;
             return Ok((id, Some(p)));
         }
         let ids = self.head.tokens(gpu)?;
@@ -591,6 +700,16 @@ impl Draft {
 }
 
 impl Body {
+    /// [`bloomery_gpu::model::ChainBody::capture_seq`]: the draft's passes over the rows a verify can
+    /// keep. Nothing without a draft, or before the verifies are armed.
+    pub(super) fn capture_drafts(&mut self, gpu: &Gpu, w: &Weights) -> Result<usize, GpuError> {
+        let rows = self.vheads.len().saturating_sub(1);
+        match self.draft.as_mut() {
+            Some(draft) => draft.capture(gpu, w, rows),
+            None => Ok(0),
+        }
+    }
+
     /// Arm the next-token draft of the model of header `hp`: the block `blk.{n_trunk}` read from
     /// `source` ([`draft_source`]: the folder's own files in place, a file that holds the block)
     /// onto the card with its state for `ctx` positions, after the verify heads
@@ -601,11 +720,13 @@ impl Body {
     /// not the one `hp` describes (a tensor missing, of other dims or beside it), a load
     /// whose embedding is on the card (the draft reads its rows from the host's table), a load
     /// whose prompt runs as steps, a block of another shape, buffers past the reserve.
+    /// The load line's words where the bulk prompt's room does not hold the draft's rows too and the
+    /// load goes on without it ([`Body::refit_bulk`]).
     pub fn arm_draft(
         model: &mut GpuModel<Body>,
         (hp, source): (&Hparams, &DraftSource),
         (ctx, reserve): (usize, u64),
-    ) -> Result<(), GpuError> {
+    ) -> Result<Option<String>, GpuError> {
         let (gpu, w_trunk, body) = model.body_parts(WHAT)?;
         if hp.n_nextn != 1 || hp.n_embd != body.dim {
             return Err(GpuError::shape(
@@ -631,10 +752,11 @@ impl Body {
         let mut w = source.load(stream, &prefix)?;
         let qkv = [names::ATTN_Q, names::ATTN_K, names::ATTN_V].map(|s| nb(b, s));
         let refs: Vec<&str> = qkv.iter().map(String::as_str).collect();
-        w.join_rows(stream, &refs, attn_qkv(b))?;
+        let mut joins = Joins::default();
+        joins.join(stream, &mut w, &refs, attn_qkv(b))?;
         let kw = [names::INDEXER_K, names::INDEXER_W].map(|s| nb(b, s));
         let refs: Vec<&str> = kw.iter().map(String::as_str).collect();
-        w.join_rows(stream, &refs, indexer_kw(b))?;
+        joins.join(stream, &mut w, &refs, indexer_kw(b))?;
         let host = |name: &str| -> Result<Vec<f32>, GpuError> {
             to_host(stream, w.f32_buf(WHAT, &nb(b, name))?)
         };
@@ -673,27 +795,26 @@ impl Body {
         .map(|s| nb(b, s));
         let block = BlockIn {
             attn_reader: ReaderIn {
-                read_logit: &PLAIN_READ,
+                read: &PLAIN,
                 norm: &attn_norm,
             },
             attn_writer: WriterIn {
-                write_logit: &PLAIN_WRITE,
-                retention_logit: &PLAIN_WRITE,
+                write: &PLAIN,
+                keep: &PLAIN,
             },
             ffn: Some(FfnIn {
                 reader: ReaderIn {
-                    read_logit: &PLAIN_READ,
+                    read: &PLAIN,
                     norm: &ffn_norm,
                 },
                 writer: WriterIn {
-                    write_logit: &PLAIN_WRITE,
-                    retention_logit: &PLAIN_WRITE,
+                    write: &PLAIN,
+                    keep: &PLAIN,
                 },
                 sites: FfnSites::Moe(MoeSites {
-                    shortcut: short_norm.as_deref().map(|norm| ReaderIn {
-                        read_logit: &PLAIN_READ,
-                        norm,
-                    }),
+                    shortcut: short_norm
+                        .as_deref()
+                        .map(|norm| ReaderIn { read: &PLAIN, norm }),
                     gate: &sites[0],
                     bias: &bias,
                     down_proj: &sites[1],
@@ -709,7 +830,6 @@ impl Body {
             dim: hp.n_embd,
             streams: 1,
             eps: hp.rms_eps,
-            max_forget: 0.0,
             // The draft's one stream is of the trunk's type.
             bf16: !hp.wide.fp32,
         };
@@ -728,10 +848,10 @@ impl Body {
             (wide, moe),
             &[block],
             ReaderIn {
-                read_logit: &PLAIN_READ,
+                read: &PLAIN,
                 norm: &out_norm,
             },
-            DRAFT_ROWS,
+            (DRAFT_ROWS, joins),
         )?;
         let dims = Dims {
             dim: hp.n_embd,
@@ -758,7 +878,11 @@ impl Body {
         let mixers = Mixers::new(gpu, dims, vec![Some(layer)], (DRAFT_ROWS, ctx))?;
         let d = hp.n_embd;
         let rows = |n: usize| DeviceBuffer::<f32>::zeroed(stream, DRAFT_ROWS * n);
-        let row_head = RowHead::new(gpu, hp.n_vocab)?;
+        let row_head = RowHead::new(gpu, (w_trunk, &names::output()), hp.n_vocab)?;
+        let head_of = match row_head {
+            Some(_) => DraftHead::Rows,
+            None => DraftHead::Full,
+        };
         let draft = Draft {
             prog,
             mixers,
@@ -772,11 +896,12 @@ impl Body {
             hnorm: DeviceBuffer::from_host(stream, &hnorm)?,
             ones: DeviceBuffer::from_host(stream, &vec![1.0f32; d])?,
             head: Head::with_norm(gpu, w_trunk, hp.rms_eps, 1, HeadNorm::Mixed)?,
-            head_of: match row_head {
-                Some(_) => DraftHead::Rows,
-                None => DraftHead::Full,
-            },
+            head_of,
             row_head,
+            branch: Branch::new(gpu.stream_handle())?,
+            replays: Vec::new(),
+            replay_head: head_of,
+            eager: false,
             eh_proj: nb(b, names::NEXTN_EH_PROJ),
             dim: d,
             eps: hp.rms_eps,
@@ -789,8 +914,10 @@ impl Body {
         // (the trunk's score rows at its pass rows and the draft's cache, score and key rows).
         let per_pos = PASS_SCORE_ROW * body.cap() as u64 + DRAFT_POS_BYTES;
         body.draft = Some(draft);
+        let bulk = body.refit_bulk(gpu, w_trunk)?;
         // Before the check: a captured verify's heads are the model's, and count against the plan too.
         Body::capture_verifies(model)?;
+        model.capture_seq()?;
         let made = made + model.body(WHAT)?.verify_head_bytes() as u64;
         bloomery_gpu::model::refuse_reserve_past(
             WHAT,
@@ -800,7 +927,8 @@ impl Body {
             "the trunk's step and pass buffers, the draft's weights, rows, cache and head, and the \
              verify heads, against the plan's reserve and position scratch \
              (model::arch::mistral5::place::plan_inputs_drafted)",
-        )
+        )?;
+        Ok(bulk)
     }
 
     /// The armed draft (a gate's reads and mutants).
@@ -836,7 +964,12 @@ impl Body {
         for (c, chunk) in tokens.chunks(rows).enumerate() {
             let at = c * rows;
             let p = pos + at as u32;
-            draft.rows((gpu, w), embed, (Some(readout), at), p, (chunk, false))?;
+            let pass = Pass {
+                tokens: chunk,
+                head: false,
+                replay: false,
+            };
+            draft.rows((gpu, w), embed, (Some(readout), at), p, pass)?;
         }
         Ok(())
     }
@@ -852,7 +985,8 @@ impl Body {
     /// On a placed load the residency boundary of the pass after the drafts is made here, once the
     /// first draft is on the card's queue: its host time (the rule, the copies' calls) runs under
     /// that draft instead of before the verify's launch, which takes it
-    /// (`Body::boundary_due`).
+    /// (`Body::boundary_due`). The frees hold that launch needs is asked for there too; it lasts to
+    /// the verify when the caller holds the window's guard over both (`GpuModel::window_busy`).
     pub fn draft(
         model: &mut GpuModel<Body>,
         pos: u32,
@@ -876,7 +1010,9 @@ impl Body {
         k: usize,
         more: impl Fn(&[Option<f32>]) -> bool,
     ) -> Result<(Vec<u32>, Vec<Option<f32>>), GpuError> {
+        let _call = model.window_busy();
         let reads = model.reads();
+        let replay = model.mode() == StepMode::Graph;
         let (gpu, w, body) = model.body_parts(WHAT)?;
         let (p0, m) = body.last_pass;
         let r = next.len();
@@ -907,13 +1043,16 @@ impl Body {
         for (c, chunk) in next.chunks(rows).enumerate() {
             let head = (c + 1) * rows >= r;
             let p = pos + (c * rows) as u32;
-            draft.rows(
-                (gpu, w),
-                embed,
-                (Some(readout), at + c * rows),
-                p,
-                (chunk, head),
-            )?;
+            let pass = Pass {
+                tokens: chunk,
+                head,
+                replay,
+            };
+            draft.rows((gpu, w), embed, (Some(readout), at + c * rows), p, pass)?;
+        }
+        // The verify's launch needs cuda-core's frees held; asked here, the thread wakes under this draft.
+        if body.placed.is_some() {
+            gpu.ask_frees_for_call()?;
         }
         if let Some(p) = body.placed.as_mut().filter(|_| body.boundary_due) {
             body.boundary_due = false;
@@ -934,7 +1073,12 @@ impl Body {
                 draft.keep_output(gpu)?;
                 (None, 0)
             };
-            draft.rows((gpu, w), embed, hidden, p, (&[tok], true))?;
+            let pass = Pass {
+                tokens: &[tok],
+                head: true,
+                replay,
+            };
+            draft.rows((gpu, w), embed, hidden, p, pass)?;
             let p;
             (tok, p) = draft.token(gpu)?;
             out.push(tok);
@@ -949,6 +1093,18 @@ impl Draft {
     /// the trunk's readout row at its position and the id after it, so a row of another pair is another row.
     pub fn value_rows(&self, gpu: &Gpu, n: usize) -> Result<Vec<f32>, GpuError> {
         self.mixers.value_rows(gpu, 0, n)
+    }
+
+    /// Whether every pass is enqueued launch by launch, no captured one standing for it: the arm a
+    /// gate holds the captured passes to.
+    pub fn set_eager(&mut self, eager: bool) {
+        self.eager = eager;
+    }
+
+    /// The rows of the longest captured pass: a pass of up to so many is a replay.
+    #[must_use]
+    pub fn captured_rows(&self) -> usize {
+        self.replays.len()
     }
 
     /// Set or clear a gate's FAIL-first defect ([`Mutant`]).

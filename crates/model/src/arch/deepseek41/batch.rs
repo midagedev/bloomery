@@ -411,19 +411,94 @@ pub fn bulk_chunks(rows: usize) -> (usize, usize) {
     )
 }
 
-/// Host bytes a bulk pass of `rows` positions makes at the first call that runs
-/// it and keeps, whose widest routed expert takes `expert_bytes`: the lane's
-/// staging, each chunk's activations and sums with two layers' picks and
-/// weights, and the host union's slabs a chunk wide. The first two are pinned.
+/// Host bytes a bulk pass of `rows` positions makes and keeps, whose widest routed
+/// expert takes `expert_bytes`: the lane's staging, each chunk's activations and
+/// sums with two layers' picks and weights, the engram rows read beside it
+/// ([`rows_ahead_bytes`]), and the host union's slabs a chunk wide. All but the
+/// slabs and the rows' ids are pinned: made at load where no host expert yields
+/// to them, else with the slabs at the first call that runs the pass.
 #[must_use]
 pub fn bulk_host_bytes(hp: &Hparams, expert_bytes: u64, rows: usize) -> u64 {
-    let (n, ff, used) = (hp.n_embd, hp.experts.ff, hp.experts.n_used);
+    let (n, used) = (hp.n_embd, hp.experts.n_used);
     let (wide, chunks) = bulk_chunks(rows);
     let staging = expert_bytes * (BULK_STAGE_GROUP * BULK_STAGE_GROUPS) as u64;
     let picks = 2 * 2 * used;
     let shares = 4 * chunks * wide * (2 * n + picks);
+    let ahead = rows_ahead_bytes(hp, rows);
+    staging + (shares + ahead + bulk_slab_bytes(hp, rows)) as u64
+}
+
+/// Of [`bulk_host_bytes`], the host union's slabs a chunk wide.
+fn bulk_slab_bytes(hp: &Hparams, rows: usize) -> usize {
+    let (wide, used) = (bulk_chunks(rows).0, hp.experts.n_used);
     let slots = UnionScratch::tail_slots(wide, BULK_SHARE_SLOTS, used);
-    staging + (shares + UnionScratch::slab_bytes(n, ff, wide, slots)) as u64
+    UnionScratch::slab_bytes(hp.n_embd, hp.experts.ff, wide, slots)
+}
+
+/// The host halves a load has made of its bulk passes, each named by the bytes
+/// [`bulk_host_bytes`] counts for a pass of its size, which grow with the size. What
+/// is made stays: a pass of a smaller size runs in the room of the largest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BulkHostMade {
+    /// The largest size whose part beside the slabs is made, by the load for its
+    /// largest pass or by a call.
+    pinned: u64,
+    /// The largest size a call asked for, slabs too: what the host's books count.
+    asked: u64,
+}
+
+impl BulkHostMade {
+    /// The part beside the slabs of the pass that counts `host` bytes is made.
+    pub fn pin(&mut self, host: u64) {
+        self.pinned = self.pinned.max(host);
+    }
+
+    /// The bytes a call whose pass counts `host` asks of the host's books past
+    /// those they count; 0 where a pass of that size or a larger one was asked for.
+    #[must_use]
+    pub fn asks(&self, host: u64) -> u64 {
+        host.saturating_sub(self.asked)
+    }
+
+    /// The whole half of the pass that counts `host` bytes is made and counted.
+    pub fn ask(&mut self, host: u64) {
+        self.pin(host);
+        self.asked = self.asked.max(host);
+    }
+
+    /// Whether a call asked for a half, the slabs with it.
+    #[must_use]
+    pub fn asked(&self) -> bool {
+        self.asked > 0
+    }
+
+    /// The most bytes the halves made come to: the largest size's count, whichever
+    /// size the call at hand runs.
+    #[must_use]
+    pub fn most(&self) -> u64 {
+        self.pinned.max(self.asked)
+    }
+
+    /// No call asked for a half yet; what the load pinned stands.
+    pub fn unask(&mut self) {
+        self.asked = 0;
+    }
+}
+
+/// Host bytes of the engram rows a bulk pass of `rows` positions reads beside its
+/// layers, of every site, and of their row ids: the most a load makes, one whose
+/// engram step runs a chunk at a time makes none. 0 where the card's row kernel
+/// takes the tables' type a token at a time, which reads the rows before the pass.
+#[must_use]
+pub fn rows_ahead_bytes(hp: &Hparams, rows: usize) -> usize {
+    let (Some(engram), Some(GgmlType::Q8_0)) = (&hp.engram, hp.rows.engram) else {
+        return 0;
+    };
+    let (block, bytes) = (GgmlType::Q8_0.blck_size(), GgmlType::Q8_0.type_size());
+    let block = usize::try_from(block.unwrap_or(1)).unwrap_or(1);
+    let row = engram.key_length / block * usize::try_from(bytes.unwrap_or(0)).unwrap_or(0);
+    let token = engram.layer_ids.len() * engram.rows_per_token();
+    group_sets(rows.div_ceil(T_MAX)) * T_MAX * token * (row + size_of::<u32>())
 }
 
 /// The buffers a bulk pass of `rows` positions cuts from its span for a call,
@@ -558,8 +633,9 @@ impl BulkFront {
 
     /// `p` with what a call cuts: the normed input, q_a, its norm, the latent
     /// rows, the query heads, the attention output and wo_a in f32; the q8_1
-    /// forms of the four inputs; and with an engram site the q8 form of its
-    /// rows and the gates.
+    /// forms of the four inputs; the normed input's q8 form, which a Q8_0 q_a
+    /// or latent projection reads; and with an engram site its rows' q8 and
+    /// q8_1 forms, one for each kind of projection, and the gates.
     fn rows(&self, p: Part) -> Part {
         let (t, g) = (self.tokens, self.groups);
         let wo_a = g * self.o_lora;
@@ -573,16 +649,17 @@ impl BulkFront {
             .word(t * self.wo_a_values());
         let p = q8act(q8act(p, t, self.n_embd), t, self.q_lora);
         let p = q8act(q8act(p, t * g, self.heads / g), t, wo_a);
+        // A q8 form is 80 bytes per 64 values (`GemmAct32::bytes_at`), 64 of
+        // them codes, 8 scales and 8 sums, a buffer each.
+        let q8 = |p: Part, k: usize| {
+            let steps = t * k.div_ceil(64);
+            p.word(16 * steps).word(2 * steps).word(2 * steps)
+        };
+        let p = q8(p, self.n_embd);
         if self.engram == 0 {
             return p;
         }
-        // The rows' q8 form is 80 bytes per 64 values (`GemmAct32::bytes_at`),
-        // 64 of them codes, 8 scales and 8 sums, a buffer each.
-        let steps = t * self.engram.div_ceil(64);
-        p.word(16 * steps)
-            .word(2 * steps)
-            .word(2 * steps)
-            .word(t * self.streams)
+        q8act(q8(p, self.engram), t, self.engram).word(t * self.streams)
     }
 }
 
@@ -1280,8 +1357,9 @@ mod tests {
     /// - Of the span too, HC_PRE over 65 groups of 8 tokens in two pieces
     ///   (24,960, 1,040 and 65 words, the last two ending 192 and 252 bytes
     ///   short) and its mixes (24·512); the front over a batch's 512 tokens,
-    ///   every width 256 and one output group: seven f32 rows (917,504 words)
-    ///   and four q8_1 forms of 512 columns; the attention's: three batches'
+    ///   every width 256 and one output group: seven f32 rows (917,504 words),
+    ///   four q8_1 forms of 512 columns and one q8 form (four steps of 80 bytes
+    ///   a column); the attention's: three batches'
     ///   four tables of 512·64, the latent row of 128 tokens, the partials of
     ///   its one head over two segments (128·2·256 and 128·2·2), 3·512
     ///   positions and 3·2·512 counts. A group of the default's three sets
@@ -1304,7 +1382,7 @@ mod tests {
         let sets = 4 * 2_621_440;
         let maps = 4 * 5 * 4 * 64;
         let hc = 4 * (24_960 + 1_040 + 65 + 12_288) + 192 + 252;
-        let front = 4 * 917_504 + 4 * 512 * form;
+        let front = 4 * 917_504 + 4 * 512 * form + 512 * 4 * 80;
         let attn = 4 * (393_216 + 128 * 256 + 128 * 512 + 128 * 4 + 1_536 + 3_072);
         assert_eq!(
             room.span,
@@ -1328,6 +1406,16 @@ mod tests {
         let shares = 4 * 1536 * (2 * 256 + 2 * 2 * 2);
         let slabs = 2 * 1536 * 296 + 1536 * (296 + 4 * 3 * 256);
         assert_eq!(bulk_host_bytes(&hp, 1000, 1024), 24 * 1000 + shares + slabs);
+        // Two sites of 24 rows, each 8 blocks of 34 bytes and an id, for the
+        // three sets' tokens; a table read a token at a time makes none.
+        let mut sites = Hparams::v41_fixture_model();
+        let rows = 1536 * 2 * 24 * (8 * 34 + 4);
+        assert_eq!(rows_ahead_bytes(&sites, 1024), rows);
+        assert_eq!(rows_ahead_bytes(&hp, 1024), 0);
+        let with = bulk_host_bytes(&sites, 1000, 1024);
+        sites.rows.engram = Some(GgmlType::MXFP8);
+        assert_eq!(rows_ahead_bytes(&sites, 1024), 0);
+        assert_eq!(with - bulk_host_bytes(&sites, 1000, 1024), rows as u64);
         assert_eq!(bulk_chunks(1024), (1536, 1));
         assert_eq!(bulk_chunks(4096), (4096, 2));
         assert_eq!(bulk_chunks(16_384), (4096, 5));
@@ -1336,6 +1424,40 @@ mod tests {
             [262_144, 16_384, 8_193, 8_192, 4_097, 4_096].map(most),
             [16_384, 16_384, 16_384, 8_192, 8_192, 4_096]
         );
+    }
+
+    /// A load that pins its largest pass's half and then runs its smallest pass first
+    /// holds more than the smallest counts and no more than the largest does, so the call
+    /// keeps the pass; the largest pass after it asks the books for the rest and holds
+    /// just its own count. A load that pins nothing holds each call's own count, the first
+    /// one's too. A byte past the largest made is past the most.
+    #[test]
+    fn a_small_first_pass_fits_beside_the_half_a_load_pinned_for_its_largest() {
+        let hp = Hparams::v41_fixture_model();
+        let host = |rows| bulk_host_bytes(&hp, 1000, rows);
+        let slabs = |rows| bulk_slab_bytes(&hp, rows) as u64;
+        let (small, large) = (2048, bulk_most(16_384, 16_384));
+        let mut made = BulkHostMade::default();
+        made.pin(host(large));
+        let mut held = host(large) - slabs(large);
+        assert!(!made.asked());
+
+        assert_eq!(made.asks(host(small)), host(small));
+        made.ask(host(small));
+        held += slabs(small);
+        assert!(held > host(small), "a pinned half past the small pass's");
+        assert!(held <= made.most(), "{held} held, {} at most", made.most());
+
+        assert_eq!(made.asks(host(large)), host(large) - host(small));
+        made.ask(host(large));
+        held += slabs(large) - slabs(small);
+        assert_eq!((held, made.asks(host(small))), (made.most(), 0));
+
+        let mut bare = BulkHostMade::default();
+        bare.ask(host(small));
+        assert_eq!(bare.most(), host(small));
+        bare.ask(host(large));
+        assert_eq!((bare.most(), bare.asked()), (host(large), true));
     }
 
     /// A pass of any row count costs the load the default group's buffers but
@@ -1492,17 +1614,22 @@ mod tests {
         });
     }
 
-    /// An engram site adds its rows' q8 form and its gates to the front:
+    /// An engram site adds its rows' two forms and its gates to the front:
     /// V4.1's rows, 6,144 values, and its projection, 25,600, fit the
     /// attention's buffers.
     #[test]
-    fn an_engram_site_adds_its_rows_q8_form_and_gates() {
+    fn an_engram_site_adds_its_rows_forms_and_gates() {
         let with = Hparams::v41_fixture_model();
         let mut without = with.clone();
         without.engram = None;
         let front = |hp: &Hparams| BulkFront::of(hp).rows(Part::new(BULK)).bytes();
-        // 512 tokens of 96 steps of 80 bytes, and of four f32 gates.
-        assert_eq!(front(&with) - front(&without), 3_932_160 + 8_192);
+        // 512 tokens of 96 steps of 80 bytes; of 24 super-blocks in q8_1, 768
+        // bytes of codes in three widths, 32 of sums and 8 of scales each; and
+        // of four f32 gates.
+        assert_eq!(
+            front(&with) - front(&without),
+            3_932_160 + 9_928_704 + 8_192
+        );
     }
 
     /// The made figures of a body that allocated a part short are refused,

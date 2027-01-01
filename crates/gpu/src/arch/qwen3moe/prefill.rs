@@ -137,22 +137,22 @@ impl Windows {
 const WHAT: &str = "qwen3moe::prefill";
 
 /// The units a [`PrefillPath::Wide`] call of `tokens` ids at a ubatch of
-/// `ub` rows runs, every one of them a ubatch of at least [`WIDE_FROM`] and
-/// at most `ub` rows: whole ubatches and the tail as one unit, a tail
-/// under [`WIDE_FROM`] borrowing from the unit before it so the last two
-/// units hold
-/// `ub + tail − WIDE_FROM` and `WIDE_FROM` rows. A load whose ubatch holds
-/// no such split — a ubatch under [`WIDE_FROM`] rows, or a tail too short
-/// for the unit before it to lend from (fewer than `2 · WIDE_FROM` rows
-/// over the last two units' `ub + tail`) — is refused by name.
-fn wide_steps(tokens: usize, ub: usize) -> Result<Vec<PrefillStep>, GpuError> {
-    if ub < WIDE_FROM {
+/// `ub` rows runs, every one of them a ubatch of at least `least`
+/// ([`WIDE_FROM`] or more) and at most `ub` rows, or the whole call: whole
+/// ubatches and the tail as one unit, a tail under `least` borrowing from
+/// the unit before it so the last two units hold `ub + tail − least` and
+/// `least` rows. A load whose ubatch holds no such split — a ubatch under
+/// `least` rows, or a tail too short for the unit before it to lend from
+/// (fewer than `2 · least` rows over the last two units' `ub + tail`) — is
+/// refused by name.
+fn wide_steps(tokens: usize, ub: usize, least: usize) -> Result<Vec<PrefillStep>, GpuError> {
+    if ub < least {
         return Err(GpuError::shape(
             WHAT,
             format!(
                 "a wide call of {tokens} ids on a ubatch of {ub} rows: a wide unit holds at least \
-                 {WIDE_FROM} of them (one past the gemv arm's {GEMV_COLS}); a ubatch of at least \
-                 {WIDE_FROM} rows, or the pass path, serves the call"
+                 {least} of them (the gemv arm's cut is {GEMV_COLS}); a ubatch of at least \
+                 {least} rows, or the pass path, serves the call"
             ),
         ));
     }
@@ -164,15 +164,15 @@ fn wide_steps(tokens: usize, ub: usize) -> Result<Vec<PrefillStep>, GpuError> {
             WHAT,
             format!(
                 "a wide call of {tokens} ids on a ubatch of {ub} rows: its last unit would hold \
-                 {tail} rows, under the {WIDE_FROM} a wide unit takes, and the unit before it \
+                 {tail} rows, under the {least} a wide unit takes, and the unit before it \
                  cannot lend it enough (two units hold at least {} rows at this ubatch; a larger \
                  ubatch, or the pass path, serves the call)",
-                2 * WIDE_FROM
+                2 * least
             ),
         )
     };
     let (whole, tail) = (tokens / ub, tokens % ub);
-    if tail == 0 || tail >= WIDE_FROM {
+    if tail == 0 || tail >= least {
         let mut v: Vec<PrefillStep> = (0..whole).map(|_| PrefillStep::Ubatch(ub)).collect();
         if tail > 0 {
             v.push(PrefillStep::Ubatch(tail));
@@ -181,11 +181,11 @@ fn wide_steps(tokens: usize, ub: usize) -> Result<Vec<PrefillStep>, GpuError> {
     }
     let mut v: Vec<PrefillStep> = (0..whole - 1).map(|_| PrefillStep::Ubatch(ub)).collect();
     let last = ub + tail;
-    if last < 2 * WIDE_FROM {
+    if last < 2 * least {
         return Err(refuse(tail));
     }
-    v.push(PrefillStep::Ubatch(last - WIDE_FROM));
-    v.push(PrefillStep::Ubatch(WIDE_FROM));
+    v.push(PrefillStep::Ubatch(last - least));
+    v.push(PrefillStep::Ubatch(least));
     Ok(v)
 }
 
@@ -628,6 +628,19 @@ impl PrefillPlan {
         path: PrefillPath,
         ubatch: NonZeroUsize,
     ) -> Result<PrefillPlan, GpuError> {
+        PrefillPlan::with_least(tokens, path, ubatch, WIDE_FROM)
+    }
+
+    /// [`PrefillPlan::new`] of a model whose [`PrefillPath::Wide`] units hold
+    /// at least `least` rows each ([`WIDE_FROM`] or more), or the whole call:
+    /// a body whose units under `least` rows write other bits than its
+    /// longer ones ([`super::body35::Body35`] over NVFP4 twins).
+    pub(super) fn with_least(
+        tokens: usize,
+        path: PrefillPath,
+        ubatch: NonZeroUsize,
+        least: usize,
+    ) -> Result<PrefillPlan, GpuError> {
         let ub = ubatch.get();
         let chunked = |n: usize, w: usize, f: fn(usize) -> PrefillStep| {
             (0..n.div_ceil(w)).map(move |i| f(w.min(n - i * w)))
@@ -638,7 +651,7 @@ impl PrefillPlan {
             PrefillPath::Wide if tokens <= GEMV_COLS => {
                 chunked(tokens, MAX_TOKENS, PrefillStep::Pass).collect()
             }
-            PrefillPath::Wide => wide_steps(tokens, ub)?,
+            PrefillPath::Wide => wide_steps(tokens, ub, least)?,
             PrefillPath::Auto if tokens <= MAX_TOKENS => {
                 chunked(tokens, MAX_TOKENS, PrefillStep::Pass).collect()
             }

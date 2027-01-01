@@ -205,6 +205,7 @@ impl Body {
             let streams = Streams {
                 lane,
                 engine: stream,
+                front: None,
             };
             SeqState::save_async(streams, who, pos, lent, (), points, ckpt)
         })?;

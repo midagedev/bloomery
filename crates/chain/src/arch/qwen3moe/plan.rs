@@ -354,6 +354,7 @@ pub struct ShortConvPlan {
 }
 
 /// A gated-delta-rule layer's names, types and head counts.
+#[derive(Clone)]
 pub struct DeltaPlan {
     pub attn_norm: String,
     /// The q·k·v channels' projection (`attn_qkv`).

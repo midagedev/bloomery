@@ -87,11 +87,18 @@
 //! where it diverges and a request that extends the held sequence keeps all
 //! of it. The prompt call runs the ubatch walk from
 //! `app::arch::qwen3moe::GEMM_FROM` rows on and passes below, so the rows a
-//! kept prefix leaves behind are a whole fresh run's. The seat runs no
+//! kept prefix leaves behind are a whole fresh run's. One load keeps less of
+//! that: a low-bit dense file whose prompt reads NVFP4 made on the card
+//! (`BLOOMERY_PASS_WEIGHTS`, [`q3place::PassRead`]) is told where each prompt
+//! ends ([`Seat::prompt_ends`]) and reads fewer matrices so in one that ends
+//! past `bloomery_gpu::arch::qwen3moe::TWIN_ALL_TO`. The calls one prompt is
+//! cut into read alike; a turn that passes that position after turns that did
+//! not keeps the rows they wrote, which are not the rows the whole
+//! conversation sent at once writes. The seat runs no
 //! prompt cache: a save and a resume are refused by name. The
 //! `load` record (architecture, resident bytes — every slot's sequences —,
-//! context, slots, each slot's context, layers, ubatch,
-//! the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask and whether the engine
+//! context, slots, each slot's context, layers, ubatch, what a long prompt
+//! reads of a low-bit matrix and why not NVFP4, the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask and whether the engine
 //! thread's pin took, the load's wall) then the `listening` record go
 //! to stderr (`record::BLOOMERY_SERVE_QWEN3`). An engine error ends the
 //! process with the crash block and exit code 70, as every seat's.
@@ -178,6 +185,8 @@
 //! `BLOOMERY_DRAFT` unset on a qwen35moe or qwen35 file is the in-file
 //! next-token layer when `draft38_unset` says the MTP draft and the file
 //! carries the layer, else the plain path with the reason on `load draft=off`.
+//! Its head is `BLOOMERY_MTP_HEAD_ROWS`'s (`head_list::head_rows_of`): unset, the shipped row list
+//! on a file of its tokenizer; set on a server that drafts with no such layer, refused by name.
 //! `off` is the plain path. `mtp` is that layer, refused by name where the
 //! load cannot draft, and served undrafted with the reason named where the
 //! file has no layer. A qwen3moe file keeps the plain path: `mtp` is refused
@@ -257,11 +266,14 @@ use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::ubatch_pick;
 use bloomery_gpu_gates::vision_seat::{self, Opened, PleImage, TextFacts};
 use bloomery_gpu_gates::{GateError, gpu_census, ref_model_path};
-use bloomery_levers::{Draft38At, Draft38Off, DraftWord, Levers, RungCost, draft38_unset};
+use bloomery_levers::{
+    Draft38At, Draft38Off, DraftWord, Levers, PassWeights, RungCost, draft38_unset,
+};
 use gguf::Split;
 use gguf::quant::GgmlType;
 use model::arch::models::{Mixer, RopeMode};
 use model::arch::qwen3moe::place as q3;
+use model::arch::qwen35moe::head_list::head_rows_of;
 use model::arch::qwen35moe::hparams::Hparams;
 use model::arch::qwen35moe::mtp::{InFile, in_file};
 use model::arch::qwen35moe::place as q35;
@@ -270,7 +282,7 @@ use model::placement::ctx_ask::{Chosen, DEFAULT_SLOTS, Probe, Rule};
 use runtime::Target as _;
 use runtime::prompt::CallEnd;
 use runtime::seqstate::Why;
-use runtime::width::Mode as WidthMode;
+use runtime::width::{Mode as WidthMode, Rule as WidthRule};
 #[cfg(feature = "vision")]
 use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{CacheNote, DraftProps, Drafted, EngineProps, Saved, ServeError};
@@ -656,6 +668,21 @@ trait Body3: SlotRows<Seq: 'static> + app::Prompt + app::Keep + Sized + 'static 
     fn capture_passes(m: &mut GpuModel<Self>) -> Result<(), GateError>;
     /// The prompt call's ubatch size.
     fn ubatch(m: &GpuModel<Self>) -> Result<usize, GateError>;
+    /// What the prompt call's long units read of a low-bit matrix.
+    fn pass_weights(m: &GpuModel<Self>) -> Result<PassWeights, GateError>;
+    /// Tells the body where the prompt of its next prompt call ends
+    /// ([`Seat::prompt_ends`]), which only a load that reads NVFP4 is told
+    /// ([`takes_end`]). The default, a body whose prompt reads the file's
+    /// values whatever its length, takes nothing.
+    fn prompt_ends(_m: &mut GpuModel<Self>, _end: usize) -> Result<(), GateError> {
+        Ok(())
+    }
+    /// The fewest ids each run of a cut prompt call holds for its bits to be
+    /// the uncut call's: the GEMM walk's least, or more on a load whose
+    /// shorter units read other weights.
+    fn wide_from(_m: &GpuModel<Self>) -> Result<usize, GateError> {
+        Ok(GEMM_FROM)
+    }
     /// `ids` from where the model stands by the body's schedule; the argmax
     /// after the last.
     fn prompt(m: &mut GpuModel<Self>, ids: &[u32]) -> Result<u32, GateError>;
@@ -667,8 +694,12 @@ trait Body3: SlotRows<Seq: 'static> + app::Prompt + app::Keep + Sized + 'static 
     }
     /// Where to cut a prompt call of `first .. end` at `marks` so every run
     /// the cut makes still holds what the body's prompt schedule treats as
-    /// one whole call; empty where the body cuts nowhere.
-    fn splits(first: usize, end: usize, marks: &[usize]) -> Vec<usize>;
+    /// one whole call, `least` ids or more ([`Body3::wide_from`]); empty
+    /// where the body cuts nowhere.
+    fn splits(first: usize, end: usize, marks: &[usize], least: usize) -> Vec<usize>;
+    /// The fewest ids a cut at a message start keeps ([`Seat::least_run`]);
+    /// 0 for a body that cuts nowhere.
+    const LEAST_RUN: usize = 0;
     /// One round of several slots' steps as one pass of the busy rows
     /// ([`Q3::step_slots`]'s one-pass arm), each row's answer into `next`
     /// and each lent logits row filled; the passes it ran back. Refused by
@@ -783,6 +814,21 @@ impl Body3 for Body {
         if vision.is_some() {
             return Err("a qwen3moe load takes no image input".into());
         }
+        if let bloomery_levers::Qwen35Tile::From(from) = levers.qwen35_tile() {
+            return Err(format!(
+                "BLOOMERY_QWEN35_TILE={from} runs a qwen35 or qwen35moe file's passes on the BF16 \
+                 tile; a qwen3moe file's have none"
+            )
+            .into());
+        }
+        if levers.qwen35_row_flash() {
+            return Err(
+                "BLOOMERY_QWEN35_FLASH=rows runs a qwen35 or qwen35moe file's attention; a \
+                        qwen3moe file's has its own pass"
+                    .into(),
+            );
+        }
+        q3place::refuse_pass_weights(levers, Self::ARCH)?;
         let opts = Qwen3moeModel::lever_opts(ctx, kv)?;
         match load {
             Q3Load::Whole(on) => Ok(Qwen3moeModel::open(
@@ -795,6 +841,7 @@ impl Body3 for Body {
                 total,
                 why,
                 whole,
+                ..
             } => {
                 let plan = q.plan(total, &PlanLevers::from_levers(levers)?)?;
                 for line in q.records(&plan, why)? {
@@ -829,6 +876,10 @@ impl Body3 for Body {
         Ok(m.ubatch()?)
     }
 
+    fn pass_weights(_: &Qwen3moeModel) -> Result<PassWeights, GateError> {
+        Ok(PassWeights::File)
+    }
+
     /// The session's own schedule (`app::Prompt for Body`): the GEMM walk
     /// from [`GEMM_FROM`] rows on, passes below; on a placed load passes
     /// at every length.
@@ -840,7 +891,7 @@ impl Body3 for Body {
     /// holds is keepable as it stands and a cut never needs the calls on
     /// either side of it to be whole prompt calls of their own — a token's
     /// values do not depend on its ubatch.
-    fn splits(_first: usize, _end: usize, _marks: &[usize]) -> Vec<usize> {
+    fn splits(_first: usize, _end: usize, _marks: &[usize], _least: usize) -> Vec<usize> {
         Vec::new()
     }
 
@@ -857,6 +908,12 @@ impl Body3 for Body35 {
     const ARCH: &'static str = "qwen35moe";
     const PRINTS_MTP_OFF: bool = true;
     const ONE_PASS: bool = true;
+    /// What one wide walk more costs, in ids of a longer one. On the dense
+    /// 27B, on an RTX 5090 reading its weights as NVFP4, a walk costs about
+    /// 45 ms however few its rows and 0.107 ms an id past them: 45 / 0.107 =
+    /// 420 ids [derived], rounded to the Qwen4 seat's floor. Reading the
+    /// file's own weights, 0.33 ms an id, 136 would do.
+    const LEAST_RUN: usize = 400;
 
     /// As `load` decided before the open, making no fit call of its own: the
     /// whole model on its card, or the placed plan made at the total, its
@@ -892,6 +949,7 @@ impl Body3 for Body35 {
                 total,
                 why,
                 whole,
+                ..
             } => {
                 let plan = q.plan(total, &PlanLevers::from_levers(levers)?)?;
                 for line in q.records(&plan, why)? {
@@ -926,6 +984,17 @@ impl Body3 for Body35 {
                 }
             }
         };
+        // The lookup proposes one id a round, and several slots share a pass.
+        let long_rounds = verifying && slots == 1 && levers.draft() != Some("lookup");
+        if let Some(line) = q3place::tile35(&mut m, levers, long_rounds)? {
+            eprintln!("{line}");
+        }
+        if let Some(line) = q3place::side35(&m)? {
+            eprintln!("{line}");
+        }
+        if let Some(line) = q3place::flash35(&mut m, levers)? {
+            eprintln!("{line}");
+        }
         // The seat keeps prefixes, so its prompt calls take the checkpoints
         // of their marks.
         let (_, _, body) = m.body_parts(NAME)?;
@@ -1109,6 +1178,19 @@ impl Body3 for Body35 {
         Ok(m.ubatch()?)
     }
 
+    fn pass_weights(m: &Qwen35moeModel) -> Result<PassWeights, GateError> {
+        Ok(m.pass_weights()?)
+    }
+
+    fn prompt_ends(m: &mut Qwen35moeModel, end: usize) -> Result<(), GateError> {
+        let end = u32::try_from(end).map_err(|_| format!("a prompt's end {end} passes u32"))?;
+        Ok(m.prompt_ends(end)?)
+    }
+
+    fn wide_from(m: &Qwen35moeModel) -> Result<usize, GateError> {
+        Ok(m.wide_from()?.max(GEMM_FROM))
+    }
+
     /// The session's own schedule (`app::Prompt for Body35`): the wide
     /// ubatch walk from [`GEMM_FROM`] rows on, passes below.
     fn prompt(m: &mut Qwen35moeModel, ids: &[u32]) -> Result<u32, GateError> {
@@ -1123,14 +1205,15 @@ impl Body3 for Body35 {
         Ok(was)
     }
 
-    /// The marks inside the call where both runs hold at least
-    /// [`GEMM_FROM`] ids, so each run is the wide walk whose bits are the
+    /// The marks the server asks for ([`Body3::LEAST_RUN`]) inside the call
+    /// where both runs hold at least `least` ids, so each run is the wide walk
+    /// whose bits are the
     /// uncut call's.
-    fn splits(first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
+    fn splits(first: usize, end: usize, marks: &[usize], least: usize) -> Vec<usize> {
         let mut at = Vec::new();
         let mut last = first;
         for &u in marks {
-            if u >= last + GEMM_FROM && u + GEMM_FROM <= end {
+            if u >= last + least && u + least <= end {
                 at.push(u);
                 last = u;
             }
@@ -1204,6 +1287,25 @@ impl Body3 for Body35 {
     }
 }
 
+/// Whether a load's prompt calls are told where their prompt ends
+/// ([`Seat::takes_prompt_end`]): it reads NVFP4 in its long units, all of
+/// its low-bit matrices in a prompt up to
+/// [`bloomery_gpu::arch::qwen3moe::TWIN_ALL_TO`] and fewer in a longer one. A
+/// model that does not answer refuses the call by name.
+fn takes_end<B: Body3>(m: &GpuModel<B>) -> bool {
+    !matches!(B::pass_weights(m), Ok(PassWeights::File))
+}
+
+/// [`Body3::splits`] at the least run of `m`'s prompt ([`Body3::wide_from`]).
+/// A model that does not answer cuts nowhere: the prompt call that follows
+/// refuses by name.
+fn cuts<B: Body3>(m: &GpuModel<B>, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
+    match B::wide_from(m) {
+        Ok(least) => B::splits(first, end, marks, least),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// The session on the engine thread, the positions its cache was sized
 /// for, and what the seat decided once at its open: whether it runs every
 /// round of several slots as one pass, and whether it counts those rounds.
@@ -1258,6 +1360,7 @@ impl<B: Body3> Q3<B> {
     ) -> Result<Q3<B>, GateError> {
         let pinned = pin::engine(levers.pin_main());
         let t = Instant::now();
+        let pass_why = load.pass().why;
         let file = at()?;
         let arch = file
             .header()
@@ -1335,7 +1438,7 @@ impl<B: Body3> Q3<B> {
             })?,
         };
         let total = t.elapsed();
-        Record::new(&record::LOAD_QWEN3)
+        let mut line = Record::new(&record::LOAD_QWEN3)
             .w("arch", arch)
             .u("resident_bytes", s.model().resident_bytes())
             .w("cache", cache.kv.label())
@@ -1345,7 +1448,11 @@ impl<B: Body3> Q3<B> {
             .u("slot_ctx", ctx)
             .u("layers", s.model().layers().len())
             .u("ubatch", B::ubatch(s.model())?)
-            .u("graph_nodes", nodes)
+            .w("pass_weights", B::pass_weights(s.model())?.as_str());
+        if let Some(why) = pass_why {
+            line = line.w("pass_weights_why", why);
+        }
+        line.u("graph_nodes", nodes)
             .w("pin_main", if levers.pin_main() { "on" } else { "off" })
             .w("pinned", pinned)
             .f("load_s", total.as_secs_f64())
@@ -1388,7 +1495,7 @@ impl<B: Body3> Q3<B> {
         let ubatch = B::ubatch(m).ok()?.max(1);
         Some(PartGrid {
             every: UBATCH.next_multiple_of(ubatch),
-            least: GEMM_FROM + 1,
+            least: B::wide_from(m).ok()? + 1,
         })
     }
 }
@@ -1530,6 +1637,10 @@ impl<B: Body3> Seat for Q3<B> {
     /// prefill and a step ([`bind::prefill_then_step`]): the wide walk's row
     /// is not the step's.
     fn prefill_row(&mut self, ids: &[u32], row: Option<&mut [f32]>) -> Result<u32, GateError> {
+        // One id is a step, which takes no told end: it would stay for the next prompt.
+        if ids.len() > 1 {
+            self.prompt_ends(self.pos() + ids.len())?;
+        }
         let was = <B as Body3>::set_marks(self.s.model_mut(), false)?;
         let r = if ids.len() < 2 || ids.len() >= GEMM_FROM || self.draft.rows() > 1 {
             bind::prefill_then_step(self, ids, row)
@@ -1691,7 +1802,19 @@ impl<B: Body3> Seat for Q3<B> {
     }
 
     fn splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
-        B::splits(first, end, marks)
+        cuts(self.s.model(), first, end, marks)
+    }
+
+    fn takes_prompt_end(&self) -> bool {
+        takes_end(self.s.model())
+    }
+
+    fn prompt_ends(&mut self, end: usize) -> Result<(), GateError> {
+        B::prompt_ends(self.s.model_mut(), end)
+    }
+
+    fn least_run(&self) -> usize {
+        B::LEAST_RUN
     }
 
     /// Never asked: the seat's prompt cache budget is 0.
@@ -1755,21 +1878,31 @@ impl Q35Mtp {
         }
         let pinned = pin::engine(levers.pin_main());
         let t = Instant::now();
+        let pass_why = load.pass().why;
         let file = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let arch = file.architecture().unwrap_or("<missing>").to_owned();
+        let InFile::Draft(described) = in_file(&file)? else {
+            return Err(format!(
+                "BLOOMERY_DRAFT=mtp: {} carries no next-token layer to draft with",
+                path.display()
+            )
+            .into());
+        };
+        let pick = head_rows_of(levers.mtp_head_rows(), &file, described.vocab)?;
         let opened = t.elapsed();
         let o = load.open35(q3place::serve_open35(&file, ctx, cache.kv, false)?);
         let mut m = match load {
             Q3Load::Whole(on) => {
                 vision_seat::print_seat(None);
                 let gpu = q3place::open_unplanned_card(on.card)?;
-                Qwen35moeModel::open_mtp(gpu, file, o)?
+                Qwen35moeModel::open_mtp(gpu, file, o, pick.rows.clone())?
             }
             Q3Load::Placed {
                 q,
                 total,
                 why,
                 whole: Some(card),
+                ..
             } => {
                 let plan = q.plan(total, &PlanLevers::from_levers(levers)?)?;
                 for line in q.records(&plan, why)? {
@@ -1777,12 +1910,21 @@ impl Q35Mtp {
                 }
                 vision_seat::print_seat(None);
                 let gpu = Gpu::open_card_after_hook(card.name, card.device)?;
-                Qwen35moeModel::open_mtp(gpu, file, o)?
+                Qwen35moeModel::open_mtp(gpu, file, o, pick.rows.clone())?
             }
             Q3Load::Placed { whole: None, .. } => {
                 return Err(format!("BLOOMERY_DRAFT=mtp: {}", placed_no_verify()).into());
             }
         };
+        if let Some(line) = q3place::tile35(&mut m, levers, true)? {
+            eprintln!("{line}");
+        }
+        if let Some(line) = q3place::side35(&m)? {
+            eprintln!("{line}");
+        }
+        if let Some(line) = q3place::flash35(&mut m, levers)? {
+            eprintln!("{line}");
+        }
         {
             let (_, _, body) = m.body_parts(NAME)?;
             body.set_checkpoints(true);
@@ -1792,9 +1934,14 @@ impl Q35Mtp {
         let at = u32::try_from(ctx).map_err(|_| format!("--ctx {ctx} passes u32"))?;
         let mut s = app::Session::from_model(m, at);
         let mut log = Quiet;
-        let drafted = SlotDrafts::<Body35, MTP_ROWS>::open(&mut s, 1, width, &mut log, |m| {
-            open_draft(m, Prompt35, StepMode::Eager)
-        })?;
+        // A placed load has no MTP verify, so the trunk is whole on the card.
+        let drafted = SlotDrafts::<Body35, MTP_ROWS>::open(
+            &mut s,
+            1,
+            (width, WidthRule::ON_CARD),
+            &mut log,
+            |m| open_draft(m, Prompt35, StepMode::Eager),
+        )?;
         let (layer, resident, scratch) = {
             let d = s
                 .model()
@@ -1808,7 +1955,7 @@ impl Q35Mtp {
             )
         };
         let total = t.elapsed();
-        Record::new(&record::LOAD_QWEN3)
+        let mut line = Record::new(&record::LOAD_QWEN3)
             .w("arch", arch)
             .u("resident_bytes", s.model().resident_bytes())
             .w("cache", cache.kv.label())
@@ -1818,7 +1965,11 @@ impl Q35Mtp {
             .u("slot_ctx", ctx)
             .u("layers", s.model().layers().len())
             .u("ubatch", s.model().ubatch()?)
-            .u("graph_nodes", nodes)
+            .w("pass_weights", s.model().pass_weights()?.as_str());
+        if let Some(why) = pass_why {
+            line = line.w("pass_weights_why", why);
+        }
+        line.u("graph_nodes", nodes)
             .w("pin_main", if levers.pin_main() { "on" } else { "off" })
             .w("pinned", pinned)
             .f("load_s", total.as_secs_f64())
@@ -1827,8 +1978,16 @@ impl Q35Mtp {
             .u("layer", layer)
             .u("resident", resident)
             .u("scratch", scratch)
-            .w("head", "full")
+            .w("head", pick.head_word())
             .f("load_s", total.as_secs_f64())
+            .eprint();
+        Record::new(&record::MTP_HEAD38)
+            .w("head", pick.head_word())
+            .u("rows", pick.rows_of(described.vocab))
+            // This head copies its rows and reads no map: nothing leads them.
+            .u("lead", 0)
+            .w("from", pick.why.from_word())
+            .w("why", &pick.why)
             .eprint();
         record::eprint_load_phases(s.model(), total, opened);
         Ok(Q35Mtp {
@@ -1885,6 +2044,10 @@ impl Seat for Q35Mtp {
 
     /// Answer positions take no checkpoints. The prompt calls keep theirs.
     fn prefill_row(&mut self, ids: &[u32], row: Option<&mut [f32]>) -> Result<u32, GateError> {
+        // One id is a step, which takes no told end: it would stay for the next prompt.
+        if ids.len() > 1 {
+            self.prompt_ends(self.pos() + ids.len())?;
+        }
         let was = {
             let (_, _, body) = self.s.model_mut().body_parts(NAME)?;
             let was = body.takes_checkpoints();
@@ -1996,7 +2159,19 @@ impl Seat for Q35Mtp {
     }
 
     fn splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
-        <Body35 as Body3>::splits(first, end, marks)
+        cuts(self.s.model(), first, end, marks)
+    }
+
+    fn takes_prompt_end(&self) -> bool {
+        takes_end(self.s.model())
+    }
+
+    fn prompt_ends(&mut self, end: usize) -> Result<(), GateError> {
+        <Body35 as Body3>::prompt_ends(self.s.model_mut(), end)
+    }
+
+    fn least_run(&self) -> usize {
+        <Body35 as Body3>::LEAST_RUN
     }
 
     fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
@@ -2863,7 +3038,11 @@ fn acts_on(args: &[String]) -> Vec<&'static str> {
     let mut acts_on = vec![
         bloomery_levers::DRAFT,
         bloomery_levers::MTP_WIDTH,
+        bloomery_levers::MTP_HEAD_ROWS,
+        bloomery_levers::QWEN35_TILE,
+        bloomery_levers::QWEN35_FLASH,
         bloomery_levers::QWEN3_KV,
+        bloomery_levers::PASS_WEIGHTS,
         bloomery_levers::STEP_STATS,
         bloomery_levers::SCREEN,
         bloomery_levers::SCHEMAJUMP,
@@ -3231,6 +3410,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     .to_owned();
     let schema_jump = levers.schema_jump();
     let prompt_yield = levers.prompt_yield();
+    if levers.mtp_head_rows().is_some() && !matches!(choice, Some(Choice::InFile)) {
+        return Err(format!(
+            "{} picks the head of the file's next-token draft; the server drafts with none",
+            bloomery_levers::MTP_HEAD_ROWS
+        )
+        .into());
+    }
     let engine = match (arch, choice) {
         (Family::Qwen3moe, _) => SeatEngine::spawn(
             move || {

@@ -1349,25 +1349,38 @@ impl ChatReply {
     }
 }
 
-/// Two questions share a system message in the live slot and answer the ids of a fresh run.
-pub fn shared_system_prompt(
+/// `text` over and over, to a system message of at least `least` ids: one a
+/// seat cuts a prompt call after whatever runs before it
+/// (`serve::Engine::least_run`).
+pub fn system_of(
     url: &dyn Fn(&str) -> String,
-    dir: &Path,
+    text: &str,
+    least: usize,
+) -> Result<String, GateError> {
+    let n = tokenized(url, text)?.len();
+    if n == 0 {
+        return Err(format!("the system message {text:?} encodes no ids").into());
+    }
+    Ok(vec![text; least.div_ceil(n) + 1].join(" "))
+}
+
+/// The ids of two chats that share the system message `system`, one a user
+/// message of `users`, and where the second message starts in both.
+fn system_chats(
+    url: &dyn Fn(&str) -> String,
     system: &str,
     users: [&str; 2],
-    n: usize,
-) -> Result<bool, GateError> {
-    let mut ok = true;
-    let mut prompts = Vec::new();
-    for user in users {
-        prompts.push(rendered(
+) -> Result<([Vec<u32>; 2], usize), GateError> {
+    let chat = |user: &str| {
+        rendered(
             url,
             json!([
                 { "role": "system", "content": system },
                 { "role": "user", "content": user },
             ]),
-        )?);
-    }
+        )
+    };
+    let prompts = [chat(users[0])?, chat(users[1])?];
     let marker = tokenized(url, "<|im_start|>")?;
     if marker.is_empty() {
         return Err("the message-start marker encodes no ids".into());
@@ -1378,6 +1391,20 @@ pub fn shared_system_prompt(
         .filter_map(|(i, ids)| (ids == marker).then_some(i))
         .nth(1)
         .ok_or("the shared-system chat has no second message start")?;
+    Ok((prompts, start))
+}
+
+/// Two questions share a system message in the live slot and answer the ids of a fresh run.
+/// `system` is long enough that the seat cuts the first chat's prompt after it ([`system_of`]).
+pub fn shared_system_prompt(
+    url: &dyn Fn(&str) -> String,
+    dir: &Path,
+    system: &str,
+    users: [&str; 2],
+    n: usize,
+) -> Result<bool, GateError> {
+    let mut ok = true;
+    let (prompts, start) = system_chats(url, system, users)?;
     let (first, _) = greedy(url, prompts[0].clone(), n, dir, "system_first", false)?;
     let (reused, _) = greedy(url, prompts[1].clone(), n, dir, "system_reused", true)?;
     let (fresh, _) = greedy(url, prompts[1].clone(), n, dir, "system_fresh", false)?;
@@ -1394,6 +1421,83 @@ pub fn shared_system_prompt(
         &mut ok,
         "shared_system_prompt_ids_are_a_fresh_runs",
         fresh.cache_n == 0 && !reused.tokens.is_empty() && reused.tokens == fresh.tokens,
+    );
+    Ok(ok)
+}
+
+/// A system message shorter than the seat's least run (`serve::Engine::least_run`) is fed in the
+/// prompt's own call, and a cut there would have moved no bit. Two chats that share `system` run
+/// each as one prompt call (no `prefill split` line in the server's log `log`), the second keeping
+/// nothing of the first. Then a chat whose user message is both of `users`, after a request that
+/// left a checkpoint at that message's start, so its call starts there and the two calls are the
+/// ones a cut makes, against the same prompt fed fresh, uncut: the same ids and the same
+/// probabilities, bit for bit. No request before sent that prompt, so no state the prompt cache
+/// holds keeps more of it than the head. For a seat that keeps its checkpoints alone. Mutants: a seat whose least run is 0 (each
+/// prompt is cut, and the second chat keeps the head); a call that runs by another path than the
+/// uncut one's rows did (the probabilities part).
+pub fn short_system_prompt(
+    url: &dyn Fn(&str) -> String,
+    (dir, log): (&Path, &Path),
+    system: &str,
+    users: [&str; 2],
+    n: usize,
+) -> Result<bool, GateError> {
+    let mut ok = true;
+    let (prompts, start) = system_chats(url, system, users)?;
+    let splits = || -> Result<usize, GateError> {
+        let text = std::fs::read_to_string(log)?;
+        Ok(text.lines().filter(|l| l.contains("prefill split")).count())
+    };
+    let before = splits()?;
+    let (first, _) = greedy(url, prompts[0].clone(), n, dir, "short_first", false)?;
+    let (again, _) = greedy(url, prompts[1].clone(), n, dir, "short_again", true)?;
+    let cut = splits()? - before;
+    println!(
+        "short system: message_start={start} kept={} cut calls={cut}",
+        again.cache_n
+    );
+    check(
+        &mut ok,
+        "short_system_prompt_is_one_call",
+        start > 0 && first.cache_n == 0 && again.cache_n == 0 && cut == 0,
+    );
+    let both = users.join(" ");
+    let ([prompt, _], start) = system_chats(url, system, [both.as_str(); 2])?;
+    let probed = |cache: bool| -> Result<(u64, Vec<u32>, Value), GateError> {
+        let body = json!({
+            "prompt": prompt, "n_predict": n, "temperature": 0,
+            "return_tokens": true, "cache_prompt": cache, "n_probs": 2,
+        });
+        let (st, text) = curl(&url("/completion"), Some(&body), false)?;
+        let v = json_of("/completion", st, &text)?;
+        let kept = v["timings"]["cache_n"]
+            .as_u64()
+            .ok_or("/completion: missing or invalid timings.cache_n")?;
+        let probs = v["completion_probabilities"].clone();
+        Ok((kept, ids_of(&v["tokens"])?, probs))
+    };
+    // The head and one id the second message does not open with: the prompt
+    // call's own end checkpoint stands at the message start, before that id.
+    let mut head = prompt[..start].to_vec();
+    head.extend(head.last().copied());
+    if head.get(start) == prompt.get(start) {
+        return Err("the head's last id opens the second message too".into());
+    }
+    let _ = greedy(url, head, 1, dir, "short_head", false)?;
+    let joined = probed(true)?;
+    let uncut = probed(false)?;
+    println!(
+        "short system: uncut {:?} {}; two calls met at {} {:?} {}",
+        uncut.1, uncut.2, joined.0, joined.1, joined.2
+    );
+    check(
+        &mut ok,
+        "short_system_prompt_bits_are_a_cut_calls",
+        uncut.0 == 0
+            && joined.0 == start as u64
+            && !uncut.1.is_empty()
+            && uncut.2.as_array().is_some_and(|p| !p.is_empty())
+            && (&joined.1, &joined.2) == (&uncut.1, &uncut.2),
     );
     Ok(ok)
 }

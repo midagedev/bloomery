@@ -135,6 +135,7 @@ fn a_unified_pool_lowers_the_card_budget_to_the_tiers_floor() {
         experts: 1,
         experts_used: 1,
         bf16_words: |_| false,
+        dense_slab: None,
     };
     let pool = |unified: bool| {
         let mut c = card("GB10", 0..1, true, true);
@@ -360,6 +361,7 @@ fn a_bf16_head_in_mxfp8_planes_is_named_as_requantized() {
         experts: 8,
         experts_used: 2,
         bf16_words: |_| false,
+        dense_slab: None,
     };
     let embed = tensor(
         "token_embd.weight",
@@ -468,7 +470,7 @@ fn a_footprint_is_the_replay_of_every_buffer_at_any_counts() {
         });
         allocator_bytes(granule, buffers)
     };
-    let footprint = Footprint::new(granule, &uploads);
+    let footprint = Footprint::new(granule, None, &uploads);
     let mut n_l = vec![0u64; layers];
     let mut seed = 7u64;
     for ask in 0..400 {
@@ -786,6 +788,117 @@ fn a_q6_k_hyper_connection_matrix_plans_as_the_q8_0_planes_it_is_requantized_to(
     );
 }
 
+/// A shared expert matrix of a site launched by name (`bf16_words` names it) loads as Q8_0 planes of its
+/// own values where no by-name entry reads its type at its width: Q4_0 and IQ4_NL at any width, Q5_0 and
+/// Q2_0 at 640 values a row (Qwen3.8-Flash-Next's down: 2,560 rows, 1,638,400 B of codes and 102,400 B of
+/// scales), which are not whole super-blocks of 256. The planes hold the file's values, so none is listed
+/// in `requantized()`. A Q2_0 or Q5_0 matrix of whole super-blocks keeps its type's own format, and so
+/// does each of the four on a model whose program names no such site. Mutants: `widens_to_q8_0` false
+/// (left `Some(KQuant)`, or `None` for q4_0); its `read` term dropped (the 512-wide q2_0 widens);
+/// `requantizes` without `q8_0_exact` (four entries listed).
+#[test]
+fn a_shared_down_of_640_values_a_row_plans_as_the_q8_0_planes_of_its_own_values() {
+    use CardFormat::{KQuant, Q5_0, Q8_0Planes};
+    let down = |ty: GgmlType, k: u64| ModelTensor {
+        name: "blk.0.ffn_down_shexp.weight".into(),
+        shard: 0,
+        layer: Some(0),
+        role: Role::SharedExpert,
+        ty,
+        dims: vec![k, 2560],
+        file_bytes: k * 2560 / ty.blck_size().unwrap() * ty.type_size().unwrap(),
+        gathered_rows: None,
+    };
+    let mut model = layered(1);
+    model.bf16_words = |t| t.role == Role::SharedExpert;
+    let exact = [
+        GgmlType::Q4_0,
+        GgmlType::Q5_0,
+        GgmlType::Q2_0,
+        GgmlType::IQ4_NL,
+    ];
+    for ty in exact {
+        let t = down(ty, 640);
+        assert_eq!(model.card_format(&t), Some(Q8_0Planes), "{ty}");
+        assert!(Q8_0Planes.holds(ty), "{ty}");
+        model.tensors.push(t);
+        let i = model.tensors.len() - 1;
+        let row = whole_on_card(i, &model.tensors[i], 0, &model).expect("a whole card row");
+        assert_eq!(
+            row.segments
+                .iter()
+                .map(|s| (s.device, s.format, s.resident_bytes))
+                .collect::<Vec<_>>(),
+            [(
+                Device::Card(0),
+                Format::Card(Q8_0Planes),
+                1_638_400 + 102_400
+            )],
+            "{ty}"
+        );
+    }
+    assert_eq!(model.requantized(), []);
+    for (ty, want) in [
+        (GgmlType::Q4_0, Some(Q8_0Planes)),
+        (GgmlType::IQ4_NL, Some(Q8_0Planes)),
+        (GgmlType::Q2_0, Some(KQuant)),
+        (GgmlType::Q5_0, Some(Q5_0)),
+    ] {
+        assert_eq!(model.card_format(&down(ty, 512)), want, "{ty} at 512");
+    }
+    // Types q8_0 planes do not hold exactly keep their own format at 640 values.
+    assert_eq!(
+        model.card_format(&down(GgmlType::Q5_1, 640)),
+        Some(CardFormat::Q5_1)
+    );
+    model.bf16_words = |_| false;
+    for ty in exact {
+        assert_eq!(
+            model.card_format(&down(ty, 640)),
+            CardFormat::of(ty),
+            "{ty}: a program without by-name sites"
+        );
+    }
+}
+
+/// A mix's bf16 down whose load asked for Q8_0 planes ([`Role::HyperBottleneck`]) plans in them, at
+/// the bytes the upload allocates, and is listed in `requantized()`; the same matrix described as a
+/// hyper-connection keeps the file's words where the program reads them. Qwen3.8-Flash-Next's down, 320
+/// rows of 10,240 values: 6,553,600 B of bf16, 3,276,800 B of codes and 204,800 B of scales on the card.
+/// Mutant: `card_format_of_role`'s bottleneck arm deleted (left `Some(Bf16AsF32)`).
+#[test]
+fn a_bf16_bottleneck_matrix_plans_as_the_q8_0_planes_its_load_asked_for() {
+    use CardFormat::Q8_0Planes;
+    let down = |role: Role| ModelTensor {
+        name: "blk.0.hc_attn_down.weight".into(),
+        shard: 0,
+        layer: Some(0),
+        role,
+        ty: GgmlType::BF16,
+        dims: vec![10_240, 320],
+        file_bytes: 6_553_600,
+        gathered_rows: None,
+    };
+    let mut model = layered(1);
+    model.bf16_words = |t| t.name.contains("hc_");
+    let (words, planes) = (down(Role::HyperConnection), down(Role::HyperBottleneck));
+    model.tensors.extend([words.clone(), planes.clone()]);
+    assert_eq!(model.card_format(&planes), Some(Q8_0Planes));
+    assert_eq!(model.card_format(&words), Some(CardFormat::Bf16Raw));
+    let i = model.tensors.len() - 1;
+    let held = |i: usize| {
+        let row = whole_on_card(i, &model.tensors[i], 0, &model).expect("a whole card row");
+        row.segments[0].resident_bytes
+    };
+    assert_eq!((held(i - 1), held(i)), (6_553_600, 3_481_600));
+    let listed = model.requantized();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(
+        (listed[0].file, listed[0].card),
+        (GgmlType::BF16, Q8_0Planes)
+    );
+}
+
 /// An index pool's f32 projection plans as the Q8_0 planes its kernels read, and is listed in
 /// `requantized()`; an f32 tensor of any other role, a selector's head weights among them, keeps its
 /// values, and a pool projection the file holds as q8_0 is no requantization. The 128 x 128
@@ -808,6 +921,23 @@ fn an_f32_index_pool_projection_plans_as_the_q8_0_planes_it_is_requantized_to() 
             "{role:?}"
         );
     }
+    // The same two roles in bf16, and an attention matrix, whose bf16 is the site's own to read.
+    for role in [Role::IndexPool, Role::LatentHeads] {
+        assert_eq!(
+            card_format_of_role(GgmlType::BF16, role),
+            Some(Q8_0Planes),
+            "{role:?}"
+        );
+    }
+    assert_ne!(
+        card_format_of_role(GgmlType::BF16, Role::Attention),
+        Some(Q8_0Planes)
+    );
+    assert_eq!(
+        Q8_0Planes.resident_bytes(GgmlType::BF16, 192, 512 * 32),
+        Some(192 * 512 * 32 / 32 * 34),
+        "a per-head key matrix of Hy4.1-flash"
+    );
     let pool = |name: &str, ty: GgmlType, file_bytes: u64| ModelTensor {
         name: name.into(),
         shard: 0,

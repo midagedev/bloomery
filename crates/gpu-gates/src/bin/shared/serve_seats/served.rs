@@ -30,12 +30,14 @@ use std::path::{Path, PathBuf};
 use app::dspark::CardDspark;
 use app::{Keep, Prompt, RowsLog, Session, SessionError};
 use bloomery_gpu::GpuError;
-use bloomery_gpu::dspark::{DraftLayers, DraftMark};
+use bloomery_gpu::checkpoint::saved::SaveLane;
+use bloomery_gpu::checkpoint::sheet::Pages;
+use bloomery_gpu::dspark::{DraftContext, DraftLayers, DraftMark};
 use bloomery_gpu::model::{ChainBody, Rollback, Rows, Slots};
 use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::bind::{SlotsFrom, nvidia_smi_index};
 use model::placement::workstation::DeviceId;
-use runtime::width::{Choosing, Chosen, Mode as WidthMode};
+use runtime::width::{Choosing, Chosen, Mode as WidthMode, Rule, Wall};
 use runtime::{
     Advance, Argmax, Committed, Draft as RtDraft, Drawn, Pick, Speculative, Widths, Window,
 };
@@ -73,8 +75,16 @@ where
     /// Start the draft over at position 0, for a target that was reset.
     fn restart(&mut self) -> Result<(), GpuError>;
 
-    /// The draft's context on the host, to go back to; `None` where it keeps none.
-    fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError>;
+    /// The draft's context on the host, to go back to; `None` where it keeps none. On `lane` where it
+    /// has room for it, else in `pages`.
+    fn mark(
+        &mut self,
+        lane: Option<&SaveLane>,
+        pages: Vec<Pages>,
+    ) -> Result<Option<DraftMark>, GpuError>;
+
+    /// The context [`Spark::mark`] copies, where it stands.
+    fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError>;
 
     /// Whether the draft can go back to `to` from where it stands.
     fn takes_back(&self, to: u32) -> bool;
@@ -140,8 +150,16 @@ where
         CardDspark::<L>::restart(self)
     }
 
-    fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError> {
-        CardDspark::<L>::mark(self, last)
+    fn mark(
+        &mut self,
+        lane: Option<&SaveLane>,
+        pages: Vec<Pages>,
+    ) -> Result<Option<DraftMark>, GpuError> {
+        CardDspark::<L>::mark(self, lane, pages)
+    }
+
+    fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError> {
+        CardDspark::<L>::context(self)
     }
 
     fn takes_back(&self, to: u32) -> bool {
@@ -184,7 +202,8 @@ where
 /// A draft's window behind the width chooser, as the owner drives it. One
 /// impl, over every [`Spark`] draft and its pass width.
 trait Driven<B: ChainBody + 'static> {
-    /// The width chooser's record for the last request, then the prompt call.
+    /// The width chooser's record for the last request, then the prompt call, in the chooser's turn for one
+    /// ([`Choosing::prompt_by`]).
     fn prompt_call(&mut self, s: &mut Session<B>, ids: &[u32]) -> Result<u32, SessionError>;
     fn stepped(&mut self, s: &mut Session<B>, last: u32, next: u32) -> Result<(), SessionError>;
     fn pass(
@@ -206,7 +225,12 @@ trait Driven<B: ChainBody + 'static> {
     fn close(&mut self);
     fn forget(&mut self);
     fn restart(&mut self) -> Result<(), GpuError>;
-    fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError>;
+    fn mark(
+        &mut self,
+        lane: Option<&SaveLane>,
+        pages: Vec<Pages>,
+    ) -> Result<Option<DraftMark>, GpuError>;
+    fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError>;
     fn takes_back(&self, to: u32) -> bool;
     fn go_back(&mut self, mark: Option<&DraftMark>, to: u32) -> Result<bool, GpuError>;
     fn window(&self) -> usize;
@@ -224,7 +248,7 @@ where
 {
     fn prompt_call(&mut self, s: &mut Session<B>, ids: &[u32]) -> Result<u32, SessionError> {
         super::drafted::print_widths(self);
-        self.draft_mut().draft_mut().feed_call(s, ids)
+        self.draft_mut().prompt_by(|d| d.feed_call(s, ids))
     }
 
     fn stepped(&mut self, s: &mut Session<B>, last: u32, next: u32) -> Result<(), SessionError> {
@@ -271,8 +295,16 @@ where
         self.draft_mut().draft_mut().restart()
     }
 
-    fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError> {
-        self.draft_mut().draft_mut().mark(last)
+    fn mark(
+        &mut self,
+        lane: Option<&SaveLane>,
+        pages: Vec<Pages>,
+    ) -> Result<Option<DraftMark>, GpuError> {
+        self.draft_mut().draft_mut().mark(lane, pages)
+    }
+
+    fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError> {
+        self.draft_mut().draft_mut().context()
     }
 
     fn takes_back(&self, to: u32) -> bool {
@@ -315,6 +347,10 @@ impl<B: ChainBody + 'static> ServedSpark<B> {
     /// `draft` on `s`, behind the width chooser of `mode`, its verify pass of
     /// every width up to `M` = the draft's width + 1 captured now (`log` told
     /// of each); `file` is the draft's file for `/props`.
+    #[allow(
+        dead_code,
+        reason = "a seat that opens its draft through `ServedDraft` reads it nowhere, and a binary may hold only such seats"
+    )]
     pub fn open<D, const M: usize>(
         s: &mut Session<B>,
         draft: D,
@@ -327,7 +363,23 @@ impl<B: ChainBody + 'static> ServedSpark<B> {
         D: Spark<B>,
         Window<M>: Widths,
     {
-        let spec = s.with_draft::<Choosing<D>, M>(behind::<B, D>(draft, mode)?, log)?;
+        Self::open_by::<D, M>(s, draft, (mode, Rule::DEFAULT), log, file)
+    }
+
+    /// [`ServedSpark::open`] with the chooser run by `rule`.
+    pub fn open_by<D, const M: usize>(
+        s: &mut Session<B>,
+        draft: D,
+        (mode, rule): (WidthMode, Rule),
+        log: &mut impl RowsLog,
+        file: Option<PathBuf>,
+    ) -> Result<Self, SessionError>
+    where
+        B: Prompt + Keep + Rows + Rollback,
+        D: Spark<B>,
+        Window<M>: Widths,
+    {
+        let spec = s.with_draft::<Choosing<D>, M>(behind::<B, D, M>(draft, mode, rule)?, log)?;
         Ok(ServedSpark {
             window: Box::new(spec),
             file,
@@ -553,8 +605,24 @@ where
         D: Spark<B>,
         Window<M>: Widths,
     {
+        Self::dspark_by::<D, M>(s, draft, (mode, Rule::DEFAULT), log, file)
+    }
+
+    /// [`ServedDraft::dspark`] with the chooser run by `rule`.
+    pub fn dspark_by<D, const M: usize>(
+        s: &mut Session<B>,
+        draft: D,
+        by: (WidthMode, Rule),
+        log: &mut impl RowsLog,
+        file: Option<PathBuf>,
+    ) -> Result<Self, SessionError>
+    where
+        B: Prompt + Keep + Rows + Rollback,
+        D: Spark<B>,
+        Window<M>: Widths,
+    {
         Ok(ServedDraft {
-            dspark: Some(ServedSpark::open::<D, M>(s, draft, mode, log, file)?),
+            dspark: Some(ServedSpark::open_by::<D, M>(s, draft, by, log, file)?),
             history_drafts: None,
         })
     }
@@ -728,15 +796,30 @@ where
         }
     }
 
-    /// The DSpark draft's context on the host ([`Spark::mark`]), in the pages of `last` where one is
-    /// given; `None` without that draft.
+    /// The DSpark draft's context on the host ([`Spark::mark`]); `None` without that draft.
     #[allow(
         dead_code,
         reason = "the seat that takes its draft back with the target calls it; a binary that includes this file and serves no such seat calls it nowhere"
     )]
-    pub fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GateError> {
+    pub fn mark(
+        &mut self,
+        lane: Option<&SaveLane>,
+        pages: Vec<Pages>,
+    ) -> Result<Option<DraftMark>, GateError> {
         match &mut self.dspark {
-            Some(d) => Ok(d.window.mark(last)?),
+            Some(d) => Ok(d.window.mark(lane, pages)?),
+            None => Ok(None),
+        }
+    }
+
+    /// The context [`ServedDraft::mark`] copies, where it stands ([`Spark::context`]).
+    #[allow(
+        dead_code,
+        reason = "the seat that saves its draft beside the target calls it; a binary that includes this file and serves no such seat calls it nowhere"
+    )]
+    pub fn context(&mut self) -> Result<Option<DraftContext<'_>>, GateError> {
+        match &mut self.dspark {
+            Some(d) => Ok(d.window.context()?),
             None => Ok(None),
         }
     }
@@ -835,14 +918,19 @@ where
     }
 }
 
-/// `d` behind the width chooser of `mode` ([`runtime::width`]): a seat's
+/// `d` behind the width chooser of `mode` by `rule` ([`runtime::width`]): a seat's
 /// drafts are the chooser's, whatever their own width.
-pub fn behind<B, D>(d: D, mode: WidthMode) -> Result<Choosing<D>, SessionError>
+pub fn behind<B, D, const M: usize>(
+    d: D,
+    mode: WidthMode,
+    rule: Rule,
+) -> Result<Choosing<D>, SessionError>
 where
     B: Prompt + Keep + Rows + Rollback,
     D: RtDraft<Session<B>>,
+    Window<M>: Widths,
 {
-    Ok(<D as Chosen<Session<B>>>::choosing(d, mode)?)
+    Ok(<D as Chosen<Session<B>>>::choosing_by(d, mode, rule, Wall::new())?.on_window::<M>()?)
 }
 
 /// The slot count the DSpark draft decides, when it does: its window is one

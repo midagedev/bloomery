@@ -9,15 +9,17 @@
 //!
 //! The list's length is fixed, so a launch's shape is: an unused slot names id 0, a second copy of a
 //! row the list holds already. The launches are the common ones: the listed rows' product
-//! (`enqueue_mxfp8_gemv_ids`, `enqueue_bf16_gemv_ids`) and the argmax with its probability among the
-//! listed rows ([`MtpKernels::enqueue_argmax_p_rows_fault`]).
+//! (`enqueue_mxfp8_gemv_ids`, `enqueue_bf16_gemv_ids`; over a block-quantized output the row's
+//! quantization and [`ListedGemv`]) and the argmax with its probability among the listed rows
+//! ([`MtpKernels::enqueue_argmax_p_rows_fault`]).
 
-use bloomery_gpu::head::read_tokens;
+use bloomery_gpu::head::TokenReadback;
+use bloomery_gpu::joined_gemv::ListedGemv;
 use bloomery_gpu::mtp::{ArgmaxPArgs, MtpKernels};
 use bloomery_gpu::q8f32::{Bf16GemvIdsArgs, Mxfp8GemvIdsArgs};
 use bloomery_gpu::weights::{DevWeight, Weights};
 use bloomery_gpu::{Gpu, GpuError, PinnedStage};
-use cuda_core::DeviceBuffer;
+use cuda_core::{CudaStream, DeviceBuffer};
 
 /// What this file's errors name.
 const WHAT: &str = "mistral5::RowHead";
@@ -26,6 +28,8 @@ const WHAT: &str = "mistral5::RowHead";
 pub const FIRST_IDS: usize = 65_536;
 /// Slots for ids past them that a context used.
 pub const SEEN_IDS: usize = 2_048;
+/// Words of a launch's result: the id, its probability's bits, the fault word and its site mask.
+const OUT_WORDS: usize = 4;
 /// Rows of the list.
 pub const LIST_ROWS: usize = SEEN_IDS + FIRST_IDS;
 
@@ -77,18 +81,44 @@ pub struct RowHead {
     list: DeviceBuffer<u32>,
     stage: PinnedStage<u32>,
     logits: DeviceBuffer<f32>,
+    /// `out` on the host, copied behind each launch ([`RowHead::send`]).
+    read: TokenReadback,
+    /// Whether a copy was sent that [`RowHead::token`] has not read.
+    sent: bool,
     /// The id, its probability's bits and the fault's two words.
     out: DeviceBuffer<u32>,
     done: DeviceBuffer<u32>,
     no_map: DeviceBuffer<u32>,
+    /// A block-quantized output's launch; `None` for the forms whose launch reads the f32 row.
+    coded: Option<ListedGemv>,
     vocab: usize,
 }
 
+/// Whether a head of this form has a gemv over listed rows that reads the f32 row
+/// ([`RowHead::enqueue`]).
+fn listed(w: &DevWeight) -> bool {
+    matches!(
+        w,
+        DevWeight::Mxfp8 { .. } | DevWeight::Mxfp6 { .. } | DevWeight::Bf16 { .. }
+    )
+}
+
 impl RowHead {
-    /// The list's head for a vocabulary of `vocab` ids; `None` for one no longer than the list, whose
-    /// whole head is the shorter read. Load-time only.
-    pub fn new(gpu: &Gpu, vocab: usize) -> Result<Option<RowHead>, GpuError> {
+    /// The list's head for a vocabulary of `vocab` ids scored by the weight `name` of `w`; `None` for
+    /// one no longer than the list, whose whole head is the shorter read, and for a weight whose
+    /// form has no launch over listed rows ([`listed`]), whose drafts score the whole head.
+    /// Load-time only.
+    pub fn new(
+        gpu: &Gpu,
+        (w, name): (&Weights, &str),
+        vocab: usize,
+    ) -> Result<Option<RowHead>, GpuError> {
+        let head = w.resident(WHAT, name)?;
         if vocab <= LIST_ROWS {
+            return Ok(None);
+        }
+        let coded = ListedGemv::over(gpu, head)?;
+        if coded.is_none() && !listed(head) {
             return Ok(None);
         }
         let stream = gpu.stream();
@@ -99,9 +129,12 @@ impl RowHead {
             list: DeviceBuffer::from_host(stream, &list)?,
             stage: PinnedStage::new(gpu.context(), SEEN_IDS)?,
             logits: DeviceBuffer::zeroed(stream, LIST_ROWS)?,
-            out: DeviceBuffer::zeroed(stream, 4)?,
+            read: TokenReadback::new(gpu, OUT_WORDS)?,
+            sent: false,
+            out: DeviceBuffer::zeroed(stream, OUT_WORDS)?,
             done: DeviceBuffer::zeroed(stream, 1)?,
             no_map: DeviceBuffer::zeroed(stream, 1)?,
+            coded,
             vocab,
         }))
     }
@@ -110,6 +143,7 @@ impl RowHead {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.logits.num_bytes()
+            + self.coded.as_ref().map_or(0, ListedGemv::bytes)
             + [&self.list, &self.out, &self.done, &self.no_map]
                 .iter()
                 .map(|b| b.num_bytes())
@@ -132,9 +166,22 @@ impl RowHead {
             .collect()
     }
 
+    /// Send the ids noted since the last call to the card's list: before the launches that score them
+    /// ([`RowHead::enqueue`]), and never inside a capture, whose replays would send this call's list
+    /// again. Asynchronous.
+    pub fn upload_noted(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        if self.seen.dirty {
+            self.stage
+                .write_and_upload_at(stream, &mut self.list, 0, &self.seen.slots)?;
+            self.seen.dirty = false;
+        }
+        Ok(())
+    }
+
     /// Enqueue the listed rows of `out` (the trunk's `output.weight`) by the row `x` and the argmax
-    /// over them. The list's new ids go up first. Two launches. Refused by name: a weight that is
-    /// none of MXFP8, MXFP6 and BF16. Asynchronous.
+    /// over them, the list as [`RowHead::upload_noted`] left it. Two launches, and a block-quantized
+    /// output's quantization of `x`. Refused by name: a weight of a form [`RowHead::new`] opens no list
+    /// for. Asynchronous, capturable.
     pub fn enqueue(
         &mut self,
         gpu: &Gpu,
@@ -143,14 +190,13 @@ impl RowHead {
         x: &DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let stream = gpu.stream();
-        if self.seen.dirty {
-            self.stage
-                .write_and_upload_at(stream, &mut self.list, 0, &self.seen.slots)?;
-            self.seen.dirty = false;
-        }
         let fault = gpu.unlabelled_sink();
-        match w.get(name) {
-            Some(DevWeight::Mxfp8 { .. } | DevWeight::Mxfp6 { .. }) => {
+        match (w.get(name), self.coded.as_mut()) {
+            (Some(head @ DevWeight::KQuant { .. }), Some(coded)) => {
+                let rows = (head, &self.list, LIST_ROWS);
+                coded.enqueue(gpu, rows, x, fault, &mut self.logits)?;
+            }
+            (Some(DevWeight::Mxfp8 { .. } | DevWeight::Mxfp6 { .. }), _) => {
                 gpu.q8f32().enqueue_mxfp8_gemv_ids(
                     stream,
                     Mxfp8GemvIdsArgs {
@@ -164,7 +210,7 @@ impl RowHead {
                     fault,
                 )?
             }
-            Some(DevWeight::Bf16 { w, .. }) => gpu.q8f32().enqueue_bf16_gemv_ids(
+            (Some(DevWeight::Bf16 { w, .. }), _) => gpu.q8f32().enqueue_bf16_gemv_ids(
                 stream,
                 Bf16GemvIdsArgs {
                     w,
@@ -180,7 +226,7 @@ impl RowHead {
                 return Err(GpuError::tensor(
                     WHAT,
                     name.to_owned(),
-                    "MXFP8 or MXFP6 planes or BF16 words",
+                    "MXFP8 or MXFP6 planes, BF16 words or a listed block type",
                 ));
             }
         }
@@ -200,9 +246,26 @@ impl RowHead {
         )
     }
 
-    /// The id of the last launch and its probability among the listed rows: waits for the card.
-    pub fn token(&self, gpu: &Gpu) -> Result<(u32, f32), GpuError> {
-        match read_tokens(gpu, &self.out)?.as_slice() {
+    /// Enqueue the copy of the last launch's id and probability to the host, right behind the launch
+    /// or its replay and never inside a capture: [`RowHead::token`] then waits for that launch alone,
+    /// not for what the stream was given after it. Asynchronous.
+    pub fn send(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        self.read.send(gpu, &self.out)?;
+        self.sent = true;
+        Ok(())
+    }
+
+    /// The id and the probability among the listed rows that [`RowHead::send`] copied, once: waits
+    /// for the copy. Refused by name with no copy sent since the last read, whose words are an earlier
+    /// draft's.
+    pub fn token(&mut self) -> Result<(u32, f32), GpuError> {
+        if !std::mem::take(&mut self.sent) {
+            return Err(GpuError::state(
+                WHAT,
+                "a copy of the last launch's id (RowHead::send): none waits to be read",
+            ));
+        }
+        match self.read.read(WHAT)? {
             [id, p] => Ok((*id, f32::from_bits(*p))),
             words => Err(GpuError::shape(
                 WHAT,

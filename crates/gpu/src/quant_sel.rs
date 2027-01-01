@@ -50,12 +50,14 @@
 //! module's PTX entries, which the pure row cannot.
 
 use crate::GpuError;
+use crate::cols4::Cols4Kernels;
 use crate::cores::l2_prefetch;
 use crate::fault::FaultSink;
 use crate::iq::{IQ2XXS_TAB_WORDS, Iq2XxsTab};
 use crate::iq_sel::{
-    Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, RawDown32Launch, RawDownLaunch,
-    RawGateUpLaunch, RawSb, blk32_kernels, down_sel_body, down_sel32_body, gate_up_sel_body,
+    Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q1_0, Q2_0, Q2k, RawDown32Launch,
+    RawDownLaunch, RawGateUpLaunch, RawSb, blk32_kernels, down_sel_body, down_sel32_body,
+    down_warp_rows, gate_up_sel_body,
 };
 use crate::kquant::cols::{
     DOWN_WARP_ROWS, Run, WalkA, down_cols_body, down_cols_grid, gate_up_cols_body,
@@ -67,6 +69,7 @@ use crate::kquant::sel::{
 };
 use crate::kquant::walk::{Q4k, SbDecode, row_dot, store_token_major};
 use crate::kquant::{Q5k, Q8_0};
+use crate::raw_cols::RawColsKernels;
 use crate::{DeviceTensor, Q8Act, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread};
@@ -80,6 +83,9 @@ use std::sync::Arc;
 pub const THREADS: u32 = 256;
 /// Output rows a block computes: one per warp.
 pub const ROWS_PER_BLOCK: usize = THREADS as usize / 32;
+/// The most columns an entry that reads a dense matrix once dots
+/// (`walk_gemv_mcol`, whose launch contract spells it as a literal).
+const ONCE_COLS: usize = 8;
 
 // The entries' launch attributes spell the block as a literal.
 const _: () = assert!(THREADS == 256);
@@ -365,9 +371,9 @@ macro_rules! quant_sel_module {
 
                 $(
                     /// The down `_sel` over raw blocks of the line's type
-                    /// ([`down_sel_body`]): one warp per output row, eight rows
-                    /// per 256-thread block; thread row `n = slot ·
-                    /// rows_per_expert + r` stores `y[n]`, the dot of weight row
+                    /// ([`down_sel_body`]): eight warps a 256-thread block, each
+                    /// [`down_warp_rows`] output rows; output row `n = slot ·
+                    /// rows_per_expert + r` is `y[n]`, the dot of weight row
                     /// `sel[slot] · rows_per_expert + r` with column `slot` of
                     /// the [`Q8Act`](crate::tensor::Q8Act).
                     #[allow(
@@ -401,13 +407,15 @@ macro_rules! quant_sel_module {
                         mut y: DisjointSlice<f32>,
                     ) {
                         let t = thread::index_1d().get() % THREADS as usize;
-                        let row = (thread::index_1d().get() / THREADS as usize) * ROWS_PER_BLOCK + t / 32;
-                        if row >= n_slots as usize * rows_per_expert as usize {
+                        let at = (thread::index_1d().get() / THREADS as usize) * ROWS_PER_BLOCK + t / 32;
+                        let warp_rows = down_warp_rows(n_sb, rows_per_expert) as usize;
+                        if at * warp_rows >= n_slots as usize * rows_per_expert as usize {
                             return;
                         }
                         // The launch contract is the body's; the host passes
                         // n_grp = ceil(n_sb/4); the return above is
-                        // warp-uniform and keeps row in range.
+                        // warp-uniform and, the rows even where a warp takes
+                        // two, keeps the warp's rows in range.
                         down_sel_body::<$RTy>(
                             w,
                             q,
@@ -419,7 +427,7 @@ macro_rules! quant_sel_module {
                             n_sb,
                             n_grp,
                             fault,
-                            row,
+                            at,
                             &mut y,
                             (),
                         );
@@ -475,14 +483,16 @@ macro_rules! quant_sel_module {
                         // m_cols only bounds the activation in the launch contract.
                         let _ = m_cols;
                         let t = thread::index_1d().get() % THREADS as usize;
-                        let row = (thread::index_1d().get() / THREADS as usize) * ROWS_PER_BLOCK + t / 32;
-                        if row >= n_slots as usize * rows_per_expert as usize {
+                        let at = (thread::index_1d().get() / THREADS as usize) * ROWS_PER_BLOCK + t / 32;
+                        let warp_rows = down_warp_rows(n_sb, rows_per_expert) as usize;
+                        if at * warp_rows >= n_slots as usize * rows_per_expert as usize {
                             return;
                         }
                         // The launch contract is the body's (n_slots <= m_cols ·
                         // slots_per_col, so every slot's column is below
                         // m_cols); the host passes n_grp = ceil(n_sb/4); the
-                        // return above is warp-uniform and keeps row in range.
+                        // return above is warp-uniform and, the rows even where
+                        // a warp takes two, keeps the warp's rows in range.
                         down_sel_body::<$RTy>(
                             w,
                             q,
@@ -494,7 +504,7 @@ macro_rules! quant_sel_module {
                             n_sb,
                             n_grp,
                             fault,
-                            row,
+                            at,
                             &mut y,
                             tab,
                         );
@@ -1231,6 +1241,10 @@ macro_rules! quant_sel_module {
             row_prefetch: bool,
             /// [`crate::reads_once`] of the context's device.
             pub(crate) read_once: bool,
+            /// The raw types' entries of a dense matrix over several columns.
+            raw_cols: RawColsKernels,
+            /// The entries of a dense matrix over two to eight interleaved columns.
+            pub(crate) cols4: Cols4Kernels,
         }
 
         impl $S {
@@ -1256,6 +1270,8 @@ macro_rules! quant_sel_module {
                     _fault: fault,
                     row_prefetch: crate::row_prefetch(ctx)?,
                     read_once: crate::reads_once(ctx)?,
+                    raw_cols: RawColsKernels::load(ctx)?,
+                    cols4: Cols4Kernels::load(ctx)?,
                 })
             }
 
@@ -1839,6 +1855,10 @@ quant_sel_module! {
             gate_up: iq1_m_gate_up_sel, prepare_iq1_m_gate_up_sel,
             down: iq1_m_gemv_sel, prepare_iq1_m_gemv_sel,
         }
+        Q1_0 Q1_0 bb 36 {
+            gate_up: q1_0_gate_up_sel, prepare_q1_0_gate_up_sel,
+            down: q1_0_gemv_sel, prepare_q1_0_gemv_sel,
+        }
         Iq3Xxs IQ3_XXS bb 98 {
             gate_up: iq3_xxs_gate_up_sel, prepare_iq3_xxs_gate_up_sel,
             down: iq3_xxs_gemv_sel, prepare_iq3_xxs_gemv_sel,
@@ -1850,6 +1870,14 @@ quant_sel_module! {
         Iq4Xs IQ4_XS bb 136 {
             gate_up: iq4_xs_gate_up_sel, prepare_iq4_xs_gate_up_sel,
             down: iq4_xs_gemv_sel, prepare_iq4_xs_gemv_sel,
+        }
+        Q2k Q2_K bb 84 {
+            gate_up: q2_k_gate_up_sel, prepare_q2_k_gate_up_sel,
+            down: q2_k_gemv_sel, prepare_q2_k_gemv_sel,
+        }
+        Q2_0 Q2_0 bb 72 {
+            gate_up: q2_0_gate_up_sel, prepare_q2_0_gate_up_sel,
+            down: q2_0_gemv_sel, prepare_q2_0_gemv_sel,
         }
     }
     walk {
@@ -1880,13 +1908,14 @@ quant_sel_module! {
 
 impl QuantSelKernels {
     /// `y = w · act` for a dense Q5_K matrix over the `act.m()` columns `act`,
-    /// token-major: on a device where that is the faster form
-    /// ([`crate::reads_once`]) the entry that asks L2 for each row ahead and
-    /// reads it once for all the columns
-    /// ([`QuantSelKernels::enqueue_gemv_q5k_mcol`]), one column included; else
-    /// the down over the matrix as one expert, a slot a column. `one` holds
-    /// that expert's id, 0, for each column; an id past it raises on `fault`.
-    /// Either writes the same bits. Asynchronous, allocation-free, capturable.
+    /// token-major. Two to [`ONCE_COLS`] columns take the entry that reads and
+    /// decodes each row once for all of them
+    /// ([`QuantSelKernels::enqueue_gemv_q5k_mcol`]), and so does one column on a
+    /// device where that is the faster form ([`crate::reads_once`]: it asks L2
+    /// for each row ahead). Any other launch is the down over the matrix as one
+    /// expert, a slot a column: `one` holds that expert's id, 0, for each
+    /// column, and an id past it raises on `fault`. Either writes the same bits.
+    /// Asynchronous, allocation-free, capturable.
     pub fn enqueue_gemv_q5k_dense(
         &self,
         stream: &CudaStream,
@@ -1894,7 +1923,8 @@ impl QuantSelKernels {
         fault: FaultSink,
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        if self.read_once {
+        let m = act.m();
+        if m <= ONCE_COLS && (m > 1 || self.read_once) {
             return self.enqueue_gemv_q5k_mcol(stream, w, act, y);
         }
         let down = SelDown {
@@ -1905,6 +1935,39 @@ impl QuantSelKernels {
             rows_per_expert: w.rows(),
         };
         self.enqueue_gemv_q5k_sel(stream, &down, fault, y)
+    }
+
+    /// `y = w · act` for a dense matrix of a type whose dense launch is the down
+    /// `_sel` over one expert, over the `act.m()` columns `act`, token-major:
+    /// [`QuantSelKernels::enqueue_gemv_q5k_dense`] for Q5_K; for the others the raw-block
+    /// down of `ty` ([`QuantSelKernels::enqueue_gemv_sel`]) at one column, and past it the
+    /// entry that reads each weight once for all of them ([`RawColsKernels::enqueue`]), the
+    /// same bits a column; a type with neither is refused by name. `one` holds the expert's id, 0, for
+    /// each column; a `_sel` launch raises an id past it on `fault`, and the entries that read each
+    /// weight once read no id. Asynchronous, allocation-free,
+    /// capturable.
+    pub fn enqueue_gemv_one_expert(
+        &self,
+        stream: &CudaStream,
+        ty: GgmlType,
+        (w, act, one): (&DeviceTensor<u32>, &Q8Act, &DeviceBuffer<u32>),
+        fault: FaultSink,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        if ty == GgmlType::Q5_K {
+            return self.enqueue_gemv_q5k_dense(stream, (w, act, one), fault, y);
+        }
+        if act.m() > 1 && RawColsKernels::reads(ty) {
+            return self.raw_cols.enqueue(stream, ty, (w, act), y);
+        }
+        let down = SelDown {
+            w,
+            act,
+            sel: one,
+            n_slots: act.m(),
+            rows_per_expert: w.rows(),
+        };
+        self.enqueue_gemv_sel(stream, ty, &down, fault, y)
     }
 }
 
@@ -2007,9 +2070,9 @@ mod prefetch_tests {
         }
     }
 
-    /// A dense Q5_K matrix against two to eight columns, both forms of
-    /// [`QuantSelKernels::enqueue_gemv_q5k_dense`]: column `c`'s rows are the
-    /// one-column launch's on that column bit for bit, over widths of whole and
+    /// A dense Q5_K matrix against one to eight columns, on a device of either
+    /// kind ([`QuantSelKernels::enqueue_gemv_q5k_dense`]): column `c`'s rows are
+    /// the down's on that column alone bit for bit, over widths of whole and
     /// partial iterations and a row count that does not fill the last block.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
@@ -2024,7 +2087,10 @@ mod prefetch_tests {
             read_once: once,
             ..QuantSelKernels::load(gpu.context(), gpu.fault_word()).expect("module")
         };
-        let forms = [("a slot a column", load(false)), ("read once", load(true))];
+        let forms = [
+            ("one column by the down", load(false)),
+            ("read once", load(true)),
+        ];
         let mut rng = Lcg(0x5eed_0050);
         for n_sb in [1usize, 4, 6, 12, 13] {
             let k = 256 * n_sb;

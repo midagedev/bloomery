@@ -40,16 +40,21 @@
 //! bias a spread (so a body that broadcasts one value or skips it fails); the loop's controllers,
 //! the bias banks and the conv taps the matrix rule. The card budget is fixed.
 
-use gguf::Split;
-use gguf::Value;
-use models::LoopSpec;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::path::Path;
 
-use super::hparams::{Hparams, Loop};
+use gguf::write::{SPLIT_KEYS, TensorDecl};
+use gguf::{Split, TensorInfo, Value};
+use models::{INKLING2_LOOP, LoopSpec};
+
+use super::hparams::{Dialect, Hparams, Loop};
+use super::names::{self, Ctrl, CtrlPart};
 use super::roles::LayerKind;
 use crate::fixture::hybrid;
 use crate::fixture::{
     CardBudget, DEFAULT_SHARD_BYTES, Family, FixtureError, FixtureSpec, KeyRule, Tables, Window,
-    int_like, meta,
+    int_like, meta, write_whole,
 };
 
 /// Fixture layer `f` holds source layer `LAYER_MAP[f]` (the table above): the Mini's trunk at
@@ -489,6 +494,109 @@ fn narrow_stacks(leaf: &str, dims: &[u64]) -> Option<Vec<u64>> {
     }
 }
 
+/// The looped file `src` of the unsloth dialect written to `path` as llama.cpp master's converter spells
+/// the same model: the other architecture word before each key, the loop's keys under their own names
+/// beside the fixed loop's `loop.varying`, `block_count` the stored layers and a per-visit array one
+/// value a stored layer, each core layer's four message queries in a tensor of its own and its
+/// controllers under the master stems. Every other tensor keeps its name, type and bytes, so a program
+/// reads the same weights from both files. `true` when the file stood there already.
+///
+/// # Errors
+/// A source of the other dialect or with no loop, and a file that does not write.
+pub fn write_master(src: &Split, path: &Path) -> Result<bool, FixtureError> {
+    let hp = Hparams::read(src)?;
+    let (Dialect::Unsloth, Some(lp)) = (hp.dialect, hp.loop_) else {
+        return Err(FixtureError::Architecture {
+            got: src.architecture().map(str::to_owned),
+            want: "a looped inkling2",
+        });
+    };
+    let core = lp.core_end - lp.core_start;
+    // The first visit of a stored layer: the later passes stand between the core and the coda.
+    let first_visit = |l: usize| {
+        if l < lp.core_end {
+            l
+        } else {
+            l + (lp.passes - 1) * core
+        }
+    };
+    let mut keys = Vec::new();
+    for (k, v) in src.iter_kv().filter(|(k, _)| !SPLIT_KEYS.contains(k)) {
+        let Some(own) = k.strip_prefix(ARCH).and_then(|r| r.strip_prefix('.')) else {
+            keys.push((k.to_owned(), v.clone()));
+            continue;
+        };
+        let own = match own {
+            "num_loops" => "loop.count",
+            "loop.core_start" => "loop.start",
+            "loop.core_end" => "loop.end",
+            own => own,
+        };
+        let v = match v {
+            _ if own == "block_count" => Value::U32(hp.n_layer as u32),
+            Value::Array(of) if of.len() == hp.n_blocks => Value::Array(
+                (0..hp.n_layer)
+                    .map(|l| of[first_visit(l)].clone())
+                    .collect(),
+            ),
+            v => v.clone(),
+        };
+        keys.push((format!("{INKLING2_LOOP}.{own}"), v));
+    }
+    for (k, v) in &mut keys {
+        if k == gguf::GENERAL_ARCHITECTURE {
+            *v = Value::String(INKLING2_LOOP.to_owned());
+        }
+    }
+    keys.push((format!("{INKLING2_LOOP}.loop.varying"), Value::Bool(false)));
+
+    let decl = |t: &TensorInfo, name: String| TensorDecl {
+        name,
+        dims: t.dims.clone(),
+        type_id: t.ty.as_u32(),
+        nbytes: t.nbytes,
+    };
+    let mut renamed = BTreeMap::new();
+    for l in lp.core_start..lp.core_end {
+        for module in MESSAGES {
+            for part in [CtrlPart::Down, CtrlPart::Gain, CtrlPart::Forget] {
+                let [from, to] =
+                    [Dialect::Unsloth, Dialect::Master].map(|d| d.controller(l, module, part));
+                renamed.insert(from, to);
+            }
+        }
+    }
+    let mut tensors: Vec<(TensorDecl, Cow<'_, [u8]>)> = Vec::new();
+    for (shard, t) in src.iter_tensors() {
+        if [names::LOOP_RES_QUERY, names::LOOP_KV_RES_QUERY].contains(&t.name.as_str()) {
+            continue;
+        }
+        let bytes = src.shard(shard).expect("a tensor's own shard").data(t)?;
+        let name = renamed.remove(&t.name).unwrap_or_else(|| t.name.clone());
+        tensors.push((decl(t, name), Cow::Borrowed(bytes)));
+    }
+    for l in lp.core_start..lp.core_end {
+        let mut rows = Vec::new();
+        for module in MESSAGES {
+            let q = Dialect::Unsloth.query(l, lp, module);
+            let row = 4 * hp.n_embd;
+            let table = src.data(&q.tensor)?;
+            rows.extend_from_slice(&table[q.row * row..(q.row + 1) * row]);
+        }
+        let own = TensorDecl {
+            name: names::loop_msg_query(l),
+            dims: vec![hp.n_embd as u64, MESSAGES.len() as u64],
+            type_id: gguf::GgmlType::F32.as_u32(),
+            nbytes: rows.len() as u64,
+        };
+        tensors.push((own, Cow::Owned(rows)));
+    }
+    write_whole(path, &keys, &tensors)
+}
+
+/// A core layer's four messages in the row order of the master dialect's query tensor.
+const MESSAGES: [Ctrl; 4] = [Ctrl::Attn, Ctrl::K, Ctrl::V, Ctrl::Ffn];
+
 /// The loopless fixture's rules: the shared table ([`key_rule`]) with no loop keys — a source that
 /// carries one is refused by its key's name.
 struct Plain;
@@ -601,14 +709,20 @@ fn loop_of(loop_: Loop) -> LoopSpec {
 
 #[cfg(test)]
 mod tests {
-    use gguf::Split;
+    use std::borrow::Cow;
 
+    use gguf::Split;
+    use gguf::write::TensorDecl;
+
+    use super::super::hparams::{Dialect, Hparams};
+    use super::super::names::CtrlPart;
     use super::super::spec;
     use super::{
-        CARD_BUDGET, FIXTURE_FF, LAYER_MAP, PLAIN_LAYER_MAP, check_kinds, plain_spec, spec,
+        ARCH, CARD_BUDGET, FIXTURE_FF, INKLING2_LOOP, LAYER_MAP, MESSAGES, PLAIN_LAYER_MAP, Value,
+        check_kinds, plain_spec, spec, write_master,
     };
     use crate::arch::synthetic::{Ty, V, header_typed};
-    use crate::fixture::{self, FixtureSpec};
+    use crate::fixture::{self, FixtureSpec, write_whole};
 
     /// The Mini's shape at the table's widths: 24 stored layers, the core [6, 18) of three
     /// passes, the windowless layers at 5, 11, 17 and 23, 8 experts of 64, the padded vocabulary
@@ -883,6 +997,105 @@ mod tests {
             panic!("layer 0 is routed");
         };
         assert_eq!(moe.expert_ff, FIXTURE_FF as u32);
+    }
+
+    /// The master dialect's file of a looped source reads as the same model: 24 stored layers for 48
+    /// visits, the core and its passes, the same windows and widths a stored layer, no key or stem of the
+    /// source's dialect left; every message query and controller holds the source's bytes where its own
+    /// dialect names it, and every other tensor its own. A second write keeps the file, and a file of the
+    /// master dialect is no source. Mutants: `MESSAGES` in the unsloth tables' order (q, ffn, k, v: the
+    /// layer's k row is the ffn query); a per-visit array cut to the stored layers instead of read at each
+    /// layer's first visit (the layers past the core hold the second pass's values).
+    #[test]
+    fn the_master_file_is_the_same_model() {
+        let dir = std::env::temp_dir().join(format!("ink2-master-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        // The synthetic source with every tensor's bytes its own, its F32 ones ordinary values.
+        let zeros = source("inkling2-master-src", true);
+        let decls: Vec<(TensorDecl, Cow<'_, [u8]>)> = zeros
+            .iter_tensors()
+            .enumerate()
+            .map(|(i, (_, t))| {
+                let word = |j: u64| (0.5 + (i as f32) + (j as f32) / 65_536.0).to_le_bytes();
+                let bytes = (0..t.nbytes.div_ceil(4)).flat_map(word);
+                let decl = TensorDecl {
+                    name: t.name.clone(),
+                    dims: t.dims.clone(),
+                    type_id: t.ty.as_u32(),
+                    nbytes: t.nbytes,
+                };
+                (decl, bytes.take(t.nbytes as usize).collect())
+            })
+            .collect();
+        let mut keys: Vec<_> = zeros
+            .iter_kv()
+            .map(|(k, v)| (k.to_owned(), v.clone()))
+            .collect();
+        // A per-visit array whose every value is its visit's own: the windows repeat every six visits,
+        // so they read the same at a wrong visit.
+        let visits = |of: &mut dyn Iterator<Item = usize>| {
+            Value::Array(of.map(|v| Value::U32(v as u32)).collect())
+        };
+        keys.push((format!("{ARCH}.visit"), visits(&mut (0..VISITS))));
+        let ours = dir.join("unsloth.gguf");
+        write_whole(&ours, &keys, &decls).expect("the source writes");
+        let ours = Split::open(&ours).expect("the source opens");
+        let path = dir.join("master.gguf");
+        assert!(!write_master(&ours, &path).expect("writes"));
+        assert!(write_master(&ours, &path).expect("stands"));
+
+        let theirs = Split::open(&path).expect("opens");
+        let (a, b) = (Hparams::read(&ours), Hparams::read(&theirs));
+        let (a, b) = (
+            a.expect("the source reads"),
+            b.expect("the master file reads"),
+        );
+        assert_eq!((a.dialect, b.dialect), (Dialect::Unsloth, Dialect::Master));
+        assert_eq!((a.n_blocks, b.n_blocks), (VISITS, LAYERS));
+        assert_eq!((a.n_layer, a.loop_), (b.n_layer, b.loop_));
+        assert_eq!((&a.windowed, &a.n_head), (&b.windowed, &b.n_head));
+        assert_eq!(
+            theirs.value(&format!("{INKLING2_LOOP}.visit")),
+            Some(&visits(
+                &mut (0..CORE[1]).chain(VISITS - (LAYERS - CORE[1])..VISITS)
+            )),
+            "a stored layer's value is its first visit's"
+        );
+        spec::read(&theirs).expect("the master file's tensors are the dialect's");
+        let lp = b.loop_.expect("a loop");
+        for l in CORE[0]..CORE[1] {
+            for module in MESSAGES {
+                let row = |split: &Split, d: Dialect| {
+                    let q = d.query(l, lp, module);
+                    let n = 4 * E as usize;
+                    split.data(&q.tensor).expect("a table")[q.row * n..(q.row + 1) * n].to_vec()
+                };
+                let (from, to) = (row(&ours, a.dialect), row(&theirs, b.dialect));
+                assert_eq!(from, to, "blk.{l} {module:?}");
+                for part in [CtrlPart::Down, CtrlPart::Gain, CtrlPart::Forget] {
+                    let of = |s: &Split, d: Dialect| {
+                        s.data(&d.controller(l, module, part))
+                            .expect("one")
+                            .to_vec()
+                    };
+                    assert_eq!(of(&ours, a.dialect), of(&theirs, b.dialect), "blk.{l}");
+                }
+            }
+        }
+        for (_, t) in ours
+            .iter_tensors()
+            .filter(|(_, t)| !t.name.contains("loop_"))
+        {
+            assert_eq!(
+                ours.data(&t.name).ok(),
+                theirs.data(&t.name).ok(),
+                "{}",
+                t.name
+            );
+        }
+        let e = write_master(&theirs, &dir.join("again.gguf")).expect_err("no source");
+        assert!(e.to_string().contains("a looped inkling2"), "{e}");
+        std::fs::remove_dir_all(&dir).expect("removed");
     }
 
     /// The loopless fixture reads back the same way: five stored layers of five visits (no loop

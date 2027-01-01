@@ -20,8 +20,7 @@
 //! ```
 //!
 //! What it shares with the Gated DeltaNet kernels ([`bloomery_gpu::linear::conv`], [`bloomery_gpu::linear::delta`]): the conv
-//! ring and its indexing ([`ring_input`], [`RING_ROWS`] slots, one launch's units
-//! [`units`]), the delta step's column geometry and arithmetic (a value column's [`HEAD`] keys
+//! ring and its indexing ([`ring_input`], [`RING_ROWS`] slots), the delta step's column geometry and arithmetic (a value column's [`HEAD`] keys
 //! over [`LANES_PER_COLUMN`] lanes: [`lane_keys`], [`lane_dot`], [`column_sum`], [`decay_row`],
 //! [`update_row`]), the lane word, and every exponential, softplus and sigmoid ([`expf_ik`],
 //! [`softplus`], [`sigmoid`], [`silu`]). What it does not share, and why a kernel of its own:
@@ -44,9 +43,13 @@
 //!   keys at `((l·heads + h)·64 + v)·HEAD`, contiguous (the reference's `[H, Dv, Dk]`);
 //! - the delta output `o` and the gated norm's `y` `[m][heads·64]`.
 //!
-//! `gdp_conv_prep`: one warp per (unit, 128-channel chunk), [`units`] as the GDN conv (unit 0
-//! takes the first `min(m, CONV_ROWS)` tokens, every token that reads the ring, and afterwards
-//! writes the ring; unit `u >= 1` is token `u + 2`). Lane `l` owns channels `l + 32·i`
+//! `gdp_conv_prep`: one warp per (unit, 128-channel chunk), a unit a token ([`unit_tokens`]). In a
+//! call of at most [`RING_ROWS`]` − `[`CONV_ROWS`] tokens a unit writes its own token's ring slot,
+//! which no token of the call reads: the slots read are the `CONV_ROWS` positions before the call,
+//! the slots written the call's own, together at most `RING_ROWS` positions in a row. A longer call
+//! writes slots its first tokens read, so there unit 0 takes tokens `0 .. CONV_ROWS`, every token
+//! that reads the ring, and afterwards writes the ring, and units 1 and 2 are idle. Lane `l` owns
+//! channels `l + 32·i`
 //! (`i = 0..4`) of its chunk. A query chunk's lanes `j < steps` also compute the head's β of
 //! step `j` and lane `steps` its decay. Numeric contract:
 //! - conv: `acc = x₀·w₀` rounded, then `acc = fma(xⱼ, wⱼ, acc)` for taps 1, 2, 3, oldest first;
@@ -94,7 +97,6 @@ use bloomery_gpu::check_alignment;
 use bloomery_gpu::cores::global_addr;
 use bloomery_gpu::fault::{FaultSink, FaultSite, quad_finite};
 use bloomery_gpu::launch_u32;
-use bloomery_gpu::linear::conv::units;
 use bloomery_gpu::linear::delta::{
     KEYS_PER_LANE, LANES_PER_COLUMN, column_sum, decay_row, key_of, lane_dot, lane_keys, update_row,
 };
@@ -179,6 +181,28 @@ impl Row {
     }
 }
 
+/// The units of a call of `m` tokens a conv chunk: a unit a token, which [`unit_tokens`] gives its
+/// tokens.
+#[inline(always)]
+fn units(m: usize) -> usize {
+    m
+}
+
+/// What unit `u` of a call of `m > u` tokens takes: the tokens it convolves and the tokens whose
+/// inputs it then writes into the ring, `(from, to)` each (module doc).
+#[inline(always)]
+fn unit_tokens(u: usize, m: usize) -> ((usize, usize), (usize, usize)) {
+    if m <= RING_ROWS - CONV_ROWS {
+        ((u, u + 1), (u, u + 1))
+    } else if u == 0 {
+        ((0, CONV_ROWS), (m.saturating_sub(RING_ROWS), m))
+    } else if u < CONV_ROWS {
+        ((0, 0), (0, 0))
+    } else {
+        ((u, u + 1), (0, 0))
+    }
+}
+
 /// One token of conv chunk `hc` on this lane (module doc): the conv and SiLU of its four
 /// channels, the norm of a query or key chunk, `qkv` written; on a query chunk the head's β and
 /// decay by lanes `0 ..= steps`. Whether every value stayed finite.
@@ -186,8 +210,8 @@ impl Row {
 /// # Safety
 ///
 /// `gdp_conv_prep`'s launch contract; `t < m`, `hc < r.chunks()`, `lane < 32`, all 32 lanes of
-/// the warp together; the ring is read only when `t < CONV_ROWS`, by the warp that later writes
-/// the chunk's ring channels.
+/// the warp together; the ring is read only when `t < CONV_ROWS`, at slots no other warp writes in
+/// this launch ([`unit_tokens`]).
 #[allow(
     clippy::too_many_arguments,
     reason = "one token's coordinates and the warp's inputs and outputs, forwarded from the entry"
@@ -312,14 +336,15 @@ unsafe fn conv_token(
     ok
 }
 
-/// Warp `wi` of `gdp_conv_prep`: unit `wi / chunks` ([`units`]) and chunk `wi % chunks` over the
-/// call's tokens, then unit 0 writes the chunk's ring channels. A warp past `units(m)·chunks`
-/// writes nothing.
+/// Warp `wi` of `gdp_conv_prep`: unit `wi / chunks` ([`unit_tokens`]) and chunk `wi % chunks` over
+/// the unit's tokens, then the chunk's ring channels of the tokens it stores. A warp past
+/// `units(m)·chunks` writes nothing.
 ///
 /// # Safety
 ///
-/// `gdp_conv_prep`'s launch contract, with the outputs and `ring` addressing the values it names,
-/// which this warp alone touches at its `(token, chunk)` outputs and chunk of the ring.
+/// `gdp_conv_prep`'s launch contract, with the outputs and `ring` addressing the values it names;
+/// `pos` holds positions in a row; this warp alone touches its `(token, chunk)` outputs and writes
+/// its chunk of the slots [`unit_tokens`] gives its unit, which no other warp reads.
 #[allow(
     clippy::too_many_arguments,
     reason = "the kernel entry's arguments, forwarded flat"
@@ -347,11 +372,7 @@ unsafe fn conv_warp(
     let lane = thread::threadIdx_x() as usize % 32;
     let u = wi / chunks;
     let hc = wi - u * chunks;
-    let (t0, t1) = if u == 0 {
-        (0, m.min(CONV_ROWS))
-    } else {
-        (u + CONV_ROWS - 1, u + CONV_ROWS)
-    };
+    let ((t0, t1), (s0, s1)) = unit_tokens(u, m);
     // SAFETY: pos holds m >= 1 words by the contract.
     let p0 = u64::from(unsafe { *pos.get_unchecked(0) });
     let mut ok = true;
@@ -359,9 +380,9 @@ unsafe fn conv_warp(
     while t < t1 {
         // SAFETY: t < m <= pos.len().
         let p = unsafe { *pos.get_unchecked(t) };
-        // SAFETY: t < m, hc < chunks, lane < 32; the contract's lengths; the ring is read only by
-        // unit 0, whose tokens these are when t < CONV_ROWS, and written below by the same lanes
-        // after these reads.
+        // SAFETY: t < m, hc < chunks, lane < 32; the contract's lengths; the ring is read only when
+        // t < CONV_ROWS, at slots no other warp writes: none of the call's in a call of a unit a
+        // token, else those this warp writes below, after these reads.
         ok &= unsafe {
             conv_token(
                 r,
@@ -375,20 +396,18 @@ unsafe fn conv_warp(
         };
         t += 1;
     }
-    if u == 0 {
-        let mut t = m.saturating_sub(RING_ROWS);
-        while t < m {
-            // SAFETY: t < m <= pos.len().
-            let slot = unsafe { *pos.get_unchecked(t) } as usize % RING_ROWS;
-            for i in 0usize..4 {
-                cuda_device::thread::__unroll_config::<0>();
-                let c = hc * HEAD + lane + 32 * i;
-                // SAFETY: slot < RING_ROWS and c < C: inside the ring (RING_ROWS·C values) and
-                // row t of x; channel c of the ring is this lane's alone, read above.
-                unsafe { *ring.add(slot * r.ch + c) = *x.get_unchecked(t * pitch + c) };
-            }
-            t += 1;
+    let mut t = s0;
+    while t < s1 {
+        // SAFETY: t < s1 <= m <= pos.len().
+        let slot = unsafe { *pos.get_unchecked(t) } as usize % RING_ROWS;
+        for i in 0usize..4 {
+            cuda_device::thread::__unroll_config::<0>();
+            let c = hc * HEAD + lane + 32 * i;
+            // SAFETY: slot < RING_ROWS and c < C: inside the ring (RING_ROWS·C values) and row t
+            // of x; channel c of the slot is this lane's alone, and no other warp reads it.
+            unsafe { *ring.add(slot * r.ch + c) = *x.get_unchecked(t * pitch + c) };
         }
+        t += 1;
     }
     if !ok {
         fault.raise(FaultSite::LinearConv);
@@ -569,7 +588,7 @@ mod gdp_kernels {
     use super::*;
 
     /// The conv and prep of `m` tokens (module doc). Warp `w = 4·block + warp` is unit `w / K`
-    /// ([`units`]) and 128-channel chunk `w % K`, `K = C / 128`: chunks below `heads` are queries,
+    /// ([`unit_tokens`]) and 128-channel chunk `w % K`, `K = C / 128`: chunks below `heads` are queries,
     /// below `heads·(1 + steps)` keys, the rest values two to a chunk.
     #[allow(
         clippy::too_many_arguments,
@@ -617,7 +636,8 @@ mod gdp_kernels {
         let wi = thread::blockIdx_x() as usize * 4 + thread::threadIdx_x() as usize / 32;
         let out = (qkv.as_mut_ptr(), beta.as_mut_ptr(), decay.as_mut_ptr());
         // SAFETY: the launch contract's lengths and block, forwarded; each warp writes its own
-        // (token, chunk) outputs and its chunk of the ring.
+        // (token, chunk) outputs and its chunk of its unit's ring slots, which no other warp reads
+        // (`unit_tokens`).
         unsafe {
             conv_warp(
                 wi,
@@ -719,8 +739,8 @@ mod gdp_kernels {
 
 /// [`GdpKernels::enqueue_conv_prep`]'s arguments: `m` rows of the joined in-projection `x`
 /// (`pitch` values a token, module doc), the conv weights `[C][4]`, `dt_bias` and `ssm_a`
-/// (`[heads]`, `ssm_a = −e^A_log`), the decay floor (`None`: no floor), the tokens' positions,
-/// and the outputs: the conv's `qkv` (`[m][C]`), β (`[m][heads·steps]`), decay (`[m][heads]`)
+/// (`[heads]`, `ssm_a = −e^A_log`), the decay floor (`None`: no floor), the tokens' positions
+/// (each the one before it plus one), and the outputs: the conv's `qkv` (`[m][C]`), β (`[m][heads·steps]`), decay (`[m][heads]`)
 /// and the ring (`[RING_ROWS][C]`), read and written in place.
 pub struct GdpConvArgs<'a> {
     pub shape: GdpShape,
@@ -1032,5 +1052,55 @@ impl GdpKernels {
             rows,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CONV_ROWS, RING_ROWS, unit_tokens, units};
+
+    /// At every call length the units convolve each token once, write the slots of the call's last
+    /// [`RING_ROWS`] tokens once each, name no token past the call, and read no slot another unit
+    /// writes: the entry orders nothing between its warps.
+    ///
+    /// Mutants: a unit a token at one more token than the ring leaves room for; the units of a call
+    /// counted as `max(m, 3) - 2`.
+    #[test]
+    fn a_calls_units_take_each_token_once_and_share_no_ring_slot() {
+        for m in 1..=3 * RING_ROWS {
+            let (mut conv, mut stored) = (vec![0u32; m], vec![0u32; m]);
+            let (mut read, mut written) = (Vec::new(), Vec::new());
+            for u in 0..units(m) {
+                let ((t0, t1), (s0, s1)) = unit_tokens(u, m);
+                assert!(
+                    t1 <= m && s1 <= m,
+                    "m {m}: unit {u} names a token past the call"
+                );
+                (t0..t1).for_each(|t| conv[t] += 1);
+                (s0..s1).for_each(|t| stored[t] += 1);
+                // Token t reads the three positions before it: those before the call from the ring.
+                read.extend(
+                    (t0..t1.min(CONV_ROWS))
+                        .flat_map(|t| (t + 1..=CONV_ROWS).map(move |d| (u, RING_ROWS + t - d))),
+                );
+                written.extend((s0..s1).map(|t| (u, RING_ROWS + t)));
+            }
+            assert!(
+                conv.iter().all(|&n| n == 1),
+                "m {m}: tokens convolved {conv:?}"
+            );
+            let kept = m.saturating_sub(RING_ROWS);
+            for (t, &n) in stored.iter().enumerate() {
+                assert_eq!(n, u32::from(t >= kept), "m {m}: token {t}'s ring slot");
+            }
+            for (a, r) in &read {
+                for (b, w) in &written {
+                    assert!(
+                        a == b || r % RING_ROWS != w % RING_ROWS,
+                        "m {m}: unit {a} reads a slot unit {b} writes"
+                    );
+                }
+            }
+        }
     }
 }

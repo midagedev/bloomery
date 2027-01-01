@@ -1,0 +1,26 @@
+# headscan on the RTX 5090 (170 SMs, about 2.4 GHz under load, 96 MB L2): what a Q6_K head of 248,320 rows of 2,048 values costs when
+# a kernel reads two bits a value from a packed copy, at the one row of a plain step and the three of a drafted verify.
+# The exact launch reads 1,680 B a row, 417 MB: 246 us at one row [measured, one trace, docs/perf-tried.md], so 1.69 TB/s.
+# The scan reads 656 B a row (512 of codes, 128 of scales, 16 of d), 163 MB [counted, shared/head_scan.rs].
+# Demands of a row on its SM, clocks; an SM takes 1,461 rows [derived from the source, 128 B of L1 and 64 lanes of integer
+# multiply a clock]:
+#   DRAM   163 MB at 1.69 TB/s = 96 us whatever the width = 158 clocks a row
+#   L1     640 B of weights + 2,624 B a column: 26 clocks at one column, 67 at three
+#   int    16 dp4a and 4 multiplies a column, 32 shifts and masks a row: about 26 clocks at one column, 46 at three
+# So DRAM is the longest at both widths and three columns should cost what one does. A read in place of the same two bits, by
+# words, took 283 us at eight columns [measured, the same row of perf-tried.md], 35 us a column, which would put three at 106: that
+# kernel issued five word loads a column every quarter row where this one issues four loads of 16 bytes and two more a row.
+# What the derivation cannot fix is the launch rate of 31,040 blocks that live under a microsecond: walk4 has a quarter of them.
+kind: profile
+question: does a two-bit scan of the Qwen4 head at three rows cost its bytes alone, so that a screened verify head has a round's 0.15 ms to give?
+term: scan_m3 mean us a launch, headscan_248320x2048 (163 MB of planes, cycled over 652 MB, graph replay, RTX 5090, bench_picks --time --arm headscan)
+unit: us
+predict: 95..115 us
+condition: bench-picks.sh holds the lease on the RTX 5090 for the whole run and the witness blocks show no other compute process on it; the run
+  printed `kcal scan ... product=within`, so the scan is the product of the values it reads; every width gave its one-column launch's bits; aa_over_scan_m1
+  lands within 1 % of 1; eng_m1 of headscan_q6k_248320x2048 in the same run reads 240..255, the row the prediction scales from
+decide-in: the scan is bound by its bytes: price the second pass (the 256 best of each row and their exact scores) with a probe of its own, and take the
+  KLD of a head whose rows below the best 256 keep the scan's scores to the user before any engine path
+decide-below: under 95 us part of the planes came from L2: read scan_m1 beside it and repeat over more copies before the price is used
+decide-above: read walk4_m3: where it is inside the band the launches are the bound, and four rows a warp is the form; where it is above 115 too the columns
+  are, and above 150 us the idea is dropped with a row in docs/perf-tried.md

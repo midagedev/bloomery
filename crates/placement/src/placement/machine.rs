@@ -8,6 +8,7 @@ use runtime::stores::PosLayout;
 use super::devices;
 use super::refusal::PlacementError;
 use super::rule::ExpertPart;
+use super::slab::SlabRule;
 use super::workstation;
 use super::{CardFormat, Role, Unimplemented};
 
@@ -76,6 +77,11 @@ pub struct ModelTensors {
     /// stack) is not one. `|_| false` loads every bf16 tensor as f32
     /// values ([`CardFormat::Bf16AsF32`]).
     pub bf16_words: fn(&ModelTensor) -> bool,
+    /// What becomes of each dense tensor once a card holds it, for a program whose placed load
+    /// puts a card's dense tensors in one allocation ([`super::DenseSlab`]); `None` gives every buffer
+    /// an allocation of its own. Only a program that never frees, replaces or moves a dense
+    /// tensor but as its rule says may have one: the loader refuses the rest by name.
+    pub dense_slab: Option<SlabRule>,
 }
 
 /// The experts of routed stack `t` of a model of `experts`: its last dim
@@ -104,7 +110,11 @@ impl ModelTensors {
     ///   `HeadEntry::Bf16`, `EmbedEntry::Bf16`, the router's bf16 entries).
     ///   Every other bf16 tensor (a norm, a tensor it does not name) stays
     ///   [`CardFormat::Bf16AsF32`]: the kernels that read those read f32
-    ///   values.
+    ///   values;
+    /// - a shared expert's matrix [`ModelTensors::bf16_words`] names (a site
+    ///   launched by name, which reads f32 rows as a bf16 one does) of a type no
+    ///   by-name entry reads at its row width (`widens_to_q8_0`):
+    ///   [`CardFormat::Q8_0Planes`] of the same values.
     #[must_use]
     pub fn card_format(&self, t: &ModelTensor) -> Option<CardFormat> {
         if t.role == Role::Head && t.name == HEAD_TENSOR {
@@ -122,6 +132,9 @@ impl ModelTensors {
                 | Role::Router,
                 Some(CardFormat::Bf16AsF32),
             ) if (self.bf16_words)(t) && t.ty == GgmlType::BF16 => Some(CardFormat::Bf16Raw),
+            (Role::SharedExpert, _) if (self.bf16_words)(t) && widens_to_q8_0(t) => {
+                Some(CardFormat::Q8_0Planes)
+            }
             (_, f) => f,
         }
     }
@@ -659,10 +672,25 @@ pub fn file_card_format(name: &str, ty: GgmlType, k: u64) -> Option<CardFormat> 
     }
 }
 
+/// Whether a site launched by name loads matrix `t` in the Q8_0 planes of its own values
+/// ([`gguf::requant::q8_0_exact`]): its type has no by-name entry (Q4_0, IQ4_NL), or one that reads
+/// whole super-blocks of 256 values only where its row is whole blocks of 32 alone (Q2_0, Q5_0:
+/// Qwen3.8-Flash-Next's shared expert down, 640 values a row).
+fn widens_to_q8_0(t: &ModelTensor) -> bool {
+    let k = t.dims.first().copied().unwrap_or(0);
+    let read = match t.ty {
+        GgmlType::Q5_0 | GgmlType::Q2_0 => k.is_multiple_of(256),
+        _ => false,
+    };
+    gguf::requant::q8_0_exact(t.ty) && !read && k > 0 && k.is_multiple_of(32)
+}
+
 /// Whether `card` is a quantized layout other than file type `file`'s own
-/// ([`CardFormat::of`]): the card then holds values the file does not.
+/// ([`CardFormat::of`]) that holds values the file does not: Q8_0 planes hold the values of a type
+/// [`gguf::requant::q8_0_exact`] names.
 fn requantizes(file: GgmlType, card: CardFormat) -> bool {
     CardFormat::of(file) != Some(card)
+        && !(card == CardFormat::Q8_0Planes && gguf::requant::q8_0_exact(file))
         && matches!(
             card,
             CardFormat::Q5_0
@@ -697,9 +725,13 @@ impl fmt::Display for Requantized {
 /// matrix is requantized to Q8_0 planes at load ([`gguf::requant`]): the hyper-connection
 /// kernels read Q8_0 planes and BF16 words, and Unsloth's `UD-IQ4_XS` Qwen4 file stores the
 /// trunk's `hc_*_up` as q6_K. Every other hyper-connection K-quant keeps the file's blocks (a
-/// program that reads none refuses it by its type pin). An index pool's f32 projection is
-/// requantized to Q8_0 planes the same way: the pool kernels read those planes only, and
-/// llama.cpp's converter writes the two 128-wide projections of `hy_v4_flash` in f32.
+/// program that reads none refuses it by its type pin). An index pool's f32 or bf16 projection and
+/// a latent mixer's per-head matrices are requantized to Q8_0 planes the same way: their kernels
+/// read those planes only. llama.cpp's converter writes the two 128-wide projections of
+/// `hy_v4_flash` in f32; a file kept close to the checkpoint holds them, and the per-head
+/// matrices, in bf16. A bf16 or q6_K matrix of a mix's bottleneck ([`Role::HyperBottleneck`]) is
+/// requantized to them because its load asked: a step reads each whole, and the planes are 34 bytes
+/// a 32 values where bf16 is 64.
 // PIN(2026-12-05): q6_K joined the hyper-connection role's requantized types, through
 // `CardFormat::holds`; derivation: the file's 80 q6_K `hc_*_up` (8192 rows of 256 values,
 // 1,720,320 B) hold 2,228,224 B as Q8_0 planes, the bytes of the file's own q8_0 `output_hc_up`.
@@ -713,14 +745,21 @@ pub fn card_format_of_role(ty: GgmlType, role: Role) -> Option<CardFormat> {
         (Role::HyperConnection, Some(CardFormat::KQuant)) if ty == GgmlType::Q6_K => {
             Some(CardFormat::Q8_0Planes)
         }
-        (Role::IndexPool, Some(CardFormat::F32)) => Some(CardFormat::Q8_0Planes),
+        (Role::IndexPool | Role::LatentHeads, Some(_))
+            if matches!(ty, GgmlType::F32 | GgmlType::BF16) =>
+        {
+            Some(CardFormat::Q8_0Planes)
+        }
+        (Role::HyperBottleneck, _) if matches!(ty, GgmlType::BF16 | GgmlType::Q6_K) => {
+            Some(CardFormat::Q8_0Planes)
+        }
         (_, f) => f,
     }
 }
 
 /// Where a shared granule's next allocation may start: a multiple of this
 /// [assumed — gate ② checks only the totals it implies].
-const SMALL_ALIGN: u64 = 512;
+pub(super) const SMALL_ALIGN: u64 = 512;
 
 /// A card's device allocator as the plan counts it: an allocation of a
 /// granule or more takes whole granules of its own; a smaller one takes its

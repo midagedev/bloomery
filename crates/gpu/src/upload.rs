@@ -8,6 +8,7 @@
 //! reads.
 
 use crate::GpuError;
+use crate::graph::MappedHost;
 use crate::planes::{self, Format};
 use crate::tensor::window;
 use ::model::placement::load_progress;
@@ -15,7 +16,7 @@ use cuda_core::{CudaStream, DeviceCopy, PinnedHostBuffer, sys};
 use gguf::Split;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 // The staged uploads are the file's bytes read as the device's little-endian
 // words; a target of another endianness would need a repacking path, not a
@@ -63,6 +64,9 @@ pub(crate) struct UploadRing {
     /// The load's count of placed bytes ([`UploadRing::report_load`]): `None` for a ring that
     /// reports nothing.
     counted: Option<Counted>,
+    /// Mapped host memory a load's tensor lies in ([`UploadRing::writes_on_host`]): a piece whose
+    /// place is there is written by the host, not copied by the card.
+    on_host: Option<Arc<MappedHost>>,
     /// The tensors this ring's uploads requantized, which [`UploadRing::finish`] says in one line:
     /// one line a ring that requantized something, so one per card on a plan that loads each
     /// card's weights through its own call.
@@ -131,6 +135,7 @@ impl UploadRing {
             next: 0,
             origins: Vec::new(),
             counted: None,
+            on_host: None,
             requants: gguf::requant::Tally::default(),
         })
     }
@@ -163,6 +168,14 @@ impl UploadRing {
         let budget = u64::try_from(budget).unwrap_or(u64::MAX);
         load_progress::expect(budget);
         self.counted = Some(Counted { budget, staged: 0 });
+    }
+
+    /// The load's tensor that lies in `page` is written there by the host: its pieces, whose
+    /// device addresses fall inside the page, take the host's own copy, which is done when the
+    /// call that staged the piece returns. Nothing else writes or reads the page before the load
+    /// ends.
+    pub(crate) fn writes_on_host(&mut self, page: Option<Arc<MappedHost>>) {
+        self.on_host = page;
     }
 
     /// `bytes` staged: the load's progress moves by them when this ring counts.
@@ -383,7 +396,7 @@ impl UploadRing {
             }
             None => memcpy_pool(staging, piece),
         }
-        enqueue_from_slot(stream, at, staging)?;
+        place_from_slot(stream, at, staging, self.on_host.as_deref())?;
         if let Err(source) = slot.done.record(stream) {
             // The copy above sits enqueued without its event: nothing may
             // free the slot before it completes, so the stream is drained
@@ -441,7 +454,7 @@ impl UploadRing {
         }
         let (codes, heads) = staging.split_at(code_len);
         for (at, bytes) in [(codes_at, codes), (heads_at, heads)] {
-            enqueue_from_slot(stream, at, bytes)?;
+            place_from_slot(stream, at, bytes, self.on_host.as_deref())?;
         }
         if let Err(source) = slot.done.record(stream) {
             let _ = stream.synchronize();
@@ -464,6 +477,43 @@ fn origin_of<'a>(origins: &'a [os::MappedFile], piece: &[u8]) -> Option<(&'a os:
     origins
         .iter()
         .find_map(|o| o.offset_of(piece).map(|at| (o, at)))
+}
+
+/// `staging`, bytes of a ring slot, into the `staging.len()` bytes at device address `at`: written
+/// by the host where they lie in `on_host`, copied by the card otherwise ([`enqueue_from_slot`]).
+/// A place that starts inside the page and leaves it is refused by name.
+fn place_from_slot(
+    stream: &CudaStream,
+    at: sys::CUdeviceptr,
+    staging: &[u8],
+    on_host: Option<&MappedHost>,
+) -> Result<(), GpuError> {
+    let Some((page, off)) = on_host.and_then(|page| {
+        let off = usize::try_from(at.checked_sub(page.dev_at(0))?).ok()?;
+        (off < page.bytes()).then_some((page, off))
+    }) else {
+        return enqueue_from_slot(stream, at, staging);
+    };
+    if off
+        .checked_add(staging.len())
+        .is_none_or(|end| end > page.bytes())
+    {
+        return Err(GpuError::shape(
+            "UploadRing::place_from_slot",
+            format!(
+                "{} bytes at byte {off} of a page of {} on the host",
+                staging.len(),
+                page.bytes()
+            ),
+        ));
+    }
+    // SAFETY: the span is inside the allocation, checked above; the slot is another allocation;
+    // and until the load ends nothing else reads or writes the page
+    // ([`UploadRing::writes_on_host`]).
+    unsafe {
+        std::ptr::copy_nonoverlapping(staging.as_ptr(), page.host_at(off), staging.len());
+    }
+    Ok(())
 }
 
 /// Enqueue the copy of `staging`, bytes of a ring slot, to the `staging.len()`

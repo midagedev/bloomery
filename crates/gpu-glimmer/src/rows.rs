@@ -2,10 +2,11 @@
 //!
 //! - The verify ([`Rows`]): the current id and the drafted ones at the next positions as one walk
 //!   of the prompt pass's launches over its buffers ([`crate::pass::walk_unit`]), every row into
-//!   one head of the pass's rows with the step's logit epilogue. The by-name sites run each column
-//!   as the step's one-column launch does, and the attention's chunk reads each row's keys as the
-//!   step does, so a row is the step's row (the body gate's `pass_is_steps` clause holds the two
-//!   to its band). A rollback after it is the body's ([`GlimmerBody::rollback`]): the rings keep
+//!   one head of the pass's rows with the step's logit epilogue. The sites read each weight once for
+//!   all of its rows as BF16 where the file's types have the entry, and the attention's chunk reads
+//!   each row's keys as the step does, so a row is the step's within the BF16 rounding (the body
+//!   gate's `served_rows_are_steps` clause holds the two to its band), and the step's bit for bit
+//!   under [`set_rows_exact`](crate::set_rows_exact). A rollback after it is the body's ([`GlimmerBody::rollback`]): the rings keep
 //!   [`PASS_ROWS`](crate::PASS_ROWS) rows of room beside each window, so taking back the rows a
 //!   verify wrote past the kept ones loses no key below them.
 //! - The draft taps ([`set_draft_taps`]): the rows entering the layers a draft names (HF's
@@ -16,7 +17,7 @@
 use bloomery_gpu::draft_taps::DraftTaps;
 use bloomery_gpu::head::Head;
 use bloomery_gpu::hybrid::Chain;
-use bloomery_gpu::model::{MAX_PASS_ROWS, RowHeads, Rows, StepMode};
+use bloomery_gpu::model::{MAX_CHAIN_ROWS, RowHeads, Rows, StepMode};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError};
 use cuda_core::CudaStream;
@@ -27,8 +28,8 @@ use crate::pass::Of;
 
 const WHAT: &str = "glimmer::rows";
 
-/// The rows a verify holds: the captured pass's bound.
-pub const VERIFY_ROWS: usize = MAX_PASS_ROWS;
+/// The rows a verify holds: the captured chain's bound, a 16-row block draft's proposal and the token before it.
+pub const VERIFY_ROWS: usize = MAX_CHAIN_ROWS;
 
 impl Rows for GlimmerBody {
     const MAX_ROWS: usize = VERIFY_ROWS;

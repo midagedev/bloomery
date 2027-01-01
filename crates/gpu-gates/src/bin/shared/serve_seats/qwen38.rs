@@ -186,7 +186,11 @@
 //! the chat template have it), where both runs keep at least
 //! `Prompt38::GEMM_FROM` ids, so a later session that shares the system
 //! prompt keeps it; each run is the ubatch walk, whose bits do not depend on
-//! where a call is cut. While another slot is busy generating, a prompt call
+//! where a call is cut. A start that keeps fewer than [`LEAST_RUN`] ids is
+//! not cut at until requests in a row have fed that many again for want of
+//! it (`serve::Engine::least_run`): a system prompt of a line or two is fed
+//! again in the later session's own call, which costs less than the call the
+//! cut adds. While another slot is busy generating, a prompt call
 //! of more than `CHECKPOINT_EVERY` ids runs as calls cut at its multiples,
 //! one a round between the busy slots' rounds (`Q38::prompt_quantum`; except
 //! with `--mmproj`): each cut
@@ -400,7 +404,8 @@
 //! loop with the shared window `app::mtp::MtpDraft` (the shared draft file
 //! beside the target or `BLOOMERY_MTP_DRAFT`'s, its head
 //! `BLOOMERY_MTP_HEAD_ROWS`'s: unset the shipped list on a target of its
-//! tokenizer, `full` the full head) behind the shared width chooser
+//! tokenizer, led by a shorter one until the text leaves it (`mtp38`), `full`
+//! the full head) behind the shared width chooser
 //! (`BLOOMERY_MTP_WIDTH`, `runtime::width`): windows of at most four rows
 //! — `cost`, the default, verifies the width whose measured pass wall pays
 //! most and none while no width beats the plain step, `fixed` the draft's
@@ -423,12 +428,14 @@
 //! thing. Unset, the Qwen3.8 rule picks the word as in `generate_qwen3moe`
 //! (`bloomery_levers::residency38_unset`, `residency38_at_plan`) and a
 //! `residency unset` record after the `plan` line prints it with why: under
-//! `--place a` or `bp` `mid-p<P>-s1`, P half the fewest card experts a layer of the
-//! plan the load runs (the plain or the MTP plan, at `--ctx-size`); `off`
+//! `--place a` or `bp` `eager-p<P>-s1`, or `mid-p<P>-s1` where the plan reads
+//! experts from the drive (`residency38_set`), P 0 or the first P whose churn
+//! pool the host of the plan the load runs takes (the plain or the MTP plan,
+//! at `--ctx-size`); `off`
 //! under `--place gate`, when the plan holds no card expert or its fewest
 //! leave no room, and when the churn pool does not fit the plan's host
 //! headroom or what the host's room leaves past the plan's host need — never
-//! a refusal. Running `mid-p<P>-s<S>` (plain or drafted, either `--place`),
+//! a refusal. Running a word other than `off` (plain or drafted, either `--place`),
 //! the load runs the common residency machine over the card's routed stacks
 //! (`Body38::open_placed_residency`, `open_placed_mtp_residency`): a
 //! `residency host` record follows the `plan` line, and each call (a prompt,
@@ -488,7 +495,8 @@
 //! the draft's levers,
 //! `BLOOMERY_RESIDENCY`, `BLOOMERY_XSTREAM`, `BLOOMERY_PREFILL`,
 //! `BLOOMERY_ROUTE_TRACE` and `BLOOMERY_STEP_STATS` (the `slots round` record
-//! a round of several slots prints); the ubatch size
+//! a round of several slots prints, and the `stat round` record a drafted round
+//! of one slot prints); the ubatch size
 //! (`BLOOMERY_QWEN3_UBATCH`, under `-ub`) is read once, with the flags. The
 //! stderr lines named above are records of the kinds
 //! `bloomery_gpu_gates::record` declares; `--records-schema` prints those
@@ -517,6 +525,7 @@ use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::kv_format::{KvChoice, KvFrom, KvQ8};
 use bloomery_gpu::model::ChainBody;
 use bloomery_gpu::model::StepMode;
+use bloomery_gpu::route_dial::RouteDials;
 use bloomery_gpu::{ElasticBody, Gpu, GpuError, GpuModel};
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
@@ -563,7 +572,7 @@ use refset::arch::qwen4exp::mtp::{DraftFrom, draft_file, draft_places};
 use runtime::Target as _;
 use runtime::prompt::CallEnd;
 use runtime::seqstate::pinned;
-use runtime::width::Mode as WidthMode;
+use runtime::width::{Mode as WidthMode, Rule as WidthRule, Seed as WidthSeed};
 #[cfg(feature = "vision")]
 use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{
@@ -624,6 +633,15 @@ const USAGE: &str = "usage: bloomery-serve-qwen38 [--host H] [--port P] \
 /// offer, the draft's window): the plan every Qwen3.8 measurement ran at, and
 /// `generate_qwen3moe`'s default.
 const CTX: usize = 4096;
+/// The fewest ids a cut at a message start keeps ([`Seat::least_run`]): what
+/// one prompt call more costs, in ids of a longer call. A ubatch walk costs
+/// its launches however few its rows: some 148 a layer, 28 ms over 40 layers
+/// on an RTX 5090, and 0.05 to 0.08 ms an id past them, so one walk more is
+/// the time of 350 to 560 ids [derived: 28 / 0.08 and 28 / 0.05]. A load with
+/// experts on the host pays about 80 ms a walk and 0.23 ms an id: 350 [derived].
+const LEAST_RUN: usize = 400;
+// Each run of a cut that pays is a ubatch walk.
+const _: () = assert!(LEAST_RUN >= Prompt38::GEMM_FROM);
 
 /// Why a cut leaves the MTP draft proposing nothing
 /// ([`SlotDrafts::turn_off`]): the body did not keep its side at the kept
@@ -2094,6 +2112,9 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     )?;
     let kv = kv_cache.kv;
     inputs.kv = inputs.kv.with_kv(kv.pair());
+    // The mixes' matrices, before any plan too: they are card bytes.
+    let hc_q8 = levers.qwen38_hc_q8();
+    bloomery_gpu_gates::qwen_seat::hold_bottlenecks(&mut inputs, hc_q8)?;
     // The page a host-capable room takes on the stage card, read once under
     // `BLOOMERY_KV_HOST` ([`qwen38_levers::kv_default_at`]): every plan and
     // reserve below rounds the planes at it.
@@ -2144,7 +2165,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     if levers.mtp_draft().is_none()
         && !path.is_dir()
         && family_unfit
-        && model::arch::qwen35moe::mtp::mtp_in_file(&split, &inputs.spec)?.is_some()
+        && model::arch::qwen35moe::mtp::has_in_file(&split, &inputs.spec)
     {
         draft_path = path.clone();
         draft_from = DraftFrom::Beside;
@@ -2206,7 +2227,10 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         let dhp = model::arch::dflash2::Hparams::read(&dfile)
             .map_err(|e| format!("{}: {e}", p.display()))?;
         model::arch::dflash2::check(&dfile, &dhp).map_err(|e| format!("{}: {e}", p.display()))?;
-        let reserve = dflash2_open::reserve(&dfile, &dhp, path.is_dir())?;
+        let mut reserve = dflash2_open::reserve(&dfile, &dhp, path.is_dir())?;
+        if !path.is_dir() {
+            reserve += dflash2_open::own_head_bytes(&split, &dhp)?;
+        }
         Some((p, reserve))
     } else {
         None
@@ -2832,6 +2856,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         kv,
         kv_host_page: inputs.kv_host_page,
         captures: inputs.captures,
+        hc_q8,
         place: a.place,
         lane: lane.expect("a serving run probed the lane before the plan"),
         ctx,
@@ -2869,6 +2894,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         elastic: levers.elastic(),
         draft_store_cap: levers.draft_store_cap(),
         dense_bf16,
+        dials: RouteDials::from_levers(&levers),
         kv_spill,
         giveback,
     };
@@ -3155,6 +3181,9 @@ struct SeatArgs {
     /// graphs by it, as the main thread's plans did, and the open captures by
     /// it.
     captures: Option<CaptureRule>,
+    /// `BLOOMERY_QWEN38_HC=q8_0`: the engine thread's plan and load hold the mixes' bf16 matrices in
+    /// Q8_0 planes, as the main thread's plans did.
+    hc_q8: bool,
     /// The plan the main thread's rules and records read, which the load's
     /// plan is held to.
     plan: PlanKey,
@@ -3224,6 +3253,8 @@ struct SeatArgs {
     /// cores: the dense sites, and the mix and the router of a file whose mix is of rank 256
     /// (`GpuModel::<Body38>::set_narrow`).
     dense_bf16: bool,
+    /// `BLOOMERY_ROUTE_RESIDENT_BONUS`: the bonus on the decode rows' picks.
+    dials: RouteDials,
     /// The plan's terms of the `kv spill` hint ([`PlanInputs::kv_spill_terms`]), `None` where it
     /// has none.
     kv_spill: Option<KvSpillTerms>,
@@ -3376,6 +3407,7 @@ impl Q38 {
         let mut inputs = PlanInputs::describe(model.header())?;
         inputs.room = a.room.clone();
         inputs.kv = inputs.kv.with_kv(a.kv.pair());
+        bloomery_gpu_gates::qwen_seat::hold_bottlenecks(&mut inputs, a.hc_q8)?;
         inputs.kv_host_page = a.kv_host_page;
         inputs.captures = a.captures;
         let cap = serve_ctx(u64::try_from(a.ctx)?, &inputs.spec)?;
@@ -3547,10 +3579,7 @@ impl Q38 {
         if a.mtp {
             let d = m.body(WHAT)?.mtp().ok_or("the load opened no MTP draft")?;
             let bytes = (d.resident_bytes() + d.arena_bytes()) as u64;
-            let head = match d.head_map() {
-                Some((_, n)) => format!("rows={n}"),
-                None => "full".to_string(),
-            };
+            let head = d.head_word();
             eprintln!(
                 "load draft=mtp resident={} arena={} store_rows={} head={head} \
                  card_bytes={bytes} (the plan's {}) in {:.1} s (runtime value)",
@@ -3564,6 +3593,7 @@ impl Q38 {
                 Record::new(&record::MTP_HEAD38)
                     .w("head", pick.head_word())
                     .u("rows", pick.rows_of(inputs.spec.vocab))
+                    .u("lead", pick.lead_of().unwrap_or(0))
                     .w("from", pick.why.from_word())
                     .w("why", &pick.why)
                     .eprint();
@@ -3572,6 +3602,10 @@ impl Q38 {
         bloomery_gpu_gates::start::stage("autotune");
         let autotune = autotune_picks(&m, a.autotune)?;
         m.set_narrow(a.dense_bf16)?;
+        let (pick, layers) = m.set_route_dials(&a.dials)?;
+        if let Some(line) = bloomery_gpu_gates::qwen_seat::bonus_line(pick, layers) {
+            eprintln!("{line}");
+        }
         eprintln!(
             "load dense={} prompt_tiles={}",
             if a.dense_bf16 { "bf16" } else { "f32" },
@@ -3623,9 +3657,17 @@ impl Q38 {
         }
         let (drafts, bytes) = s.made_by(|s| -> Result<_, GateError> {
             Ok(match (a.mtp, a.lookup) {
-                (true, _) => SlotDrafts::open(s, a.slots, a.width, &mut Captures, |m| {
-                    app::mtp::open_draft(m, Prompt38::Auto, StepMode::Graph)
-                })?,
+                (true, _) => {
+                    // Host experts of a row's own make a width's share of the step the text's.
+                    let rule = if s.model().body(WHAT)?.has_host_leg() {
+                        WidthRule::DEFAULT
+                    } else {
+                        WidthRule::ON_CARD
+                    };
+                    SlotDrafts::open(s, a.slots, (a.width, rule), &mut Captures, |m| {
+                        app::mtp::open_draft(m, Prompt38::Auto, StepMode::Graph)
+                    })?
+                }
                 (false, true) => SlotDrafts::lookup(s, a.slots, a.width, &mut Captures)?,
                 (false, false) => SlotDrafts::none(),
             })
@@ -3650,9 +3692,10 @@ impl Q38 {
                 let (dhp, mut spark) =
                     dflash2_open::open_bf16(dgpu, &dpath, &a.path, s.model(), a.ctx, card)?;
                 let (free, total) = spark.mem_info()?;
+                let (append, append_rows) = spark.append_path();
                 eprintln!(
                     "load draft=dflash2 card={} width={} target_layers={:?} feature_width={} \
-                     resident={} working={} reserve={} taken={} free={free}/{total} in {:.2} s",
+                     append={append} append_rows={append_rows} resident={} working={} reserve={} taken={} free={free}/{total} in {:.2} s",
                     spark.card(),
                     dhp.block_size - 1,
                     dhp.target_layers,
@@ -3670,10 +3713,15 @@ impl Q38 {
                 eprintln!("load draft tap={tap:?}");
                 let step_nodes = s.model_mut().capture_step()?;
                 eprintln!("capture step (with dflash2 taps) nodes={step_nodes}");
-                let served = ServedSpark::open::<dflash2_open::Dflash2Draft, 8>(
+                let rule = if s.model().body(WHAT)?.has_host_leg() {
+                    WidthRule::hosted(WidthSeed::LINE)
+                } else {
+                    WidthRule::DEFAULT
+                };
+                let served = ServedSpark::open_by::<dflash2_open::Dflash2Draft, 8>(
                     &mut s,
                     spark,
-                    a.width,
+                    (a.width, rule),
                     &mut Captures,
                     Some(dpath),
                 )?;
@@ -3757,6 +3805,9 @@ impl Q38 {
         let (gpu, _, body) = s.model_mut().body_parts(WHAT)?;
         let line = xstream_rule(gpu, body, a.xstream, a.place.stage38(), a.residency)?;
         eprintln!("{line}");
+        if a.stats {
+            gpu.clock_rounds()?;
+        }
         bloomery_gpu_gates::start::stage("cache");
         let lane = match a.cache_ram {
             0 => None,
@@ -4165,6 +4216,17 @@ impl Q38 {
         Ok(())
     }
 
+    /// A pass's `stat round` record under `BLOOMERY_STEP_STATS`: the round begun with the pass
+    /// ([`bloomery_gpu::Gpu::begin_round`]) ends here, `d` its proposal and what the target kept of it. A warm-up's
+    /// rounds print none.
+    fn print_round(&self, d: Drafted) -> Result<(), GateError> {
+        let round = self.s.model().gpu().end_round()?;
+        if let Some(r) = round.filter(|_| !self.warming) {
+            record::stat_round(d.proposed, d.accepted, &r).eprint();
+        }
+        Ok(())
+    }
+
     /// What [`Q38::print_passes`] would print, taken and dropped: the elastic warm-up's calls
     /// leave no record behind.
     fn drain_passes(&mut self) -> Result<(), GateError> {
@@ -4239,7 +4301,8 @@ impl Q38 {
 }
 
 /// The cuts of a prompt call of the positions `first..end` fed by `feed`: the
-/// message starts (`marks`) inside the call where both runs keep at least
+/// marks the server asks for (`marks`: an image's ends, and the message starts
+/// worth a walk, [`LEAST_RUN`]) inside the call where both runs keep at least
 /// `Prompt38::GEMM_FROM` ids, so each run is a ubatch walk and the bits are
 /// the uncut call's; under the MTP draft the draft's prompt call joins each
 /// run where the one before left it. None under the step feed, which leaves
@@ -4689,6 +4752,7 @@ impl Seat for Q38 {
     /// rows (the width chooser's cut under `BLOOMERY_MTP_WIDTH=cost`), its
     /// kept tokens and counts; without it one step.
     fn pass(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, GateError> {
+        self.s.model().gpu().begin_round();
         self.before_call();
         let sel = self.s.selected();
         let d = if let Some(sp) = &mut self.dspark {
@@ -4698,6 +4762,7 @@ impl Seat for Q38 {
         };
         self.read_ahead(out)?;
         self.print_passes()?;
+        self.print_round(d)?;
         Ok(d)
     }
 
@@ -4721,6 +4786,7 @@ impl Seat for Q38 {
         best: Option<usize>,
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
+        self.s.model().gpu().begin_round();
         self.before_call();
         let sel = self.s.selected();
         let d = if let Some(sp) = &mut self.dspark {
@@ -4731,6 +4797,7 @@ impl Seat for Q38 {
         };
         self.read_ahead(out)?;
         self.print_passes()?;
+        self.print_round(d)?;
         Ok(d)
     }
 
@@ -4903,6 +4970,11 @@ impl Seat for Q38 {
     /// [`prompt_cuts`] under the seat's feed.
     fn splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
         prompt_cuts(self.feed, first, end, marks)
+    }
+
+    /// [`LEAST_RUN`].
+    fn least_run(&self) -> usize {
+        LEAST_RUN
     }
 
     /// `/props`' `engine.draft` under the MTP draft: its kind, the draft
@@ -5495,6 +5567,7 @@ mod tests {
                 experts: 8,
                 experts_used: 2,
                 bf16_words: |_| false,
+                dense_slab: None,
             },
             room: (u64::MAX, HostRead::Given),
             row_source: RowTableSource::Parts,
@@ -6143,6 +6216,7 @@ mod tests {
             experts,
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = workstation::plan_on(workstation::A6000, 1);
         let mut plan =

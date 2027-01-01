@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use app::arch::{Batch, HybridCfg, SequenceSlots};
 use app::{Loaded, OpenArgs, OpenLog, Prompt, Session, SessionError};
+use bloomery_gpu::checkpoint::saved::SaveLane;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::host::run::HostRun;
 use bloomery_gpu::host::served::TierBody;
@@ -54,7 +55,7 @@ use runtime::prompt::CallEnd;
 use runtime::width::Mode as WidthMode;
 use serve::StateError;
 use serve::reasoning::ThinkTags;
-use serve::{CacheNote, Drafted, EngineProps, PromptRule, Saved, ServeError};
+use serve::{CacheNote, Drafted, EngineProps, Pending, PromptRule, Saved, ServeError};
 #[cfg(feature = "vision")]
 use {
     bloomery_gpu::media::{MediaBody, MediaSpan},
@@ -542,6 +543,11 @@ pub trait Family: Sized + 'static {
         Ok(ask.call.end)
     }
 
+    /// Whether a file of this family may keep its row tables in a file of their own
+    /// ([`gguf::engram::Companion`]): the seat then takes [`gguf::engram::COMPANION_FLAG`], which the
+    /// start has named before it opened the model. `false` (the default) refuses the flag as unknown.
+    const TABLES_FILE: bool = false;
+
     /// The name of the byte form this family's cached states are written in ([`Tiered::CACHE_FORMAT`]);
     /// a family that names one keeps a prompt cache and takes the slot and cache files through the
     /// hooks below, and the seat takes `--cache-ram`. `None` (the default): the seat keeps no
@@ -570,6 +576,25 @@ pub trait Family: Sized + 'static {
     /// name, a [`GpuError`] of kind `State` or `Shape`, is the request's. The default refuses.
     fn snapshot(_m: &mut GpuModel<Self::Body>) -> Result<Arc<dyn Saved>, GateError> {
         Err(format!("a snapshot: {}", no_cache::<Self>()).into())
+    }
+
+    /// The lane the family's snapshots are copied on off the request path ([`Seat::snapshots_async`]),
+    /// `limit` pinned bytes of states, made at the open of a seat whose prompt cache is on. `None` (the
+    /// default): a snapshot is taken on the request path.
+    fn save_lane(
+        _m: &mut GpuModel<Self::Body>,
+        _limit: u64,
+    ) -> Result<Option<SaveLane>, GateError> {
+        Ok(None)
+    }
+
+    /// [`Family::snapshot`]'s state copied on `lane`, which [`Family::save_lane`] made
+    /// ([`Seat::snapshot_begin`]). The default is the snapshot, taken on the call.
+    fn snapshot_begin(
+        m: &mut GpuModel<Self::Body>,
+        _lane: &SaveLane,
+    ) -> Result<Pending, GateError> {
+        Ok(Pending::landed(Self::snapshot(m)?))
     }
 
     /// `state`, which [`Family::snapshot`] took of this load, put back on the model after its
@@ -721,6 +746,9 @@ pub struct Hybrid<F: Family> {
     starts: Vec<usize>,
     /// The next prompt call is a part ([`Seat::prompt_part`]), whose whole call's starts the body was told.
     parted: bool,
+    /// The lane the snapshots off the request path are copied on ([`Family::save_lane`]); none with the
+    /// cache off, and none under a draft whose store the state does not carry.
+    lane: Option<SaveLane>,
 }
 
 /// A question where the next part of a prompt call ends ([`Seat::prompt_part`]).
@@ -1027,9 +1055,14 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
     let pinned = pin::engine(a.pin_main);
     let file: Model = match a.folder.take() {
         Some(f) => super::folder::model(f.header, f.source)?,
-        None => Split::open(&a.path)
-            .map_err(|e| format!("open {}: {e}", a.path.display()))?
-            .into(),
+        None => {
+            let split =
+                Split::open(&a.path).map_err(|e| format!("open {}: {e}", a.path.display()))?;
+            if let Some(line) = gguf::engram::companion_line(&split)? {
+                eprintln!("{line}");
+            }
+            split.into()
+        }
     };
     let mut log = Log::<F> {
         t: Instant::now(),
@@ -1180,6 +1213,11 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         }),
         None => None,
     };
+    let lane = match a.cache_ram {
+        0 => None,
+        _ if drafted.is_some() && !F::DRAFT_IN_STATE => None,
+        ram => F::save_lane(s.model_mut(), ram)?,
+    };
     bloomery_gpu_gates::start::stage("stats");
     let mut census = record::host_tier::CensusSpan::default();
     census.mark(
@@ -1227,6 +1265,7 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         slot: 0,
         starts: Vec::new(),
         parted: false,
+        lane,
     })
 }
 
@@ -1705,6 +1744,21 @@ impl<F: Family> Seat for Hybrid<F> {
         F::snapshot(self.s.model_mut())
     }
 
+    /// Whether the snapshots copy on the lane: the seat holds one.
+    fn snapshots_async(&self) -> bool {
+        self.lane.is_some()
+    }
+
+    /// The family's state copied on the lane ([`Family::snapshot_begin`]); without a lane, the snapshot
+    /// on the call.
+    fn snapshot_begin(&mut self) -> Result<Pending, GateError> {
+        self.no_draft("a snapshot")?;
+        match &self.lane {
+            Some(lane) => F::snapshot_begin(self.s.model_mut(), lane),
+            None => Ok(Pending::landed(F::snapshot(self.s.model_mut())?)),
+        }
+    }
+
     fn resume(&mut self, state: &dyn Saved) -> Result<(), GateError> {
         self.no_draft("a resume")?;
         F::resume(self.s.model_mut(), state)?;
@@ -2018,6 +2072,9 @@ impl<F: Family> Tiered for Hybrid<F> {
     fn flags(flag: &str, value: &str, out: &mut Flags<F>) -> Result<bool, GateError> {
         // A family that keeps a prompt cache takes `--cache-ram`, the common parser's to hold.
         if F::CACHE_FORMAT.is_some() && tiered::takes_cache_ram(flag) {
+            return Ok(true);
+        }
+        if F::TABLES_FILE && flag == gguf::engram::COMPANION_FLAG {
             return Ok(true);
         }
         if F::KV_QUANT {

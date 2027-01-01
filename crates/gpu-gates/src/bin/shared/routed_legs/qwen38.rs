@@ -27,7 +27,7 @@ use bloomery_gpu::arch::qwen3moe::ubatch::ubatch_for;
 use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::generate::{Place, stage_page};
 use bloomery_gpu_gates::residency38::{Seqs, reserve_checkpoints};
-use gguf::Split;
+use gguf::{GgmlType, Split};
 use model::arch::models::Mixer;
 use model::arch::qwen35moe::place::{Experts, PlanInputs, machine_for_experts, tier_batch};
 use model::placement::ctx_ask::DEFAULT_SLOTS;
@@ -61,6 +61,13 @@ impl Adapter for Row {
 
     fn loader_table(&self) -> Option<&'static str> {
         Some("swap38::stacks")
+    }
+
+    /// A gate and up the 32-value GEMM reads among the file's others, and the low-bit K-quants the
+    /// published Qwen4 files hold beside it.
+    fn extra_triples(&self) -> Vec<[GgmlType; 3]> {
+        use GgmlType::{Q2_0, Q2_K, Q3_K};
+        vec![[Q2_0; 3], [Q3_K, Q3_K, Q2_0], [Q2_K; 3]]
     }
 }
 

@@ -60,7 +60,7 @@ mod wide38;
 
 pub use body::{Body, DecodeInput, FlashKind, OpenOpts};
 pub use body35::{
-    Body35, DecodeInput35, LayerKind35, Open35, PLACED_NO_VERIFY, checkpoint_budget35,
+    Body35, DecodeInput35, LayerKind35, Open35, PLACED_NO_VERIFY, TWIN_ALL_TO, checkpoint_budget35,
     checkpoint_price35,
 };
 pub use body38::{
@@ -75,7 +75,7 @@ pub use mtp35::{
 };
 pub use mtp38::{
     BorrowedPlanes, DraftRows38, MTP_GRAPH_ROWS, MTP_ROWS, MTP_STORE_ROWS_LEAST,
-    MTP_STORE_ROWS_MOST, Mtp38, MtpNode, MtpTaps, TargetRows, walk_launches,
+    MTP_STORE_ROWS_MOST, Mtp38, MtpNode, MtpTaps, RowsOut, TargetRows, walk_launches,
 };
 pub use narrow_tap::NarrowSite;
 pub use placed::{Placed, WideRoute, WideRouteLayer};

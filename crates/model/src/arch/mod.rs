@@ -357,7 +357,7 @@ impl Arch {
             "inkling2" | INKLING2_LOOP => Ok(Arch::Inkling2),
             gguf::arch::ernie55::ARCH => Ok(Arch::Ernie55),
             "ergo" => Ok(Arch::Ergo),
-            mistral5::ARCH => Ok(Arch::Mistral5),
+            mistral5::ARCH | gguf::arch::nemochonk::ARCH => Ok(Arch::Mistral5),
             glm_loop::hparams::ARCH | glm_loop::hparams::ARCH_LLAMA_CPP => Ok(Arch::GlmLoop),
             gguf::arch::bailingmoe3::ARCH => Ok(Arch::Ling33),
             other => Err(ModelError::UnknownArchitecture(other.to_string())),
@@ -1301,6 +1301,8 @@ pub(crate) mod synthetic {
         Iq2S,
         /// bloomery's F8_E4M3 rows: one byte a value, scaled by `<stem>.scale`.
         F8Rows,
+        /// Any type ggml sizes, in whole blocks.
+        Of(gguf::GgmlType),
     }
 
     impl Ty {
@@ -1382,6 +1384,14 @@ pub(crate) mod synthetic {
                     (19, n / 256 * 50)
                 }
                 Ty::F8Rows => (gguf::GgmlType::F8E4M3_ROWS.as_u32(), n),
+                Ty::Of(ty) => {
+                    let (block, size) = ty.blck_size().zip(ty.type_size()).expect("a sized type");
+                    assert!(
+                        n.is_multiple_of(block),
+                        "{n} values are not whole {ty} blocks"
+                    );
+                    (ty.as_u32(), n / block * size)
+                }
             }
         }
     }

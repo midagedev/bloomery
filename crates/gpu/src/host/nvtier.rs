@@ -6582,6 +6582,7 @@ pub(super) mod tests {
             experts: counts[0],
             experts_used: 2,
             bf16_words: |_| false,
+            dense_slab: None,
         };
         let machine = workstation::plan_on(workstation::A6000, counts.len());
         let mut plan =

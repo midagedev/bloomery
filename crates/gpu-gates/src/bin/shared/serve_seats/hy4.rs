@@ -10,7 +10,10 @@
 //!                    [--queue-depth Q] [--cache-ram MiB] [--slot-save-path DIR]
 //!                    [--no-keep-cache] [--api-key KEY] [--api-key-file FNAME]
 //!                    [--mmproj FILE [--image-min-tokens N] [--image-max-tokens N]]
-//!                    [--draft-model FOLDER]
+//!                    [--draft-model FOLDER] [--ple FILE]
+//!
+//! `--ple FILE` names the file a set keeps its n-gram table in (Hy4.1-flash's GSQ-RCO files); without
+//! it the file the header names is looked for beside the model (`gguf::engram`).
 //!
 //! What this file holds is what Hy4-flash's architecture forces. A window layer's ring, a sparse
 //! layer's index ring and the engram history hold the position they stand at alone, so the body
@@ -121,7 +124,7 @@ const USAGE: &str = "usage: bloomery-serve --model hy4 [-m PATH | --hf <repo>[:<
                      [--host H] [--port P] [--ctx C] [--parallel N] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--prefill pass|steps] \
                      [--queue-depth Q] [--cache-ram MiB] [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] \
-                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--draft-model FOLDER] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--kv-giveback off|reset] [--checkpoint-budget SIZE] [--api-key KEY] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--draft-model FOLDER] [--ple FILE] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--kv-giveback off|reset] [--checkpoint-budget SIZE] [--api-key KEY] \
                      [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget and margin, the residency machine's word,
@@ -166,6 +169,7 @@ impl Family for Hy4 {
     const FAMILY: &'static str = "hy4";
     const SERVES: &'static str = "hy-v4-flash";
     const PASS: bool = true;
+    const TABLES_FILE: bool = true;
     /// The body keeps a point where a user's message opens ([`bloomery_gpu_hy4::Body::turns_of`]).
     const TURNS: bool = true;
     /// The stores and the points of `bloomery_gpu_hy4::seq`, in the common point state's byte form.

@@ -23,11 +23,12 @@
               and the link keeps the name checkable"
 )]
 
+use ::model::placement::kernels::narrow::Beside;
 use cuda_core::{CudaContext, CudaModule, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::float::add_rn_f32;
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread, warp};
 use cuda_host::cuda_module;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 pub mod arch;
 pub mod argmax_spread;
@@ -36,6 +37,7 @@ mod attention_h128_ring;
 pub mod attn_res;
 pub mod attn_res_step;
 pub mod autotune;
+mod behind;
 pub mod best;
 pub mod cand;
 pub mod capsync;
@@ -46,6 +48,7 @@ pub mod card_experts;
 pub mod card_leg;
 pub mod card_slots;
 pub mod checkpoint;
+pub mod cols4;
 pub mod compress;
 pub mod cores;
 pub mod damp_gate;
@@ -66,6 +69,7 @@ mod flash_gqa_h128_prefill;
 pub mod flash_gqa_h128_swa;
 pub mod flash_gqa_prefill;
 pub mod flash_gqa_prefill_512;
+pub mod flash_gqa_rows;
 pub mod folder;
 pub mod fused;
 pub mod gate_up_pair;
@@ -74,7 +78,6 @@ pub mod gelu;
 pub mod gemm;
 pub(crate) mod graph;
 pub mod hc;
-pub mod hc_f32;
 pub mod hc_f32_pieces;
 pub mod hc_gated;
 pub mod hc_ident;
@@ -82,6 +85,7 @@ pub mod hc_narrow;
 pub mod hc_turn;
 pub mod hca;
 pub mod head;
+pub mod head_rows;
 pub mod head_up;
 pub mod heads_gemm;
 pub mod host;
@@ -93,6 +97,8 @@ pub mod indexer_fp8;
 pub mod iq;
 pub mod iq_quant;
 pub mod iq_sel;
+pub mod joined;
+pub mod joined_gemv;
 pub mod kpool;
 pub mod kquant;
 pub mod kv_format;
@@ -138,6 +144,10 @@ pub mod qk_clip;
 pub mod qk_rms;
 pub mod qsa;
 pub mod quant_sel;
+pub mod raw_a16;
+pub mod raw_cols;
+pub(crate) mod raw_down_join;
+pub(crate) mod raw_gate_up_q8;
 pub(crate) mod recur;
 pub mod rel_bias;
 pub mod rel_bias_prefill;
@@ -150,11 +160,13 @@ pub mod rope_neox;
 pub mod rope_norm;
 pub mod rope_table;
 pub mod rope_tail;
+pub mod round_clock;
 pub mod route_body;
 pub mod route_core;
 pub mod route_dial;
 pub mod route_norm;
 pub mod route_softmax;
+pub mod route_steer;
 pub mod routed_block;
 pub mod router;
 pub mod rows;
@@ -211,9 +223,9 @@ pub type NemotronHModel = GpuModel<arch::nemotron_h::Body>;
 /// The nemotron_h_moe engine: the whole model on one card.
 pub type NemotronHMoeModel = GpuModel<arch::nemotron_h_moe::Body>;
 pub use tensor::{
-    DeviceTensor, HostFill, PartedBuffer, PinnedStage, Pitched, Q8Act, TensorWindow, Window,
-    WindowMut, copy_row, dtod_2d, fill_u32_async, host_filled, host_filled_beside, to_host, window,
-    write_u32_async,
+    DeviceTensor, HostFill, LentUploads, PartedBuffer, PinnedStage, Pitched, Q8Act, TensorWindow,
+    Window, WindowMut, copy_row, dtod_2d, fill_u32_async, host_filled, host_filled_beside, to_host,
+    upload_2d, window, write_u32_async,
 };
 
 /// Host-side failure: context creation, module loading, device allocation,
@@ -2560,12 +2572,25 @@ pub(crate) fn row_prefetch(ctx: &CudaContext) -> Result<bool, GpuError> {
     raw_device_integrated(ctx.cu_device())
 }
 
-/// Whether several columns against one weight run, on `ctx`'s device, the
-/// entries that read each weight once where the default is a launch that reads
-/// it a column: true on an integrated device, where a repeated read is DRAM
-/// time (timed on GB10); false on a card with its own memory, whose larger L2
-/// can serve the repeat and on which the two are not timed against each other.
-/// Load-time only.
+/// How far past one row the dense launches read their rows side by side on `ctx`'s device
+/// ([`cols4`]): at no count on one whose entries ask for each row ahead ([`row_prefetch`]), else to
+/// eight rows, or to four or none where `BLOOMERY_COLS8` says so. Load-time only.
+pub(crate) fn beside(ctx: &CudaContext) -> Result<Beside, GpuError> {
+    let cols8 = bloomery_levers::cols8().map_err(|e| GpuError::plan("Gpu::beside", e))?;
+    Ok(match (row_prefetch(ctx)?, cols8) {
+        (true, _) | (_, bloomery_levers::Cols8::Never) => Beside::Never,
+        (false, bloomery_levers::Cols8::Off) => Beside::OneBank,
+        (false, _) => Beside::TwoBanks,
+    })
+}
+
+/// Whether the launches whose form is a device's choice run, on `ctx`'s device,
+/// the entries that read each weight once: a run of experts whose slots repeat
+/// one (else a read a slot), and a dense Q5_K matrix at one column, for the
+/// entry's prefetch (at more columns every device reads it once). True on an
+/// integrated device, where a repeated read is DRAM time (timed on GB10); false
+/// on a card with its own memory, whose larger L2 can serve an expert's repeat
+/// and on which the two are not timed against each other. Load-time only.
 pub(crate) fn reads_once(ctx: &CudaContext) -> Result<bool, GpuError> {
     raw_device_integrated(ctx.cu_device())
 }
@@ -2852,6 +2877,8 @@ pub struct Gpu {
     fault: Arc<DeviceBuffer<u32>>,
     /// [`row_prefetch`] of this context's device, for the decode gemvs.
     row_prefetch: bool,
+    /// [`beside`] of this context's device, for the dense sites' gemvs.
+    beside: Beside,
     /// The device's free bytes read on this context once it opened, before
     /// its first allocation (the fault word): what the card-byte invariant
     /// takes the bytes a run made from ([`card_bytes`]). `None` on an
@@ -2860,6 +2887,8 @@ pub struct Gpu {
     /// Whether the placed load that opened this `Gpu` keeps its card segments' file pages
     /// ([`Gpu::drops_card_pages`]); `None` where no placed load opened it.
     card_pages_kept: Option<bool>,
+    /// The clock of drafted rounds; empty until [`Gpu::clock_rounds`] starts it.
+    rounds: OnceLock<Mutex<round_clock::Clock>>,
 }
 
 /// The sink over a `Gpu`'s fault allocation ([`Gpu::fault_word`]), for
@@ -3344,6 +3373,7 @@ impl Gpu {
         let quiet = ctx.new_stream()?;
         Ok(Gpu {
             row_prefetch: row_prefetch(&ctx)?,
+            beside: beside(&ctx)?,
             q4k_sel: q4k_sel::Q4kSelKernels::load(&ctx, &fault)?,
             q5: q5::Q5Kernels::load(&ctx, &fault)?,
             q8f32: q8f32::Q8F32Kernels::load(&ctx, &fault)?,
@@ -3359,6 +3389,7 @@ impl Gpu {
             module,
             opened_free,
             card_pages_kept: None,
+            rounds: OnceLock::new(),
         })
     }
 
@@ -3609,6 +3640,13 @@ impl Gpu {
         self.row_prefetch
     }
 
+    /// How far past one row this context's dense launches read their rows side by side
+    /// ([`beside`]): what the rules of [`model::placement::kernels::narrow`] are asked with.
+    #[must_use]
+    pub fn beside(&self) -> Beside {
+        self.beside
+    }
+
     /// The bytes a new allocation on this context's device can take now:
     /// `cuMemGetInfo`'s free bytes ([`Gpu::mem_info`]), or on a device that
     /// allocates from host memory the host's room ([`integrated_room`]), as
@@ -3656,9 +3694,24 @@ impl Gpu {
     /// driver's lock held, and the call's next driver call before the stores
     /// would never return ([`capsync`]'s doc). The first hold of a call waits
     /// for the cleanups the thread already started, never for this card's
-    /// streams; a hold already up costs nothing.
+    /// streams; a hold already up and reached costs a lock.
     pub(crate) fn hold_frees_for_call(&self) -> Result<(), GpuError> {
-        watchdog::hold_frees_for_call(|| capsync::hold_frees(&self.quiet))
+        self.ask_frees_for_call()?;
+        capsync::frees_reached()
+    }
+
+    /// Ask for the hold the call's pass launches take
+    /// (`Gpu::hold_frees_for_call`) without waiting for the retirement
+    /// thread: a call that has work on the card before its pass (a drafted
+    /// window) asks here, and that thread wakes under the work instead of
+    /// before the launch. Nothing when the call's hold is up; refused by
+    /// name outside a guarded call.
+    ///
+    /// # Errors
+    ///
+    /// The driver's, recording the gate's event.
+    pub fn ask_frees_for_call(&self) -> Result<(), GpuError> {
+        watchdog::hold_frees_for_call(|| capsync::ask_frees(&self.quiet))
     }
 
     /// The driver's minimum allocation granularity for device memory on this

@@ -207,6 +207,71 @@ fn bench_tile(ty: GgmlType, k: usize, row_bytes: usize, rows: usize, cols: usize
     );
 }
 
+/// The IQ1_S rows kernel's rate as the host union calls it: chunks of 144 rows (`dot_rows_cols`)
+/// against `cols` columns, `rows` rows of random blocks with a finite `d` in all.
+fn bench_iq1s_rows(k: usize, rows: usize, cols: usize) {
+    const CHUNK: usize = 144;
+    assert!(
+        qdot::has_wide(GgmlType::IQ1_S),
+        "IQ1_S has no wide kernel on this CPU"
+    );
+    let row_bytes = (k / 256) * 50;
+    let rows = rows / CHUNK * CHUNK;
+    let mut s = 0x9E3779B97F4A7C15u64;
+    let mut w = vec![0u8; rows * row_bytes];
+    for b in &mut w {
+        s = s
+            .wrapping_mul(0x5851_F42D_4C95_7F2D)
+            .wrapping_add(0x1405_7B7E_F767_814F);
+        *b = (s >> 56) as u8;
+    }
+    for b in w.as_chunks_mut::<50>().0 {
+        b[1] &= 0x7b;
+    }
+    let acols: Vec<Vec<u8>> = (0..cols)
+        .map(|j| {
+            let col: Vec<f32> = (0..k)
+                .map(|i| ((((i + 7 * j) as i64 % 31) as f32) - 15.0) / 16.0)
+                .collect();
+            let mut acol = vec![0u8; qdot::col_bytes(GgmlType::IQ1_S, k)];
+            qdot::quantize_col(GgmlType::IQ1_S, &col, &mut acol);
+            acol
+        })
+        .collect();
+    let refs: Vec<&[u8]> = acols.iter().map(Vec::as_slice).collect();
+    let mut out = vec![vec![0.0f32; CHUNK]; cols];
+    let mut acc = 0.0f32;
+    let mut pass = || {
+        for chunk in w.chunks_exact(CHUNK * row_bytes) {
+            let mut slices: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
+            qdot::dot_rows_cols(
+                GgmlType::IQ1_S,
+                chunk,
+                row_bytes,
+                &refs,
+                k,
+                1.0,
+                &mut slices,
+            )
+            .unwrap();
+            acc += slices.iter().map(|o| o[CHUNK - 1]).sum::<f32>();
+        }
+    };
+    pass();
+    let passes = 6u32;
+    let t0 = Instant::now();
+    for _ in 0..passes {
+        pass();
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    let row_passes = rows as f64 * f64::from(passes);
+    println!(
+        "IQ1_S rows C={cols}  k={k} rows {rows} x {row_bytes} B in chunks of {CHUNK} x {passes} passes = {:.1} GB/s weights, {:.2} ns per row-column (sum {acc:.3})",
+        row_passes * row_bytes as f64 / dt / 1e9,
+        dt * 1e9 / (row_passes * cols as f64)
+    );
+}
+
 /// The NVFP4 plane tile's rate: `rows` plane rows (`k / 2` code bytes and `k / 16` scale bytes each) dotted
 /// against `cols` columns through `dot_nvfp4_planes_rows_cols`, one call a pass over every row, single-threaded, as
 /// the host union walks a pair's rows. One column runs the one-column kernel, so the tile's ratio reads against
@@ -380,6 +445,11 @@ fn main() {
             (qdot::WIDE_COLS, true),
         ] {
             bench_tile(GgmlType::IQ1_S, k, row_bytes, rows, cols, wide);
+        }
+        // The IQ1_S rows kernel at V4.1's gate/up width: one column (the one-column kernel a row),
+        // then 2, 4, 12 (a deep prompt's rows an expert) and 32.
+        for cols in [1, 2, 4, 12, qdot::WIDE_COLS] {
+            bench_iq1s_rows(5120, rows, cols);
         }
         // The IQ2_S column tile at C = 1 (the generic one-column dot), 4 and 8 at V4.1's gate/up
         // shape (k = 4096), on one filler: the tile's ns per row-column read against C = 1's line.

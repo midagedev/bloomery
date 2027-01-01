@@ -31,7 +31,7 @@
 # one launch per pass and per replay (arch/qwen3moe/dispatch.rs `layer`, embed = slot 0); its count must be N or
 # no table. The entry follows the file's `token_embd.weight` type, as the plan's launch does (dispatch.rs
 # `embed_rows`): Q4_K `embed_rows_q4k`, Q3_K `embed_rows_q3k`, Q5_K `embed_rows_q5k`, Q6_K `embed_rows_q6k`, Q8_0
-# `embed_rows_q8_0`. Any other type is refused by name (exit 65); BLOOMERY_NSYS_MARKER names the entry by hand and
+# `embed_rows_q8_0`, IQ4_XS `embed_rows_iq4xs`, IQ3_S `embed_rows_iq3s`, IQ2_S `embed_rows_iq2s`, IQ1_M `embed_rows_iq1m`. Any other type is refused by name (exit 65); BLOOMERY_NSYS_MARKER names the entry by hand and
 # wins over the file. `bash tools/ref/nsys-gpu.sh --marker <file>` prints the entry for a file.
 # C defaults to depth-qwen3moe.sh's height for the same D (D + BLOOMERY_DECODE_N rounded up to 256;
 # BLOOMERY_GEN_CTX fixes it), so the table is of the load that runner times; the flash grid does not
@@ -296,7 +296,8 @@ g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
 # GGML type id -> (type name, kernel entry): the types dispatch.rs `embed_rows` has a gather for.
 GATHER = {8: ("Q8_0", "embed_rows_q8_0"), 11: ("Q3_K", "embed_rows_q3k"), 12: ("Q4_K", "embed_rows_q4k"),
-          13: ("Q5_K", "embed_rows_q5k"), 14: ("Q6_K", "embed_rows_q6k")}
+          13: ("Q5_K", "embed_rows_q5k"), 14: ("Q6_K", "embed_rows_q6k"), 21: ("IQ3_S", "embed_rows_iq3s"),
+          22: ("IQ2_S", "embed_rows_iq2s"), 23: ("IQ4_XS", "embed_rows_iq4xs"), 29: ("IQ1_M", "embed_rows_iq1m")}
 NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 10: "Q2_K", 15: "Q8_K", 30: "BF16"}
 path = sys.argv[2]
 try:
@@ -306,7 +307,7 @@ try:
         raise g.Refusal(65, f"{path}: no token_embd.weight in the header of any of its {len(shards)} shard(s)")
     if ids[0] not in GATHER:
         raise g.Refusal(65, f"{path}: token_embd.weight is {NAMES.get(ids[0], 'type id %d' % ids[0])} (GGML type id "
-                            f"{ids[0]}), which has no embedding gather (Q3_K, Q4_K, Q5_K, Q6_K and Q8_0 do); "
+                            f"{ids[0]}), which has no embedding gather ({', '.join(n for n, _ in GATHER.values())} do); "
                             "BLOOMERY_NSYS_MARKER names the entry by hand")
 except g.Refusal as e:
     print(f"nsys-gpu.sh: {e}", file=sys.stderr)

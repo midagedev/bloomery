@@ -1,0 +1,21 @@
+# The prompt rate of a low-bit Glimmer file with its long units' matrices read as NVFP4 made on the card (BLOOMERY_PASS_WEIGHTS=fp4) against the file's
+# values. Arms, one binary: file = BLOOMERY_PASS_WEIGHTS=file, fp4 = BLOOMERY_PASS_WEIGHTS=fp4.
+# Decomposition, a unit of 2,048 rows, 60 layers [measured terms from the NVFP4 folder's prompt, whose products are the same launches; the re-encoding
+#   derived]: 4,096 ids on the folder take 444 ms. A layer adds the re-encoding of its six matrices, 0.45 to 0.55 ms a unit (three of 133 M values, three of
+#   27 M, at the card's memory rate for the file's 0.25 to 0.43 byte a value read and 0.56 written, and a decode of 16 values a thread), 54 to 66 ms for
+#   the two units; the Q8_0 k and v on the integer product, about 0.2 ms a layer and unit, are the folder's NVFP4 ones' 0.1.
+#   So 4,096 ids take 490 to 501 ms: 8,170 to 8,350 tok/s. The file's arm read 2,500.
+# Resources of a unit: the card's SMs all of it, the host one submission a launch (14 launches a layer) under it, no NVMe, PCIe the ids and the draft's taps.
+kind: ab
+question: what does the NVFP4 twin of a low-bit prompt pass give at 4,096 ids and more, and is a short prompt unchanged?
+term: prompt tok/s @ n=8192 (timings.prompt_per_second), RTX 5090, Muse Glimmer 1.5 GSQ-RCO IQ3_XXS, greedy, no draft, serving-default ctx; beside it 100,
+  512, 2048 and 4096 ids and the decode rate over 128 tokens
+unit: %
+predict: 200..245
+rounds: 3
+sd: 0.6 % AGENTS.md's ruler, the default; the arms' scatter is read off the rows
+condition: the lease held with this card, the card empty before; the binary started once before the lease so no kernel compile falls in a row; every request
+  answers with prompt_n = D and cache_n 0; both arms print the same plan and context and their own pass_weights; the rounds' order rotates
+decide-in: with gsqtwin-kld.card inside its rule the unset word becomes fp4; next the FP4 GEMM's own rate (docs/perf-tried.md)
+decide-below: read twin_* and gemm_nvfp4_32 a launch in an nsys trace: a twin_* over 200 us for a dense matrix is the re-encoder's to fix, else the GEMM's
+decide-above: check that both arms walked the whole prompt (prompt_n) before quoting a gain

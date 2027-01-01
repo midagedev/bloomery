@@ -24,6 +24,28 @@
 //! - `dense_<type>_<shape>`: a dense matrix of Q8_0, Q6_K, Q5_K or Q4_K against one, two, three, four, six and eight rows
 //!   at once, the launch a site of the type runs (`eng_m<m>`) and, for Q5_K, the entry that reads the matrix once for
 //!   them (`once_m<m>`). The `kcal dense` row is `kcal few`'s.
+//! - `beside_<type>_<rows>x<k>`: a dense Q5_K, IQ4_XS, Q4_K or Q6_K matrix of a delta or attention layer against eight rows,
+//!   which stand one after another in the launch a site made of them before `bloomery_gpu::cols4` (`after_m8`, without the
+//!   copy a row-major type makes behind it) and side by side (`side_m8`), and against four side by side (`four_m4`): what
+//!   the second four columns cost. A warp walks one matrix row or two as the engine's launch picks. Its rows are
+//!   `kcal dense`.
+//! - `ffncols_<type>_<rows>x<k>`: the gate or up (17,408 rows of 5,120 values) and the down (5,120 of 17,408) of a 27B's
+//!   dense feed-forward block in IQ3_XXS and IQ2_XS, against one row (`one_m1`, a step's launch) and against two and four:
+//!   the columns one after another (`after_m<m>`), side by side (`side_m<m>`, `bloomery_gpu::cols4`) and on the BF16 tile
+//!   (`tile_m<m>`, `bloomery_gpu::raw_a16`). Its rows are `kcal dense`, and a type's two shapes give a `kcal ffn` row a
+//!   width: a layer's gate, up and down in each form, and the form side by side over one row and over the tile. The tile
+//!   rounds its rows otherwise, so it is held to [`TILE_BAND`] of the one-column launches and not to their bits.
+//!
+//! - `headscan`: a head of 248,320 rows of 2,048 Q6_K values at one and three columns, read in two bits a value by a probe
+//!   no engine path launches (`shared/head_scan.rs`): `scan_m<m>`, and `walk4_m<m>` with four rows a warp. `headscan_q6k`
+//!   is the engine's exact launch at the same widths. The scan is held to the exact launch over the matrix whose low bits
+//!   are at their middle (`SCAN_BAND`), then to its own one-column launch bit for bit.
+//! - `hcmix_<model>_m<m>`: one hyper-connection mix, norm to up, at Qwen4-35B-A3B's shapes (`qwen4`: Q8_0, four streams of
+//!   2,048, rank 256) and Qwen3.8-Flash-Next's (`fnext`: BF16, 2,560, rank 320), at one to four, six and eight rows, behind
+//!   the combine alone (`hc_gated_combine_4`), which lets nothing start under it and costs every arm the same. `behind` is
+//!   the launches that start once their norm has ended, `ahead` the ones with their weights on their way before that
+//!   (`runtime::hc_gated::MixForm`). The `_warm` rows read one weight copy over and over, out of L2: what a mix costs
+//!   without the way from memory. A `kcal hcmix` row gives the µs a mix and a pass that `ahead` saves.
 //!
 //! Every candidate of a configuration gives the same bits (checked on their first launch, a mismatch is a named error, an
 //! all-zero result too; a `fewrow` group's arms of unequal widths are held to the one-column oracle, non-finite bits and
@@ -40,6 +62,8 @@
 
 #[path = "shared/bench.rs"]
 mod bench_arm;
+#[path = "shared/head_scan.rs"]
+mod head_scan;
 
 fn main() -> std::process::ExitCode {
     bloomery_gpu_gates::exit_with("bench_picks", picks::run())
@@ -49,12 +73,19 @@ mod picks {
     use crate::bench_arm::{
         GREPS, N, ROUNDS, burst, fill_pattern, fill_pattern_f32, print_arm, replay,
     };
+    use crate::head_scan::{self, HeadScan};
     use bloomery_gpu::arch::qwen3moe::experts::{ExpertKernels, GateUpArgs};
     use bloomery_gpu::autotune::Mcol;
+    use bloomery_gpu::cols4::{self, Cols4Kernels, Q8Cols};
+    use bloomery_gpu::fused::readback_q8act;
     use bloomery_gpu::gemm::{
         GEMM_BN, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmKernels,
         GemmRoute, Q8_0pEntry,
     };
+    use bloomery_gpu::hc_gated::{
+        Before, HcGatedKernels, HcMatrix, HcScratch, MixArgs, STREAMS, SiteWeights,
+    };
+    use bloomery_gpu::hc_narrow::{HcNarrowKernels, HcPairs};
     use bloomery_gpu::kquant::{Act, GateUpAct, SelDown};
     use bloomery_gpu::mxfp4_sel::Mxfp4SelKernels;
     use bloomery_gpu::q6k_sel::Q6kSelKernels;
@@ -62,9 +93,12 @@ mod picks {
         E4m3GemvArgs, E4m3Scales, E4m3Weight, GemvOut, Q8_0GemvMcolArgs, Q8F32Kernels, e4m3_planes,
     };
     use bloomery_gpu::quant_sel::QuantSelKernels;
+    use bloomery_gpu::raw_a16::{A16Order, RawA16Kernels};
     use bloomery_gpu::{DeviceTensor, Gpu, GpuError, Q8Act, Window, WindowMut};
     use bloomery_gpu_gates::{GateError, GateRng};
     use cuda_core::{CudaStream, DeviceBuffer};
+    use gguf::quant::GgmlType;
+    use runtime::hc_gated::{Geometry, MAX_COLS, MixForm};
     use std::cell::RefCell;
     use std::fmt::Write as _;
     use std::time::Instant;
@@ -108,6 +142,9 @@ mod picks {
         /// The candidate whose time this one's ratio is also taken against; empty when none.
         base: &'static str,
         readback: Option<Readback<'a>>,
+        /// How far its outputs may lie from the reference's, the rms of the distance over the rms of the values; the
+        /// reference's bits where `None`.
+        within: Option<f64>,
     }
 
     impl<'a> Cand<'a> {
@@ -119,6 +156,7 @@ mod picks {
                 cols: 0,
                 base: "",
                 readback: None,
+                within: None,
             }
         }
     }
@@ -240,18 +278,31 @@ mod picks {
 
     /// Check `cands` give one answer and, under `--time`, time them: the `bench op=` rows, then the paired rounds.
     fn run_cfg(gpu: &Gpu, o: &Opts, cfg: &Cfg, cands: &[Cand<'_>]) -> Result<(), GateError> {
-        run_cfg_with(gpu, o, cfg, cands, None)
+        run_cfg_with(gpu, o, cfg, cands, None)?;
+        Ok(())
+    }
+
+    /// The rms of `got`'s distance from `want` over the rms of `want`, both as bits.
+    fn rms_off(want: &[u32], got: &[u32]) -> f64 {
+        let (mut off, mut of) = (0f64, 0f64);
+        for (&a, &b) in want.iter().zip(got) {
+            let (a, b) = (f64::from(f32::from_bits(a)), f64::from(f32::from_bits(b)));
+            off += (a - b) * (a - b);
+            of += a * a;
+        }
+        (off / of).sqrt()
     }
 
     /// [`run_cfg`] with an `oracle` the candidates' columns are held to in place of the first candidate's: each
-    /// candidate's `[column][row]` bits must be a prefix of it, and it must be finite with its columns told apart.
+    /// candidate's `[column][row]` bits must be a prefix of it (or lie [`Cand::within`] of one), and it must be finite
+    /// with its columns told apart. The candidates' mean µs a launch over the paired rounds, none under `--check`.
     fn run_cfg_with(
         gpu: &Gpu,
         o: &Opts,
         cfg: &Cfg,
         cands: &[Cand<'_>],
         oracle: Option<&Oracle<'_>>,
-    ) -> Result<(), GateError> {
+    ) -> Result<Vec<f64>, GateError> {
         let stream = gpu.stream();
         let cols_of = |j: usize| match cands[j.min(cands.len() - 1)].cols {
             0 => cfg.m,
@@ -327,6 +378,22 @@ mod picks {
                 )
                 .into());
             }
+            if let Some(band) = c.within {
+                let off = rms_off(&want[..got.len()], &got);
+                // A NaN is outside too, so the test is what lies within.
+                if off <= band {
+                    println!(
+                        "kcal within label={} cand={} rms={off:.3e} band={band:.0e}",
+                        cfg.label, c.name
+                    );
+                    continue;
+                }
+                return Err(format!(
+                    "bench_picks: {}: {} lies {off:.3e} (rms) from {want_name}, past {band:.0e}",
+                    cfg.label, c.name
+                )
+                .into());
+            }
             if let Some(i) = (0..got.len()).find(|&i| want[i] != got[i]) {
                 return Err(format!(
                     "bench_picks: {}: {want_name} and {} differ at output {i}: {:#010x} against {:#010x}",
@@ -337,7 +404,7 @@ mod picks {
         }
         if !o.time {
             println!(
-                "kcal check label={} family={} {} cands={} bits=equal{}",
+                "kcal check label={} family={} {} cands={} bits=equal{}{}",
                 cfg.label,
                 cfg.family,
                 cfg.fields,
@@ -347,8 +414,13 @@ mod picks {
                 } else {
                     ""
                 },
+                if cands.iter().any(|c| c.within.is_some()) {
+                    " but the kcal within rows'"
+                } else {
+                    ""
+                },
             );
-            return Ok(());
+            return Ok(Vec::new());
         }
         // The graphs: one per candidate, and the first again from another copy, the A/A arm.
         let mut graphs = Vec::with_capacity(cands.len() + 1);
@@ -457,6 +529,8 @@ mod picks {
             "moe"
         } else if cfg.family == "densecols" {
             "dense"
+        } else if cfg.family == "hcmix" {
+            "mix"
         } else if cands.len() == 1 {
             "single"
         } else {
@@ -474,7 +548,7 @@ mod picks {
             cfg.bytes,
             cfg.copies,
         );
-        Ok(())
+        Ok(us[..cands.len()].iter().map(|v| mean_sd(v).0).collect())
     }
 
     /// The MXFP8 planes' source bytes: 33 bytes a 32 values, a scale byte of 2^-15..2^9 and values from the 254 finite E4M3 bytes.
@@ -1007,14 +1081,19 @@ mod picks {
     /// `rows` rows of `k` values in super-blocks of `sb` bytes that end in their `d` (Q6_K), whole words in all: the
     /// pattern with each `d` finite.
     fn stream_rows(rows: usize, k: usize, sb: usize, salt: u32) -> Vec<u32> {
+        rows_with_d(rows, k, (sb, sb - 2), salt)
+    }
+
+    /// [`stream_rows`] of super-blocks of `sb` bytes with their `d` at byte `d_at`.
+    fn rows_with_d(rows: usize, k: usize, (sb, d_at): (usize, usize), salt: u32) -> Vec<u32> {
         let n_sb = k / 256;
         let mut w = fill_pattern(rows * sb * n_sb / 4);
         for v in &mut w {
             *v ^= salt;
         }
         for i in 0..rows * n_sb {
-            // `d` is the last two bytes of the super-block, so on a 2-byte boundary of a word.
-            let at = i * sb + sb - 2;
+            // `sb` and `d_at` are even, so a `d` lies inside a word.
+            let at = i * sb + d_at;
             let (i, shift) = (at / 4, (at % 4) * 8);
             w[i] = (w[i] & !(0xFFFF << shift)) | (f16_scale(w[i].rotate_left(7)) << shift);
         }
@@ -1739,6 +1818,674 @@ mod picks {
         Ok(())
     }
 
+    /// `(rows, k)` of a 35B mixture's dense sites: the delta and attention outputs, the output gates and the joined inputs.
+    const BESIDE_SHAPES: [(usize, usize); 3] = [(2048, 4096), (4096, 2048), (8192, 2048)];
+    const BESIDE_TYPES: [(&str, GgmlType); 4] = [
+        ("q5k", GgmlType::Q5_K),
+        ("iq4xs", GgmlType::IQ4_XS),
+        ("q4k", GgmlType::Q4_K),
+        ("q6k", GgmlType::Q6_K),
+    ];
+
+    /// `rows` IQ4_XS rows of `k` values: the pattern with each super-block's `d` finite.
+    fn iq4xs_words(rows: usize, k: usize) -> Vec<u32> {
+        let mut w = fill_pattern(rows * 34 * (k / 256));
+        for v in w.iter_mut().step_by(34) {
+            *v = (*v & 0xFFFF_0000) | f16_scale(*v);
+        }
+        w
+    }
+
+    /// A dense matrix against eight rows one after another and side by side, and against four side by side (module doc).
+    fn beside(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let kq = QuantSelKernels::load(gpu.context(), gpu.fault_word())?;
+        let sides = Cols4Kernels::load(gpu.context())?;
+        let one = DeviceBuffer::<u32>::from_host(stream, &[0u32; FEW_COLS])?;
+        let (kq, sides, one) = (&kq, &sides, &one);
+        for (rows, k) in BESIDE_SHAPES {
+            let host = fill_pattern_f32(FEW_COLS * k);
+            let x = DeviceBuffer::from_host(stream, &host)?;
+            let mut after = Q8Act::with_k(stream, FEW_COLS, k)?;
+            gpu.enqueue_quantize_q8_1(&x, &mut after)?;
+            let by_col = (0..FEW_COLS)
+                .map(|c| {
+                    let xc = DeviceBuffer::from_host(stream, &host[c * k..(c + 1) * k])?;
+                    let mut a = Q8Act::with_k(stream, 1, k)?;
+                    gpu.enqueue_quantize_q8_1(&xc, &mut a)?;
+                    stream.synchronize()?;
+                    Ok(a)
+                })
+                .collect::<Result<Vec<_>, GpuError>>()?;
+            let side = |m: usize| {
+                let mut a = Q8Cols::new(stream, k, m)?;
+                sides.enqueue_quantize(stream, &x, m, &mut a, sink)?;
+                Ok::<_, GpuError>(a)
+            };
+            let (four, eight) = (side(cols4::COLS)?, side(cols4::MOST_COLS)?);
+            stream.synchronize()?;
+            let (after, by_col, four, eight) = (&after, &by_col, &four, &eight);
+            for (name, ty) in BESIDE_TYPES {
+                let label = format!("beside_{name}_{rows}x{k}");
+                if !o.keeps(&label) {
+                    continue;
+                }
+                let host = match ty {
+                    GgmlType::Q5_K => q5k_words(rows * 44 * (k / 256), 0),
+                    GgmlType::IQ4_XS => iq4xs_words(rows, k),
+                    GgmlType::Q4_K => q4k_words(rows, k, 0),
+                    _ => q6k_words(rows, k),
+                };
+                let bytes = (4 * host.len()) as u64;
+                let ws = (0..copies(bytes))
+                    .map(|_| DeviceTensor::upload(stream, &host, rows, host.len() / rows))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let ws = &ws;
+                let launch =
+                    move |s: &CudaStream, n: usize, act: &Q8Act, y: &mut DeviceBuffer<f32>| {
+                        let w = &ws[n % ws.len()];
+                        match ty {
+                            GgmlType::Q4_K => gpu.enqueue_gemv_q4k_on(s, w, act, y),
+                            GgmlType::Q6_K => gpu.enqueue_gemv_q6k_on(s, w, act, y),
+                            _ => kq.enqueue_gemv_one_expert(s, ty, (w, act, one), sink, y),
+                        }
+                    };
+                let after_layout = match ty {
+                    GgmlType::Q4_K | GgmlType::Q6_K => Layout::Chunked,
+                    _ => Layout::Col,
+                };
+                let mut few = Cand::new(
+                    "four_m4",
+                    Layout::Col,
+                    Box::new(move |s, n, y| sides.enqueue(s, ty, (&ws[n % ws.len()], four), y)),
+                );
+                few.cols = cols4::COLS;
+                let cands = [
+                    Cand::new(
+                        "after_m8",
+                        after_layout,
+                        Box::new(move |s, n, y| launch(s, n, after, y)),
+                    ),
+                    Cand::new(
+                        "side_m8",
+                        Layout::Col,
+                        Box::new(move |s, n, y| {
+                            sides.enqueue(s, ty, (&ws[n % ws.len()], eight), y)
+                        }),
+                    ),
+                    few,
+                ];
+                let oracle = few_oracle(rows, move |s, c, y| launch(s, 0, &by_col[c], y));
+                let cfg = Cfg {
+                    label,
+                    family: "densecols",
+                    fields: format!("shape={rows}x{k} type={name} rows={rows} k={k} ms=8,4"),
+                    rows,
+                    m: FEW_COLS,
+                    copies: ws.len(),
+                    bytes,
+                    rule: "-",
+                };
+                run_cfg_with(gpu, o, &cfg, &cands, Some(&oracle))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `(rows, k)` of a 27B's dense feed-forward block: its gate or its up, and its down.
+    const FFN_SHAPES: [(usize, usize); 2] = [(17_408, 5_120), (5_120, 17_408)];
+    /// The types, each with its super-block's bytes, which begin with the `d`.
+    const FFN_TYPES: [(&str, GgmlType, usize); 2] = [
+        ("iq3_xxs", GgmlType::IQ3_XXS, 98),
+        ("iq2_xs", GgmlType::IQ2_XS, 74),
+    ];
+    const FFN_MS: [usize; 2] = [2, 4];
+    /// The forms of [`ffncols`] at each width of [`FFN_MS`], in the order its candidates stand behind `one_m1`.
+    const FFN_FORMS: [[&str; 3]; 2] = [
+        ["after_m2", "side_m2", "tile_m2"],
+        ["after_m4", "side_m4", "tile_m4"],
+    ];
+    /// How far the tile's rows may lie from the q8_1 launches', rms: a q8_1 row of values spread evenly is 0.4 % off its
+    /// values and the tile's three BF16 roundings under 0.6 %, where a row read wrong is off by its whole length.
+    const TILE_BAND: f64 = 3e-2;
+
+    /// A 27B's feed-forward matrices against one row, and against two and four in each form a pass may read them in
+    /// (module doc).
+    fn ffncols(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let kq = QuantSelKernels::load(gpu.context(), gpu.fault_word())?;
+        let sides = Cols4Kernels::load(gpu.context())?;
+        let tile = RawA16Kernels::load(gpu.context())?;
+        let one = DeviceBuffer::<u32>::from_host(stream, &[0u32; FEW_COLS])?;
+        let (kq, sides, tile, one) = (&kq, &sides, &tile, &one);
+        for (name, ty, sb) in FFN_TYPES {
+            // A layer's mean µs in each candidate: the gate and the up, then the down.
+            let mut layer: Vec<f64> = Vec::new();
+            for ((rows, k), a_layer) in FFN_SHAPES.into_iter().zip([2.0, 1.0]) {
+                let label = format!("ffncols_{name}_{rows}x{k}");
+                if !o.keeps(&label) {
+                    continue;
+                }
+                let host = fill_pattern_f32(FEW_COLS * k);
+                let x = DeviceBuffer::from_host(stream, &host)?;
+                let form = |m: usize| {
+                    let mut after = Q8Act::with_k(stream, m, k)?;
+                    gpu.enqueue_quantize_q8_1(&x, &mut after)?;
+                    let mut side = Q8Cols::new(stream, k, cols4::COLS)?;
+                    sides.enqueue_quantize(stream, &x, m, &mut side, sink)?;
+                    let mut pairs = DeviceBuffer::<f32>::zeroed(stream, m * k / 2)?;
+                    gpu.elem()
+                        .enqueue_to_bf16_pairs(stream, &x, m * k, sink, &mut pairs)?;
+                    Ok::<_, GpuError>((after, side, pairs))
+                };
+                let forms = FFN_MS.map(form);
+                let forms = forms.into_iter().collect::<Result<Vec<_>, _>>()?;
+                let by_col = (0..FEW_COLS)
+                    .map(|c| {
+                        let xc = DeviceBuffer::from_host(stream, &host[c * k..(c + 1) * k])?;
+                        let mut a = Q8Act::with_k(stream, 1, k)?;
+                        gpu.enqueue_quantize_q8_1(&xc, &mut a)?;
+                        stream.synchronize()?;
+                        Ok(a)
+                    })
+                    .collect::<Result<Vec<_>, GpuError>>()?;
+                stream.synchronize()?;
+                let words = rows_with_d(rows, k, (sb, 0), 0);
+                let bytes = (4 * words.len()) as u64;
+                let ws = (0..copies(bytes))
+                    .map(|_| DeviceTensor::upload(stream, &words, rows, words.len() / rows))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (ws, by_col) = (&ws, &by_col);
+                let after = move |s: &CudaStream, n: usize, act: &Q8Act, y: &mut _| {
+                    kq.enqueue_gemv_one_expert(s, ty, (&ws[n % ws.len()], act, one), sink, y)
+                };
+                let step: Enq<'_> = Box::new(move |s, n, y| after(s, n, &by_col[0], y));
+                let mut cands = vec![Cand::new("one_m1", Layout::Col, step)];
+                cands[0].cols = 1;
+                for ((m, names), (act, side, pairs)) in
+                    FFN_MS.into_iter().zip(FFN_FORMS).zip(&forms)
+                {
+                    let launches: [Enq<'_>; 3] = [
+                        Box::new(move |s, n, y| after(s, n, act, y)),
+                        Box::new(move |s, n, y| sides.enqueue(s, ty, (&ws[n % ws.len()], side), y)),
+                        Box::new(move |s, n, y| {
+                            let w = (ty, &ws[n % ws.len()]);
+                            tile.enqueue(s, w, pairs, (m, k), A16Order::TokenMajor, y)
+                        }),
+                    ];
+                    for (j, (name, enq)) in names.into_iter().zip(launches).enumerate() {
+                        let mut c = Cand::new(name, Layout::Col, enq);
+                        c.cols = m;
+                        c.base = "one_m1";
+                        c.within = (j == 2).then_some(TILE_BAND);
+                        cands.push(c);
+                    }
+                }
+                let oracle = few_oracle(rows, move |s, c, y| after(s, 0, &by_col[c], y));
+                let cfg = Cfg {
+                    label,
+                    family: "densecols",
+                    fields: format!("shape={rows}x{k} type={name} rows={rows} k={k} ms=1,2,4"),
+                    rows,
+                    m: FEW_COLS,
+                    copies: ws.len(),
+                    bytes,
+                    rule: "-",
+                };
+                let us = run_cfg_with(gpu, o, &cfg, &cands, Some(&oracle))?;
+                layer.resize(us.len(), 0.0);
+                for (sum, us) in layer.iter_mut().zip(us) {
+                    *sum += a_layer * us;
+                }
+            }
+            // Both shapes timed, or no layer to sum.
+            if layer.is_empty()
+                || !FFN_SHAPES
+                    .iter()
+                    .all(|(r, k)| o.keeps(&format!("ffncols_{name}_{r}x{k}")))
+            {
+                continue;
+            }
+            for (i, m) in FFN_MS.into_iter().enumerate() {
+                let (step, forms) = (layer[0], &layer[1 + 3 * i..4 + 3 * i]);
+                let [after, side, tile] = [forms[0], forms[1], forms[2]];
+                println!(
+                    "kcal ffn type={name} m={m} one_us={step:.2} after_us={after:.2} side_us={side:.2} tile_us={tile:.2} \
+                     side_over_one={:.3} side_over_tile={:.3} side_over_after={:.3}",
+                    side / step,
+                    side / tile,
+                    side / after,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A model's hyper-connection mixes as [`hcmix`] runs them.
+    struct MixModel {
+        name: &'static str,
+        rank: usize,
+        hidden: usize,
+        /// Q8_0 planes, on the narrow arm; BF16 words, on the f32 one, otherwise.
+        q8_0: bool,
+        /// Mixes a pass.
+        mixes: f64,
+    }
+
+    const MIX_MODELS: [MixModel; 2] = [
+        MixModel {
+            name: "qwen4",
+            rank: 256,
+            hidden: 2048,
+            q8_0: true,
+            mixes: 80.0,
+        },
+        MixModel {
+            name: "fnext",
+            rank: 320,
+            hidden: 2560,
+            q8_0: false,
+            mixes: 96.0,
+        },
+    ];
+    const MIX_FORMS: [(&str, MixForm); 2] =
+        [("behind", MixForm::Behind), ("ahead", MixForm::Ahead)];
+    /// Rows of a pass, and whether its mixes read their weights from memory or, one copy over and over, from L2.
+    const MIX_ROWS: [(usize, bool); 8] = [
+        (1, true),
+        (2, true),
+        (3, true),
+        (4, true),
+        (6, true),
+        (8, true),
+        (2, false),
+        (4, false),
+    ];
+
+    /// A down or an up on the card.
+    enum MixMatrix {
+        Q8_0(DeviceTensor<u32>, DeviceTensor<u16>),
+        Bf16(DeviceTensor<u32>),
+    }
+
+    impl MixMatrix {
+        fn of(&self) -> HcMatrix<'_> {
+            match self {
+                MixMatrix::Q8_0(qs, d) => HcMatrix::Q8_0 { qs, d },
+                MixMatrix::Bf16(w) => HcMatrix::Bf16(w),
+            }
+        }
+    }
+
+    /// Two matrices of a mix and its inject rows: one copy of its weights.
+    struct MixSite {
+        down: MixMatrix,
+        up: MixMatrix,
+        inject: DeviceTensor<f32>,
+    }
+
+    /// What an arm's mixes write, its own: a combine adds to the streams in place.
+    struct MixState {
+        res: DeviceBuffer<f32>,
+        scratch: HcScratch,
+        pairs: HcPairs,
+        mixed: DeviceBuffer<f32>,
+    }
+
+    /// `n` values in -1.0..1.0, another run of them a `salt`.
+    fn mix_noise(n: usize, salt: usize) -> Vec<f32> {
+        fill_pattern_f32(n + salt).split_off(salt)
+    }
+
+    /// The host words of a `rows` by `k` matrix, which a copy of it is uploaded from.
+    enum MixWords {
+        Q8_0(Vec<u32>, Vec<u16>),
+        Bf16(Vec<u32>),
+    }
+
+    impl MixWords {
+        /// Values whose products leave the silu and the gates off their flat ends: codes at scales of 2^-12 to 2^-10, or BF16
+        /// values below 0.05.
+        fn new(q8_0: bool, rows: usize, k: usize, salt: usize) -> MixWords {
+            if q8_0 {
+                let codes = fill_pattern(rows * k / 4 + salt).split_off(salt);
+                let scales = fill_pattern(rows * k / 32 + salt).split_off(salt);
+                let half = |w: u32| ((3 + w % 3) << 10 | (w >> 8) & 0x3ff) as u16;
+                MixWords::Q8_0(codes, scales.into_iter().map(half).collect())
+            } else {
+                let high = |v: f32| (v * 0.05).to_bits() >> 16;
+                let values = mix_noise(rows * k, salt);
+                let (pairs, _) = values.as_chunks::<2>();
+                MixWords::Bf16(
+                    pairs
+                        .iter()
+                        .map(|p| high(p[0]) | high(p[1]) << 16)
+                        .collect(),
+                )
+            }
+        }
+
+        fn upload(&self, s: &CudaStream, rows: usize, k: usize) -> Result<MixMatrix, GpuError> {
+            Ok(match self {
+                MixWords::Q8_0(qs, d) => MixMatrix::Q8_0(
+                    DeviceTensor::upload(s, qs, rows, k / 4)?,
+                    DeviceTensor::upload(s, d, rows, k / 32)?,
+                ),
+                MixWords::Bf16(w) => MixMatrix::Bf16(DeviceTensor::upload(s, w, rows, k / 2)?),
+            })
+        }
+    }
+
+    /// One hyper-connection mix in the engine's form and in the ones whose weights are on their way before the launch ahead
+    /// has ended (module doc).
+    fn hcmix(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let label = |name: &str, (m, cold): (usize, bool)| {
+            format!("hcmix_{name}_m{m}{}", if cold { "" } else { "_warm" })
+        };
+        let kept = |model: &MixModel| MIX_ROWS.iter().any(|&r| o.keeps(&label(model.name, r)));
+        if !MIX_MODELS.iter().any(kept) {
+            return Ok(());
+        }
+        let gated = HcGatedKernels::load(gpu.context())?;
+        let narrow = HcNarrowKernels::load(gpu.context())?;
+        let (gated, narrow) = (&gated, &narrow);
+        for model in MIX_MODELS.iter().filter(|m| kept(m)) {
+            let (rank, hidden, wide) = (model.rank, model.hidden, STREAMS * model.hidden);
+            let geo = Geometry::new(STREAMS as u32, rank as u32, hidden as u32)
+                .map_err(|e| format!("bench_picks: {}: {e}", model.name))?;
+            let down = MixWords::new(model.q8_0, rank, wide, 1);
+            let up = MixWords::new(model.q8_0, wide, rank, 7);
+            let inject: Vec<f32> = (mix_noise(STREAMS * wide, 13).iter())
+                .map(|v| v * 0.02)
+                .collect();
+            let matrix = if model.q8_0 {
+                rank * wide + rank * wide / 16
+            } else {
+                2 * rank * wide
+            };
+            let bytes = (2 * matrix + 4 * inject.len()) as u64;
+            let sites = (0..copies(bytes))
+                .map(|_| {
+                    Ok(MixSite {
+                        down: down.upload(stream, rank, wide)?,
+                        up: up.upload(stream, wide, rank)?,
+                        inject: DeviceTensor::upload(stream, &inject, STREAMS, wide)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, GpuError>>()?;
+            let gains: Vec<f32> = mix_noise(wide, 3).iter().map(|v| 1.0 + 0.1 * v).collect();
+            let gamma = DeviceBuffer::from_host(stream, &gains)?;
+            // Column `c` on of the streams, the first combine's weights and the sub-layer's output.
+            let (starts, firsts, outs) = (
+                mix_noise(MAX_COLS * wide, 23),
+                mix_noise(MAX_COLS * STREAMS, 29),
+                mix_noise(MAX_COLS * hidden, 19),
+            );
+            let from = |c: usize| -> Result<_, GpuError> {
+                let mut scratch = HcScratch::new(stream, geo)?;
+                scratch.wgt = DeviceBuffer::from_host(stream, &firsts[c * STREAMS..])?;
+                let state = MixState {
+                    res: DeviceBuffer::from_host(stream, &starts[c * wide..])?,
+                    scratch,
+                    pairs: HcPairs::new(stream, geo, MAX_COLS)?,
+                    mixed: DeviceBuffer::zeroed(stream, MAX_COLS * hidden / 2)?,
+                };
+                let out = DeviceBuffer::from_host(stream, &outs[c * hidden..])?;
+                Ok((RefCell::new(state), out))
+            };
+            let (sites, gamma, from) = (&sites, &gamma, &from);
+            // The combine alone, then weight copy `n`'s mix over `m` columns in the form `form`.
+            let mix = move |s: &CudaStream,
+                            form: MixForm,
+                            (n, m): (usize, usize),
+                            (state, out): &(RefCell<MixState>, DeviceBuffer<f32>),
+                            y: &mut DeviceBuffer<f32>| {
+                let st = &mut *state.borrow_mut();
+                let site = &sites[n % sites.len()];
+                gated.enqueue_combine(s, &mut st.res, out, m, sink, &st.scratch)?;
+                let a = MixArgs {
+                    res: &mut st.res,
+                    before: Before::Combine { y: out },
+                    w: SiteWeights {
+                        gamma,
+                        down: site.down.of(),
+                        up: site.up.of(),
+                        inject: Some(&site.inject),
+                    },
+                    eps: 1e-6,
+                    m,
+                    fault: sink,
+                    scratch: &mut st.scratch,
+                    mixed: y,
+                };
+                if model.q8_0 {
+                    narrow.enqueue_mix_in(s, form, a, &mut st.pairs, &mut st.mixed)
+                } else {
+                    gated.enqueue_mix_in(s, form, a)
+                }
+            };
+            for (m, cold) in MIX_ROWS {
+                let label = label(model.name, (m, cold));
+                if !o.keeps(&label) {
+                    continue;
+                }
+                let states = [from(0)?, from(0)?];
+                let cands: Vec<Cand<'_>> = (MIX_FORMS.iter().zip(&states))
+                    .map(|(&(name, form), state)| {
+                        let enq: Enq<'_> = Box::new(move |s, n, y| mix(s, form, (n, m), state, y));
+                        Cand::new(name, Layout::Col, enq)
+                    })
+                    .collect();
+                // Each column mixed alone, behind its norm.
+                let oracle: Oracle<'_> = Box::new(move |s| {
+                    let mut want = Vec::with_capacity(m * hidden);
+                    for c in 0..m {
+                        let mut y = DeviceBuffer::<f32>::zeroed(s, hidden)?;
+                        mix(s, MixForm::Behind, (0, 1), &from(c)?, &mut y)?;
+                        s.synchronize()?;
+                        want.extend(y.to_host_vec(s)?.iter().map(|v| v.to_bits()));
+                    }
+                    Ok(want)
+                });
+                let cfg = Cfg {
+                    label,
+                    family: "hcmix",
+                    fields: format!(
+                        "model={} rank={rank} hidden={hidden} type={}",
+                        model.name,
+                        if model.q8_0 { "q8_0" } else { "bf16" }
+                    ),
+                    rows: hidden,
+                    m,
+                    copies: if cold { sites.len() } else { 1 },
+                    bytes,
+                    rule: "behind",
+                };
+                let us = run_cfg_with(gpu, o, &cfg, &cands, Some(&oracle))?;
+                let [behind, ahead] = us[..] else {
+                    continue;
+                };
+                let saved = behind - ahead;
+                println!(
+                    "kcal hcmix model={} m={m} weights={} behind_us={behind:.2} ahead_saved_us={saved:.2} \
+                     ahead_saved_pass_us={:.0}",
+                    model.name,
+                    if cold { "memory" } else { "l2" },
+                    saved * model.mixes
+                );
+            }
+        }
+        Ok(())
+    }
+
+    const SCAN_ROWS: usize = 248_320;
+    const SCAN_MS: [usize; 2] = [1, 3];
+    const SCAN: [&str; 2] = ["scan_m1", "scan_m3"];
+    const SCAN_WALK4: [&str; 2] = ["walk4_m1", "walk4_m3"];
+    /// How far the scan may lie from the exact launch over its values, over the column's largest: the two add the same
+    /// products in another order, each sum of 32 lanes off by a few of its largest partial's ulps.
+    const SCAN_BAND: f32 = 1e-5;
+
+    /// A launch of one column, by its place, into its own rows.
+    type OneColumn<'a> =
+        dyn Fn(&CudaStream, usize, &mut DeviceBuffer<f32>) -> Result<(), GpuError> + 'a;
+
+    /// The head read in two bits a value, and the engine's exact launch beside it (module doc).
+    fn headscan(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
+        const LABEL: &str = "headscan_248320x2048";
+        const EXACT: &str = "headscan_q6k_248320x2048";
+        let (scans, exacts) = (o.keeps(LABEL), o.keeps(EXACT));
+        if !scans && !exacts {
+            return Ok(());
+        }
+        let stream = gpu.stream();
+        let wide = SCAN_MS[SCAN_MS.len() - 1];
+        let (rows, k) = (SCAN_ROWS, head_scan::K);
+        let host = fill_pattern_f32(wide * k);
+        let act = |x: &[f32]| -> Result<Q8Act, GateError> {
+            let m = x.len() / k;
+            let mut a = Q8Act::with_k(stream, m, k)?;
+            gpu.enqueue_quantize_q8_1(&DeviceBuffer::from_host(stream, x)?, &mut a)?;
+            stream.synchronize()?;
+            Ok(a)
+        };
+        let by_m = SCAN_MS
+            .into_iter()
+            .map(|m| act(&host[..m * k]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let by_col = (0..wide)
+            .map(|c| act(&host[c * k..(c + 1) * k]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let words = q6k_words(rows, k);
+        // The one-column launches of the columns, the reference of every width.
+        let one_by_one = |one: &OneColumn<'_>, s: &CudaStream| {
+            let mut out = Vec::with_capacity(rows * wide);
+            for c in 0..wide {
+                let mut y = DeviceBuffer::<f32>::zeroed(s, rows)?;
+                one(s, c, &mut y)?;
+                s.synchronize()?;
+                out.extend(y.to_host_vec(s)?.iter().map(|v| v.to_bits()));
+            }
+            Ok(out)
+        };
+        let cfg = |label: &str, bytes: usize| Cfg {
+            label: label.to_owned(),
+            family: "headscan",
+            fields: format!("rows={rows} k={k} ms=1,3"),
+            rows,
+            m: wide,
+            copies: copies(bytes as u64),
+            bytes: bytes as u64,
+            rule: "-",
+        };
+
+        if exacts {
+            let cfg = cfg(EXACT, rows * 210 * (k / 256));
+            let ws = (0..cfg.copies)
+                .map(|_| DeviceTensor::upload(stream, &words, rows, 210 * (k / 256) / 4))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (ws, by_m, by_col) = (&ws, &by_m, &by_col);
+            let mut cands = Vec::new();
+            for (i, m) in SCAN_MS.into_iter().enumerate() {
+                let mut c = Cand::new(
+                    ["eng_m1", "eng_m3"][i],
+                    Layout::Chunked,
+                    Box::new(move |s, n, y| gpu.enqueue_gemv_q6k_on(s, &ws[n], &by_m[i], y)),
+                );
+                (c.cols, c.base) = (m, if i == 0 { "" } else { "eng_m1" });
+                cands.push(c);
+            }
+            let one = move |s: &CudaStream, c: usize, y: &mut DeviceBuffer<f32>| {
+                gpu.enqueue_gemv_q6k_on(s, &ws[0], &by_col[c], y)
+            };
+            let oracle: Oracle<'_> = Box::new(move |s| one_by_one(&one, s));
+            run_cfg_with(gpu, o, &cfg, &cands, Some(&oracle))?;
+        }
+        if !scans {
+            return Ok(());
+        }
+
+        let kernel = &HeadScan::load(gpu)?;
+        let form = |a: &Q8Act, m: usize| -> Result<_, GateError> {
+            Ok(head_scan::cols(&readback_q8act(stream, a)?, m).upload(stream)?)
+        };
+        let xs = SCAN_MS
+            .into_iter()
+            .zip(&by_m)
+            .map(|(m, a)| form(a, m))
+            .collect::<Result<Vec<_>, _>>()?;
+        let singles = by_col
+            .iter()
+            .map(|a| form(a, 1))
+            .collect::<Result<Vec<_>, _>>()?;
+        let planes = head_scan::planes(&words);
+        scan_is_the_product(gpu, kernel, (&words, &planes), (&by_m[1], &xs[1]))?;
+
+        let cfg = cfg(LABEL, rows * head_scan::ROW_BYTES);
+        let ws = (0..cfg.copies)
+            .map(|_| planes.upload(stream))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (ws, xs, singles) = (&ws, &xs, &singles);
+        let mut cands = Vec::new();
+        for (names, per_warp) in [(SCAN, 1), (SCAN_WALK4, 4)] {
+            for (i, m) in SCAN_MS.into_iter().enumerate() {
+                let mut c = Cand::new(
+                    names[i],
+                    Layout::Col,
+                    Box::new(move |s, n, y| kernel.enqueue(s, &ws[n], &xs[i], per_warp, y)),
+                );
+                (c.cols, c.base) = (m, if i == 0 { "" } else { names[0] });
+                cands.push(c);
+            }
+        }
+        let one = move |s: &CudaStream, c: usize, y: &mut DeviceBuffer<f32>| {
+            kernel.enqueue(s, &ws[0], &singles[c], 1, y)
+        };
+        let oracle: Oracle<'_> = Box::new(move |s| one_by_one(&one, s));
+        run_cfg_with(gpu, o, &cfg, &cands, Some(&oracle))?;
+        Ok(())
+    }
+
+    /// The scan of `words`' planes against the engine's exact launch over the matrix whose values the scan reads
+    /// ([`head_scan::low_bits_at_the_middle`]), every row and column within [`SCAN_BAND`].
+    fn scan_is_the_product(
+        gpu: &Gpu,
+        kernel: &HeadScan,
+        (words, planes): (&[u32], &head_scan::Planes<Vec<u32>>),
+        (act, x): (&Q8Act, &head_scan::CardCols),
+    ) -> Result<(), GateError> {
+        let (stream, rows, m) = (gpu.stream(), SCAN_ROWS, x.m);
+        let middle = head_scan::low_bits_at_the_middle(words);
+        let w = DeviceTensor::upload(stream, &middle, rows, middle.len() / rows)?;
+        let mut want = DeviceBuffer::<f32>::zeroed(stream, rows * m)?;
+        gpu.enqueue_gemv_q6k_on(stream, &w, act, &mut want)?;
+        let mut got = DeviceBuffer::<f32>::zeroed(stream, rows * m)?;
+        kernel.enqueue(stream, &planes.upload(stream)?, x, 1, &mut got)?;
+        stream.synchronize()?;
+        let (want, got) = (want.to_host_vec(stream)?, got.to_host_vec(stream)?);
+        for c in 0..m {
+            let most = (0..rows).fold(0f32, |a, r| a.max(want[r * m + c].abs()));
+            let off = |r: usize| (got[c * rows + r] - want[r * m + c]).abs();
+            // A NaN is off too, so the test is what lies within.
+            let within = |r: usize| off(r) <= SCAN_BAND * most;
+            if most == 0.0 || !(0..rows).all(within) {
+                let r = (0..rows).find(|&r| !within(r)).unwrap_or(0);
+                return Err(format!(
+                    "bench_picks: headscan: row {r} of column {c} scans to {}, the exact product of its values is {} (the \
+                     column's largest {most})",
+                    got[c * rows + r],
+                    want[r * m + c]
+                )
+                .into());
+            }
+        }
+        println!(
+            "kcal scan rows={rows} m={m} product=within {SCAN_BAND:e} of the column's largest"
+        );
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let o = opts()?;
         let gpu = Gpu::new()?;
@@ -1750,6 +2497,10 @@ mod picks {
         fewrow(&gpu, &o)?;
         moerun(&gpu, &o)?;
         densecols(&gpu, &o)?;
+        beside(&gpu, &o)?;
+        ffncols(&gpu, &o)?;
+        hcmix(&gpu, &o)?;
+        headscan(&gpu, &o)?;
         Ok(())
     }
 }

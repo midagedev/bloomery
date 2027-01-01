@@ -30,8 +30,8 @@
 //!    proposal (`Draft::propose`: the taps' read, the context append, the block, the head and the
 //!    selector, the readback), the rest of the pass (the verify of the window, the pick, the accept,
 //!    the commit), and the verify alone, timed after the run on the same load at the same depth
-//!    (verify 8 rows, keep 1, 16 times), and the same 8 rows as a prompt continuation (the pass with
-//!    a head of its last row); the accepted ids per pass; both runs' decode rates.
+//!    (verify [`VERIFY_ROWS`] rows, keep 1, 16 times; then the same at 2, 4 and 8 rows), and the same
+//!    rows as a prompt continuation (the pass with a head of its last row); the accepted ids per pass; both runs' decode rates.
 //!
 //!     gate_glimmer_dflash [--target PATH] [--draft GGUF|FOLDER] [--prompt-ids FILE] [--tau-floor F] [-n N] [--ctx C]
 //!
@@ -300,9 +300,14 @@ mod gate {
         let mut inputs = inputs;
         inputs.room = (PLAN_ROOM, HostRead::Given);
         // The served unit and arms on a load that also holds the split launches' rows: the twin (`exact`) runs the step's arms,
-        // which write a whole unit's gate and up rows. A load made for the fused launch alone is `gate_glimmer_body`'s
-        // `wide_unit_*_fused`.
-        let served = PassShape::served(&inputs, None, None)?;
+        // which write a whole unit's gate and up rows and read the file's weights. A load made for the fused launch alone is
+        // `gate_glimmer_body`'s `wide_unit_*_fused`, one over NVFP4 made of a low-bit file its `mixed_twin_*`.
+        let served = PassShape::served_over(
+            &inputs,
+            Some(bloomery_levers::PassWeights::File),
+            None,
+            None,
+        )?;
         let shape = PassShape {
             dense: DenseArm::Split,
             ..served
@@ -591,6 +596,10 @@ mod gate {
         const TAPS: TapNeed = D::TAPS;
         const CHAIN: bool = D::CHAIN;
 
+        fn widest(&self) -> usize {
+            self.d.widest()
+        }
+
         fn prompt(&mut self, t: &mut Seat, ids: &[u32]) -> Result<u32, SessionError> {
             self.d.prompt(t, ids)
         }
@@ -730,6 +739,23 @@ mod gate {
         Ok(same("replay", plain_ids, &run.ids, n))
     }
 
+    /// The wall of [`VERIFY_REPS`] verifies of `M` rows of the id `last`, one kept each, the seat put back where it stood
+    /// after each. The first call at a width captures its graph: one verify runs before the clock starts.
+    fn verify_wall<const M: usize>(seat: &mut Seat, last: u32) -> Result<Duration, GateError> {
+        let mut wall = Duration::ZERO;
+        for i in 0..=VERIFY_REPS {
+            let t = Instant::now();
+            let _ = Verify::verify::<M>(seat, [last; M])?;
+            if i > 0 {
+                wall += t.elapsed();
+            }
+            Verify::commit(seat, 1)?;
+            let back = seat.model().pos() - 1;
+            Target::cut(seat, back)?;
+        }
+        Ok(wall)
+    }
+
     /// Clause 2 on `seat`, Meta's draft at `draft` beside the GGUF target at `target`.
     fn dflash2(
         seat: &mut Seat,
@@ -816,20 +842,18 @@ mod gate {
         );
         ok &= kept;
         let (propose, calls) = (spec.draft().propose, spec.draft().calls);
-        // The verify alone, on the load the run left, at its depth: 8 rows, 1 kept, each time.
+        // The verify alone, on the load the run left, at its depth, 1 row kept each time.
         let last = run.ids[run.ids.len() - 1];
         let rows = [last; VERIFY_ROWS];
-        let mut verify = Duration::ZERO;
-        for _ in 0..VERIFY_REPS {
-            let t = Instant::now();
-            let _ = Verify::verify::<VERIFY_ROWS>(seat, rows)?;
-            verify += t.elapsed();
-            Verify::commit(seat, 1)?;
-            let back = seat.model().pos() - 1;
-            Target::cut(seat, back)?;
-        }
-        // The same rows as a prompt continuation at the same depth: the pass of 8 rows with a head of
-        // its last row, beside the verify's head of all 8.
+        let verify = verify_wall::<VERIFY_ROWS>(seat, last)?;
+        let by_rows = [
+            (2, verify_wall::<2>(seat, last)?),
+            (4, verify_wall::<4>(seat, last)?),
+            (8, verify_wall::<8>(seat, last)?),
+            (VERIFY_ROWS, verify),
+        ];
+        // The same rows as a prompt continuation at the same depth: the pass of the verify's rows with a head of
+        // its last one, beside the verify's head of all of them.
         let mut prompt = Duration::ZERO;
         for _ in 0..VERIFY_REPS {
             let back = seat.model().pos();
@@ -859,6 +883,12 @@ mod gate {
             "dflash2 verify: {verify_ms:.2} ms as the verify (head of {VERIFY_ROWS} rows), {:.2} ms as a \
              prompt continuation of the same rows (head of 1 row)",
             per(prompt, VERIFY_REPS)
+        );
+        println!(
+            "dflash2 verify by rows: {}",
+            by_rows
+                .map(|(rows, d)| format!("{rows} rows {:.2} ms", per(d, VERIFY_REPS)))
+                .join(", ")
         );
         println!(
             "dflash2 rate: plain {:.1} tok/s ({:.2} ms a step), drafted {:.1} tok/s over {} ids",

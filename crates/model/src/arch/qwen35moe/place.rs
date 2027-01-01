@@ -118,10 +118,9 @@ pub enum Experts {
 /// The Qwen3.8 program, whose card experts read the routed stacks
 /// ([`routed_rule`] of it) by part, each in its card format
 /// ([`leg_card_format`]: NVFP4 in its planes, every other type as the
-/// file stores it): a gate and an up of one type, a Q4_K, Q5_K, IQ3_XXS,
-/// IQ4_XS or NVFP4 ([`qwen38_gate_up`]), and a Q5_1, Q8_0, IQ4_NL or NVFP4
-/// down ([`qwen38_down`]). A layer with a stack of another type, or of one of
-/// these in a part the card leg does not run it in (a Q8_0 gate, a Q4_K
+/// file stores it): a gate and an up of one type of [`qwen38_gate_up`], and a
+/// down of [`qwen38_down`]. A layer with a stack of another type, or of one of
+/// these in a part the card leg does not run it in (a Q8_0 gate, an MXFP4
 /// down), keeps its experts on the host.
 pub const PROGRAM: Program = Program::Qwen38Body;
 
@@ -376,8 +375,9 @@ pub enum PlaceError {
     /// absent, or in another format than the one the draft's program reads.
     #[error(
         "the target's {name} is {}; the MTP draft reads the target's token_embd as Q8_0 or BF16 \
-         and its output as Q8_0, Q6_K or BF16",
-        ty.map_or("absent".to_string(), |t| t.to_string())
+         and its output as {}",
+        ty.map_or("absent".to_string(), |t| t.to_string()),
+        mtp::output_types()
     )]
     DraftBorrow { name: String, ty: Option<GgmlType> },
 }
@@ -664,7 +664,7 @@ impl PlanInputs {
     /// The target's matrices an MTP draft file borrows, `token_embd` and
     /// `output`, each in a format the draft's program reads: `token_embd`
     /// Q8_0 or BF16 (the embedding rows read either), `output` one of
-    /// [`mtp::head_kind`]'s forms (Q8_0, Q6_K or BF16, one owner with it in
+    /// [`mtp::head_kind`]'s forms (the kernel table's head types, one owner with it in
     /// [`mtp::output_form`]); else the first that is absent or another
     /// format, by name ([`PlaceError::DraftBorrow`]). [`MtpInputs::read`]
     /// refuses a draft by it; the Qwen3.8 seat's unset `BLOOMERY_DRAFT`
@@ -756,6 +756,33 @@ impl PlanInputs {
         Ok(self)
     }
 
+    /// Ask the load for the trunk's hyper-connection downs and ups in Q8_0
+    /// planes ([`Role::HyperBottleneck`]) where the file holds them in bf16,
+    /// and answer how many it has. A step reads each whole, 34 bytes a 32
+    /// values in place of 64. An inject, a merged `[down | inject]` and the
+    /// head's own mix keep the file's type.
+    pub fn bottlenecks_in_q8(&mut self) -> usize {
+        let mut asked = 0;
+        for t in &mut self.model.tensors {
+            let named = t.name.split_once('.').is_some_and(|(_, rest)| {
+                rest.split_once('.').is_some_and(|(_, stem)| {
+                    matches!(
+                        stem,
+                        "hc_attn_down.weight"
+                            | "hc_attn_up.weight"
+                            | "hc_ffn_down.weight"
+                            | "hc_ffn_up.weight"
+                    )
+                })
+            });
+            if named && t.role == Role::HyperConnection && t.ty == GgmlType::BF16 {
+                t.role = Role::HyperBottleneck;
+                asked += 1;
+            }
+        }
+        asked
+    }
+
     /// Every feature of the file the engine does not run, as
     /// [`coverage::check`] lists them. Empty for a file the program runs.
     pub fn unimplemented(&self) -> Vec<Unimplemented> {
@@ -811,19 +838,29 @@ impl PlanInputs {
     /// [`RouteForm::Native`] where the card reads every routed stack of the
     /// file's layers in NVFP4's planes ([`card_routed`]: a GGUF's NVFP4 or a
     /// checkpoint folder's NVFP4 rows), which the card's experts of any
-    /// layers then read in one native launch; [`RouteForm::Rows`] otherwise.
+    /// layers then read in one native launch; [`RouteForm::BothRows`] where
+    /// the gates and ups a card may run ([`qwen38_gate_up`]) read
+    /// both input forms; [`RouteForm::Rows`] otherwise.
     #[must_use]
     pub fn route_form(&self, native_fp4: bool) -> RouteForm {
-        let nvfp4 = self
-            .model
-            .tensors
-            .iter()
-            .filter(|t| {
+        let routed = || {
+            self.model.tensors.iter().filter(|t| {
                 t.role == Role::RoutedExperts && t.layer.is_some_and(|l| l < self.model.layers)
             })
-            .all(|t| card_routed(t.ty) == Some(CardFormat::Nvfp4Planes));
-        if native_fp4 && nvfp4 {
-            RouteForm::Native
+        };
+        if native_fp4 && routed().all(|t| card_routed(t.ty) == Some(CardFormat::Nvfp4Planes)) {
+            return RouteForm::Native;
+        }
+        let [mut grouped, mut blocks32] = [false; 2];
+        let gate_up = |t: &&ModelTensor| t.layer.is_some_and(|l| t.name != routed_stacks(l)[2]);
+        for t in routed().filter(gate_up) {
+            if let Some(gemm) = qwen38_gate_up(t.ty).and_then(|_| kernels::gemm(t.ty)) {
+                blocks32 |= kernels::gemm_reads_blocks32(gemm);
+                grouped |= !kernels::gemm_reads_blocks32(gemm);
+            }
+        }
+        if grouped && blocks32 {
+            RouteForm::BothRows
         } else {
             RouteForm::Rows
         }
@@ -2058,9 +2095,12 @@ const MTP_FLASH_SEGMENTS: u64 = 80;
 /// columns: `MTP_ROWS` restated, the model crate not reading the gpu crate's.
 const MTP_HEAD_ROWS: u64 = 8;
 
-/// Card bytes a Q6_K borrowed head's walk adds to the program's arena beside
-/// [`mtp_arena_bytes`]: the head's input rows quantized to q8_1, 0 for a
-/// Q8_0 or BF16 head whose projection reads the f32 rows. [derived: `Q8Act::with_k`
+/// Card bytes the borrowed head's walk adds to the program's arena beside
+/// [`mtp_arena_bytes`]: 0 for a Q8_0 or BF16 head, whose projection reads the
+/// f32 rows; for any other the head's input rows quantized to q8_1; and for the full head
+/// of a [`BorrowedHead::Site`](mtp::BorrowedHead::Site) type the dense matmul's
+/// one-expert ids, a u32 a column, and the column-major logits it writes past one
+/// row, `MTP_HEAD_ROWS · vocab` f32, which a row list's launch writes row-major itself. [derived: `Q8Act::with_k`
 /// at `MTP_HEAD_ROWS` columns of `hidden` values — per column, at n_sb =
 /// hidden/256 super-blocks, q3 `64 · ⌈n_sb/2⌉` u64, q4 `256 · ⌈n_sb/4⌉`
 /// u32, q6 `128 · ⌈n_sb/2⌉` u32, s8 `8 · n_sb` i32 and d8 `2 · n_sb` f32,
@@ -2069,10 +2109,15 @@ const MTP_HEAD_ROWS: u64 = 8;
 ///
 /// [`MtpArena::new`]: bloomery_gpu::arch::qwen3moe::Mtp38
 #[must_use]
-pub fn mtp_head_act_bytes(head: mtp::BorrowedHead, hidden: u64) -> u64 {
+pub fn mtp_head_bytes(head: mtp::BorrowedHead, rows: &HeadSet, (hidden, vocab): (u64, u64)) -> u64 {
+    let act = || crate::placement::kernels::q8_act_bytes(MTP_HEAD_ROWS, hidden);
     match head {
         mtp::BorrowedHead::Q8_0 | mtp::BorrowedHead::Bf16 => 0,
-        mtp::BorrowedHead::Q6K => crate::placement::kernels::q8_act_bytes(MTP_HEAD_ROWS, hidden),
+        mtp::BorrowedHead::Q6K => act(),
+        mtp::BorrowedHead::Site(_) => match rows {
+            HeadSet::List { .. } => act(),
+            HeadSet::Full => act() + 4 * MTP_HEAD_ROWS * (1 + vocab),
+        },
     }
 }
 
@@ -2130,28 +2175,49 @@ impl MtpPlan<'_> {
 /// with its ubatch lever unset: the default [`machine`]'s `ubatch`.
 pub const UBATCH_PLANNED: u64 = 4096;
 
-/// Card bytes a qwen4exp ubatch walk's arena holds a position: its
-/// token-major rows, 113,860 f32, 10,240 BF16, 12 u32 and 1,440 u8 — the embedding, the
-/// F32 and the BF16 stream buffers, the mix and sub-layer outputs, the attention rows, the delta
-/// layer's, the selecting layer's and the PLE site's intermediates (with the
-/// table's rows as read, 9 bytes a 16 values), the shared
-/// expert's; no selected-flash queries, partials or output. The
-/// arena's own allocation is held to it
-/// (`crates/gpu/src/arch/qwen3moe/scratch38.rs`'s `Arena38::wide`).
+/// Card bytes a position of a qwen4exp ubatch walk's arena holds past the
+/// walk's room ([`walk_room_bytes`]): the rows one part of a layer leaves for
+/// another [derived: the embedding rows 10,240; the positions and live key
+/// counts 8; the F32 and the BF16 stream buffers 61,440; the mix's and the
+/// sub-layer's outputs 20,480; the PLE table's rows, decoded and as read
+/// (9 bytes a 16 values), 11,680; the card's places 40; the feed-forward
+/// block's input and the shared expert's output 20,480]. The arena's own
+/// allocation is held to it (`crates/gpu/src/arch/qwen3moe/scratch38.rs`'s
+/// `Arena38::wide`).
 // PIN(2026-10-29): 497,888 (was 496,448): the PLE site's NVFP4 planes, 1,440 B a position.
 // PIN(2026-10-30): 477,408 (was 497,888): the stream buffer the walk carries in BF16 holds a
 // halfword a value, 4 · 2,560 · 2 = 20,480 B a position less.
-pub const UBATCH_ARENA_TOKEN_BYTES: u64 = 477_408;
+// PIN(2027-01-01): 124,368 (was 477,408): the mixer's, the PLE site's and the shared expert's
+// intermediates take turns in the walk's room, 24,576 + 131,840 + 55,808 + 133,136 + 7,680 =
+// 353,040 B a position less.
+pub const UBATCH_ARENA_TOKEN_BYTES: u64 = 124_368;
+
+/// Card bytes a position of a qwen4exp ubatch walk's front takes of the
+/// walk's room [derived, the largest of the sets that take turns in it from
+/// its start: the mixer's output rows with a delta layer's intermediates,
+/// 24,576 + 131,840 (the q·k·v channels and their conv 40,960 each, `z` and
+/// the output rows 24,576 each, the joined β·α 384, β and decay 192 each).
+/// The others: the output rows with a selecting layer's intermediates
+/// 24,576 + 55,808; the PLE site's projections and gates 133,136; the wide
+/// mixes' 98,340 (the normed streams and the up's rows 40,960 each, their
+/// activations 12,800, the down's and inject's dots 1,296, the bottleneck
+/// 1,280 with its BF16 pairs 640, refusal 4 and activations 400); the shared
+/// expert's gate, up and SwiGLU 7,680].
+pub const WALK_ROOM_TOKEN_BYTES: u64 = 156_416;
+
+/// Card bytes of a qwen4exp ubatch walk's room whatever its size [derived, an
+/// upper bound: a delta layer's chunk records past the q·k·v rows of a walk
+/// of up to five positions, at most 174,084 B, one position's: two chunks'
+/// 215,044 B less its rows' 40,960; and the alignment of a set's views, at
+/// most 255 B each of at most twenty-five; 180,459 B, rounded up to 180 KiB].
+pub const WALK_ROOM_FIXED_BYTES: u64 = 180 << 10;
 
 /// Card bytes a qwen4exp ubatch walk holds a position [derived: the ubatch
-/// arena's, [`UBATCH_ARENA_TOKEN_BYTES`]; the walk's own
-/// buffers, 98,964.125 B — the wide
-/// mixes' scratch (98,356 B: the normed streams and the up's rows at 40,960 B
-/// each, their activations, the down's and inject's dots, the bottleneck and
-/// its Q8 activations, BF16 pairs and refusal, the weights), the indexer
-/// keys, the slots and the one-expert table; the record's id word and the
-/// host sums (10,244 B);
-/// rounded up].
+/// arena's, [`UBATCH_ARENA_TOKEN_BYTES`]; the room its sets of intermediates
+/// take turns in, [`WALK_ROOM_TOKEN_BYTES`]; the walk's own buffers,
+/// 624.125 B — the wide mixes' combine weights 16, the indexer keys, the
+/// slots and the one-expert table; the record's id word and the host sums
+/// (10,244 B); rounded up].
 // PIN(2026-10-24): the HC bottleneck adds 320 BF16 values and one refusal word per column, 644 B.
 // PIN(2026-10-25): 644,345 (was 668,921): the prefill flash stores the selecting layer's rows
 // under their gate, so the arena holds no flash rows, 6,144 f32 a position.
@@ -2159,7 +2225,9 @@ pub const UBATCH_ARENA_TOKEN_BYTES: u64 = 477_408;
 // separate β and α rows (96 f32) and no one-row indexer queries (512 f32) a position.
 // PIN(2026-11-01): 109,209 (was 120,889): the activations' quantized forms are the file's
 // ([`Stack::act_token_bytes`]), counted beside this.
-pub const UBATCH_TOKEN_BYTES: u64 = UBATCH_ARENA_TOKEN_BYTES + 109_209;
+// PIN(2027-01-01): 291,653 (was 586,617): the arena's sets and the wide mixes' scratch, 353,040 +
+// 98,340 B a position, take turns in a room of 156,416.
+pub const UBATCH_TOKEN_BYTES: u64 = UBATCH_ARENA_TOKEN_BYTES + WALK_ROOM_TOKEN_BYTES + 10_869;
 
 /// Card bytes a qwen4exp ubatch walk's selection holds for one run of its
 /// selecting rows: the walk takes as many rows a run as these bytes hold at
@@ -2173,9 +2241,8 @@ pub const SELECT_RUN_BYTES: u64 = 22_000_000;
 /// up to 2,000,000 positions [derived, an upper bound: the router's buffers
 /// for 2,048 tokens, 8,577,028 B; the eight-column mix scratch, 379,520 B;
 /// the selection's run, at most [`SELECT_RUN_BYTES`] (the least run, eight
-/// rows, holds 16,082,048 B at 2,000,000); the delta layers' chunk records
-/// past the q·k·v rows of a walk of up to five positions, at most 133,124 B;
-/// 31,089,672 B, rounded up to 32 MiB]. A load whose ubatch arena passes it refuses the arena by name.
+/// rows, holds 16,082,048 B at 2,000,000); the walk's room past its
+/// positions', [`WALK_ROOM_FIXED_BYTES`]; 31,140,868 B, rounded up to 32 MiB]. A load whose ubatch arena passes it refuses the arena by name.
 pub const UBATCH_FIXED_BYTES: u64 = 32 << 20;
 
 /// The card bytes a position of a qwen4exp ubatch walk holds in the q8
@@ -2231,96 +2298,176 @@ pub const fn card_scratch_bytes(ubatch: u64) -> u64 {
 /// widened the run to the whole ubatch ([`widen_card_route`]).
 pub const CARD_ROUTE_ROWS: u64 = 2_048;
 
-/// Card bytes a ubatch walk's card route holds a run token, an upper bound
-/// [derived: the compressed ids and the places 80 B (ten u32 each); the
-/// gate·up input `GemmAct` at K = 2,560, 8,592 B a column (q3 2,560 + q4
-/// 3,072 + q6 2,560 + s8 320 + d8 80), which also holds a load whose card
-/// gate·up the 32-value GEMM reads in its one input form, a `GemmAct32` of
-/// 3,200 B a column (40 steps of 80 B); the gate and up f32 rows
-/// 2 · 10 · 640 · 4 = 51,200 B; the SwiGLU `GemmAct32` at K = 640, 800 B a
-/// column, 8,000 B; the down f32 rows 10 · 2,560 · 4 = 102,400 B (a load
-/// whose every expert runs on a card with no host leg kept, an expert tier's
-/// load among them, keeps them in BF16, half);
-/// two route tables — the cols list 2 · 40 B, their tile words at the most
-/// experts 2 · 8 · (320 + 512) / 2,048 = 3.25 B, the counts; the identity
-/// map of the ids compression 512 words = 1 B: 170,272 + 87.6 + 1, rounded
-/// up].
-pub const CARD_ROUTE_RUN_TOKEN_BYTES: u64 = 170_360;
+/// Card bytes a run token of a ubatch walk's card route takes of the walk's
+/// room in [`RouteForm::Rows`], beside its down rows
+/// ([`ROUTE_DOWN_TOKEN_BYTES`]), an upper bound [derived: the gate·up input
+/// `GemmAct` at K = 2,560, 8,592 B a column (q3 2,560 + q4 3,072 + q6 2,560 +
+/// s8 320 + d8 80), which also holds a load whose card gate·up the 32-value
+/// GEMM reads in its one input form, a `GemmAct32` of 3,200 B a column (40
+/// steps of 80 B); the gate and up f32 rows 2 · 10 · 640 · 4 = 51,200 B; the
+/// SwiGLU `GemmAct32` at K = 640, 800 B a column, 8,000 B; and the native FP4
+/// forms beside them where NVFP4 stacks are among the file's,
+/// [`ROUTE_NATIVE_TOKEN_BYTES`]]. Those are Qwen3.8-Flash-Next's widths, at
+/// which no down reads the q8_1 form (640 values are no whole super-blocks).
+/// Qwen4-35B-A3B's (2,048 wide, 512 an expert, eight slots) hold the SwiGLU's
+/// `GemmAct` beside its `GemmAct32` where the file's downs read both, 17,024 B
+/// a run token, and stay 40 KB a run token under the bound with every form
+/// held.
+const ROUTE_ROWS_TOKEN_BYTES: u64 = 67_792 + ROUTE_NATIVE_TOKEN_BYTES;
 
-/// Card bytes a ubatch walk's card route holds a run token in
-/// [`RouteForm::Native`], an upper bound [derived: the compressed ids, the
-/// places and a landing batch's places 120 B (ten u32 each); the gate·up
-/// input's native FP4 form at K = 2,560, 1,444 B a column (codes 1,280,
-/// block scales 160, the column's scale 4), and no 32-value or q8_1 form;
-/// no gate or up rows; the SwiGLU `GemmAct32` at K = 640 in its native
-/// form alone, with the frames the gate and up launch writes it through,
-/// 408 B a column (codes 320, block scales 40, the column's scale 4, a
-/// frame a 64-value step 40, a tile's arrival word 4), 4,080 B; the down
-/// f32 rows 10 · 2,560 · 4 = 102,400 B (a load whose every expert runs on a
-/// card with no host leg kept keeps them in BF16, half); two route tables — the
-/// cols list 2 · 40 B, the zero ids of a table over one expert 40 B, their
-/// tile words at the most experts 2 · 8 · (320 + 512) / 2,048 = 6.5 B, the
-/// counts; the identity map of the ids compression 512 words = 1 B:
-/// 108,164 + 6.5 + 1, rounded up]. The tables' expert tiles and the
-/// identity map are spread over a run of [`CARD_ROUTE_ROWS`] tokens, as in
-/// [`CARD_ROUTE_RUN_TOKEN_BYTES`].
-pub const NATIVE_ROUTE_RUN_TOKEN_BYTES: u64 = 108_172;
+/// [`ROUTE_ROWS_TOKEN_BYTES`] in [`RouteForm::BothRows`] [derived: the gate·up
+/// input's 32-value form, 3,200 B, beside the q8_1 one it counts].
+const ROUTE_BOTH_ROWS_TOKEN_BYTES: u64 = ROUTE_ROWS_TOKEN_BYTES + 3_200;
+
+/// [`ROUTE_ROWS_TOKEN_BYTES`] in [`RouteForm::Native`], whose gates and ups
+/// leave no rows [derived: the gate·up input's native FP4 form at K = 2,560,
+/// 1,444 B a column (codes 1,280, block scales 160, the column's scale 4), and
+/// the SwiGLU's at K = 640, 364 B a column (320, 40 and 4), 3,640 B].
+const ROUTE_NATIVE_TOKEN_BYTES: u64 = 1_444 + 3_640;
+
+/// Card bytes a run token of a card route's down rows holds [derived: ten
+/// slots of 2,560 f32; a load whose every expert runs on a card with no host
+/// leg kept, an expert tier's load among them, keeps them in BF16, half].
+/// They take turns in the walk's room, but for a load with an expert tier,
+/// whose join reads every run's after the host's wait.
+const ROUTE_DOWN_TOKEN_BYTES: u64 = 102_400;
+
+/// Card bytes a run token of a ubatch walk's card route holds of its own, an
+/// upper bound [derived: the compressed ids, the places and a landing batch's
+/// places 120 B (ten u32 each); two route tables — the cols list 2 · 40 B, the
+/// zero ids of a table over one expert 40 B, their tile words at the most
+/// experts 2 · 8 · (320 + 512) / 2,048 = 6.5 B, the counts; the identity map
+/// of the ids compression 512 words = 1 B: 247.5, rounded up; and the frames
+/// [`RouteForm::Native`]'s gate and up launch writes its SwiGLU through, ten
+/// columns of a frame a 64-value step 40 B and a tile's arrival word 4 B, which
+/// the launch counts up from zero and leaves at zero]. The tables' expert
+/// tiles and the identity map are spread over a run of [`CARD_ROUTE_ROWS`]
+/// tokens.
+const ROUTE_OWN_TOKEN_BYTES: u64 = 248 + 440;
 
 pub use crate::placement::kernels::ffn::RouteForm;
 
-/// The card bytes a run token of the route holds in `form`
-/// ([`CARD_ROUTE_RUN_TOKEN_BYTES`], [`NATIVE_ROUTE_RUN_TOKEN_BYTES`]), which
-/// the plan counts a run token by ([`card_route_scratch_bytes`]); a load
-/// reads its file's form ([`PlanInputs::route_form`]).
-const fn route_token_bytes(form: RouteForm) -> u64 {
-    match form {
-        RouteForm::Rows => CARD_ROUTE_RUN_TOKEN_BYTES,
-        RouteForm::Native => NATIVE_ROUTE_RUN_TOKEN_BYTES,
+/// The card route a ubatch walk's room makes place for: the most tokens its
+/// runs take, the form they are held in ([`PlanInputs::route_form`]) and
+/// whether the load has an expert tier, whose join keeps the down rows out of
+/// the room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkRoute {
+    pub run: u64,
+    pub form: RouteForm,
+    pub tiered: bool,
+}
+
+impl WalkRoute {
+    /// The bytes a run token takes of the walk's room.
+    const fn room_token_bytes(self) -> u64 {
+        let rows = match self.form {
+            RouteForm::Rows => ROUTE_ROWS_TOKEN_BYTES,
+            RouteForm::BothRows => ROUTE_BOTH_ROWS_TOKEN_BYTES,
+            RouteForm::Native => ROUTE_NATIVE_TOKEN_BYTES,
+        };
+        if self.tiered {
+            rows
+        } else {
+            rows + ROUTE_DOWN_TOKEN_BYTES
+        }
     }
+
+    /// The bytes a run token holds of its own.
+    const fn own_token_bytes(self) -> u64 {
+        if self.tiered {
+            ROUTE_OWN_TOKEN_BYTES + ROUTE_DOWN_TOKEN_BYTES
+        } else {
+            ROUTE_OWN_TOKEN_BYTES
+        }
+    }
+
+    /// What the route adds to the scratch of a walk of up to `u` positions:
+    /// its own bytes a run token, and what it widens the walk's room by.
+    const fn added_bytes(self, u: u64) -> u64 {
+        (walk_room_bytes(u, Some(self)) - walk_room_bytes(u, None))
+            .saturating_add(self.run.saturating_mul(self.own_token_bytes()))
+    }
+}
+
+/// The bytes of the card room a qwen4exp ubatch walk of up to `u` positions
+/// cuts its sets of intermediates from, each from the room's start: what a
+/// plan counts and what the load allocates
+/// (`crates/gpu/src/arch/qwen3moe/scratch38.rs`'s `WalkRoom38`). The sets are
+/// a layer's parts, whose launches one stream runs in turn and none of which
+/// reads what another left: the PLE site's, a mix's, the mixer's, the shared
+/// expert's and, with card experts, `route`'s run. Saturated past u64 bytes,
+/// which no card holds.
+#[must_use]
+pub const fn walk_room_bytes(u: u64, route: Option<WalkRoute>) -> u64 {
+    let front = u.saturating_mul(WALK_ROOM_TOKEN_BYTES);
+    let run = match route {
+        Some(r) => r.run.saturating_mul(r.room_token_bytes()),
+        None => 0,
+    };
+    let most = if run > front { run } else { front };
+    most.saturating_add(WALK_ROOM_FIXED_BYTES)
 }
 
 /// Card bytes a ubatch walk's card route holds a token of the whole unit
 /// [derived: the card slots' weighted sums, `HIDDEN` f32 a row].
 pub const CARD_ROUTE_ACC_TOKEN_BYTES: u64 = 10_240;
 
-/// The card bytes a qwen4exp ubatch walk's card route in `form` holds at
-/// ubatches of up to `u` positions: the run buffers and route tables once
-/// `min(u, CARD_ROUTE_ROWS)` run tokens, the sums a token of the whole
-/// unit. Counted under [`Experts::Card`] only
-/// ([`machine_for_route`]): a host-routed plan's walk holds none of it.
-#[must_use]
-pub const fn card_route_scratch_bytes(u: u64, form: RouteForm) -> u64 {
-    let run = if u < CARD_ROUTE_ROWS {
+/// The tokens of one run of a card route no plan widened, at ubatches of up
+/// to `u` positions.
+const fn narrow_run(u: u64) -> u64 {
+    if u < CARD_ROUTE_ROWS {
         u
     } else {
         CARD_ROUTE_ROWS
+    }
+}
+
+/// The card bytes a qwen4exp ubatch walk's card route in `form` adds at
+/// ubatches of up to `u` positions: the run buffers and route tables of
+/// `min(u, CARD_ROUTE_ROWS)` run tokens past the walk's room, what the run
+/// widens that room by ([`walk_room_bytes`]), and the sums a token of the
+/// whole unit. Counted under [`Experts::Card`] only
+/// ([`machine_for_route`]): a host-routed plan's walk holds none of it.
+#[must_use]
+pub const fn card_route_scratch_bytes(u: u64, form: RouteForm) -> u64 {
+    let route = WalkRoute {
+        run: narrow_run(u),
+        form,
+        tiered: false,
     };
-    run * route_token_bytes(form) + u * CARD_ROUTE_ACC_TOKEN_BYTES
+    route.added_bytes(u) + u * CARD_ROUTE_ACC_TOKEN_BYTES
 }
 
 /// Card bytes the ubatch walk's card route holds past
-/// [`card_route_scratch_bytes`] on a load with an expert tier, at ubatches
-/// of up to `u` positions [derived: a tier layer's join sums the card's and
-/// the tier's slots in slot order after the host's wait, so the route keeps
-/// its card slots' down rows and places for the whole unit, not one run —
+/// [`card_route_scratch_bytes`] in [`RouteForm::Rows`] on a load with an
+/// expert tier, at ubatches of up to `u` positions [derived: a tier layer's
+/// join sums the card's and the tier's slots in slot order after the host's
+/// wait, so the route keeps its card slots' down rows and places for the whole
+/// unit, not one run — a run's down rows out of the walk's room and
 /// (u − min(u, CARD_ROUTE_ROWS)) tokens more of [`JOIN_TOKEN_BYTES`] — and
 /// the unit's tier places and their ranks among the tier slots,
 /// 2 · 10 · 4 = 80 B a token].
 #[must_use]
 pub const fn card_tier_join_bytes(u: u64) -> u64 {
-    let run = if u < CARD_ROUTE_ROWS {
-        u
-    } else {
-        CARD_ROUTE_ROWS
+    let run = narrow_run(u);
+    let plain = WalkRoute {
+        run,
+        form: RouteForm::Rows,
+        tiered: false,
     };
-    (u - run) * JOIN_TOKEN_BYTES + u * 80
+    let tiered = WalkRoute {
+        tiered: true,
+        ..plain
+    };
+    tiered.added_bytes(u) - plain.added_bytes(u) + (u - run) * JOIN_TOKEN_BYTES + u * 80
 }
 
 /// Card bytes a tier layer's join keeps a token of the unit past the card
 /// route's run: its card slots' down rows and places [derived:
 /// 10 · 2,560 · 4 + 10 · 4; BF16 rows hold half], which a run holds a run token too
-/// ([`route_token_bytes`]).
-const JOIN_TOKEN_BYTES: u64 = 102_440;
+/// ([`WalkRoute::own_token_bytes`]).
+const JOIN_TOKEN_BYTES: u64 = ROUTE_DOWN_TOKEN_BYTES + 40;
 
 /// What a stage card's reserve for its card route's run of the whole
 /// ubatch is called ([`widen_card_route`]): the bytes that run holds past
@@ -2330,21 +2477,28 @@ const JOIN_TOKEN_BYTES: u64 = 102_440;
 const ROUTE_UNIT_RESERVE: &str = "card route's whole-ubatch run";
 
 /// The card bytes the card route's run in `form` of a whole ubatch of up
-/// to `u` positions holds past its runs of [`CARD_ROUTE_ROWS`] tokens: the
-/// `u − min(u, CARD_ROUTE_ROWS)` run tokens more
-/// ([`route_token_bytes`]), less on a load with an expert tier
+/// to `u` positions adds past its runs of [`CARD_ROUTE_ROWS`] tokens: what
+/// the run tokens more hold of their own and widen the walk's room by
+/// ([`WalkRoute::added_bytes`]), less on a load with an expert tier
 /// (`tiered`) the down rows and places the join already keeps for them
 /// ([`card_tier_join_bytes`]). 0 for a ubatch of one such run; saturated
 /// past u64 bytes, which no card holds.
 #[must_use]
 const fn route_unit_bytes(u: u64, tiered: bool, form: RouteForm) -> u64 {
-    let past = u.saturating_sub(CARD_ROUTE_ROWS);
-    let token = if tiered {
-        route_token_bytes(form) - JOIN_TOKEN_BYTES
-    } else {
-        route_token_bytes(form)
+    let narrow = WalkRoute {
+        run: narrow_run(u),
+        form,
+        tiered,
     };
-    past.saturating_mul(token)
+    let wide = WalkRoute { run: u, ..narrow };
+    let kept = if tiered {
+        (u - narrow.run).saturating_mul(JOIN_TOKEN_BYTES)
+    } else {
+        0
+    };
+    wide.added_bytes(u)
+        .saturating_sub(narrow.added_bytes(u))
+        .saturating_sub(kept)
 }
 
 /// Where a plan puts each tensor: each row's pieces as their device,
@@ -2555,7 +2709,7 @@ pub fn machine_for_experts(card: CardSpec, stack: Stack, ubatch: u64, experts: E
 }
 
 /// [`machine`] for a plan whose routed experts go where `experts` says: under
-/// [`Experts::Card`] the ubatch walk's card route scratch in `form`
+/// [`Experts::Card`] the scratch the ubatch walk's card route in `form` adds
 /// ([`card_route_scratch_bytes`]) is counted beside the ubatch's — the walk
 /// holds those buffers when the plan puts experts on the card. A unified
 /// card's stage reserves the activations' MMA forms
@@ -3538,9 +3692,9 @@ pub struct MtpInputs {
     /// so the plan with a row list is the plan with the full head.
     pub map_bytes: u64,
     /// The borrowed `output`'s form as [`MtpInputs::read`] read it from the
-    /// target ([`mtp::head_kind`]): a Q6_K head's walk quantizes its input
+    /// target ([`mtp::head_kind`]): a K-quant head's walk quantizes its input
     /// rows, which the plan counts beside the arena
-    /// ([`mtp_head_act_bytes`]). [`MtpInputs::from_parts`] reads no target,
+    /// ([`mtp_head_bytes`]). [`MtpInputs::from_parts`] reads no target,
     /// so it records the Q8_0 form.
     pub borrowed_head: mtp::BorrowedHead,
     /// The store walk's rows when the inputs name them
@@ -3561,14 +3715,18 @@ impl MtpInputs {
 
     /// Card bytes the draft's program arena holds at `rows`:
     /// [`mtp_arena_bytes`] at the draft's vocabulary and its borrowed head's
-    /// activation ([`mtp_head_act_bytes`]). The one owner of the arena term:
+    /// buffers ([`mtp_head_bytes`]). The one owner of the arena term:
     /// the reserve the target's expert rule spreads within
     /// ([`MtpInputs::draft_plan_at`]), the drafted plan's card bound and its
     /// [`MtpPlan::arena_bytes`] all take it from here.
     #[must_use]
     pub fn arena_bytes_at(&self, rows: StoreRows) -> u64 {
         mtp_arena_bytes_of(&self.draft, rows.rows())
-            + mtp_head_act_bytes(self.borrowed_head, u64::from(self.draft.hidden))
+            + mtp_head_bytes(
+                self.borrowed_head,
+                &self.draft.head_rows,
+                (u64::from(self.draft.hidden), u64::from(self.draft.vocab)),
+            )
     }
 
     /// The draft's plan at `ctx_max` positions on its own card
@@ -3713,6 +3871,12 @@ impl MtpInputs {
                 nbytes: t.nbytes,
             })
             .collect();
+        let head = mtp::head_kind(target, inputs.spec.hidden, inputs.spec.vocab)?;
+        if let (HeadSet::List { .. }, mtp::BorrowedHead::Site(ty), false) =
+            (&rows, head, head.reads_rows())
+        {
+            return Err(super::head_list::no_row_list(ty).into());
+        }
         Ok(MtpInputs::from_parts(
             MtpDraft {
                 head_rows: rows,
@@ -3720,11 +3884,7 @@ impl MtpInputs {
             },
             &file,
         )?
-        .with_head(mtp::head_kind(
-            target,
-            inputs.spec.hidden,
-            inputs.spec.vocab,
-        )?)
+        .with_head(head)
         .with_kv_pair(inputs.kv.kv_pair()))
     }
 
@@ -3981,6 +4141,9 @@ impl MtpInputs {
                 } else {
                     |t| t.role != Role::Router && !t.name.ends_with(".ffn_gate_inp_shexp.weight")
                 },
+                // The draft's load files tensors it decodes itself beside the ones it uploads, so
+                // its plan's rows are not what a slab would hold.
+                dense_slab: None,
             },
             machine: draft_machine(),
             kv,
@@ -4227,6 +4390,51 @@ mod tests {
             super::PlanInputs::describe_in(&split, (u64::MAX, HostRead::Given)).expect("describes");
         let _ = std::fs::remove_file(&path);
         inputs
+    }
+
+    /// A load that asks holds every trunk layer's bf16 downs and ups in Q8_0 planes and nothing
+    /// else: the injects, the norms and the head's own mix keep their formats, and a file that holds
+    /// the matrices in another type has none to ask for. Mutant: the type left out of the rule (the
+    /// f32 file's count is not 0), or an inject taken (its format is `Q8_0Planes`).
+    #[test]
+    fn a_load_asks_for_its_bf16_bottlenecks_in_q8_0_planes() {
+        use crate::placement::{CardFormat, Role};
+        use gguf::GgmlType;
+
+        let mut inputs = ring_inputs([256, 1, 8]);
+        assert_eq!(
+            inputs.bottlenecks_in_q8(),
+            0,
+            "the header holds them in f32"
+        );
+        let mixes = |name: &str| name.contains("hc_") && !name.contains("norm");
+        for t in &mut inputs.model.tensors {
+            if mixes(&t.name) {
+                t.ty = GgmlType::BF16;
+            }
+        }
+        let before: Vec<_> = inputs
+            .model
+            .tensors
+            .iter()
+            .map(|t| inputs.model.card_format(t))
+            .collect();
+        assert_eq!(inputs.bottlenecks_in_q8(), 4 * inputs.model.layers);
+        for (t, was) in inputs.model.tensors.iter().zip(before) {
+            let asked = t.layer.is_some()
+                && ["_down.weight", "_up.weight"]
+                    .iter()
+                    .any(|end| t.name.contains(".hc_") && t.name.ends_with(end));
+            let want = if asked {
+                assert_eq!(was, Some(CardFormat::Bf16Raw), "{}", t.name);
+                assert_eq!(t.role, Role::HyperBottleneck, "{}", t.name);
+                Some(CardFormat::Q8_0Planes)
+            } else {
+                was
+            };
+            assert_eq!(inputs.model.card_format(t), want, "{}", t.name);
+        }
+        assert_eq!(inputs.bottlenecks_in_q8(), 0, "they are asked for once");
     }
 
     /// Where the ring's floor leaves the card no routed expert (every plan of these 8-expert
@@ -4846,7 +5054,7 @@ mod tests {
     /// A qwen4exp plan spreads its experts at the KV floor the levers name
     /// (`PlanLevers::kv_floor`, `BLOOMERY_KV_FLOOR`) and keeps every other
     /// term at the context: on this header's one attention layer the 1 GiB
-    /// of K/V planes a 65,536-position cap takes holds 14 of the model's 32
+    /// of K/V planes a 65,536-position cap takes holds 15 of the model's 32
     /// experts, and a 4,096-position floor gives all 32 back; the plan's
     /// `kv_floor` and cache term say so, and a floor above the context is
     /// refused by name. Unset, the plan is the one the lever unset made:
@@ -4934,8 +5142,11 @@ mod tests {
                 super::Experts::Card,
             )
             .expect("the floor's plan");
+        // PIN(2027-01-01): 15 (was 14): at 8 rows the walk and its card route hold 3,566,208 B less
+        // (294,964 + 150,812 B a row, its sets in one room), which with the 3,072,108 B the card had
+        // over make one more expert of 5,177,344 B.
         assert_eq!(
-            cap.experts, 14,
+            cap.experts, 15,
             "the cap's KV displaces the experts it cannot hold"
         );
         assert_eq!(
@@ -5037,14 +5248,14 @@ mod tests {
     /// the host: the card's cache term drops the planes (the half GiB the
     /// cap takes on this header's one attention layer), so the expert spread
     /// gets their bytes as a floor's do — every expert back where the cap's
-    /// KV displaced all but 14 — while the pooled keys, the ring and the
+    /// KV displaced all but 15 — while the pooled keys, the ring and the
     /// stage rows stay counted. The host counts the planes' whole bytes,
     /// every plane buffer rounded at the page a host-capable room takes, out
     /// of the room the plan was made at, refused by name one byte under
     /// their need; the plan's `kv_host` says the backing, and `all` beside a
     /// `BLOOMERY_KV_FLOOR` is refused by name.
     ///
-    /// FAIL-first: a plan that ignores the backing holds the cap's 14
+    /// FAIL-first: a plan that ignores the backing holds the cap's 15
     /// experts and its cap's cache term.
     #[test]
     fn a_qwen4exp_plan_holds_its_kv_planes_on_the_host_under_all() {
@@ -5085,7 +5296,7 @@ mod tests {
             .expect("the cap's plan");
         assert_eq!(off.kv_host, KvHost::Off);
         assert_eq!(
-            off.cards[0].experts, 14,
+            off.cards[0].experts, 15,
             "the cap's KV displaces the experts"
         );
         let all = inputs
@@ -5865,6 +6076,7 @@ mod tests {
                 experts: EXPERTS,
                 experts_used: 10,
                 bf16_words: |_| false,
+                dense_slab: None,
             }
         }
 
@@ -5934,6 +6146,7 @@ mod tests {
                 GgmlType::IQ1_S,
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
+                GgmlType::Q1_0,
                 GgmlType::IQ4_NL,
             ] {
                 assert_eq!(card_routed(ty), Some(CardFormat::KQuant), "{ty}");
@@ -6562,6 +6775,7 @@ mod tests {
             HeadSet::List {
                 ids: (0..n as u32).map(|i| i * 6).collect::<Vec<_>>().into(),
                 digest: [7; 32],
+                lead: None,
             }
         }
 
@@ -6883,6 +7097,7 @@ mod tests {
                     experts: 512,
                     experts_used: 10,
                     bf16_words: |_| false,
+                    dense_slab: None,
                 },
                 spec,
                 kv,
@@ -8108,15 +8323,21 @@ mod tests {
         }
 
         /// The target's `token_embd` and `output`, which an MTP draft file
-        /// borrows, pass as Q8_0 or BF16, and `output` besides as the Q6_K
-        /// form its gemv also reads (the UD-Q3_K_XL file's `output`); the
-        /// first absent or of another format is named.
+        /// borrows, pass as the kernel table's embedding and head types read them,
+        /// `output` as Q6_K (the UD-Q3_K_XL file's) and Q5_K (ISTA-DASLab's
+        /// Qwen4-35B-A3B-GSQ-RCO-IQ2_S and -Q3_K_XXS) among them; the first absent
+        /// or of another format is named.
         // PIN(2026-10-06): `output` widened to `mtp::head_kind`'s set (Q8_0
         // or Q6_K, one owner `mtp::output_form`) so the UD-Q3_K_XL target
         // lends its Q6_K head to the draft; `token_embd` stays Q8_0 alone —
         // the old test refused a Q6_K `output` by name.
         // PIN(2026-10-20): `token_embd` and `output` also pass as BF16, the
         // words the bf16 embedding rows and head gemvs read.
+        // PIN(2026-12-31): `output` passes as every type `kernels::head` reads.
+        // derivation: the draft's walk runs a head of a type with no launch of its
+        // own through `site::kgemv`, the dense matmul the target's own head of that
+        // type is (`BorrowedHead::Site`), so the refused example is F16, which the
+        // head table has no entry for, where it was Q4_K, which it has.
         #[test]
         fn mtp_borrows_name_a_matrix_the_head_does_not_read() {
             let matrix = |name: &str, ty: GgmlType| ModelTensor {
@@ -8139,7 +8360,14 @@ mod tests {
                 );
                 i.mtp_borrows()
             };
-            for out in [GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::BF16] {
+            for out in [
+                GgmlType::Q8_0,
+                GgmlType::Q6_K,
+                GgmlType::BF16,
+                GgmlType::Q5_K,
+                GgmlType::Q4_K,
+                GgmlType::NVFP4,
+            ] {
                 for embd in [GgmlType::Q8_0, GgmlType::BF16, GgmlType::IQ4_NL] {
                     assert!(with(Some(embd), Some(out)).is_ok(), "{embd} {out}");
                 }
@@ -8149,9 +8377,9 @@ mod tests {
             for (embd, out, name, ty) in [
                 (
                     Some(GgmlType::Q8_0),
-                    Some(GgmlType::Q4_K),
+                    Some(GgmlType::F16),
                     "output.weight",
-                    Some(GgmlType::Q4_K),
+                    Some(GgmlType::F16),
                 ),
                 (
                     Some(GgmlType::F32),
@@ -8168,13 +8396,21 @@ mod tests {
                     other => panic!("{embd:?} {out:?}: {other:?}"),
                 }
             }
-            match with(Some(GgmlType::Q8_0), Some(GgmlType::Q4_K)) {
-                Err(e) => assert_eq!(
-                    e.to_string(),
-                    "the target's output.weight is q4_K; the MTP draft reads the target's \
-                     token_embd as Q8_0 or BF16 and its output as Q8_0, Q6_K or BF16"
-                ),
-                Ok(()) => panic!("a Q4_K output passed"),
+            // The refusal's list is the table's, not a copy of it.
+            match with(Some(GgmlType::Q8_0), Some(GgmlType::F16)) {
+                Err(e) => {
+                    let e = e.to_string();
+                    let (what, types) = e.split_once(" and its output as ").expect("the list");
+                    assert_eq!(
+                        what,
+                        "the target's output.weight is f16; the MTP draft reads the target's \
+                         token_embd as Q8_0 or BF16"
+                    );
+                    for ty in ["q8_0", "q4_K", "q5_K", "q6_K", "bf16", "nvfp4"] {
+                        assert!(types.split([',', ' ']).any(|w| w == ty), "{ty}: {types}");
+                    }
+                }
+                Ok(()) => panic!("an F16 output passed"),
             }
         }
 
@@ -8485,12 +8721,12 @@ mod tests {
             let unit = route_unit_bytes(4096, false, RouteForm::Rows);
             assert_eq!(
                 (unit, route_unit_bytes(4096, true, RouteForm::Rows)),
-                (348_897_280, 139_100_160)
+                (78_659_584, 1_327_104)
             );
             let native = route_unit_bytes(4096, false, RouteForm::Native);
             assert_eq!(
                 (native, route_unit_bytes(4096, true, RouteForm::Native)),
-                (221_536_256, 11_739_136)
+                (1_409_024, 1_327_104)
             );
             let whole_native = widen_in(&inputs, machine(), 4096, Experts::Card, RouteForm::Native);
             assert_eq!(
@@ -8620,14 +8856,72 @@ mod tests {
             refused_in(vec![unit], 4096, false, RouteForm::Native);
         }
 
+        /// A load whose card downs read both forms holds the SwiGLU rows in each, and its gates
+        /// and ups the run's rows in each ([`RouteForm::BothRows`]): the plan's run token covers
+        /// the route of Qwen4-35B-A3B's widths with every form held, the native FP4 planes beside
+        /// the 32-value ones among them. The buffers `CardRoute38::new` makes at a run of
+        /// [`CARD_ROUTE_ROWS`] tokens over two card counts [derived, B a run token: in the walk's
+        /// room the inputs 6,464 + 2,560 + 1,156, the gate and up rows 32,768, the SwiGLU rows
+        /// 5,120 + 2,336 + 17,024 and the down rows 65,536, 132,964; of its own the ids, the
+        /// places and a batch's places 96 and the two tables and the map 68 and under]. At
+        /// Qwen3.8-Flash-Next's 640 values an expert no down reads the q8_1 form, so its route
+        /// never holds the second one. Mutant: `ROUTE_DOWN_TOKEN_BYTES` at 56,000, which covers
+        /// this route (115,940) until the q8_1 SwiGLU rows join it.
+        #[test]
+        fn a_card_route_with_both_down_forms_stays_in_the_plans_run_token() {
+            use crate::placement::kernels;
+            let (hidden, ff, used, experts) = (2_048u64, 512u64, 8u64, 256u64);
+            let run = super::super::CARD_ROUTE_ROWS;
+            let slots = run * used;
+            let input = kernels::q8_act_bytes(run, hidden)
+                + kernels::gemm_act32_bytes(run, hidden)
+                + run * kernels::native_fp4_col_bytes(hidden);
+            let swiglu32 =
+                kernels::gemm_act32_bytes(slots, ff) + slots * kernels::native_fp4_col_bytes(ff);
+            let swiglu128 = kernels::q8_act_bytes(slots, ff);
+            assert_eq!(
+                (input / run, swiglu32 / run, swiglu128 / run),
+                (10_180, 7_456, 17_024)
+            );
+            let room = input + 2 * 4 * slots * ff + swiglu32 + swiglu128 + 4 * slots * hidden;
+            let of = |form: RouteForm| super::super::WalkRoute {
+                run,
+                form,
+                tiered: false,
+            };
+            let counted = run * of(RouteForm::BothRows).room_token_bytes();
+            assert!(room <= counted, "{room} B cut, {counted} B planned");
+            // One input form of a file whose gates and ups read one: the larger, the q8_1.
+            let rows = room
+                - kernels::gemm_act32_bytes(run, hidden)
+                - run * kernels::native_fp4_col_bytes(hidden);
+            let counted = run * of(RouteForm::Rows).room_token_bytes();
+            assert!(rows <= counted, "{rows} B cut, {counted} B planned");
+            let table = 4 * slots + 8 * (slots / 64 + experts) + 8;
+            let own = 3 * 4 * slots + 2 * table + 4 * experts;
+            let counted = run * of(RouteForm::BothRows).own_token_bytes();
+            assert!(own <= counted, "{own} B made, {counted} B planned");
+            for ty in (0..64).map(GgmlType::from_u32) {
+                let reads128 = kernels::gemm(ty).is_some_and(|e| !kernels::gemm_reads_blocks32(e));
+                assert!(
+                    !(reads128 && kernels::down_form_runs(ty, 640)),
+                    "{ty}: a q8_1 down of 640 values"
+                );
+            }
+        }
+
         /// A file's card route form ([`PlanInputs::route_form`]): native on a
         /// native FP4 build over a file whose layers' routed stacks are all
         /// NVFP4, a GGUF's or a folder's rows (a stack past its layers, a
-        /// draft's, not read), the rows' form on another build or with one
-        /// stack of another type; and a
-        /// card-experts machine counts its route in the form it is given,
-        /// 2,048 run tokens of 170,360 − 108,172 B fewer at U 4,096 in the
-        /// native one [derived: 127,361,024 B], a host-routed machine none.
+        /// draft's, not read), the rows' form on another build, both rows'
+        /// forms with a gate and up of each GEMM (a 32-value down beside
+        /// grouped gates and ups adds none); and a
+        /// card-experts machine counts its route in the form it is given: at
+        /// U 2,048, whose run is the whole ubatch, the native one widens the
+        /// walk's room by nothing and the rows' by 175,276 − 156,416 B a
+        /// position [derived: 38,625,280 B], both rows' by 3,200 more; at
+        /// U 4,096 every form's run of 2,048 stays inside the front's sets;
+        /// a host-routed machine counts none.
         #[test]
         fn a_card_route_is_counted_in_its_files_form() {
             use crate::placement::workstation::RTX_3090;
@@ -8649,25 +8943,48 @@ mod tests {
             let last = inputs.model.tensors.len() - 2;
             inputs.model.tensors[last].ty = GgmlType::NVFP4_ROWS;
             assert_eq!(inputs.route_form(true), RouteForm::Native);
+            // PIN(2026-12-31): one Q4_K gate beside the NVFP4 ones reads the q8_1 rows beside the
+            // 32-value ones, a mix whose load was refused while the route held one form.
             inputs.model.tensors[last].ty = GgmlType::Q4_K;
-            assert_eq!(inputs.route_form(true), RouteForm::Rows);
-            let scratch = |experts: Experts, form: RouteForm| {
+            assert_eq!(inputs.route_form(true), RouteForm::BothRows);
+            let mut types = |gate_up: GgmlType, first: GgmlType, down: GgmlType| {
+                for t in &mut inputs.model.tensors {
+                    if let Some(l) = t.layer.filter(|_| t.role == Role::RoutedExperts) {
+                        let is_down = t.name == crate::arch::names::routed_stacks(l)[2];
+                        t.ty = [if l == 0 { first } else { gate_up }, down][usize::from(is_down)];
+                    }
+                }
+                inputs.route_form(true)
+            };
+            let (q3, q2) = (GgmlType::Q3_K, GgmlType::Q2_0);
+            assert_eq!(types(q3, q3, q2), RouteForm::Rows);
+            assert_eq!(types(q2, q2, q2), RouteForm::Rows);
+            assert_eq!(types(q3, q2, q2), RouteForm::BothRows);
+            let scratch = |ub: u64, experts: Experts, form: RouteForm| {
                 super::super::machine_for_route(
                     RTX_3090,
                     crate::arch::qwen35moe::place::Stack::q8_blocks32(LAYERS),
-                    4096,
+                    ub,
                     experts,
                     form,
                 )
                 .cards[0]
                     .scratch_bytes
             };
+            let more = |ub: u64, form: RouteForm| {
+                scratch(ub, Experts::Card, form) - scratch(ub, Experts::Card, RouteForm::Native)
+            };
+            assert_eq!(more(2_048, RouteForm::Rows), 38_625_280);
+            assert_eq!(more(2_048, RouteForm::BothRows), 38_625_280 + 2_048 * 3_200);
             assert_eq!(
-                scratch(Experts::Card, RouteForm::Rows) - scratch(Experts::Card, RouteForm::Native),
-                127_361_024
+                (
+                    more(4_096, RouteForm::Rows),
+                    more(4_096, RouteForm::BothRows)
+                ),
+                (0, 0)
             );
             assert_eq!(
-                scratch(Experts::Card, RouteForm::Rows),
+                scratch(4_096, Experts::Card, RouteForm::Rows),
                 super::super::machine_for_experts(
                     RTX_3090,
                     crate::arch::qwen35moe::place::Stack::q8_blocks32(LAYERS),
@@ -8678,9 +8995,74 @@ mod tests {
                     .scratch_bytes
             );
             assert_eq!(
-                scratch(Experts::Host, RouteForm::Rows),
-                scratch(Experts::Host, RouteForm::Native)
+                scratch(4_096, Experts::Host, RouteForm::Rows),
+                scratch(4_096, Experts::Host, RouteForm::Native)
             );
+        }
+
+        /// The walk's room holds each set of a layer's parts from its start, every buffer at the
+        /// room's 256 B, at every ubatch a load takes: the bytes a plan counts are the bytes the
+        /// load cuts from. The sets' buffers in B a position at Qwen3.8-Flash-Next's widths, the
+        /// order `Sets38`, `HcWideScratch::of` and `CardRoute38::new` cut them in; the delta
+        /// layer's first one holds the chunk records of a short walk too.
+        ///
+        /// Mutants: `WALK_ROOM_TOKEN_BYTES` at 133,136, the PLE site's; the fixed bytes at
+        /// 144 KiB, two positions' records, which one position's pass; `walk_room_bytes` without the run.
+        #[test]
+        fn the_walks_room_holds_every_set_from_its_start() {
+            use super::super::{CARD_ROUTE_ROWS, UBATCH_PLANNED, WalkRoute, walk_room_bytes};
+            let taken = |bytes: u64| bytes.next_multiple_of(256);
+            let set = |rows: u64, cells: &[u64]| cells.iter().map(|b| taken(rows * b)).sum::<u64>();
+            let attn = 24_576u64;
+            let delta = [24_576, 384, 40_960, 192, 192, 24_576];
+            let selecting = [49_152, 2_048, 2_048, 512, 2_048];
+            let ple = [40_960, 10_240, 40_960, 40_960, 16];
+            let mix = [
+                40_960, 10_240, 1_280, 1_280, 1_296, 1_280, 640, 4, 320, 40, 40, 40_960,
+            ];
+            let shared = [2_560u64; 3];
+            let route = [
+                // The inputs: the q8_1 form, the 32-value one, the native one.
+                2_560, 3_072, 2_560, 320, 80, 2_560, 320, 320, 1_280, 160, 4,
+                // The SwiGLU's 32-value form and its native one, the gate and the up, the down.
+                6_400, 800, 800, 3_200, 400, 40, 25_600, 25_600, 102_400,
+            ];
+            for u in [1, 2, 5, 6, 8, 64, 511, 512, 2_048, 2_049, UBATCH_PLANNED] {
+                // A walk of up to 16 positions behind a carry of 16 spans two chunks of 16 rows,
+                // 107,520 B each, and the lead word.
+                let records = if u <= 5 { 215_044 - u * 40_960 } else { 0 };
+                let front = [
+                    taken(u * attn) + taken(u * 40_960 + records) + set(u, &delta),
+                    taken(u * attn) + set(u, &selecting),
+                    set(u, &ple),
+                    set(u, &mix),
+                    set(u, &shared),
+                ];
+                let most = front.into_iter().max().expect("five sets");
+                let room = walk_room_bytes(u, None);
+                assert!(most <= room, "{u} rows: {most} B cut, {room} B planned");
+                for run in [u.min(CARD_ROUTE_ROWS), u] {
+                    let held = most.max(set(run, &route));
+                    let room = walk_room_bytes(
+                        u,
+                        Some(WalkRoute {
+                            run,
+                            form: RouteForm::BothRows,
+                            tiered: false,
+                        }),
+                    );
+                    assert!(
+                        held <= room,
+                        "{u} rows, runs of {run}: {held} B cut, {room} B planned"
+                    );
+                }
+            }
+            let huge = WalkRoute {
+                run: u64::MAX,
+                form: RouteForm::Rows,
+                tiered: false,
+            };
+            assert_eq!(walk_room_bytes(u64::MAX, Some(huge)), u64::MAX);
         }
     }
 
@@ -8696,7 +9078,7 @@ mod tests {
     /// ranks, two tables of S = 10·run slots at 4·S + 8·(S/64 + 512) + 8 B,
     /// two maps of 513 words: 348,980,248 at 4,096, 87,233,816 at 512), host
     /// 2·(4·slots·2560 + 4·slots)]; the tier join at U 4,096: 2,048 ·
-    /// 102,440 + 4,096 · 80 = 210,124,800 B. The stage card's draft reserve is checked against what
+    /// 102,400 + 2,048 · 102,440 + 4,096 · 80 = 419,840,000 B. The stage card's draft reserve is checked against what
     /// the plan needs.
     mod bp {
         use super::super::{
@@ -8713,10 +9095,14 @@ mod tests {
         // packs its slots' rows by rank for the copy engine), and the A6000's
         // scratch gains the tier join's unit-wide card rows, places and
         // ranks; derivation in the doc.
+        // PIN(2027-01-01): 419,840,000 and 42,813,440 (were 210,124,800 and 40,960): the route the
+        // join is counted past keeps its run's down rows in the walk's room, which a join's cannot
+        // be: 102,400 B a run token, 2,048 and 512 of them, less the room that route widens at a
+        // whole-ubatch run, 512 · (175,276 − 156,416).
         #[test]
         fn tier_batch_at_two_ubatches() {
-            assert_eq!(card_tier_join_bytes(4096), 210_124_800);
-            assert_eq!(card_tier_join_bytes(512), 40_960);
+            assert_eq!(card_tier_join_bytes(4096), 419_840_000);
+            assert_eq!(card_tier_join_bytes(512), 42_813_440);
             assert_eq!(
                 tier_batch_of(2560, 10, 4096),
                 TierBatchBytes {

@@ -6,6 +6,10 @@
 //! of a script the list lacks (Korean or Chinese past the first ids) lacks a good part of its ids whatever the tail holds:
 //! [`Reach::pick`] sends it to a list that has them, or to the whole head where none does.
 //!
+//! A head of lists alone ([`Reach::nested`]) has each list hold the one before it: the shortest one that does not lack the
+//! text, else the longest. Several texts may share one head: its tails are everybody's, what a text's last ids lacked is its
+//! own ([`Text`], exchanged by [`Reach::swap`]).
+//!
 //! The target verifies every proposal, so the rows move only how many ids are kept, never an id.
 
 use std::collections::{BTreeSet, HashMap};
@@ -46,8 +50,6 @@ struct List {
     tail: usize,
     next: usize,
     at: HashMap<u32, usize>,
-    /// The last 64 ids, a set bit for one the list lacked when the context took it.
-    lacked: u64,
 }
 
 impl List {
@@ -71,19 +73,18 @@ impl List {
             next: ids.len(),
             rows,
             at,
-            lacked: 0,
         }
     }
 
-    /// The context took `id`: the row that names it from here on, when none did and the list has a tail.
+    /// Whether the list keeps `id`, its tail aside.
+    fn keeps(&self, id: u32) -> bool {
+        let w = self.kept.get(id as usize / 64);
+        w.is_some_and(|w| w >> (id % 64) & 1 == 1)
+    }
+
+    /// The context took `id`: the row that names it from here on, when the list lacked it.
     fn took(&mut self, id: u32) -> Option<usize> {
-        let kept = self
-            .kept
-            .get(id as usize / 64)
-            .is_some_and(|w| w >> (id % 64) & 1 == 1);
-        let lacks = !kept && !self.at.contains_key(&id);
-        self.lacked = self.lacked << 1 | u64::from(lacks);
-        if !lacks {
+        if self.keeps(id) || self.at.contains_key(&id) {
             return None;
         }
         let row = self.next;
@@ -98,24 +99,61 @@ impl List {
     }
 }
 
+/// What one text's last ids say of each list: its last 64, a set bit for one the list lacked when the context took it. A
+/// text of no id yet by default.
+#[derive(Clone, Debug, Default)]
+pub struct Text(Vec<u64>);
+
 /// The lists of one draft's head and what the context's last ids say of each.
 #[derive(Clone, Debug, Default)]
 pub struct Reach {
     vocab: usize,
     lists: Vec<List>,
+    /// Whether text every list lacks goes to the whole head; else the last list holds every other, and takes it.
+    whole: bool,
+    text: Text,
     /// The rows (list, row) that name another id than the last [`Reach::writes`] gave.
     moved: BTreeSet<(usize, usize)>,
 }
 
 impl Reach {
+    fn over(vocab: usize, whole: bool) -> Reach {
+        Reach {
+            vocab,
+            lists: Vec::new(),
+            whole,
+            text: Text::default(),
+            moved: BTreeSet::new(),
+        }
+    }
+
+    /// `lists` alone, with no whole head behind them: each ids of the vocabulary in ascending order, none twice, that hold
+    /// every id of the list before, and leave [`TAIL`] of the vocabulary's out. `None` for any other, and for no list.
+    #[must_use]
+    pub fn nested(vocab: usize, lists: &[&[u32]]) -> Option<Reach> {
+        let mut r = Reach::over(vocab, false);
+        for &ids in lists {
+            let fits = ids.windows(2).all(|w| w[0] < w[1])
+                && ids.last().is_some_and(|&id| (id as usize) < vocab)
+                && ids.len() + TAIL <= vocab;
+            if !fits {
+                return None;
+            }
+            let list = List::new(vocab, ids);
+            let before = r.lists.last().map_or(&[][..], |l| &l.rows[..l.tail]);
+            if !before.iter().all(|&id| list.keeps(id)) {
+                return None;
+            }
+            r.lists.push(list);
+        }
+        (!r.lists.is_empty()).then_some(r)
+    }
+
     /// The leading list for a head of `vocab` ids; no list, and every pass over the whole head, where the first ids are most
     /// of the vocabulary.
     #[must_use]
     pub fn new(vocab: usize) -> Reach {
-        let mut r = Reach {
-            vocab,
-            ..Reach::default()
-        };
+        let mut r = Reach::over(vocab, true);
         if vocab >= LEADING + LEADING / 2 {
             let ids: Vec<u32> = (0..LEADING as u32).collect();
             r.lists.push(List::new(vocab, &ids));
@@ -145,26 +183,37 @@ impl Reach {
 
     /// The context took `ids`, in order; one past the vocabulary (a media row's placeholder) is no row of any list.
     pub fn took(&mut self, ids: &[u32]) {
-        for (list, l) in self.lists.iter_mut().enumerate() {
+        self.text.0.resize(self.lists.len(), 0);
+        for (list, (l, lacked)) in self.lists.iter_mut().zip(&mut self.text.0).enumerate() {
             for &id in ids.iter().filter(|&&id| (id as usize) < self.vocab) {
-                if let Some(row) = l.took(id) {
-                    self.moved.insert((list, row));
-                }
+                let row = l.took(id);
+                *lacked = *lacked << 1 | u64::from(row.is_some());
+                self.moved.extend(row.map(|row| (list, row)));
             }
         }
     }
 
     /// The context starts over: what it lacked is forgotten. The tails stay, rows like any other.
     pub fn restart(&mut self) {
-        self.lists.iter_mut().for_each(|l| l.lacked = 0);
+        self.text = Text::default();
+    }
+
+    /// The live text's last ids exchanged with `other`'s, another text's over the same head.
+    pub fn swap(&mut self, other: &mut Text) {
+        std::mem::swap(&mut self.text, other);
     }
 
     /// The rows for the next pass: the leading list while it lacks under [`LACKS`] of the last 64 ids, else the list that
-    /// lacks fewest, else, where that one lacks as many, the whole head.
+    /// lacks fewest, else, where that one lacks as many, the whole head. Of [`Reach::nested`]'s lists the first that lacks
+    /// under [`LACKS`], else the last.
     #[must_use]
     pub fn pick(&self) -> Rows {
-        let lacks = |i: usize| self.lists[i].lacked.count_ones();
-        match (0..self.lists.len()).min_by_key(|&i| (lacks(i), i)) {
+        let lacks = |i: usize| self.text.0.get(i).map_or(0, |w| w.count_ones());
+        let n = self.lists.len();
+        if !self.whole && n > 0 {
+            return Rows::List((0..n).find(|&i| lacks(i) < LACKS).unwrap_or(n - 1));
+        }
+        match (0..n).min_by_key(|&i| (lacks(i), i)) {
             Some(_) if lacks(0) < LACKS => Rows::List(0),
             Some(i) if lacks(i) < LACKS => Rows::List(i),
             _ => Rows::Whole,
@@ -186,7 +235,7 @@ impl Reach {
 
 #[cfg(test)]
 mod tests {
-    use super::{LACKS, LEADING, Reach, Rows, TAIL, Write};
+    use super::{LACKS, LEADING, Reach, Rows, TAIL, Text, Write};
 
     const VOCAB: usize = 248_320;
     const HIGH: u32 = (LEADING + TAIL) as u32;
@@ -286,6 +335,53 @@ mod tests {
         assert_eq!(r.pick(), Rows::Whole);
         r.took(&[7; 64]);
         assert_eq!(r.pick(), Rows::List(0));
+    }
+
+    /// Lists with no whole head behind them: the first until it lacks eight of the last 64, then the next, and the last for
+    /// text every one lacks; each text by its own ids.
+    #[test]
+    fn nested_lists_end_at_the_last() {
+        let short: Vec<u32> = (0..40_000).collect();
+        let long: Vec<u32> = (0..40_000).chain(200_000..230_000).collect();
+        let mut r = Reach::nested(VOCAB, &[&short, &long]).unwrap();
+        assert_eq!(
+            r.lists().map(<[u32]>::len).collect::<Vec<_>>(),
+            [40_000 + TAIL, 70_000 + TAIL]
+        );
+        assert_eq!(r.pick(), Rows::List(0), "a text of nothing");
+        r.took(&(200_000..200_007).collect::<Vec<_>>());
+        assert_eq!(r.pick(), Rows::List(0));
+        r.took(&[200_007]);
+        assert_eq!(r.pick(), Rows::List(1));
+        // Only the short list gave rows away: the long one keeps those ids.
+        assert!(r.writes().iter().all(|w| w.list == 0 && w.row >= 40_000));
+        // An id it lacked is a row, so the text that repeats it comes back.
+        r.took(&[200_003; 64]);
+        assert_eq!(r.pick(), Rows::List(0));
+        // No list has these, and the last one takes them.
+        r.took(&(150_000..150_064).collect::<Vec<_>>());
+        assert_eq!(r.pick(), Rows::List(1));
+        let mut other = Text::default();
+        r.swap(&mut other);
+        assert_eq!(r.pick(), Rows::List(0), "another text");
+        r.swap(&mut other);
+        assert_eq!(r.pick(), Rows::List(1), "the first again");
+        r.restart();
+        assert_eq!(r.pick(), Rows::List(0), "a new context");
+    }
+
+    /// No head of lists that do not hold the one before, descend, leave the vocabulary or leave no room for a tail.
+    #[test]
+    fn nested_lists_hold_the_one_before() {
+        let all: Vec<u32> = (0..3_000).collect();
+        let of = |lists: &[&[u32]]| Reach::nested(3_000, lists).is_some();
+        assert!(of(&[&[1, 5], &[1, 2, 5]]) && of(&[&all[..3_000 - TAIL]]));
+        assert!(!of(&[]), "no list");
+        let bad: [&[u32]; 5] = [&[], &[5, 1], &[1, 1], &[3_000], &all[..3_001 - TAIL]];
+        for ids in bad {
+            assert!(!of(&[ids]), "{:?}", &ids[..ids.len().min(3)]);
+        }
+        assert!(!of(&[&[1, 5], &[1, 2]]), "5 is not in the second");
     }
 
     /// No list for a vocabulary the first ids nearly cover, and none added that is not ascending, in it and short.

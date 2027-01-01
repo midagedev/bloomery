@@ -1,14 +1,15 @@
 use super::card_budget;
 use super::host_grow::HostGrow;
 use super::machine::{
-    Card, ExpertList, KvBytes, Machine, ModelTensors, routed_down_acts, selected_leg_scratch,
+    Card, Device, ExpertList, KvBytes, Machine, ModelTensors, routed_down_acts,
+    selected_leg_scratch,
 };
 use super::pool::totals;
 use super::rank::ExpertRank;
 use super::refusal::{CardFreeFloor, PlacementError};
 use super::rule::{
     Footprint, RoutedRule, Stages, card_uploads, eligible, layer_of, place_whole, routed_row_on_as,
-    spread,
+    spread, yields,
 };
 use super::table::{Plan, Row};
 use super::{CardFormat, Role};
@@ -446,10 +447,11 @@ fn refuse_unroomed(kv: &dyn KvBytes, levers: &PlanLevers) -> Result<(), Placemen
     })
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the planners' one body: the model, machine, context and cache, and the rule's three inputs"
-)]
+/// The planners' one body, with the token embedding where the plan's experts want it: on its
+/// card, unless the program reads it on the host as well ([`SlabPlace::Yields`]) and the plan
+/// that leaves it there puts more routed experts on the cards, or is the only one the cards hold.
+/// A model whose experts are all on the cards keeps it on its card, as a unified machine does,
+/// whose one pool holds it either way.
 fn plan_rule<'a>(
     model: &'a ModelTensors,
     machine: &'a Machine,
@@ -458,6 +460,52 @@ fn plan_rule<'a>(
     levers: &PlanLevers,
     routed: Option<RoutedRule>,
     reserve: u64,
+) -> Result<Plan<'a>, PlacementError> {
+    let plan = |in_place| {
+        plan_seated(
+            model, machine, ctx_max, kv, levers, routed, reserve, in_place,
+        )
+    };
+    let on_card = plan(false);
+    let may_leave = machine.unified().is_none()
+        && machine.cards.iter().any(|c| c.token_embedding)
+        && model.tensors.iter().any(|t| yields(model, t));
+    if !may_leave {
+        return on_card;
+    }
+    if on_card.as_ref().is_ok_and(Plan::every_expert_on_cards) {
+        return on_card;
+    }
+    // A plan whose cards are over their bytes holds less than any that fits; the caller puts
+    // `reserve` bytes beside it.
+    let worth = |p: &Plan<'_>| {
+        let fits = machine.all_cards().zip(&p.cards).all(|(card, held)| {
+            held.headroom_bytes >= i128::from(card.margin_bytes) + i128::from(reserve)
+        });
+        (fits, p.experts_on_cards())
+    };
+    match (on_card, plan(true)) {
+        (Ok(on_card), Ok(in_place)) if worth(&in_place) > worth(&on_card) => Ok(in_place),
+        (Ok(on_card), _) => Ok(on_card),
+        // Refused with the table on the card: the other seat's plan, or its smaller floor by name.
+        (Err(_), in_place) => in_place,
+    }
+}
+
+/// [`plan_rule`] with the token embedding read on the host (`in_place`) or on its card.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the planners' one body: the model, machine, context and cache, the rule's three inputs and the embedding's seat"
+)]
+fn plan_seated<'a>(
+    model: &'a ModelTensors,
+    machine: &'a Machine,
+    ctx_max: u64,
+    kv: &dyn KvBytes,
+    levers: &PlanLevers,
+    routed: Option<RoutedRule>,
+    reserve: u64,
+    embedding_in_place: bool,
 ) -> Result<Plan<'a>, PlacementError> {
     // The positions the expert spread's KV term is read at: the floor the
     // levers name, else the default floor where the context is above it,
@@ -499,7 +547,10 @@ fn plan_rule<'a>(
         return Err(PlacementError::Nodes { nodes, tiers });
     }
     machine.pool_bytes()?;
-    let stages = Stages::new(model.layers, &machine.cards)?;
+    let stages = Stages {
+        embedding_in_place,
+        ..Stages::new(model.layers, &machine.cards)?
+    };
     // The host stage runs its routed stacks on the host: no card holds an expert.
     let routed = if stages.host { None } else { routed };
     let mut rows: Vec<Option<Row>> = vec![None; model.tensors.len()];
@@ -798,7 +849,7 @@ fn resolve_shares(
         };
         let own = eligible(layers, stacks, model, routed, tier)?;
         let uploads = card_uploads(model, c, rows, &own, routed)?;
-        let dense = Footprint::new(card.granule_bytes, &uploads).at(&zeros)?;
+        let dense = Footprint::new(card.granule_bytes, model.dense_slab, &uploads).at(&zeros)?;
         let kv = kv_card.saturating_add(stage_rows);
         let reserves = card.selected_reserve_bytes(model, &zeros)?;
         let floor = plan_floor(card, dense, kv, reserve, reserves);
@@ -838,7 +889,7 @@ fn resolve_shares(
     let routable = eligible(0..model.layers, stacks, model, routed, false)?;
     let caps: Vec<u64> = (0..model.layers).map(|l| model.layer_experts(l)).collect();
     let experts = card_uploads(model, cards.len(), rows, &routable, routed)?;
-    let total = Footprint::new(cards[0].granule_bytes, &experts).at(&caps)?;
+    let total = Footprint::new(cards[0].granule_bytes, model.dense_slab, &experts).at(&caps)?;
     let per = named
         .iter()
         .zip(card_budget::split(&parts, total))
@@ -919,6 +970,34 @@ fn card_kv(card: &Card, kv: &KvView<'_>, (spread, ctx_max): (u64, u64)) -> (u64,
 }
 
 impl Plan<'_> {
+    /// The routed experts the cards hold, the stages' and the tiers'.
+    #[must_use]
+    pub fn experts_on_cards(&self) -> u64 {
+        self.n_l.iter().chain(self.tier_n_l.iter().flatten()).sum()
+    }
+
+    /// Whether the cards hold every routed expert.
+    fn every_expert_on_cards(&self) -> bool {
+        self.rows
+            .iter()
+            .filter(|r| self.model.tensors[r.tensor].role == Role::RoutedExperts)
+            .flat_map(|r| &r.segments)
+            .all(|s| matches!(s.device, Device::Card(_)))
+    }
+
+    /// The bytes of the host's tables a card reads in place ([`Segment::read_in_place`]).
+    ///
+    /// [`Segment::read_in_place`]: super::table::Segment::read_in_place
+    #[must_use]
+    pub fn card_table_bytes(&self) -> u64 {
+        self.rows
+            .iter()
+            .flat_map(|r| &r.segments)
+            .filter(|s| s.read_in_place())
+            .map(|s| s.resident_bytes)
+            .sum()
+    }
+
     /// The KV-class bytes this plan counts on stage card `card` for the stores `kv` declares: the
     /// card's layers read as the planner read them, under the plan's own cap, floor and host
     /// backing. A body that holds its loaded stores against the plan reads this rule instead of its
@@ -1061,7 +1140,7 @@ impl Fill<'_, '_> {
             .and_then(|fixed| fixed.checked_sub(bound))
             .and_then(|fixed| fixed.checked_add(selected))
             .ok_or_else(|| card.bytes_past_u64())?;
-        let footprint = Footprint::new(card.granule_bytes, &uploads);
+        let footprint = Footprint::new(card.granule_bytes, self.model.dense_slab, &uploads);
         let budget = i128::from(capped(card, self.card_budget))
             - i128::from(self.kv)
             - i128::from(

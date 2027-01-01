@@ -255,6 +255,7 @@ mod tests {
             experts: u64::from(routed),
             experts_used: u64::from(routed),
             bf16_words: |_| false,
+            dense_slab: None,
         }
     }
 

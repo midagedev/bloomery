@@ -17,6 +17,7 @@
 //!     fixture reach [--root DIR] [--table FILE]
 //!     fixture reach-check [--root DIR] [--table FILE]
 //!     fixture other-form <glm_loop GGUF> <out> [--shard-bytes B] [--header FILE]
+//!     fixture other-form <looped inkling2 GGUF> <out>
 //!     fixture next-token <glm_loop GGUF> <out> [--header FILE]
 //!     fixture registry
 //!
@@ -78,7 +79,8 @@
 //! folder that holds only the shards of the tensors the spec keeps (`cut::Shards::Kept`). `other-form` writes the trunk of a `glm_loop`
 //! file in the family's other form (`glm_loop::fixture::write_form`), this workspace's or the one
 //! llama.cpp's converter gives the same model; with `--shard-bytes` as a split, `<out>` standing before
-//! each shard's suffix. `next-token` writes that file's next-token layer alone, in the source's form.
+//! each shard's suffix. Of a looped `inkling2` file it writes the whole model as llama.cpp master's converter
+//! spells it (`inkling2::fixture::write_master`). `next-token` writes that file's next-token layer alone, in the source's form.
 //! `--header` names a file of lines `key<TAB>str|u32|f32<TAB>value`, a key both state in place of the
 //! source's, or `key<TAB>drop`, one they leave out. A file is renamed to its name when it is whole, and
 //! one that is there already is kept when its header is the one asked for and refused when it is not,
@@ -99,8 +101,8 @@ use hf::fetch::Client;
 use hf::{Entry, RepoRef};
 use model::arch::registry::{self, DraftSource};
 use model::fixture::{
-    self, BudgetChosen, DEFAULT_SEED, FilePlan, FixtureError, FixtureSpec, Options, PlannedTensor,
-    Sample, TensorStat, VARIANT_TABLE,
+    self, BudgetChosen, CardBudget, DEFAULT_SEED, FilePlan, FixtureError, FixtureSpec, Options,
+    PlannedTensor, Sample, TensorStat, VARIANT_TABLE,
 };
 use model::placement::card_budget;
 use model_hf::remote::{self, HeaderStat, RemoteError};
@@ -118,6 +120,7 @@ const USAGE: &str = "usage: fixture plan <real first shard> [--draft <real draft
        fixture variant-budget <variant first shard>
        fixture rebudget <fixture first shard> [--card-budget B]
        fixture other-form <glm_loop GGUF> <out> [--shard-bytes B] [--header FILE]
+       fixture other-form <looped inkling2 GGUF> <out>
        fixture next-token <glm_loop GGUF> <out> [--header FILE]
        fixture reach [--root DIR] [--table FILE]
        fixture reach-check [--root DIR] [--table FILE]
@@ -214,7 +217,7 @@ fn run(args: &[String]) -> Res<()> {
         ("variant-check", [variant]) => variant_check(variant, &a),
         ("variant-budget", [variant]) => variant_budget(variant),
         ("rebudget", [first]) => rebudget(first, a.card_budget),
-        ("other-form", [from, out]) => glm_form(from, out, false, &a),
+        ("other-form", [from, out]) => other_form(from, out, &a),
         ("next-token", [from, out]) => glm_form(from, out, true, &a),
         ("reach", []) => reach(&a, false),
         ("reach-check", []) => reach(&a, true),
@@ -224,6 +227,20 @@ fn run(args: &[String]) -> Res<()> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// The model of the GGUF `from` written to `out` as the other of its family's two forms spells it.
+fn other_form(from: &str, out: &str, a: &Args) -> Res<()> {
+    let split = Split::open(from)?;
+    if split.architecture() != Some(model::arch::Arch::Inkling2.name()) {
+        return glm_form(from, out, false, a);
+    }
+    if a.shard_bytes.is_some() || a.header.is_some() {
+        return Err("an inkling2 file's other form takes no --shard-bytes and no --header".into());
+    }
+    let kept = model::arch::inkling2::fixture::write_master(&split, Path::new(out))?;
+    println!("{} {out}", if kept { "kept" } else { "wrote" });
+    Ok(())
 }
 
 /// The trunk of the `glm_loop` GGUF `from` written to `out` in the family's other form, or its
@@ -237,7 +254,9 @@ fn glm_form(from: &str, out: &str, next_token: bool, a: &Args) -> Res<()> {
         Some(_) if next_token => Keep::NextToken,
         Some(Dialect::Bloomery) => Keep::Trunk(Dialect::LlamaCpp),
         Some(Dialect::LlamaCpp) => Keep::Trunk(Dialect::Bloomery),
-        None => return Err(format!("a glm_loop file is asked for, not {word:?}").into()),
+        None => {
+            return Err(format!("a glm_loop or inkling2 file is asked for, not {word:?}").into());
+        }
     };
     let header = match &a.header {
         Some(path) => header_edits(&std::fs::read_to_string(path)?)?,
@@ -1095,9 +1114,15 @@ fn variant_check(variant: &str, a: &Args) -> Res<()> {
     let row = variant_row(a)?;
     let source = a.source.as_deref().ok_or("variant-check needs --source")?;
     let (src, var) = (open(source)?, open(variant)?);
-    let spec = spec_of(&src, source, None)?;
+    // A source that records no card budget (a cut of a published file, no family's fixture) has none for the
+    // variant to plan: its header is then compared whole.
+    let budget = if src.value(model::fixture::KEY_CARD_BUDGET).is_some() {
+        spec_of(&src, source, None)?.card_budget
+    } else {
+        CardBudget::Fixed(0)
+    };
     let mut line = |l: &str| println!("{l}");
-    let s = fixture::variant_check(&row, &src, &var, spec.card_budget, &mut line)?;
+    let s = fixture::variant_check(&row, &src, &var, budget, &mut line)?;
     println!(
         "fixture: variant-check done tag={} tensors={} retyped={} copied_bytes={} shards={}",
         row.tag, s.tensors, s.retyped, s.copied_bytes, s.shards
@@ -1108,7 +1133,7 @@ fn variant_check(variant: &str, a: &Args) -> Res<()> {
 /// Record on the written `variant` the card budget its own file plans, in place
 /// (`fixture::rebudget`): the family's planner chooses the cap for the variant's headers (the tag
 /// names the file a refusal speaks of), replacing the trunk's the quantizer copied; a family with a
-/// fixed budget keeps the trunk's.
+/// fixed budget keeps the trunk's, and a file whose source recorded none is left as it is.
 fn variant_budget(variant: &str) -> Res<()> {
     let (tag, spec) = {
         let var = open(variant)?;
@@ -1122,6 +1147,13 @@ fn variant_budget(variant: &str) -> Res<()> {
                     model::fixture::KEY_VARIANT
                 )
             })?;
+        if var.value(model::fixture::KEY_CARD_BUDGET).is_none() {
+            println!(
+                "fixture: variant-budget {tag}: the file records no {}, as its source",
+                model::fixture::KEY_CARD_BUDGET
+            );
+            return Ok(());
+        }
         (tag, spec_of(&var, variant, None)?)
     };
     let r = fixture::rebudget(&spec, Path::new(variant), None)

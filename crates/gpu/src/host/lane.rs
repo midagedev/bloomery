@@ -9,10 +9,14 @@
 //! the job to open (the staging window open, a flush, or the job due) and,
 //! within the deadline, for its ring slot's previous copy to drain. Then it
 //! copies the expert's bytes into the slot and raises the word: inside the
-//! lock for a job the window opened, so those stage one at a time beside
-//! the steps the window gates; outside it for a job a flush or its landing
-//! opened (a prompt call's picks, a reset's and a restore's copies, a late
-//! flip), so up to [`LANE_THREADS`] of those stage at once. A victim's
+//! lock for a job the window opened while a pass runs, so the lane takes those
+//! one at a time beside the steps the window gates; outside it for a job a flush or
+//! its landing opened (a prompt call's picks, a reset's and a restore's
+//! copies, a late flip) or one opened between two passes
+//! ([`Shared::between`]), so up to [`LANE_THREADS`] of those stage at once. One
+//! opened between two passes may still be staging, or start once the window is
+//! next open, when the pass after them runs: up to three of those stage beside the
+//! one the window opened. A victim's
 //! preparation stays in issue order under the lock, one lane thread at a
 //! time: a source's preparation (the NVMe tier's books and its claims) is
 //! written for one lane caller. The fill's reads run on the NVMe tier's
@@ -43,9 +47,11 @@ use crate::graph::{MappedHost, cu};
 /// Experts the staging ring holds at once.
 pub const RING_SLOTS: usize = 4;
 
-/// The lane's threads. Jobs the staging window opened stage on one of them
-/// at a time; jobs a flush or their landing opened stage on all of them at
-/// once.
+/// The lane's threads. Jobs the staging window opens while a pass runs stage
+/// on one of them at a time; jobs a flush or their landing opened, and
+/// those opened between two passes ([`Shared::between`]), stage on all of
+/// them at once, and the last of those may run on into the pass beside the
+/// window's one.
 pub const LANE_THREADS: usize = 4;
 
 /// The hint threads. A hint costs the kernel the cache pages of the bytes it
@@ -400,6 +406,15 @@ pub(crate) struct Shared {
     /// expert, or once its failure is recorded) at `2k`, `drained` (the copy
     /// stream's ticket once it has read the slot) at `2k + 1`.
     pub(super) words: MappedHost,
+    /// No pass is at the host and none is about to be: a boundary made ahead
+    /// waits for its launch. A job the window opens then stages beside the
+    /// others, on every lane thread, in place of alone: the pool's workers
+    /// whose siblings the threads run on have nothing to compute. Set by a
+    /// machine whose flips land a pass after they are made
+    /// ([`super::swap::SwapMachine::boundary_ahead`]), cleared at the launch;
+    /// a job it let past the lock by then stages into the pass, where the
+    /// window is open.
+    pub(super) between: AtomicBool,
     /// The staging window: staging runs while it is nonzero. A step service
     /// zeroes it from its go's landing to its signal (`host::step`'s
     /// `Closed`), so the staging copies stay out of a layer's host experts;
@@ -643,8 +658,9 @@ impl Shared {
     /// One job, taken under the receive lock `taken`: under it, its victim
     /// prepared, the wait for the window (or a flush, or the job due) and,
     /// within the deadline, for its ring slot's last copy; then the stage,
-    /// under the lock for a job the window opened, past it for one a flush
-    /// or its landing opened. `Ok(false)` when the machine stops first.
+    /// under the lock for a job the window opened while a pass runs, past it
+    /// for one a flush or its landing opened and for one opened between two
+    /// passes ([`Shared::between`]). `Ok(false)` when the machine stops first.
     fn serve(
         &self,
         job: &Job,
@@ -676,8 +692,8 @@ impl Shared {
         }
         // What opened it, read once it is open: a flush or its landing
         // before the window.
-        let by_window = !forced();
-        // For flush/landing-opened jobs, release the receive lock before
+        let by_window = !forced() && !self.between.load(Ordering::Acquire);
+        // For flush/landing/between-opened jobs, release the receive lock before
         // waiting on `drained(job.ring)` so a slow copy on one ring slot does
         // not head-of-line block other lane threads from dequeuing jobs bound
         // for other ring slots.
@@ -700,6 +716,11 @@ impl Shared {
                     ),
                 ));
             }
+        }
+        // A job let past the lock between two passes may have waited into the
+        // next one's host experts: it waits for the window again.
+        if !by_window && self.wait_until(open, None) != Ok(true) {
+            return Ok(false);
         }
         let _staging = if by_window {
             InFlight::enter(&self.in_window, &self.peak_window)
@@ -798,10 +819,12 @@ impl Drop for InFlight<'_> {
 pub struct LaneStats {
     /// Per lane thread, the jobs it took.
     pub taken: [u64; LANE_THREADS],
-    /// The most jobs the staging window opened that staged at once: one,
-    /// by the receive lock.
+    /// The most jobs the staging window opened while a pass ran that staged
+    /// at once: one, by the receive lock. A job opened between two passes that
+    /// runs on into one is [`LaneStats::peak_open`]'s.
     pub peak_window: u32,
-    /// The most jobs a flush or their landing opened that staged at once.
+    /// The most jobs a flush, their landing or the time between two passes
+    /// ([`Shared::between`]) opened that staged at once.
     pub peak_open: u32,
     /// The victims the lane threads prepared: the fills the lane's jobs
     /// asked of the source, each read on the lane thread.
@@ -896,6 +919,7 @@ pub(super) fn start(
             2 * RING_SLOTS * WORD_STRIDE,
             "cuMemHostAlloc (swap words)",
         )?,
+        between: AtomicBool::new(false),
         window: Arc::new(AtomicU32::new(1)),
         due: AtomicU64::new(0),
         deadline,

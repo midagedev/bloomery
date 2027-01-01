@@ -144,7 +144,12 @@ pub fn plan_bytes(
     Ok(PlanBytes {
         layers: Layers::dflash2_card_bytes(hp, ctx)?,
         weights,
-        working: DsparkBody::<Layers>::working_bytes(&dflash2::shape(hp), hp.n_embd, false),
+        working: DsparkBody::<Layers>::working_bytes(
+            &dflash2::shape(hp),
+            hp.n_embd,
+            false,
+            Layers::dflash2_wide_rows(hp, ctx)?,
+        ),
         head_scratch: HEAD_SCRATCH,
     })
 }
