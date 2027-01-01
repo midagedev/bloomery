@@ -628,7 +628,7 @@ impl GemmKernels {
         // A table that was never filled has no slots, and either launch's check refuses it by name.
         let n_slots = a.route.filled().unwrap_or(0);
         let form = ("pair launch", no_pairs(&a.w));
-        if !self.takes_pairs(WHAT, form, (DOWN_PAIR_MEAN_COLS, n_slots, picks))? {
+        if !self.takes_pairs(WHAT, form, (Some(DOWN_PAIR_MEAN_COLS), n_slots, picks))? {
             return g32.enqueue_gemm32_bf16(stream, a);
         }
         let g = Gemm32Launch::check(WHAT, &a)?;

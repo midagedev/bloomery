@@ -117,7 +117,7 @@ pub use grouped::{GemmArgs, GemmInput, GemmWeight};
 pub use kernels::GemmKernels;
 pub use kernels32::Gemm32Kernels;
 pub use pair::GateUpSwiglu;
-pub use pair_walk::RoutedForm;
+pub use pair_walk::{RoutedForm, pair_mean_cols};
 pub use remap::{RouteForm, place_map};
 pub use route::{BlockOrder, GemmRoute, GemmTile, RouteSet};
 pub(crate) use swiglu::q8_planes;

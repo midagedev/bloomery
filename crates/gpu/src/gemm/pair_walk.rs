@@ -11,7 +11,7 @@
 //! once for all of a block's columns, behind the products.
 
 use super::grouped::GEMM_NT;
-use super::{GEMM_BN, GemmKernels};
+use super::{GEMM_BN, GemmKernels, GemmWeight};
 use crate::GpuError;
 use cuda_device::async_copy::{cp_async_commit_group, cp_async_wait_group};
 use cuda_device::{thread, warp};
@@ -33,12 +33,28 @@ const _: () = assert!(PAIR_THREADS == 32 * WARPS_WIDE * (PAIR_ROWS / 16));
 // The entries' attributes spell the block as a literal.
 const _: () = assert!(PAIR_THREADS == 512 && GEMM_NT == 8);
 
-/// The mean columns an expert of the layer from which [`RoutedForm::Rule`] takes the pairs: half a tile of the
-/// table. A tile of fewer leaves half a block's warps without an n-tile as often as not, and then the block
-/// decodes as many rows a column as a tile entry does.
-pub(super) const PAIR_MEAN_COLS: usize = GEMM_BN / 2;
+/// The mean columns an expert of the layer from which [`RoutedForm::Rule`] takes the pairs for a gate and up of
+/// `ty`, `None` for a type that has no such entry: the fewest at which they took at most 0.94 of the tiles' time on
+/// an RTX 5090, of 32 (half a tile), 160 and 640 (`gate_gemm --bench-arm gate_up_pair_<type>_<columns>`). At
+/// every one of them Q4_K's pairs took 1.16 to 1.40 times the tiles' time and Q5_K's 1.01 to 1.27.
+#[must_use]
+pub const fn pair_mean_cols(ty: GemmWeight) -> Option<usize> {
+    match ty {
+        GemmWeight::Iq1S
+        | GemmWeight::Iq2Xxs
+        | GemmWeight::Iq2Xs
+        | GemmWeight::Iq2S
+        | GemmWeight::Iq3Xxs
+        | GemmWeight::Iq3S
+        | GemmWeight::Q3K
+        | GemmWeight::Q1_0 => Some(GEMM_BN / 2),
+        GemmWeight::Iq1M | GemmWeight::Iq4Xs | GemmWeight::Q2K => Some(160),
+        GemmWeight::Q6K => Some(640),
+        GemmWeight::Q4K | GemmWeight::Q5K => None,
+    }
+}
 
-/// [`PAIR_MEAN_COLS`] for a down, whose tile launch has less to save: on an RTX 5090 the pairs take 1.20 to 1.35
+/// [`pair_mean_cols`] for a down, whose tile launch has less to save: on an RTX 5090 the pairs take 1.20 to 1.35
 /// times the tiles' time at 32 columns an expert, the same or a little less at 160 and 0.81 to 0.85 of it at 400
 /// and 640 (`gate_gemm --bench-arm down_pair_<type>_<columns>`).
 pub(super) const DOWN_PAIR_MEAN_COLS: usize = 160;
@@ -288,7 +304,7 @@ pub(super) unsafe fn walks<S: PairSteps>(s: &S, votes: *mut u32, acc: &mut Cells
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutedForm {
     /// The launches over pairs of tiles where they can run ([`RoutedForm::Pairs`]), the card's tensor cores are a
-    /// native FP4 build's ([`crate::NATIVE_FP4`]) and the slots make [`PAIR_MEAN_COLS`] columns an expert of the
+    /// native FP4 build's ([`crate::NATIVE_FP4`]) and the slots make the type's columns an expert ([`pair_mean_cols`]) of the
     /// layer, [`DOWN_PAIR_MEAN_COLS`] for a down; the tiles otherwise.
     Rule,
     /// The launches over pairs of tiles, refused by name where there is no entry. A gate and up: two types, a
@@ -302,8 +318,8 @@ pub enum RoutedForm {
 
 /// Whether [`RoutedForm::Rule`] takes the pairs for `n_slots` slots routed over `picks` experts, `mean` columns an
 /// expert or more.
-fn fills_pairs(native_fp4: bool, mean: usize, n_slots: usize, picks: usize) -> bool {
-    native_fp4 && n_slots >= mean * picks
+fn fills_pairs(native_fp4: bool, mean: Option<usize>, n_slots: usize, picks: usize) -> bool {
+    native_fp4 && mean.is_some_and(|mean| n_slots >= mean * picks)
 }
 
 /// Whether a 32-bit byte offset addresses all of a stack of `words` words.
@@ -326,7 +342,7 @@ impl GemmKernels {
         &self,
         what: &'static str,
         (form, none): (&str, Option<&str>),
-        (mean, n_slots, picks): (usize, usize, usize),
+        (mean, n_slots, picks): (Option<usize>, usize, usize),
     ) -> Result<bool, GpuError> {
         match (self.routed, none) {
             (RoutedForm::Tiles, _) => Ok(false),
@@ -345,17 +361,28 @@ impl GemmKernels {
 mod tests {
     use super::*;
 
-    /// Where the rule takes the pairs: a long prompt's walks on a build with the native FP4 products.
-    /// Mutant: the build left out of the rule.
+    /// Where the rule takes the pairs: from its type's columns an expert, on a build with the native FP4 products.
+    /// Mutants: the build left out of the rule, one floor for every type.
     #[test]
-    fn the_rule_takes_pairs_where_half_a_tile_an_expert_is_routed() {
+    fn the_rule_takes_pairs_from_its_types_columns() {
         // Ten slots a row over 512 experts: 1,639 rows make 32 columns an expert.
-        assert!(!fills_pairs(true, PAIR_MEAN_COLS, 1_638 * 10, 512));
-        assert!(fills_pairs(true, PAIR_MEAN_COLS, 1_639 * 10, 512));
+        let of = pair_mean_cols;
+        assert!(!fills_pairs(true, of(GemmWeight::Iq3S), 1_638 * 10, 512));
+        assert!(fills_pairs(true, of(GemmWeight::Iq3S), 1_639 * 10, 512));
+        // The types whose pairs need more columns to pay, at theirs and under it.
+        for (ty, rows) in [(GemmWeight::Q2K, 8_192), (GemmWeight::Q6K, 32_768)] {
+            assert!(!fills_pairs(true, of(ty), (rows - 1) * 10, 512), "{ty:?}");
+            assert!(fills_pairs(true, of(ty), rows * 10, 512), "{ty:?}");
+        }
+        // The types whose tiles are faster at any width.
+        for ty in [GemmWeight::Q4K, GemmWeight::Q5K] {
+            assert!(!fills_pairs(true, of(ty), 40_960 * 10, 512), "{ty:?}");
+        }
         // The down's rule waits for 160 columns: 8,192 rows.
-        assert!(!fills_pairs(true, DOWN_PAIR_MEAN_COLS, 8_191 * 10, 512));
-        assert!(fills_pairs(true, DOWN_PAIR_MEAN_COLS, 8_192 * 10, 512));
-        for mean in [PAIR_MEAN_COLS, DOWN_PAIR_MEAN_COLS] {
+        let down = Some(DOWN_PAIR_MEAN_COLS);
+        assert!(!fills_pairs(true, down, 8_191 * 10, 512));
+        assert!(fills_pairs(true, down, 8_192 * 10, 512));
+        for mean in [of(GemmWeight::Iq3S), down] {
             assert!(fills_pairs(true, mean, 20_480 * 10, 512));
             // A card of any other build keeps its entries.
             assert!(!fills_pairs(false, mean, 20_480 * 10, 512));

@@ -309,7 +309,7 @@
 //!   the model file.
 //! - `g32_gate_up_pairs`: a routed gate and up with their SwiGLU in one launch over pairs of the table's tiles
 //!   (`gemm/pair.rs`, `RoutedForm::Pairs`) against the launches over the tiles (`RoutedForm::Tiles`, whose
-//!   products the cases above hold to the host's): every type of the grouped GEMM at 640 and 160 rows an expert,
+//!   products the cases above hold to the host's): every type with such a launch at 640 and 160 rows an expert,
 //!   experts of none to 327 slots, some the host's, plain, with three columns under the F32 walk's activation
 //!   scale floor, with a column the quantizer refused, and with refused slots and places. Every plane and fault
 //!   bit for bit, the gate's and the up's own rows left as they were, a graph of one node replaying the eager
@@ -8927,6 +8927,7 @@ mod gate {
             for (rows, (ty, word)) in [640usize, 160]
                 .into_iter()
                 .flat_map(|rows| super::GEMM_TYPES.map(|ty| (rows, ty)))
+                .filter(|&(_, (ty, _))| bloomery_gpu::gemm::pair_mean_cols(ty).is_some())
             {
                 let n_rows = n_card * rows;
                 let n_sb = K / 256;
@@ -9073,7 +9074,11 @@ mod gate {
                 v.resize(2 * rows * words, 0);
                 Ok(DeviceTensor::upload(stream, &v, 2 * rows, words)?)
             };
-            let w = [stack(GemmWeight::Iq3S)?, stack(GemmWeight::Iq2S)?];
+            let tys = [
+                [GemmWeight::Iq3S; 2],
+                [GemmWeight::Iq3S, GemmWeight::Iq2S],
+                [GemmWeight::Q4K; 2],
+            ];
             let mut x = GemmAct::new(stream, m, k)?;
             gpu.enqueue_quantize_gemm(
                 &DeviceBuffer::from_host(stream, &activations(k, m, 9932))?,
@@ -9088,8 +9093,12 @@ mod gate {
             let mut g = DeviceBuffer::<f32>::zeroed(stream, m * rows)?;
             let mut u = DeviceBuffer::<f32>::zeroed(stream, m * rows)?;
             let mut ok = true;
-            for (name, up, all) in [("two_types", 1usize, false), ("every_slot", 0, true)] {
-                let ty = [GemmWeight::Iq3S, [GemmWeight::Iq3S, GemmWeight::Iq2S][up]];
+            for (name, ty, all) in [
+                ("two_types", tys[1], false),
+                ("every_slot", tys[0], true),
+                ("no_entry", tys[2], false),
+            ] {
+                let w = [stack(ty[0])?, stack(ty[1])?];
                 let slots = if all {
                     SwigluSlots::All
                 } else {
@@ -9104,7 +9113,7 @@ mod gate {
                         stream,
                         GateUpSwiglu {
                             ty,
-                            w: [&w[0], &w[up]],
+                            w: [&w[0], &w[1]],
                             rows_per_expert: rows,
                             act: &x,
                             route: &route,

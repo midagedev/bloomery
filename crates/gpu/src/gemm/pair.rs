@@ -22,14 +22,14 @@
 use super::act32::{quant32_lane, quant32_store};
 use super::grouped::{B_COL_W, GEMM_NT, GemmLaunch, GemmStack, scale_off};
 use super::pair_walk::{
-    Cells, Cut, PAIR_COLS, PAIR_MEAN_COLS, PAIR_ROWS, PAIR_THREADS, PAIR_THREADS_U32, PairSteps,
-    VOTE_WORDS, offsets_fit, table_counts, walks,
+    Cells, Cut, PAIR_COLS, PAIR_ROWS, PAIR_THREADS, PAIR_THREADS_U32, PairSteps, VOTE_WORDS,
+    offsets_fit, pair_mean_cols, table_counts, walks,
 };
 use super::route::tile_pair;
 use super::wide::{Rows, land_row, ntile, read_rows};
 use super::wide_rows::{
-    A_ROW_W, Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q1_0, Q2k, Q3k, Q4k, Q5k, Q6k,
-    Sum, WideRow,
+    A_ROW_W, Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q1_0, Q2k, Q3k, Q6k, Sum,
+    WideRow,
 };
 use super::{
     Gemm32Kernels, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmWeight,
@@ -216,8 +216,14 @@ impl<R: WideRow> PairSteps for Place<'_, R> {
         let u = self.unit();
         // Read whatever the thread's row and column, so that the raw words have one value a step: a branch round the
         // loads gives each of their registers a second, the zeros of a thread that reads nothing, and a lane short of
-        // registers keeps both in local memory and waits for the loads ahead of the barrier to do it.
-        let raw = [R::load(self.w, x, hh, u), R::load(self.w, x, hh, u + 1)];
+        // registers keeps both in local memory and waits for the loads ahead of the barrier to do it. Two types take
+        // less time with the branch all the same: on an RTX 5090 IQ3_S's launch 0.87 of it and Q3_K's 0.91, where
+        // IQ2_S's takes 1.08 and IQ4_XS's 1.11 (`gate_gemm --bench-arm gate_up_pair_<type>_<columns>`).
+        let raw = if !R::PAIR_BRANCH || self.row_live {
+            [R::load(self.w, x, hh, u), R::load(self.w, x, hh, u + 1)]
+        } else {
+            [[0; 8]; 2]
+        };
         let odd = matches!(R::SUM, Sum::Odd);
         let sums = if odd && self.cut.col_live && self.tid & 3 == 1 {
             // SAFETY: groups 4h .. 4h + 3 of the column, 16 bytes at a multiple of four words.
@@ -663,6 +669,12 @@ macro_rules! pair_entries {
                             )?;
                         }
                     )*
+                    ty => {
+                        return Err(GpuError::shape(
+                            "PairKernels::launch",
+                            format!("no fused launch of {ty:?}"),
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -673,8 +685,6 @@ macro_rules! pair_entries {
 pair_entries! {
     gate_up_q2k_pair, prepare_gate_up_q2k_pair: Q2k, 84, Q2K;
     gate_up_q3k_pair, prepare_gate_up_q3k_pair: Q3k, 110, Q3K;
-    gate_up_q4k_pair, prepare_gate_up_q4k_pair: Q4k, 144, Q4K;
-    gate_up_q5k_pair, prepare_gate_up_q5k_pair: Q5k, 176, Q5K;
     gate_up_q6k_pair, prepare_gate_up_q6k_pair: Q6k, 210, Q6K;
     gate_up_iq2xxs_pair, prepare_gate_up_iq2xxs_pair: Iq2Xxs, 66, Iq2Xxs;
     gate_up_iq2xs_pair, prepare_gate_up_iq2xs_pair: Iq2Xs, 74, Iq2Xs;
@@ -739,6 +749,8 @@ fn no_pairs(
 ) -> Option<&'static str> {
     if ty[0] != ty[1] {
         Some("the gate and the up are of two types")
+    } else if pair_mean_cols(ty[0]).is_none() {
+        Some("the type's single tiles take less time")
     } else if words.iter().any(|&w| !offsets_fit(w)) {
         Some("a stack is past a 32-bit byte offset")
     } else if all {
@@ -790,7 +802,7 @@ impl GemmKernels {
         let pairs = self.takes_pairs(
             WHAT,
             ("fused launch", none),
-            (PAIR_MEAN_COLS, n_slots, a.picks),
+            (pair_mean_cols(a.ty[0]), n_slots, a.picks),
         )?;
         if let (true, Some((sel, n_card))) = (pairs, card) {
             let (blocks, steps) =
