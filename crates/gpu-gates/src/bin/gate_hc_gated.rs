@@ -109,8 +109,10 @@
 //! rule on those values; the down and up within the BF16 operand bands
 //! (`check_mma`), the inject rows in the down's product
 //! (`hc_gated_down_mma_4`, dots `[m][324]` of each part of the rows'
-//! values, `down_parts` of them summed in order) within the same band, as
-//! one whole product's are, and its weights within the F32 band plus that bound through `2·σ(·/4)`, a
+//! values, `down_parts` of them summed in order) within the same band, the
+//! sums themselves within the tensor cores' own loss over their steps
+//! (`check_mma_sums`), as one whole product's are within its longer one, and
+//! the inject's weights within the F32 band plus that bound through `2·σ(·/4)`, a
 //! subnormal column's down dots the sum of the parts' F32 tiles over its
 //! widened `xn`, bit for bit,
 //! and in a range fixture each cell the MMA product when its row and column
@@ -135,7 +137,9 @@ mod gate {
     use bloomery_gpu::q8f32::{GemvOut, Q8_0GemvMcolArgs, Q8F32Kernels};
     use bloomery_gpu::weights::q8_0_planes;
     use bloomery_gpu::{DeviceTensor, Fault, FaultSite, Gpu, GpuError, LAYER_NONE};
-    use bloomery_gpu_gates::rounding::{U_BF16, bf16_dot_rel, bf16_round, check_mma, q8_32_rel};
+    use bloomery_gpu_gates::rounding::{
+        U_BF16, bf16_dot_rel, bf16_round, check_mma, check_mma_sums, q8_32_rel,
+    };
     use bloomery_gpu_gates::{
         GateError, activations, bits_equal, max_rel_err, max_ulps, no_local_depot, verdict,
     };
@@ -2584,13 +2588,16 @@ mod gate {
                 .collect();
             ok &= check_mma("hc_inject", (&o.inj, &o.xn, WIDE), &inject);
 
-            // The parts' order is a property of the rows, not of the band: a sum
-            // of K products lies within gamma(K) of the exact dot in any order
-            // (`bf16_dot_rel`), so eight products of K/8 and seven additions keep
-            // the band one product of K has, which the whole product shows here.
+            // `check_mma`'s band is the operands' rounding to BF16, and both of the
+            // down's are BF16 values already: a part read twice or kept as BF16
+            // hides in it. The sums themselves lie within the tensor cores' own
+            // loss step by step, an eighth of the whole product's in eight parts.
             // ATTRIBUTION(2027-01-01): `down_parts` cuts the down's rows; the dots'
-            // last bits move, no band does.
+            // last bits move, and no band moves with them.
             let parts = down_parts(c.geo);
+            let inject16: Vec<Vec<f32>> = inject.iter().map(|r| bf16_rounded(r)).collect();
+            ok &= check_mma_sums("hc_down", (&o.down, &o.xn, WIDE), &down, parts);
+            ok &= check_mma_sums("hc_inject", (&o.inj, &o.xn, WIDE), &inject16, parts);
             let whole = down_dots(c, &mut w, &site.weights(true), m, 1)?;
             let whole = part_sum(&whole);
             let of_down: Vec<f32> = whole
@@ -2606,7 +2613,7 @@ mod gate {
                 "wide[down_parts] m={m} parts={parts} the row is cut={cut} {}",
                 verdict(cut)
             );
-            ok &= check_mma("hc_down_whole", (&of_down, &o.xn, WIDE), &down);
+            ok &= check_mma_sums("hc_down_whole", (&of_down, &o.xn, WIDE), &down, 1);
 
             // Past one tile of columns: the parts' grids lie one after another, and
             // a column's dots are its own in whichever tile and part they stand.
