@@ -1818,7 +1818,7 @@ files), the technical notes at 65,536 (both files read there; the perplexity rat
 
 Unset, Qwen3.8-27B runs `fp4` where it can too, and keeps `file` for the reasons Glimmer does, in the same words, plus two of
 its own: prompt units of fewer than 128 rows (`-ub 64`: `pass_weights_why=short-units`), and a dense Qwen3.5 to Qwen3.8 file
-of another size, which no one has scored (`unscored-model`). Where the card lacks the room, `fp4` gives way first
+that is not Qwen3.8-27B by its size and its `general.basename`, which no one has scored (`unscored-model`). Where the card lacks the room, `fp4` gives way first
 (`no-room`), before a draft nobody asked for and before the context. In this family `fp4` goes by where the prompt ends. A
 prompt that ends at or before position 16,384 reads every low-bit matrix as NVFP4. A longer one reads the delta layers' matrices
 and the attention's k and v at the file's values, in all its units, because their rounding adds up over a long prompt: with
@@ -1836,7 +1836,8 @@ An earlier read of six documents of 65,536 ids stood higher, at 0.0127 ± 0.0024
 other low-bit files are not scored.
 
 The server tells the model where each prompt ends, so a prompt cut into parts, at a checkpoint or for another slot's turn,
-leaves the cache the uncut prompt leaves. A conversation that grows past position 16,384 is the last row of the table: the turns
+leaves the cache the uncut prompt leaves. A new turn of fewer than 128 ids is read at the file's values, so a conversation's
+cache can differ a little from the one the same text sent at once leaves. A conversation that grows past position 16,384 is the last row of the table: the turns
 before it were read with every matrix rounded, their cache stays as it is, and the next turns read the longer form. Its answer
 can then differ from that of the same conversation sent at once to an empty slot. Set `BLOOMERY_PASS_WEIGHTS=file` where the two
 must agree.

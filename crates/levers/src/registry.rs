@@ -1188,7 +1188,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               many of a proposal's ids a pass verifies. `cost` \
               (unset) puts the draft behind the width chooser (`runtime::width`): each window \
               verifies the width whose expected kept positions over its measured pass wall is \
-              highest, and none while no width beats the plain step by its margin. A \
+              highest, and none while no width beats the plain step by its margin. On a \
+              Qwen seat wholly on the card a request's first 20 windows run at the widest. A \
               single-sequence pass can cut a full proposal to a prefix. Batched MTP rounds \
               price all active slots together, choose proposal depths before drafting and \
               pack complete windows within the body's row bounds. Where a verify's rows are the \

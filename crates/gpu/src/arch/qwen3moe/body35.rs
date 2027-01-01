@@ -383,23 +383,30 @@ pub(super) fn twin_why_not(
     }
 }
 
-/// The trunk whose prompts were scored over the twins, its layers and its rows' width: Qwen3.8-27B's. An unset
-/// `BLOOMERY_PASS_WEIGHTS` leaves any other at the file's values.
+/// The trunk whose prompts were scored over the twins, its layers and its rows' width: Qwen3.8-27B's. Qwen3.5-27B and
+/// Qwen3.6-27B have the same shape and were not scored, so the file's name decides too ([`scored`]).
 const SCORED: (usize, usize) = (64, 5_120);
+
+/// Whether the prompts of a model of this trunk were scored over the twins: [`SCORED`]'s shape, in a file whose
+/// `general.basename`, or `general.name` where it has none, says Qwen3.8. An unset `BLOOMERY_PASS_WEIGHTS` leaves any
+/// other, a file that names no model included, at the file's values.
+fn scored(trunk: (usize, usize), name: Option<&str>) -> bool {
+    trunk == SCORED && name.is_some_and(|n| n.to_ascii_lowercase().contains("qwen3.8"))
+}
 
 /// What keeps an unset `BLOOMERY_PASS_WEIGHTS` of a whole load of `plans` from NVFP4, one word, `None` where nothing
 /// does: what the load lacks ([`twin_why_not`]), a site of a type finer than a prompt was scored at (`finer`), a card with
-/// no memory of its own (`integrated`), on which no twin was timed, and a trunk no prompt was scored on ([`SCORED`]).
+/// no memory of its own (`integrated`), on which no twin was timed, and a model no prompt was scored on ([`scored`]).
 fn unset_held(
     lacks: Option<(&'static str, &'static str)>,
     finer: bool,
     integrated: bool,
-    trunk: (usize, usize),
+    scored: bool,
 ) -> Option<&'static str> {
     (lacks.map(|(word, _)| word))
         .or(finer.then_some("fine-type"))
         .or(integrated.then_some("integrated-card"))
-        .or((trunk != SCORED).then_some("unscored-model"))
+        .or((!scored).then_some("unscored-model"))
 }
 
 /// The arena forms of a load of `plans` under `weights`: under [`PassWeights::Fp4`] each unit's rows
@@ -2919,7 +2926,13 @@ impl GpuModel<Body35> {
         let finer = finer_site(&pre.plans, |name| file.find(name).map(|(_, t)| t.ty));
         // Asked of the driver only for a file that could run it.
         let integrated = lacks.is_none() && crate::device_integrated(0)?;
-        let own = unset_held(lacks, finer, integrated, (pre.plans.len(), pre.d.hidden));
+        let text = |key: &str| match file.value(key) {
+            Some(gguf::Value::String(s)) => Some(s.as_str()),
+            _ => None,
+        };
+        let name = text("general.basename").or_else(|| text("general.name"));
+        let known = scored((pre.plans.len(), pre.d.hidden), name);
+        let own = unset_held(lacks, finer, integrated, known);
         Ok(PassWeights::settle(None, own.or(held)))
     }
 
@@ -3849,7 +3862,8 @@ mod tests {
     use super::{
         DeltaPlan, FfnRoute, Flash, GqaKind, Kind35, LayerPlan, PrefillPath, PrefillPlan,
         PrefillStep, SCORED, TWIN_ALL_TO, TWIN_ROWS, WIDE_FROM, checkpoint_lens, finer_site,
-        late_sites, least_unit, placed_split, prompt_end, reads_all, unset_held, whole_origin,
+        late_sites, least_unit, placed_split, prompt_end, reads_all, scored, unset_held,
+        whole_origin,
     };
     use crate::checkpoint::{point_bytes, price};
     use crate::folder::{Folder, Model};
@@ -3958,28 +3972,31 @@ mod tests {
         }
     }
 
-    /// An unset word is held off by the first of what the load lacks, a finer type, an integrated card and a trunk no
-    /// prompt was scored on, and by nothing on the scored trunk.
+    /// An unset word is held off by the first of what the load lacks, a finer type, an integrated card and a model no
+    /// prompt was scored on, and by nothing on the scored one.
     #[test]
     fn an_unset_word_is_held_by_its_first_reason() {
         let lacks = Some(("dense-type", "in words"));
-        let small = (32, 2_560);
-        for (lacks, finer, integrated, trunk, held) in [
-            (None, false, false, SCORED, None),
-            (None, false, false, small, Some("unscored-model")),
-            (
-                None,
-                false,
-                false,
-                (SCORED.0, small.1),
-                Some("unscored-model"),
-            ),
-            (None, false, true, small, Some("integrated-card")),
-            (None, true, true, small, Some("fine-type")),
-            (lacks, true, true, small, Some("dense-type")),
+        for (lacks, finer, integrated, scored, held) in [
+            (None, false, false, true, None),
+            (None, false, false, false, Some("unscored-model")),
+            (None, false, true, false, Some("integrated-card")),
+            (None, true, true, false, Some("fine-type")),
+            (lacks, true, true, false, Some("dense-type")),
         ] {
-            assert_eq!(unset_held(lacks, finer, integrated, trunk), held);
+            assert_eq!(unset_held(lacks, finer, integrated, scored), held);
         }
+    }
+
+    /// Only Qwen3.8-27B was scored: another shape is not it, nor Qwen3.6-27B, whose shape is the same, nor a file that
+    /// names no model. Mutant: the name not asked.
+    #[test]
+    fn a_model_of_the_scored_shape_is_scored_by_its_name() {
+        assert!(scored(SCORED, Some("Qwen3.8-27B")));
+        assert!(scored(SCORED, Some("qwen3.8 27b gsq-rco")));
+        assert!(!scored(SCORED, Some("Qwen3.6-27B")));
+        assert!(!scored(SCORED, None));
+        assert!(!scored((SCORED.0, 2_560), Some("Qwen3.8-9B")));
     }
 
     fn ffn(l: usize) -> FfnPlan {

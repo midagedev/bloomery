@@ -1634,7 +1634,10 @@ impl<B: Body3> Seat for Q3<B> {
     /// prefill and a step ([`bind::prefill_then_step`]): the wide walk's row
     /// is not the step's.
     fn prefill_row(&mut self, ids: &[u32], row: Option<&mut [f32]>) -> Result<u32, GateError> {
-        self.prompt_ends(self.pos() + ids.len())?;
+        // One id is a step, which takes no told end: it would stay for the next prompt.
+        if ids.len() > 1 {
+            self.prompt_ends(self.pos() + ids.len())?;
+        }
         let was = <B as Body3>::set_marks(self.s.model_mut(), false)?;
         let r = if ids.len() < 2 || ids.len() >= GEMM_FROM || self.draft.rows() > 1 {
             bind::prefill_then_step(self, ids, row)
@@ -2033,7 +2036,10 @@ impl Seat for Q35Mtp {
 
     /// Answer positions take no checkpoints. The prompt calls keep theirs.
     fn prefill_row(&mut self, ids: &[u32], row: Option<&mut [f32]>) -> Result<u32, GateError> {
-        self.prompt_ends(self.pos() + ids.len())?;
+        // One id is a step, which takes no told end: it would stay for the next prompt.
+        if ids.len() > 1 {
+            self.prompt_ends(self.pos() + ids.len())?;
+        }
         let was = {
             let (_, _, body) = self.s.model_mut().body_parts(NAME)?;
             let was = body.takes_checkpoints();
