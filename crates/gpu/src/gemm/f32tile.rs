@@ -140,6 +140,16 @@ pub(crate) trait TileRows: Copy {
     /// shared memory, 16-byte aligned, that this thread alone writes and no
     /// warp reads before that barrier.
     unsafe fn stage(self, dst: *mut f32, at: usize);
+
+    /// Where row `line`'s `k` values start, in the offsets [`Self::stage`] and
+    /// `MmaRows::fetch` take: the rows back to back. Rows that lie farther
+    /// apart than the tile's K, or in another order, give their own start; the
+    /// exact tile ([`f32_tile_at`]) and the MMA tile ([`bf16_mma_tile`]) ask
+    /// for it once a row line, the narrow and the column tiles do not.
+    #[inline(always)]
+    fn line_at(self, line: usize, k: usize) -> usize {
+        line * k
+    }
 }
 
 /// An F32 weight's values, copied as they are.
@@ -370,12 +380,12 @@ unsafe fn f32_tile_at<W: TileRows, X: TileRows, const RT: usize, const MARKED: b
                 let line = copy / LINE_COPIES;
                 let piece = 4 * (copy % LINE_COPIES);
                 if line < staged_rows {
-                    let w_off = (row0 + line).min(rows - 1) * kk + piece;
+                    let w_off = w.line_at((row0 + line).min(rows - 1), kk) + piece;
                     // SAFETY: the copies partition the checked tile's aligned
                     // weight pieces; no warp reads them until the wait/barrier.
                     unsafe { w.stage(dst.add(line * LINE + piece), w_off + s * LINE) };
                 }
-                let x_off = (c0 + line).min(n - 1) * kk + piece;
+                let x_off = x.line_at((c0 + line).min(n - 1), kk) + piece;
                 // SAFETY: x_off selects a live column's piece of four values
                 // and the destination is this thread's disjoint aligned piece
                 // of the stage; no warp reads it until the wait/barrier.
@@ -542,6 +552,18 @@ pub(crate) trait MmaRows: TileRows {
     /// its columns; for a BF16 weight, half an activation's bytes a value,
     /// eight tiles balance the two on GB10's 96 resident blocks.
     const GROUP: usize = 8;
+
+    /// Whether the tile makes no products for the 16-row fragments past the
+    /// last row, whose cells nothing stores. A weight whose last row tile is
+    /// mostly empty sets it; the others keep the steps free of the branch.
+    const SKIPS_DEAD: bool = false;
+
+    /// The tile this block covers, in [`mma_tile_origin`]'s order: the
+    /// block's index, unless the launch runs the grid of tiles several times.
+    #[inline(always)]
+    fn tile(self) -> usize {
+        thread::blockIdx_x() as usize
+    }
 
     /// Rows one thread sums in a pass of [`MmaTile::replay`], 1 or 2. Fewer
     /// rows hold fewer registers beside the tile's and take more passes; a
@@ -719,9 +741,9 @@ pub(crate) unsafe fn land_values(v: [f32; 8], dst: *mut u32) -> bool {
     clippy::question_mark,
     reason = "the let-else of bf16_mma_tile's raster, where a `?` moves the PTX"
 )]
-pub(crate) fn mma_tile_origin<W: MmaRows>(rows: usize, n: usize) -> Option<(usize, usize)> {
+pub(crate) fn mma_tile_origin<W: MmaRows>(w: W, rows: usize, n: usize) -> Option<(usize, usize)> {
     let row_blocks = rows.div_ceil(MMA_ROWS);
-    let block = thread::blockIdx_x() as usize;
+    let block = w.tile();
     let Some((col_tile, row_tile)) = raster32(block, row_blocks, n.div_ceil(MMA_COLS), W::GROUP)
     else {
         return None;
@@ -743,6 +765,14 @@ pub(crate) trait MmaCols: Copy {
 
     /// The columns the exact owner replays.
     fn exact(&self) -> Self::Exact;
+
+    /// Where column `c`'s `k` values start, in the offsets [`Self::fetch`]
+    /// takes: [`TileRows::line_at`]'s rule over the columns, as
+    /// [`bf16_mma_tile`] asks it.
+    #[inline(always)]
+    fn col_at(self, c: usize, k: usize) -> usize {
+        c * k
+    }
 
     /// Whether column `c` holds a value [`mma_fits`] refuses, known before
     /// any piece is staged; false when [`Self::land`] checks each piece.
@@ -1328,9 +1358,10 @@ impl MmaTile {
 /// One 16-unit step of a published stage's products into a warp's 64 by 32
 /// accumulators `acc` ([`bf16_mma_tile`]'s): `stage` the stage's shared
 /// address, `(s, step)` the stage and step, the warp's origin `(wr, wc)` in
-/// the tile, the lanes' ldmatrix pieces and a scaled step's scale words.
+/// the tile, the lanes' ldmatrix pieces, a scaled step's scale words, and
+/// `live`, the warp's row fragments with a live row ([`MmaRows::SKIPS_DEAD`]).
 macro_rules! mma_step {
-    ($W:ty, $acc:ident, $stage:expr, ($s:expr, $step:expr), ($wr:expr, $wc:expr), ($a_lane:expr, $b_lane:expr), ($sa:expr, $sb:expr)) => {{
+    ($W:ty, $acc:ident, $live:expr, $stage:expr, ($s:expr, $step:expr), ($wr:expr, $wc:expr), ($a_lane:expr, $b_lane:expr), ($sa:expr, $sb:expr)) => {{
         let half = 8 * $step;
         // A scaled step's block, 2s + step, is this byte of the pair's words.
         let shift = (8 * (2 * ($s % 2) + $step)) as u32;
@@ -1346,6 +1377,9 @@ macro_rules! mma_step {
         }
         for mi in 0..4 {
             thread::__unroll_config::<0>();
+            if <$W>::SKIPS_DEAD && mi >= $live {
+                continue; // warp-uniform: no cell of the fragment is stored
+            }
             let at = ($wr + 16 * mi) * MMA_LINE_WORDS + ($a_lane ^ half);
             // SAFETY: as above, in the stage's row lines.
             let a = unsafe { ldmatrix_x4_shared_u32($stage + (4 * at) as u32) };
@@ -1427,7 +1461,8 @@ unsafe fn mma_scale_words<W: MmaRows, X: MmaCols>(
 ///
 /// All 256 threads call converged. Rows and n are positive, K (in units) is a
 /// positive multiple of 64, x holds n aligned K-unit columns and w holds
-/// rows*K units ([`MmaRows::fetch`]'s bound). The grid covers 128 by 128
+/// rows*K units ([`MmaRows::fetch`]'s bound), each line from its
+/// [`TileRows::line_at`] or [`MmaCols::col_at`]. The grid covers 128 by 128
 /// output tiles. sh holds STAGES*STAGE_FLOATS aligned shared values.
 #[inline(always)]
 #[allow(
@@ -1447,7 +1482,7 @@ pub(crate) unsafe fn bf16_mma_tile<W: MmaRows, X: MmaCols>(
     sh: *mut f32,
 ) -> Option<MmaTile> {
     let (rows, kk, n) = (rows as usize, k as usize, n as usize);
-    let Some((row0, col0)) = mma_tile_origin::<W>(rows, n) else {
+    let Some((row0, col0)) = mma_tile_origin(w, rows, n) else {
         return None;
     };
     const { assert!(W::SCALED == X::SCALED) };
@@ -1468,14 +1503,19 @@ pub(crate) unsafe fn bf16_mma_tile<W: MmaRows, X: MmaCols>(
     let slot = tid % MMA_PIECES;
     let line = tid / MMA_PIECES;
     let w_src = [
-        (row0 + line).min(rows - 1) * kk + 8 * slot,
-        (row0 + line + MMA_PASS_LINES).min(rows - 1) * kk + 8 * slot,
+        w.line_at((row0 + line).min(rows - 1), kk) + 8 * slot,
+        w.line_at((row0 + line + MMA_PASS_LINES).min(rows - 1), kk) + 8 * slot,
     ];
     let cols = [
         (col0 + line).min(n - 1),
         (col0 + line + MMA_PASS_LINES).min(n - 1),
     ];
-    let x_src = [cols[0] * kk + 8 * slot, cols[1] * kk + 8 * slot];
+    let x_src = [
+        x.col_at(cols[0], kk) + 8 * slot,
+        x.col_at(cols[1], kk) + 8 * slot,
+    ];
+    // Row fragments of this warp that hold a live row (warp-uniform).
+    let live = rows.saturating_sub(row0 + wr).div_ceil(16);
     let w_dst = [
         mma_piece_at(line, slot),
         mma_piece_at(line + MMA_PASS_LINES, slot),
@@ -1558,7 +1598,7 @@ pub(crate) unsafe fn bf16_mma_tile<W: MmaRows, X: MmaCols>(
                     // SAFETY: commits this pass's copies as one group, empty near the end.
                     unsafe { cp_async_commit_group() };
                 }
-                mma_step!(W, acc, stage, (s, step), (wr, wc), (a_lane, b_lane), (sa, sb));
+                mma_step!(W, acc, live, stage, (s, step), (wr, wc), (a_lane, b_lane), (sa, sb));
                 if step == 1 {
                     for i in 0..2 {
                         thread::__unroll_config::<0>();

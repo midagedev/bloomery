@@ -47,6 +47,11 @@
 //!   (`runtime::hc_gated::MixForm`). The `_warm` rows read one weight copy over and over, out of L2: what a mix costs
 //!   without the way from memory. A `kcal hcmix` row gives the µs a mix and a pass that `ahead` saves.
 //!
+//! - `hcwide_fnext_m<m>`: one wide mix, norm to up, of Qwen3.8-Flash-Next (BF16, 2,560, rank 320) over a prompt's units:
+//!   4,096 columns, a 39k prompt's 2,107 and its tail of 17. `whole` is the down's rows in one product, `parts` cut as the
+//!   engine cuts them (`bloomery_gpu::hc_gated::down_parts`): the difference is the down's and its glue's, the three other
+//!   launches are the same. The two sum the down in another order, so the second is held to [`HCWIDE_BAND`] of the first.
+//!
 //! - `qsascore_n<n>`: the selection of a prompt chunk of 152 rows behind `n` cache rows over a cache of 131,072, four heads
 //!   and 512 pools kept (Qwen3.8-Flash-Next's): the score pass over every pool of the cache (`grid`,
 //!   `QsaKernels::enqueue_select`) against the heads in a launch of their own and the score pass over the live pools
@@ -92,7 +97,8 @@ mod picks {
         GemmRoute, Q8_0pEntry,
     };
     use bloomery_gpu::hc_gated::{
-        Before, HcGatedKernels, HcMatrix, HcScratch, MixArgs, STREAMS, SiteWeights,
+        Before, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels, HcWideScratch, MixArgs,
+        STREAMS, SiteWeights, Streams, WideMixArgs, down_parts,
     };
     use bloomery_gpu::hc_narrow::{HcNarrowKernels, HcPairs};
     use bloomery_gpu::kquant::{Act, GateUpAct, SelDown};
@@ -539,7 +545,7 @@ mod picks {
             "moe"
         } else if cfg.family == "densecols" {
             "dense"
-        } else if cfg.family == "hcmix" {
+        } else if cfg.family == "hcmix" || cfg.family == "hcwide" {
             "mix"
         } else if cfg.family == "qsascore" {
             "score"
@@ -2333,6 +2339,124 @@ mod picks {
         Ok(())
     }
 
+    /// Columns of a 39k prompt's units.
+    const WIDE_MIX_COLS: [usize; 3] = [4096, 2107, 17];
+    /// How far `hcwide`'s two orders may lie apart, the rms of the distance over the rms of the values. Two sums of the same
+    /// products differ by a few of f32's ulps, far under one of BF16's, so a bottleneck value rounds to the other of two
+    /// BF16 neighbours, 2^-8 apart, in under one case of a hundred: 2^-8 · sqrt(1/100) bounds its rms, and the gate's slope
+    /// (at most 1) passes it on.
+    const HCWIDE_BAND: f64 = 4e-4;
+
+    fn hcwide(gpu: &Gpu, o: &Opts, g32: &Gemm32Kernels) -> Result<(), GateError> {
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let label = |m: usize| format!("hcwide_fnext_m{m}");
+        let most = WIDE_MIX_COLS
+            .into_iter()
+            .filter(|&m| o.keeps(&label(m)))
+            .max();
+        let Some(most) = most else {
+            return Ok(());
+        };
+        let (rank, hidden) = (320usize, 2560usize);
+        let wide = STREAMS * hidden;
+        let geo = Geometry::new(STREAMS as u32, rank as u32, hidden as u32)
+            .map_err(|e| format!("bench_picks: hcwide: {e}"))?;
+        let (hcw, gemm) = (
+            HcWideKernels::load(gpu.context())?,
+            GemmKernels::load(gpu.context())?,
+        );
+        let q8f32 = Q8F32Kernels::load(gpu.context(), gpu.fault_word())?;
+        if !bloomery_gpu::dense_mma(gpu.context())? {
+            println!("kcal skip label=hcwide reason=no-dense-tensor-cores");
+            return Ok(());
+        }
+        let (down, up) = (
+            MixWords::new(false, rank, wide, 1),
+            MixWords::new(false, wide, rank, 7),
+        );
+        let inject: Vec<f32> = (mix_noise(STREAMS * wide, 13).iter())
+            .map(|v| v * 0.02)
+            .collect();
+        let bytes = (4 * rank * wide + 4 * inject.len()) as u64;
+        let sites = (0..copies(bytes))
+            .map(|_| {
+                Ok(MixSite {
+                    down: down.upload(stream, rank, wide)?,
+                    up: up.upload(stream, wide, rank)?,
+                    inject: DeviceTensor::upload(stream, &inject, STREAMS, wide)?,
+                })
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let gains: Vec<f32> = mix_noise(wide, 3).iter().map(|v| 1.0 + 0.1 * v).collect();
+        let gamma = DeviceBuffer::from_host(stream, &gains)?;
+        // One scratch for both arms: a mix writes every word it reads there.
+        let scratch = RefCell::new(HcWideScratch::new(stream, geo, most, true)?);
+        let starts: Vec<u16> = (mix_noise(most * wide, 23).iter())
+            .map(|v| (v.to_bits() >> 16) as u16)
+            .collect();
+        for m in WIDE_MIX_COLS {
+            let label = label(m);
+            if !o.keeps(&label) {
+                continue;
+            }
+            let mut route = GemmRoute::new(stream, m, 1)?;
+            gemm.enqueue_route_dense(stream, m, &mut route, sink)?;
+            let res = RefCell::new(DeviceBuffer::from_host(stream, &starts[..m * wide])?);
+            let (hcw, q8f32, route, res) = (&hcw, &q8f32, &route, &res);
+            let (sites, gamma, scratch) = (&sites, &gamma, &scratch);
+            let arm = |name: &'static str, parts: usize| {
+                let enq: Enq<'_> = Box::new(move |s, n, y| {
+                    let site = &sites[n % sites.len()];
+                    hcw.enqueue_mix_parts(
+                        s,
+                        parts,
+                        WideMixArgs {
+                            res: Streams::Bf16(&mut res.borrow_mut()),
+                            before: Before::Plain,
+                            w: SiteWeights {
+                                gamma,
+                                down: site.down.of(),
+                                up: site.up.of(),
+                                inject: Some(&site.inject),
+                            },
+                            eps: 1e-6,
+                            m,
+                            fault: sink,
+                            scratch: &mut scratch.borrow_mut(),
+                            gemm: g32,
+                            q8f32,
+                            dense: route,
+                            mixed: y,
+                            out: None,
+                        },
+                    )
+                });
+                Cand::new(name, Layout::Col, enq)
+            };
+            let mut cands = [arm("whole", 1), arm("parts", down_parts(geo))];
+            cands[1].within = Some(HCWIDE_BAND);
+            let cfg = Cfg {
+                label,
+                family: "hcwide",
+                fields: format!("model=fnext rank={rank} hidden={hidden} type=bf16"),
+                rows: hidden,
+                m,
+                copies: sites.len(),
+                bytes,
+                rule: "parts",
+            };
+            let us = run_cfg_with(gpu, o, &cfg, &cands, None)?;
+            let [whole, parts] = us[..] else {
+                continue;
+            };
+            println!(
+                "kcal hcwide model=fnext m={m} whole_us={whole:.2} parts_us={parts:.2} parts_saved_us={:.2}",
+                whole - parts
+            );
+        }
+        Ok(())
+    }
+
     const SCAN_ROWS: usize = 248_320;
     const SCAN_MS: [usize; 2] = [1, 3];
     const SCAN: [&str; 2] = ["scan_m1", "scan_m3"];
@@ -2727,6 +2851,7 @@ mod picks {
         beside(&gpu, &o)?;
         ffncols(&gpu, &o)?;
         hcmix(&gpu, &o)?;
+        hcwide(&gpu, &o, &g32)?;
         headscan(&gpu, &o)?;
         qsascore(&gpu, &o)?;
         placemap(&gpu, &o, &g32)?;
