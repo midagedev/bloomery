@@ -387,11 +387,17 @@ pub(super) fn twin_why_not(
 /// Qwen3.6-27B have the same shape and were not scored, so the file's name decides too ([`scored`]).
 const SCORED: (usize, usize) = (64, 5_120);
 
-/// Whether the prompts of a model of this trunk were scored over the twins: [`SCORED`]'s shape, in a file whose
-/// `general.basename`, or `general.name` where it has none, says Qwen3.8. An unset `BLOOMERY_PASS_WEIGHTS` leaves any
-/// other, a file that names no model included, at the file's values.
-fn scored(trunk: (usize, usize), name: Option<&str>) -> bool {
-    trunk == SCORED && name.is_some_and(|n| n.to_ascii_lowercase().contains("qwen3.8"))
+/// The `general.file_type` words of the files of that trunk whose prompts keep their answers over the twins: the
+/// GSQ-RCO files IQ3_S and IQ3_XXS (both 26) and IQ2_S (23). IQ2_XS (19) does not: its perplexity rises 1.6 %.
+const SCORED_FILES: [u32; 2] = [23, 26];
+
+/// Whether the prompts of a model of this trunk were scored over the twins and held: [`SCORED`]'s shape, in a file whose
+/// `general.basename`, or `general.name` where it has none, says Qwen3.8 and whose type is one of [`SCORED_FILES`]. An
+/// unset `BLOOMERY_PASS_WEIGHTS` leaves any other, a file that does not say included, at the file's values.
+fn scored(trunk: (usize, usize), name: Option<&str>, file_type: Option<u32>) -> bool {
+    trunk == SCORED
+        && name.is_some_and(|n| n.to_ascii_lowercase().contains("qwen3.8"))
+        && file_type.is_some_and(|t| SCORED_FILES.contains(&t))
 }
 
 /// What keeps an unset `BLOOMERY_PASS_WEIGHTS` of a whole load of `plans` from NVFP4, one word, `None` where nothing
@@ -2931,7 +2937,11 @@ impl GpuModel<Body35> {
             _ => None,
         };
         let name = text("general.basename").or_else(|| text("general.name"));
-        let known = scored((pre.plans.len(), pre.d.hidden), name);
+        let file_type = match file.value("general.file_type") {
+            Some(&gguf::Value::U32(t)) => Some(t),
+            _ => None,
+        };
+        let known = scored((pre.plans.len(), pre.d.hidden), name, file_type);
         let own = unset_held(lacks, finer, integrated, known);
         Ok(PassWeights::settle(None, own.or(held)))
     }
@@ -3989,14 +3999,19 @@ mod tests {
     }
 
     /// Only Qwen3.8-27B was scored: another shape is not it, nor Qwen3.6-27B, whose shape is the same, nor a file that
-    /// names no model. Mutant: the name not asked.
+    /// names no model; and of its files, the one whose perplexity rose is not taken, nor one that does not say its type.
+    /// Mutants: the name not asked; the file's type not asked.
     #[test]
-    fn a_model_of_the_scored_shape_is_scored_by_its_name() {
-        assert!(scored(SCORED, Some("Qwen3.8-27B")));
-        assert!(scored(SCORED, Some("qwen3.8 27b gsq-rco")));
-        assert!(!scored(SCORED, Some("Qwen3.6-27B")));
-        assert!(!scored(SCORED, None));
-        assert!(!scored((SCORED.0, 2_560), Some("Qwen3.8-9B")));
+    fn a_model_of_the_scored_shape_is_scored_by_its_name_and_its_file() {
+        let name = Some("Qwen3.8-27B");
+        assert!(scored(SCORED, name, Some(26)));
+        assert!(scored(SCORED, name, Some(23)));
+        assert!(scored(SCORED, Some("qwen3.8 27b gsq-rco"), Some(26)));
+        assert!(!scored(SCORED, name, Some(19)));
+        assert!(!scored(SCORED, name, None));
+        assert!(!scored(SCORED, Some("Qwen3.6-27B"), Some(26)));
+        assert!(!scored(SCORED, None, Some(26)));
+        assert!(!scored((SCORED.0, 2_560), Some("Qwen3.8-9B"), Some(26)));
     }
 
     fn ffn(l: usize) -> FfnPlan {

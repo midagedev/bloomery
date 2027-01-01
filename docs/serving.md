@@ -1827,16 +1827,20 @@ files), the technical notes at 65,536 (both files read there; the perplexity rat
 
 Unset, Qwen3.8-27B runs `fp4` where it can too, and keeps `file` for the reasons Glimmer does, in the same words, plus two of
 its own: prompt units of fewer than 128 rows (`-ub 64`: `pass_weights_why=short-units`), and a dense Qwen3.5 to Qwen3.8 file
-that is not Qwen3.8-27B by its size and its `general.basename`, which no one has scored (`unscored-model`). Where the card lacks the room, `fp4` gives way first
-(`no-room`), before a draft nobody asked for and before the context. In this family `fp4` goes by where the prompt ends. A
+that is not one of Qwen3.8-27B's `GSQ-RCO` files `IQ3_S`, `IQ3_XXS` and `IQ2_S` by its size, its `general.basename` and its
+`general.file_type` (`unscored-model`). The fourth, `IQ2_XS`, was scored and did not hold (the table). Where the card lacks the
+room, `fp4` gives way first (`no-room`), before a draft nobody asked for and before the context. In this family `fp4` goes by where the prompt ends. A
 prompt that ends at or before position 16,384 reads every low-bit matrix as NVFP4. A longer one reads the delta layers' matrices
 and the attention's k and v at the file's values, in all its units, because their rounding adds up over a long prompt: with
-every matrix rounded the file below stands at 0.0223 ± 0.0043 and a perplexity ratio of 1.037 ± 0.009 at 65,536 ids. What the
-default costs, on the `GSQ-RCO IQ3_XXS` file and an RTX 5090 against `file`:
+every matrix rounded `IQ3_XXS` stands at 0.0223 ± 0.0043 and a perplexity ratio of 1.037 ± 0.009 at 65,536 ids. What `fp4`
+costs on an RTX 5090 against `file`, the `GSQ-RCO IQ3_XXS` file where the row names none:
 
 | prompt | documents | mean KL divergence, nat | worst group | perplexity ratio | same top token |
 |---|---|---|---|---|---|
 | 512 to 16,384 ids | 30 | 0.0104 ± 0.0010 | 0.0234 | 1.0029 ± 0.0026 | 95.9 % |
+| the same, `IQ3_S` | 30 | 0.0104 ± 0.0009 | 0.0174 | 1.0038 ± 0.0026 | 96.4 % |
+| the same, `IQ2_S` | 30 | 0.0094 ± 0.0007 | 0.0154 | 1.0091 ± 0.0026 | 95.8 % |
+| the same, `IQ2_XS`, which keeps `file` | 30 | 0.0154 ± 0.0018 | 0.0466 | 1.0157 ± 0.0041 | 96.0 % |
 | 65,536 ids, sent at once | 15 | 0.0064 ± 0.0010 | 0.0093 | 1.0025 ± 0.0026 | 97.7 % |
 | 65,536 ids, the first 16,384 read by an earlier turn | 15 | 0.0064 ± 0.0010 | 0.0098 | 1.0083 ± 0.0037 | 97.2 % |
 
