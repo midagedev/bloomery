@@ -720,6 +720,17 @@ pub enum Submit {
     Eager,
 }
 
+/// What a queued block's readback holds beside its ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockTail {
+    /// Nothing: no probabilities were asked for.
+    Ids,
+    /// The head's softmax of each id ([`Head::enqueue_p`]).
+    Probabilities,
+    /// A confidence head's word for each, read on the host ([`Head::tokens_conf`]).
+    Confidence,
+}
+
 /// The graphs [`DsparkBody::new`] captures.
 struct Graphs {
     /// The block pass of `m` rows at `m - 1`: the layers, the head and its
@@ -1433,7 +1444,34 @@ impl<L: DraftLayers> DsparkBody<L> {
         out: &mut [u32],
         p: &mut [f32],
     ) -> Result<usize, GpuError> {
-        self.propose_as_with(gpu, pos, last, width, out, p, Submit::Graph)
+        self.propose_as_under(gpu, pos, last, width, out, p, || Ok(()))
+    }
+
+    /// [`DsparkBody::propose_as`] with the caller's host work `under` the
+    /// block: called once, when every launch of the block is queued and
+    /// before its ids are waited for, so its time runs under the card's. It
+    /// finds the draft's context bound and leaves it bound. The block is read
+    /// whatever `under` returns; its error is the call's once the ids are
+    /// here.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the contract's propose_as arguments and the caller's work: 8 with self, where R8 asks a struct past 8"
+    )]
+    pub fn propose_as_under(
+        &mut self,
+        gpu: &Gpu,
+        pos: u32,
+        last: u32,
+        width: usize,
+        out: &mut [u32],
+        p: &mut [f32],
+        under: impl FnOnce() -> Result<(), GpuError>,
+    ) -> Result<usize, GpuError> {
+        let (h, tail) =
+            self.launch_block(gpu, (pos, last, width), (out.len(), p.len()), Submit::Graph)?;
+        let under = under();
+        self.read_block(gpu, (last, width), (h, tail), out, p)?;
+        under.map(|()| width)
     }
 
     /// [`DsparkBody::propose_as`], submitted as `submit` says.
@@ -1451,6 +1489,24 @@ impl<L: DraftLayers> DsparkBody<L> {
         p: &mut [f32],
         submit: Submit,
     ) -> Result<usize, GpuError> {
+        let (h, tail) = self.launch_block(gpu, (pos, last, width), (out.len(), p.len()), submit)?;
+        self.read_block(gpu, (last, width), (h, tail), out, p)?;
+        Ok(width)
+    }
+
+    /// The block after `last` at `pos` queued, its `width` ids' head with it,
+    /// for a proposal with room for `room` ids and probabilities (0 of the
+    /// second asks for none): the head's rows, and what
+    /// [`DsparkBody::read_block`] reads of them. Every refusal of
+    /// [`DsparkBody::propose_as`] but the ids' own is here, before the first
+    /// launch.
+    fn launch_block(
+        &mut self,
+        gpu: &Gpu,
+        (pos, last, width): (u32, u32, usize),
+        (ids_room, p_room): (usize, usize),
+        submit: Submit,
+    ) -> Result<(usize, BlockTail), GpuError> {
         self.positions.check_block(pos)?;
         let refuse = |detail: String| GpuError::shape(WHAT, detail);
         if width == 0 || width > self.shape.ids_per_block() {
@@ -1474,11 +1530,10 @@ impl<L: DraftLayers> DsparkBody<L> {
                 "a proposal of {width} ids from block row {first}; the head reads {h} rows"
             )));
         }
-        if out.len() < width || (!p.is_empty() && p.len() < width) {
+        let asked = p_room > 0;
+        if ids_room < width || (asked && p_room < width) {
             return Err(refuse(format!(
-                "{} ids and {} probabilities of room for a proposal of {width}",
-                out.len(),
-                p.len()
+                "{ids_room} ids and {p_room} probabilities of room for a proposal of {width}"
             )));
         }
         let n_target = self.shape.vocab.n_target();
@@ -1518,16 +1573,42 @@ impl<L: DraftLayers> DsparkBody<L> {
             }
             None => self.enqueue_block(gpu, m, self.rows)?,
         }
-        let asked = !p.is_empty();
-        let (ids, probs) = if asked && self.head.conf_on_host() {
-            let (ids, probs) = self.head.tokens_conf(s, h, last)?;
-            (ids, Some(probs))
-        } else if asked {
-            self.head.enqueue_p(gpu, h)?;
-            let (ids, probs) = self.head.tokens_p(s, h)?;
-            (ids, Some(probs))
-        } else {
-            (self.head.tokens(s, h)?, None)
+        Ok((
+            h,
+            match asked {
+                true if self.head.conf_on_host() => BlockTail::Confidence,
+                true => {
+                    self.head.enqueue_p(gpu, h)?;
+                    BlockTail::Probabilities
+                }
+                false => BlockTail::Ids,
+            },
+        ))
+    }
+
+    /// The block [`DsparkBody::launch_block`] queued read back: `width` ids
+    /// in the target's vocabulary to the front of `out`, and their
+    /// probabilities to the front of `p` where `tail` has them. Blocking.
+    fn read_block(
+        &self,
+        gpu: &Gpu,
+        (last, width): (u32, usize),
+        (h, tail): (usize, BlockTail),
+        out: &mut [u32],
+        p: &mut [f32],
+    ) -> Result<(), GpuError> {
+        let s = gpu.stream();
+        let first = self.shape.first_row();
+        let (ids, probs) = match tail {
+            BlockTail::Confidence => {
+                let (ids, probs) = self.head.tokens_conf(s, h, last)?;
+                (ids, Some(probs))
+            }
+            BlockTail::Probabilities => {
+                let (ids, probs) = self.head.tokens_p(s, h)?;
+                (ids, Some(probs))
+            }
+            BlockTail::Ids => (self.head.tokens(s, h)?, None),
         };
         // A row 0 that is only the anchor drafts no id: the ids start at the
         // shape's first drafting row.
@@ -1536,12 +1617,12 @@ impl<L: DraftLayers> DsparkBody<L> {
                 .shape
                 .vocab
                 .target(d)
-                .map_err(|e| refuse(e.to_string()))?;
+                .map_err(|e| GpuError::shape(WHAT, e.to_string()))?;
         }
         if let Some(probs) = probs {
             p[..width].copy_from_slice(&probs[first..first + width]);
         }
-        Ok(width)
+        Ok(())
     }
 
     /// The gate's seat: commit `committed` positions as if that many rows

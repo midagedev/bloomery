@@ -510,20 +510,27 @@ impl RowValues for Bf16Words<'_> {
     }
 }
 
+/// Columns whose chunks a trip of [`f32_lane_partials_view`] holds at once.
+const VIEW_COLS: usize = 4;
+
 /// [`f32_lane_partials`]' walk on a strided view of `M` columns: row `row`
 /// of `k` values of `w`, column `c` of `x` the `k` values at `x0 + c·x_col`;
 /// `Σ_it fma(w[row·k + 32·it + lane], x[x0 + c·x_col + 32·it + lane])`,
 /// accumulated sequentially in `it`. Columns past `M` stay 0.0.
 ///
+/// A trip takes [`LANE_UNROLL`] chunks of the row and of the first
+/// [`VIEW_COLS`] columns, every load before the first multiply-add, so a
+/// lane waits for the row once a trip instead of once a chunk. The columns
+/// past those load theirs behind the first ones' sums, against the row's
+/// chunks the trip still holds: eight columns at once would hold 64 values of
+/// `x`, and every launch of an entry takes the registers of its widest arm.
+///
 /// # Safety
 ///
 /// `w` holds at least `(row + 1) * k` values, `x.len() >= x0 + (M − 1)·x_col
-/// + k`, `k` a positive multiple of 32, `M` in 1..=8, `lane < 32`.
+/// + k`, `k` a positive multiple of `32 * LANE_UNROLL` (the walk has no
+/// tail), `M` in 1..=8, `lane < 32`.
 #[inline(always)]
-#[allow(
-    clippy::needless_range_loop,
-    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
-)]
 pub(crate) unsafe fn f32_lane_partials_view<W: RowValues, const M: usize>(
     w: W,
     x: &[f32],
@@ -531,21 +538,70 @@ pub(crate) unsafe fn f32_lane_partials_view<W: RowValues, const M: usize>(
     (x0, x_col): (usize, usize),
     lane: usize,
 ) -> [f32; 8] {
-    let mut f = [0.0f32; 8];
+    let (mut a, mut b) = ([0.0f32; VIEW_COLS], [0.0f32; VIEW_COLS]);
     let w_row = row * k;
     let mut kk = lane;
     while kk < k {
-        // SAFETY: w_row + kk < (row + 1)·k, inside w by the contract.
-        let wv = unsafe { w.at(w_row + kk) };
-        for c in 0..M {
-            thread::__unroll_config::<0>();
-            // SAFETY: x0 + c·x_col + kk < x0 + (M − 1)·x_col + k <= x.len().
-            let xv = unsafe { *x.get_unchecked(x0 + c * x_col + kk) };
-            f[c] = f32::mul_add(wv, xv, f[c]);
+        // The columns' loads stand before the row's: a BF16 word is widened
+        // as soon as it is asked for, and a load written behind the widening
+        // would wait for the word with it.
+        // SAFETY: kk + 224 < k, a multiple of 256 (# Safety), so column c < M
+        // reads below x0 + (M − 1)·x_col + k <= x.len().
+        let xs = unsafe { view_chunks::<M, 0>(x, x0 + kk, x_col) };
+        // SAFETY: w_row + kk + 224 < (row + 1)·k, inside w by the contract.
+        let wv = unsafe { w.chunks8(w_row + kk) };
+        a = view_fold::<M, 0>(a, &wv, &xs);
+        if M > VIEW_COLS {
+            // SAFETY: as the first columns'.
+            let xs = unsafe { view_chunks::<M, VIEW_COLS>(x, x0 + kk, x_col) };
+            b = view_fold::<M, VIEW_COLS>(b, &wv, &xs);
         }
-        kk += 32;
+        kk += 32 * LANE_UNROLL;
     }
-    f
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+}
+
+/// The [`LANE_UNROLL`] chunks at `at` of each of the columns `C0..C0 +
+/// VIEW_COLS` of a view, column `c`'s at `at + c·x_col`; a column past `M`
+/// loads nothing and reads 0.0.
+///
+/// # Safety
+///
+/// `at + c·x_col + 224 < x.len()` for every column `c < M` of the group.
+#[inline(always)]
+unsafe fn view_chunks<const M: usize, const C0: usize>(
+    x: &[f32],
+    at: usize,
+    x_col: usize,
+) -> [[f32; LANE_UNROLL]; VIEW_COLS] {
+    let col = |c: usize| {
+        if C0 + c < M {
+            // SAFETY: column C0 + c < M, this fn's contract.
+            unsafe { x.chunks8(at + (C0 + c) * x_col) }
+        } else {
+            [0.0; LANE_UNROLL]
+        }
+    };
+    [col(0), col(1), col(2), col(3)]
+}
+
+/// The sums `f` of the columns `C0..C0 + VIEW_COLS` with a trip's products
+/// added, each column's in increasing chunk order; a column past `M` keeps
+/// its sum.
+#[inline(always)]
+fn view_fold<const M: usize, const C0: usize>(
+    f: [f32; VIEW_COLS],
+    w: &[f32; LANE_UNROLL],
+    x: &[[f32; LANE_UNROLL]; VIEW_COLS],
+) -> [f32; VIEW_COLS] {
+    let col = |c: usize| {
+        if C0 + c < M {
+            f32_fold_values(f[c], |i| w[i], &x[c])
+        } else {
+            f[c]
+        }
+    };
+    [col(0), col(1), col(2), col(3)]
 }
 
 /// Lane `lane`'s partial sums for one F32 row: `Σ_it fma(w[row·k + 32·it +
@@ -6517,10 +6573,10 @@ pub(crate) fn bf16_mxfp8_planes(
 #[cfg(test)]
 mod tests {
     use super::{
-        ByteBlocks, DeviceBuffer, E4m3Scales, FaultSite, Fp8B128Bytes, LAYER_NONE, LaunchConfig1D,
-        Mxfp8Bytes, Window, bf16_mxfp8_planes, bf16_vec_walk, check_gemv_geometry, e4m3_planes,
-        f32_lane_partial_1col_w32, f32_lane_partials, q8_0_lane_partial_1col,
-        q8_0_lane_partials_mcol, q8_0_row_spans,
+        Bf16Words, ByteBlocks, DeviceBuffer, E4m3Scales, FaultSite, Fp8B128Bytes, LAYER_NONE,
+        LaunchConfig1D, Mxfp8Bytes, Window, bf16_mxfp8_planes, bf16_vec_walk, check_gemv_geometry,
+        e4m3_planes, f32_lane_partial_1col_w32, f32_lane_partials, f32_lane_partials_view,
+        q8_0_lane_partial_1col, q8_0_lane_partials_mcol, q8_0_row_spans,
     };
     use gguf::quant::{GgmlType, dequant_row};
 
@@ -6561,6 +6617,90 @@ mod tests {
         for x_addr in [1, 2, 4, 8, 12, 20, 24, 40, 52] {
             assert!(!bf16_vec_walk(256, 0, x_addr), "x={x_addr}");
             assert!(!bf16_vec_walk(2560, 16, x_addr), "x={x_addr}");
+        }
+    }
+
+    /// Every lane of [`f32_lane_partials_view`] at `M` columns against the plain loop, one chunk
+    /// of 32 values at a time in increasing order: row `row` of `k` values, the columns `x_col`
+    /// apart from `x0`. The F32 row and its BF16 words both, bit for bit, and 0.0 past column `M`.
+    fn view_walk_is_the_plain_loop<const M: usize>(
+        (bits, x): (&[u16], &[f32]),
+        (k, row): (usize, usize),
+        (x0, x_col): (usize, usize),
+    ) {
+        let values: Vec<f32> = bits
+            .iter()
+            .map(|&b| f32::from_bits(u32::from(b) << 16))
+            .collect();
+        let words: Vec<u32> = bits
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[low, high]| u32::from(low) | u32::from(high) << 16)
+            .collect();
+        assert!(values.len() >= (row + 1) * k && x.len() >= x0 + (M - 1) * x_col + k);
+        for lane in 0..32 {
+            let mut want = [0.0f32; 8];
+            for (c, f) in want.iter_mut().enumerate().take(M) {
+                for i in (lane..k).step_by(32) {
+                    *f = values[row * k + i].mul_add(x[x0 + c * x_col + i], *f);
+                }
+            }
+            // SAFETY: the spans are asserted above, and the callers' k is a multiple of 256.
+            let (f32s, bf16) = unsafe {
+                (
+                    f32_lane_partials_view::<_, M>(&values[..], x, (k, row), (x0, x_col), lane),
+                    f32_lane_partials_view::<_, M>(
+                        Bf16Words(&words),
+                        x,
+                        (k, row),
+                        (x0, x_col),
+                        lane,
+                    ),
+                )
+            };
+            for (name, got) in [("f32", f32s), ("bf16", bf16)] {
+                assert_eq!(
+                    got.map(f32::to_bits),
+                    want.map(f32::to_bits),
+                    "{name} k={k} row={row} m={M} lane={lane}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_view_walk_adds_a_columns_chunks_in_order() {
+        // Values over five binades of both signs, so a sum taken in another order rounds
+        // differently.
+        let mut state = 0x9e37_79b9u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        for k in [256, 768, 2560] {
+            let bits: Vec<u16> = (0..3 * k)
+                .map(|_| {
+                    let r = next();
+                    ((r & 1) << 15 | (125 + (r >> 1) % 5) << 7 | (r >> 8) & 127) as u16
+                })
+                .collect();
+            let (x0, x_col) = (k, 2 * k);
+            let x: Vec<f32> = (0..x0 + 8 * x_col)
+                .map(|_| {
+                    let r = next();
+                    f32::from_bits((r & 1) << 31 | (125 + (r >> 1) % 5) << 23 | next() >> 1)
+                })
+                .collect();
+            let (w, r, at) = ((&bits[..], &x[..]), (k, 2), (x0, x_col));
+            view_walk_is_the_plain_loop::<1>(w, r, at);
+            view_walk_is_the_plain_loop::<2>(w, r, at);
+            view_walk_is_the_plain_loop::<3>(w, r, at);
+            view_walk_is_the_plain_loop::<4>(w, r, at);
+            view_walk_is_the_plain_loop::<5>(w, r, at);
+            view_walk_is_the_plain_loop::<6>(w, r, at);
+            view_walk_is_the_plain_loop::<7>(w, r, at);
+            view_walk_is_the_plain_loop::<8>(w, r, at);
         }
     }
 

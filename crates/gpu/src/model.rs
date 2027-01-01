@@ -348,10 +348,18 @@ pub trait HostServed {
     /// and none inside it — all at `Launch`; and at `Ahead` the passes whose
     /// kept rows are known before their readback, after those kept rows:
     /// each step of `GpuModel::run_tokens` and a pass of several slots
-    /// ([`GpuModel::step_slots`]).
+    /// ([`GpuModel::step_slots`]); and a drafted round's, under its draft
+    /// ([`GpuModel::boundary_under_draft`]).
     fn at_boundary(&mut self, stream: &CudaStream, at: BoundaryAt) -> Result<(), GpuError> {
         let _ = (stream, at);
         Ok(())
+    }
+
+    /// Whether the next pass's boundary can be made ahead of its launch now
+    /// ([`crate::host::HostTier::boundary_due`]). `false` for a body with no
+    /// residency machine.
+    fn boundary_due(&self) -> bool {
+        false
     }
 
     /// The pass the last boundary opened, a `kind`, keeps `kept` rows: a
@@ -1811,9 +1819,9 @@ impl<B: ChainBody> GpuModel<B> {
     /// residency boundary made ahead ([`HostServed::at_boundary`] at
     /// [`BoundaryAt::Ahead`]: its host time runs under the rest of the
     /// step, the head's read included), then the head's readback. This, a
-    /// pass of several slots ([`GpuModel::step_slots`]) and a body whose
-    /// draft runs before its verify (Mistral 5's `Body::draft`) are where a
-    /// boundary runs ahead of its pass. An error here can
+    /// pass of several slots ([`GpuModel::step_slots`]) and a draft that runs
+    /// before its verify ([`GpuModel::boundary_under_draft`], Mistral 5's
+    /// `Body::draft`) are where a boundary runs ahead of its pass. An error here can
     /// follow launches, so the caller passes it through
     /// [`GpuModel::note_fault`]; a boundary that fails leaves the model at
     /// the step's position, as a refused kept row does.
@@ -2028,6 +2036,33 @@ impl<B: ChainBody> GpuModel<B> {
             self.gpu.hold_frees_for_call()?;
         }
         self.boundary_at(BoundaryAt::Launch { reads: self.reads })
+    }
+
+    /// The next pass's residency boundary made under a draft: called once
+    /// the draft's launches are queued and before its ids are waited for, so
+    /// the boundary's host time (the rule, the copies' calls) runs under the
+    /// draft's card time. The verify's launch takes it, or the next pass's
+    /// whatever it is when no verify follows. Nothing unless one is due
+    /// ([`HostServed::boundary_due`]): the launch makes it then.
+    ///
+    /// The caller is the engine thread and its draft reads no seat of the
+    /// target's routed experts: the map's words change on the engine stream
+    /// behind the last pass, and a seat given up is written again behind that
+    /// stream's place here, which orders a draft on another stream after
+    /// nothing. A draft waits for its own ids whatever this returns. The
+    /// frees hold the boundary's calls need lasts to the end of the guarded
+    /// call around this one, as [`GpuModel::pass_boundary`]'s.
+    pub fn boundary_under_draft(&mut self) -> Result<(), GpuError> {
+        const WHAT: &str = "GpuModel::boundary_under_draft";
+        if !self.body.host().is_some_and(|h| h.boundary_due()) {
+            return Ok(());
+        }
+        let _busy = watchdog::busy(&self.watch, watchdog::PASS_BOUNDARY, self.reads);
+        let made = self
+            .gpu
+            .hold_frees_for_call()
+            .and_then(|()| self.boundary_at(BoundaryAt::Ahead { reads: self.reads }));
+        self.note_fault(WHAT, made)
     }
 
     /// The host service's residency boundary at `at`; nothing for a body

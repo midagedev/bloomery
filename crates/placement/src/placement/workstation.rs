@@ -57,6 +57,10 @@ pub struct CardSpec {
     /// keeps [`MARGIN`]. A plan's [`Card::margin_bytes`] takes it from
     /// [`CardSpec::margin`].
     pub margin_bytes: Option<u64>,
+    /// The device's compute capability ([`DeviceInfo::compute_capability`]);
+    /// `None` for a card by name and for a census that read none. What a
+    /// plan counts by it ([`CardSpec::dense_mma`]) stays an upper bound there.
+    pub compute_capability: Option<(u32, u32)>,
     /// The device allocator's granule ([`Card::granule_bytes`]): the
     /// census's reading of the device ([`DeviceInfo::granule_bytes`]), or a
     /// card by name's measured one ([`GRANULE`]).
@@ -70,6 +74,17 @@ impl CardSpec {
         match self.margin_bytes {
             Some(m) => m,
             None => MARGIN,
+        }
+    }
+
+    /// Whether the card is known to run the dense prompt sites on the BF16
+    /// tensor-core tile ([`super::devices::dense_mma`]); false for a card
+    /// whose capability no census read.
+    #[must_use]
+    pub const fn dense_mma(&self) -> bool {
+        match self.compute_capability {
+            Some((major, _)) => super::devices::dense_mma(major),
+            None => false,
         }
     }
 
@@ -102,6 +117,7 @@ pub const A6000: CardSpec = CardSpec {
     held_by: None,
     integrated: false,
     margin_bytes: None,
+    compute_capability: None,
     granule_bytes: GRANULE,
 };
 
@@ -117,6 +133,7 @@ pub const RTX_3090: CardSpec = CardSpec {
     held_by: None,
     integrated: false,
     margin_bytes: None,
+    compute_capability: None,
     granule_bytes: GRANULE,
 };
 

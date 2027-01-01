@@ -39,6 +39,7 @@ use bloomery_gpu::draft_taps::CardTapsSink;
 use bloomery_gpu::dspark::ring::CUT_REACH;
 use bloomery_gpu::dspark::{DraftContext, DraftLayers, DraftMark, DsparkBody};
 use bloomery_gpu::model::ChainBody;
+use bloomery_gpu::round_clock::Mark;
 use bloomery_gpu::{Gpu, GpuError};
 use cuda_core::CudaContext;
 use model::arch::dspark::DraftHeld;
@@ -735,10 +736,13 @@ impl<L: DraftLayers> CardDspark<L> {
     }
 
     /// [`Draft::propose`] and [`Draft::propose_p`]: the proposal the target's
-    /// verify holds, `p` empty for no probabilities.
+    /// verify holds, `p` empty for no probabilities. The target's next
+    /// residency boundary is made under the block, in the target's context,
+    /// when one is due ([`bloomery_gpu::GpuModel::boundary_under_draft`]): the block reads
+    /// the draft's own weights alone.
     fn propose_with<B>(
         &mut self,
-        t: &Session<B>,
+        t: &mut Session<B>,
         last: u32,
         out: &mut [u32],
         p: &mut [f32],
@@ -764,12 +768,21 @@ impl<L: DraftLayers> CardDspark<L> {
         };
         self.body.set_rows(self.reach.pick());
         let writes = self.reach.writes();
+        let target = Arc::clone(&self.target);
+        t.model().gpu().round_mark(Mark::Block)?;
         let n = self.on_card(|gpu, body| {
             writes
                 .into_iter()
                 .try_for_each(|w| body.write_list(gpu, w))?;
-            body.propose_as(gpu, pos, last, width, out, p)
+            body.propose_as_under(gpu, pos, last, width, out, p, || {
+                t.model().gpu().round_mark(Mark::Queued)?;
+                target.bind_to_thread()?;
+                let made = t.model_mut().boundary_under_draft();
+                gpu.context().bind_to_thread()?;
+                made
+            })
         })?;
+        t.model().gpu().round_mark(Mark::Drafted)?;
         Ok(before(&out[..n], &self.barred))
     }
 }

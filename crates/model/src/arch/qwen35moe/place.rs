@@ -51,6 +51,7 @@ use models::{
 };
 
 use super::hparams::Kind;
+use super::names::Sub;
 use super::{mtp, names};
 use crate::arch::names::routed_stacks;
 use crate::arch::{architecture_is, coverage, place_hybrid};
@@ -793,8 +794,9 @@ impl PlanInputs {
     /// holds in the quantized forms its wide dense sites read: for each width
     /// the walk's rows hold, the forms the layers' dense matrices of that row
     /// width read ([`kernels::wide_act_bytes`]), the one rule the load
-    /// allocates them by. A machine counts them beside the walk's other rows
-    /// ([`machine_for_route`]).
+    /// allocates them by; and whether its mixes may norm into BF16 values
+    /// alone ([`HC_BF16_TOKEN_BYTES`]). A machine counts them beside the walk's
+    /// other rows ([`machine_for_route`]).
     #[must_use]
     pub fn stack(&self) -> Stack {
         let dense = |t: &&ModelTensor| {
@@ -830,7 +832,23 @@ impl PlanInputs {
         Stack {
             layers: self.spec.layers.len(),
             act_token_bytes,
+            hc_bf16: self.hc_bf16(),
         }
+    }
+
+    /// Whether every hyper-connection mix of the file, each layer's two and
+    /// the head's, has a down the card holds as the file's BF16 values.
+    fn hc_bf16(&self) -> bool {
+        let bf16 = |name: String| {
+            let t = self.model.tensors.iter().find(|t| t.name == name);
+            t.and_then(|t| self.model.card_format(t)) == Some(CardFormat::Bf16Raw)
+        };
+        bf16(names::output_hc_down())
+            && (0..self.model.layers).all(|l| {
+                [Sub::Attn, Sub::Ffn]
+                    .into_iter()
+                    .all(|sub| bf16(names::hc_down(l, sub)))
+            })
     }
 
     /// The form a load of the file holds its card route's runs in, on a
@@ -2206,6 +2224,14 @@ pub const UBATCH_ARENA_TOKEN_BYTES: u64 = 477_408;
 // ([`Stack::act_token_bytes`]), counted beside this.
 pub const UBATCH_TOKEN_BYTES: u64 = UBATCH_ARENA_TOKEN_BYTES + 109_209;
 
+/// Of [`UBATCH_TOKEN_BYTES`], the card bytes a position the wide mixes' normed
+/// streams do not hold where every mix norms them into BF16 values alone
+/// [derived: 4 streams of 2,560 values, a halfword a value fewer]: a file whose
+/// every mix has a BF16 down ([`Stack::hc_bf16`]) on a card that runs the dense
+/// MMA tile ([`CardSpec::dense_mma`]), the load's own rule
+/// (`crates/gpu/src/arch/qwen3moe/wide38.rs`'s `WideForms::of`).
+pub const HC_BF16_TOKEN_BYTES: u64 = 4 * 2_560 * 2;
+
 /// Card bytes a qwen4exp ubatch walk's selection holds for one run of its
 /// selecting rows: the walk takes as many rows a run as these bytes hold at
 /// the selection's bytes a row (its query heads, scores, list and length:
@@ -2232,24 +2258,28 @@ pub const UBATCH_FIXED_BYTES: u64 = 32 << 20;
 pub const Q8_BLOCKS32_TOKEN_BYTES: u64 = 3_200 + 7_680 + 800;
 
 /// The facts a machine counts a qwen4exp load's ubatch walk by: the file's
-/// layers and the card bytes a position of the walk holds in the quantized
-/// forms its wide dense sites read ([`PlanInputs::stack`] for a file,
-/// [`Stack::q8_blocks32`] for a synthetic spec).
+/// layers, the card bytes a position of the walk holds in the quantized
+/// forms its wide dense sites read, and whether every hyper-connection mix has
+/// a BF16 down ([`PlanInputs::stack`] for a file, [`Stack::q8_blocks32`] for a
+/// synthetic spec).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stack {
     pub layers: usize,
     pub act_token_bytes: u64,
+    pub hc_bf16: bool,
 }
 
 impl Stack {
     /// `layers` layers of a stack whose dense sites read the q8 blocks of 32
-    /// of every row ([`Q8_BLOCKS32_TOKEN_BYTES`]): a synthetic spec's, which
-    /// has no file types for [`PlanInputs::stack`] to read.
+    /// of every row ([`Q8_BLOCKS32_TOKEN_BYTES`]) and whose mixes norm into F32
+    /// values: a synthetic spec's, which has no file types for
+    /// [`PlanInputs::stack`] to read.
     #[must_use]
     pub const fn q8_blocks32(layers: usize) -> Stack {
         Stack {
             layers,
             act_token_bytes: Q8_BLOCKS32_TOKEN_BYTES,
+            hc_bf16: false,
         }
     }
 }
@@ -2634,7 +2664,12 @@ pub fn machine_for_route(
         Experts::Host => 0,
         Experts::Card => card_route_scratch_bytes(ubatch, form),
     };
-    let scratch = card_scratch_bytes(ubatch) + ubatch * stack.act_token_bytes + route;
+    let halved = if stack.hc_bf16 && card.dense_mma() {
+        ubatch * HC_BF16_TOKEN_BYTES
+    } else {
+        0
+    };
+    let scratch = card_scratch_bytes(ubatch) - halved + ubatch * stack.act_token_bytes + route;
     let mut machine = workstation::placed_on(card, stack.layers, scratch);
     if card.integrated {
         machine.cards[0].reserves.push((
@@ -5021,6 +5056,7 @@ mod tests {
             integrated: false,
             margin_bytes: Some(64 << 20),
             granule_bytes: crate::placement::workstation::GRANULE,
+            compute_capability: None,
         };
         let machine = super::machine(
             small,
@@ -5133,6 +5169,7 @@ mod tests {
             integrated: false,
             margin_bytes: Some(64 << 20),
             granule_bytes: crate::placement::workstation::GRANULE,
+            compute_capability: None,
         };
         let machine = super::machine(
             small,
@@ -8802,6 +8839,81 @@ mod tests {
                     !(reads128 && kernels::down_form_runs(ty, 640)),
                     "{ty}: a q8_1 down of 640 values"
                 );
+            }
+        }
+
+        /// The normed streams' BF16 form ([`super::super::HC_BF16_TOKEN_BYTES`]): a file says its
+        /// mixes may take it only where the head's down and both downs of every layer sit on the
+        /// card as BF16 values, and a machine counts 20,480 B a position less for such a file on a
+        /// card of compute capability 12 alone, at either end of the ubatches; a card whose
+        /// capability nothing read keeps the larger count.
+        ///
+        /// FAIL-first: a machine that reads the file alone counts the 8.6 card short, and one that
+        /// reads the card alone the synthetic stack.
+        #[test]
+        fn bf16_mixes_are_counted_at_the_width_the_load_norms_them_into() {
+            use crate::arch::qwen35moe::names::{Sub, hc_down, output_hc_down};
+            use crate::arch::qwen35moe::place::Stack;
+            use crate::placement::workstation::{CardSpec, RTX_3090};
+            let down = |name: String, layer: Option<usize>, role: Role| ModelTensor {
+                name,
+                shard: 0,
+                layer,
+                role,
+                ty: GgmlType::BF16,
+                dims: vec![10_240, 320],
+                file_bytes: 10_240 * 320 * 2,
+                gathered_rows: None,
+            };
+            let mut inputs = inputs();
+            inputs.model.bf16_words =
+                |t| t.name.ends_with("_down.weight") && t.name.contains("hc_");
+            assert!(!inputs.stack().hc_bf16, "a file without the tensors");
+            inputs
+                .model
+                .tensors
+                .push(down(output_hc_down(), None, Role::Head));
+            for l in 0..LAYERS {
+                for sub in [Sub::Attn, Sub::Ffn] {
+                    assert!(!inputs.stack().hc_bf16, "layer {l} lacks a down");
+                    let t = down(hc_down(l, sub), Some(l), Role::HyperConnection);
+                    inputs.model.tensors.push(t);
+                }
+            }
+            let stack = inputs.stack();
+            assert!(stack.hc_bf16);
+            for name in [output_hc_down(), hc_down(LAYERS - 1, Sub::Ffn)] {
+                let at = inputs.model.tensors.iter().position(|t| t.name == name);
+                let at = at.expect("the down just pushed");
+                inputs.model.tensors[at].ty = GgmlType::Q8_0;
+                assert!(!inputs.stack().hc_bf16, "{name} in Q8_0");
+                inputs.model.tensors[at].ty = GgmlType::BF16;
+            }
+            let scratch = |stack: Stack, cc: Option<(u32, u32)>, ub: u64| {
+                let card = CardSpec {
+                    compute_capability: cc,
+                    ..RTX_3090
+                };
+                super::super::machine(card, stack, ub).cards[0].scratch_bytes
+            };
+            let wide = Stack {
+                hc_bf16: false,
+                ..stack
+            };
+            for ub in [512, 4096] {
+                let f32_rows = scratch(wide, Some((12, 0)), ub);
+                for (cc, less) in [
+                    (Some((12, 0)), 20_480),
+                    (Some((12, 1)), 20_480),
+                    (Some((8, 6)), 0),
+                    (None, 0),
+                ] {
+                    assert_eq!(
+                        f32_rows - scratch(stack, cc, ub),
+                        ub * less,
+                        "capability {cc:?} at {ub} positions"
+                    );
+                }
             }
         }
 

@@ -129,6 +129,12 @@ impl<B: TierBody> HostServed for B {
         self.residency_moved()
     }
 
+    /// The tier's answer ([`crate::host::HostTier::boundary_due`]); `false` on a load with no
+    /// tier.
+    fn boundary_due(&self) -> bool {
+        self.host_tier().is_some_and(|t| t.boundary_due())
+    }
+
     /// The pass the last boundary opened keeping `kept` rows
     /// ([`ResidencyGlue::keep_rows`]).
     fn keep_rows(&mut self, kept: KeptRows, kind: PassKind) -> Result<(), GpuError> {

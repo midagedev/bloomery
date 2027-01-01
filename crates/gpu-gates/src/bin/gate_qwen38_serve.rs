@@ -255,7 +255,10 @@
 //!   the word the unset rule picked, adaptive, with a `residency host`
 //!   record (`slots_default_residency_opens_the_rule_picked`); the requests
 //!   crossed residency boundaries, a prompt pass and a decode pass
-//!   (`slots_default_residency_passes_end_prompt_and_decode`); after a
+//!   (`slots_default_residency_passes_end_prompt_and_decode`); a request
+//!   alone on the server then drafts, and every boundary between two of its
+//!   windows was made under the later one's draft, ahead of its verify
+//!   (`slots_default_boundaries_run_under_the_draft`); after a
 //!   one-id flush the chooser's `mtp width` record is its own aggregate —
 //!   windows the widths above 0 and E inside the window's rows
 //!   (`slots_default_width_record_is_the_choosers`; a round of both slots
@@ -3039,6 +3042,7 @@ mod gate {
                     "slots_default_rounds_carry_both_slots",
                     "slots_default_rounds_of_both_run_one_pass",
                     "slots_default_residency_passes_end_prompt_and_decode",
+                    "slots_default_boundaries_run_under_the_draft",
                     "slots_default_width_record_is_the_choosers",
                     "slots_default_residency_reset_is_a_200_with_its_record",
                 ] {
@@ -3176,6 +3180,29 @@ mod gate {
                 && kinds
                     .iter()
                     .any(|k| matches!(k.as_str(), "step" | "pair" | "slots" | "slots_drafted")),
+        );
+        // One request alone: each window is one slot's chain and its verify,
+        // so the boundary between two windows is the later draft's to make.
+        // A round of both slots drafts on another path, which makes none.
+        // FAIL-first: a chain that waits for its ids without making the
+        // boundary leaves every one to the verify's launch, ahead=0.
+        let before = seat_log(&err_log)?.all(&record::RESIDENCY_PASS)?.len();
+        let lone = answer(
+            "slots-default",
+            streamed(&addr, &a_ids, SLOTS_PREDICT)?,
+            "lone A",
+        )?;
+        let passes = seat_log(&err_log)?.all(&record::RESIDENCY_PASS)?;
+        let (between, ahead) = record::drafted_boundaries(&passes[before.min(passes.len())..])?;
+        println!(
+            "slots-default lone: drafts {:?}; {ahead} of {between} boundaries between two \
+             windows made under the later one's draft",
+            lone.as_ref().map(|s| s.drafts),
+        );
+        check(
+            ok,
+            "slots_default_boundaries_run_under_the_draft",
+            adaptive && between > 0 && ahead == between,
         );
         // The chooser's record of each slot's request prints at that slot's
         // next prompt call: a one-id flush on each prompt, which takes the

@@ -1548,8 +1548,10 @@ pub static RESIDENCY_PASS: Kind = Kind {
           flips it picked (its admits over every layer and unit of the call); and the slots \
           withdrawn over the machine's layers at the boundary: the tail releases less the \
           restores, per layer in the slot ledger, and the device bytes the layers' stacks have \
-          given back and not had backed again (withdrawn_bytes). Older records omit the \
-          withdrawn count and the withdrawn bytes.",
+          given back and not had backed again (withdrawn_bytes); and whether it was made ahead \
+          of its pass's launch, 1, under the rest of the pass before it or under a draft, or by \
+          that launch, 0 (ahead). Older records omit the withdrawn count, the withdrawn bytes \
+          and ahead.",
     parts: &[
         key("pass", Word, ""),
         key("boundary", U64, ""),
@@ -1576,6 +1578,7 @@ pub static RESIDENCY_PASS: Kind = Kind {
         opt("picked", U64, ""),
         opt("withdrawn", U64, ""),
         opt("withdrawn_bytes", U64, "B"),
+        opt("ahead", U64, ""),
     ],
 };
 
@@ -3195,8 +3198,8 @@ pub static STAT_ROUND: Kind = Kind {
           reply, the server's turn, this record), the begin to the first draft's launch, the drafts' launches, the wait for \
           their ids, those ids to the verify's launch call, that call, the rows and legs the host delivers after it, the \
           wait for the verify's ids, and the kept rows' commit. Either set sums to one round. The spans from the last \
-          round are absent where other work ran between; a draft with no marks (DFlash 2) has none of its own and lies in \
-          `card_to_verify_us` and `host_plan_us`. `left_out` counts the rounds since the last record that were no such round \
+          round are absent where other work ran between; a block draft (DFlash 2) runs on a stream of its own, so it has no \
+          `card_draft_us` and lies in `card_to_verify_us`, while the host's parts hold it as a chain's. `left_out` counts the rounds since the last record that were no such round \
           (a plain step, the round that captures a verify's graph).",
     parts: &[
         key("proposed", U64, ""),
@@ -5302,6 +5305,23 @@ pub fn residency_pass_of(kind: PassKind, r: &PassReport) -> Record {
     };
     rec.u("withdrawn", r.withdrawn)
         .u("withdrawn_bytes", r.withdrawn_bytes)
+        .u("ahead", u64::from(r.ahead))
+}
+
+/// The boundaries a draft had the time to make, over `passes`, one request's or one run's
+/// [`RESIDENCY_PASS`] records in order: how many end a drafted round that another follows at once,
+/// and how many of those were made ahead of the later round's verify. A record ends the pass before
+/// its boundary, so the pass after it is the one the next record ends: two `pair` records in a row
+/// are two rounds in a row. A record with no `ahead` is an older binary's, and an error.
+pub fn drafted_boundaries(passes: &[Fields]) -> Result<(usize, usize), ReadError> {
+    let (mut of, mut ahead) = (0, 0);
+    for w in passes.windows(2) {
+        if w[0].word("pass")? == "pair" && w[1].word("pass")? == "pair" {
+            of += 1;
+            ahead += usize::from(w[0].u64("ahead")? == 1);
+        }
+    }
+    Ok((of, ahead))
 }
 
 /// A helper thread's record: `name`, where it asked to run, the cpu it is
@@ -6641,6 +6661,36 @@ mod tests {
         plan card bytes 23113320896 (dense 3891325376 + experts 19221995520) host bytes \
         239830005760\n\
         plan (b′): A6000 (GPU1) 48642009536 B, tier 3090 (GPU0) 881 experts 14777118720 B";
+
+    /// Two rounds in a row have one boundary between them, and it counts as made ahead by its own
+    /// record: the first pass's, a step's and the last round's are no draft's. Mutants: the later
+    /// record's `ahead` read in place of the earlier's answers (2, 1); every `pair` counted answers
+    /// 4 of them.
+    #[test]
+    fn a_drafted_boundary_is_the_one_between_two_rounds() {
+        let line = |pass: &str, ahead: &str| {
+            format!(
+                "{} rereads=0 reread_bytes=0 reread_us=0{ahead}",
+                PASS_OLD.replace("driver", pass)
+            )
+        };
+        let read = |lines: &[String]| {
+            let log = Log::of(&lines.join("\n"), &[&RESIDENCY_PASS]);
+            drafted_boundaries(&log.all(&RESIDENCY_PASS).expect("whole records"))
+        };
+        let run = [
+            line("prompt", " ahead=1"),
+            line("pair", " ahead=1"),
+            line("pair", " ahead=1"),
+            line("pair", " ahead=0"),
+            line("step", " ahead=1"),
+            line("pair", " ahead=0"),
+        ];
+        assert_eq!(read(&run).expect("records of this text"), (2, 2));
+        assert_eq!(read(&run[..1]).expect("one record"), (0, 0));
+        let old = [line("pair", ""), line("pair", "")];
+        assert!(read(&old).is_err(), "a record with no ahead is no answer");
+    }
 
     /// A rank's ledger prints every item of its need, their total, what they leave of the pool
     /// and its read-set's bytes and runs.

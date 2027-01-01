@@ -571,6 +571,15 @@ pub(crate) fn drain_moving(
     }
 }
 
+/// Whether a boundary may be made ahead of its pass's launch over a machine
+/// whose last boundary opened a pass (`open`), whose caller said that pass's
+/// kept rows (`kept`), and where a boundary made ahead waits for its launch
+/// (`ahead`): [`HostTier::boundary_due`]. A boundary made with no pass open
+/// is the first of a load or a reset, which its launch makes.
+const fn due_ahead(open: bool, kept: bool, ahead: bool) -> bool {
+    open && kept && !ahead
+}
+
 /// The kept rows the boundary ends the open pass with, from what its
 /// caller gave ([`HostTier::keep_rows`]): `None` when no pass is `open`.
 /// Refused by name: an open pass with no kept count, and a kept count with
@@ -1375,6 +1384,20 @@ impl<H: HostExperts> HostTier<H> {
             crate::watchdog::boundary_landed(r.boundary);
         }
         Ok(made)
+    }
+
+    /// Whether the next pass's boundary can be made now, ahead of its launch
+    /// ([`swap::BoundaryAt::Ahead`]): the machine's last pass is over, its
+    /// kept rows are said and no boundary made ahead waits. Read off the
+    /// machine at each call, so no caller keeps a flag of its own. `false`
+    /// without a machine, whose boundaries move the call order alone, and
+    /// while a verify waits for its commit: the launch makes the boundary
+    /// then, with its own refusals.
+    #[must_use]
+    pub fn boundary_due(&self) -> bool {
+        self.swap.as_ref().is_some_and(|m| {
+            due_ahead(m.pass_open(), self.swap_kept.is_some(), m.ahead().is_some())
+        })
     }
 
     /// [`HostTier::swap_boundary`], made ahead of its pass when `ahead`.
@@ -4047,7 +4070,7 @@ mod tests {
 
     use super::{
         Drain, OpenCall, PassKind, SERVED_TIERS, await_within, count_ids, drain_moving, drain_of,
-        pass_kept, refuse_tier_count, union_probe, word_side,
+        due_ahead, pass_kept, refuse_tier_count, union_probe, word_side,
     };
     use crate::GpuError;
     use crate::words::WordSide;
@@ -4448,6 +4471,26 @@ mod tests {
             kept_closed.to_string().contains("no pass open"),
             "{kept_closed}"
         );
+    }
+
+    /// A draft makes the next pass's boundary only after a pass whose kept
+    /// rows are said, and once: every other state is its launch's to make or
+    /// to refuse by name. Mutants: `open && kept` makes a second boundary
+    /// while one waits, which the machine refuses; `open && !ahead` makes one
+    /// before a verify's commit, whose rows are not said yet.
+    #[test]
+    fn a_boundary_is_due_once_after_a_kept_pass() {
+        for open in [false, true] {
+            for kept in [false, true] {
+                for ahead in [false, true] {
+                    assert_eq!(
+                        due_ahead(open, kept, ahead),
+                        (open, kept, ahead) == (true, true, false),
+                        "open {open} kept {kept} ahead {ahead}"
+                    );
+                }
+            }
+        }
     }
 
     /// A tier with no machine refuses a second boundary inside an open call
