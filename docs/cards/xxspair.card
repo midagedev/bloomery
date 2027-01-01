@@ -15,3 +15,6 @@ condition: the timing lease, no other compute process on the card, 7 bursts of 6
 decide-in: keep it where IQ3_S, IQ3_XXS, IQ2_XS and IQ2_S are each no slower than before, and run the 32-bit places of the codes and scales only if IQ2_XS is above 4,250 us
 decide-below: as in the band, and time Q4_K and Q5_K, whose step now waits for eight weight words ahead of its products, before the next change of the step
 decide-above: the local words are not what the launch waits for; take the SM's stall reasons of the two builds (ncu) before another change of the step
+# RESULT 2027-01-02 (RTX 5090, tree 7b56aea65, each build in a sitting of its own, the lease held, both bit cases green): pairs row on the walk, us: IQ2_XXS 3,125 (0.801 of before),
+#   IQ3_XXS 3,533, IQ3_S 3,717, IQ2_S 4,228, IQ2_XS 4,078; the tiles over them 1.870, 1.746, 2.291, 1.851, 1.702. In the band; IQ3_XXS takes 4 % more than before and 10 % less than the first
+#   form's 3,930. IQ3_S and Q3_K keep the branch, which is the faster read for them (WideRow::PAIR_BRANCH).

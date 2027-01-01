@@ -18,3 +18,5 @@ condition: the timing lease, no other compute process on the card, 7 bursts of 6
 decide-in: keep it, and take IQ2_S's and IQ2_XS's raw words out of registers next, copied into the places their own codes go
 decide-below: as in the band, and do the same for the other types of at most eight raw words a thread
 decide-above: keep it only where no type is slower by more than 1 %, leave local memory alone, and count IQ2_S's tensor pipe (ncu) to see whether a k16 product takes a k32 product's slot
+# RESULT 2027-01-02 (RTX 5090, each build in a sitting of its own, the lease held, both bit cases green): pairs row on the walk, us, before and after: IQ3_S 4,554 to 3,796 (0.834),
+#   IQ3_XXS 3,930 to 3,384, IQ2_S 4,719 to 4,610, IQ2_XS 5,323 to 4,432, IQ2_XXS 3,528 to 3,899. Just under the band, and IQ2_XXS is 10 % slower: xxspair.card takes that up.
