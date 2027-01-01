@@ -2592,9 +2592,9 @@ pub fn dense_mma(ctx: &CudaContext) -> Result<bool, GpuError> {
     Ok(dense_mma_on(ctx.compute_capability()?))
 }
 
-/// [`dense_mma`]'s rule on a device's `(major, minor)` compute capability.
+/// [`dense_mma`]'s rule on a device's `(major, minor)` compute capability, the one a plan reads.
 const fn dense_mma_on((major, _): (i32, i32)) -> bool {
-    major == 12
+    major > 0 && ::model::placement::devices::dense_mma(major.unsigned_abs())
 }
 
 /// The architecture whose build holds the native FP4 and FP8 products a card of compute capability `(major, minor)`

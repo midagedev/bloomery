@@ -1120,4 +1120,32 @@ mod tests {
         assert_eq!(grown % rows, 0, "the arena grows by whole rows");
         assert_eq!(grown / rows, plan);
     }
+
+    /// The wide mixes' scratch that norms its streams into BF16 values alone
+    /// holds [`HC_BF16_TOKEN_BYTES`](model::arch::qwen35moe::place::HC_BF16_TOKEN_BYTES)
+    /// a column less than the F32 one: the bytes a plan leaves out for it.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_bf16_mix_scratch_is_the_bytes_the_plan_leaves_out() {
+        let gpu = crate::Gpu::new().expect("CUDA device 0");
+        let geo = runtime::hc_gated::Geometry::new(
+            geo::STREAMS as u32,
+            Q38_GEO.rank as u32,
+            Q38_GEO.hidden as u32,
+        )
+        .expect("Qwen3.8's mixes");
+        let bytes = |cols: usize, bf16: bool| {
+            crate::hc_gated::HcWideScratch::new(gpu.stream(), geo, cols, bf16)
+                .expect("a wide mix scratch")
+                .bytes() as u64
+        };
+        let plan = model::arch::qwen35moe::place::HC_BF16_TOKEN_BYTES;
+        for cols in [64, 512] {
+            assert_eq!(
+                bytes(cols, false) - bytes(cols, true),
+                cols as u64 * plan,
+                "{cols} columns"
+            );
+        }
+    }
 }
