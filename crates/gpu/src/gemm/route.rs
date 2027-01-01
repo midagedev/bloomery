@@ -128,6 +128,50 @@ pub(super) fn even_tile(
     Some((start, (listed - start).min(cols)))
 }
 
+/// An expert's tiles taken two at a time: where tile `tile` of the table's `n` starts a pair, its expert, its first
+/// index and its length, with the next tile's where that is the same expert's. `None` for a tile the one before it
+/// takes, and past the tiles. An expert's pairs cover its slots as its tiles do, each but the last `2 · GEMM_BN` of
+/// them.
+///
+/// # Safety
+///
+/// `tiles` holds the two words of each of the table's `n` tiles, an expert's side by side.
+#[inline(always)]
+pub(super) unsafe fn tile_pair(
+    tiles: &[u32],
+    n: usize,
+    tile: usize,
+) -> Option<(usize, usize, usize)> {
+    if tile >= n {
+        return None;
+    }
+    // SAFETY: each `t` below is at most `tile + 1` and checked below `n` (this fn's contract).
+    let expert = |t: usize| unsafe { *tiles.get_unchecked(2 * t) };
+    let e = expert(tile);
+    // The expert's first tile: steps back that double while they land on the expert, then halve.
+    let (mut first, mut step) = (tile, 1usize);
+    while first >= step && expert(first - step) == e {
+        first -= step;
+        step *= 2;
+    }
+    while step > 0 {
+        if first >= step && expert(first - step) == e {
+            first -= step;
+        }
+        step /= 2;
+    }
+    if (tile - first) % 2 == 1 {
+        return None;
+    }
+    // SAFETY: as `expert`'s.
+    let parts = |t: usize| tile_parts(unsafe { *tiles.get_unchecked(2 * t + 1) });
+    let (start, mut len) = parts(tile);
+    if tile + 1 < n && expert(tile + 1) == e {
+        len += parts(tile + 1).1;
+    }
+    Some((e as usize, start as usize, len as usize))
+}
+
 /// The most tiles `n_slots` slots over `n_experts` experts can make: an
 /// expert with `c > 0` slots makes `ceil(c / GEMM_BN)` tiles, which is at
 /// most `(c - 1) / GEMM_BN` plus one, so the sum is at most
@@ -637,6 +681,57 @@ impl GemmKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_pairs_cover_each_experts_slots_once_in_order() {
+        // Slots an expert, side by side in the table: none, one, a tile's, one past it, a pair's, odd tile counts
+        // and a run long enough for every step back.
+        let counts = [
+            0usize,
+            1,
+            GEMM_BN,
+            GEMM_BN + 1,
+            2 * GEMM_BN,
+            3 * GEMM_BN,
+            0,
+            7,
+            37 * GEMM_BN + 5,
+            640,
+            160,
+        ];
+        let (mut tiles, mut starts, mut at) = (Vec::new(), Vec::new(), 0usize);
+        for (e, &c) in counts.iter().enumerate() {
+            starts.push(at);
+            for lo in (0..c).step_by(GEMM_BN) {
+                let len = (c - lo).min(GEMM_BN);
+                tiles.extend([e as u32, tile_word((at + lo) as u32, len as u32)]);
+            }
+            at += c;
+        }
+        let n = tiles.len() / 2;
+        // Words past the table, as a shorter fill leaves them: the last expert's again, whose tiles are odd in number.
+        tiles.extend([counts.len() as u32 - 1, tile_word(0, 1)]);
+        let mut covered = vec![0usize; counts.len()];
+        for t in 0..n + 3 {
+            // SAFETY: the table above; an expert's tiles are side by side.
+            let Some((e, start, len)) = (unsafe { tile_pair(&tiles, n, t) }) else {
+                continue;
+            };
+            assert_eq!(
+                start,
+                starts[e] + covered[e],
+                "tile {t}: a gap in expert {e}"
+            );
+            let rest = counts[e] - covered[e];
+            assert_eq!(
+                len,
+                rest.min(2 * GEMM_BN),
+                "tile {t}: a pair is full but for its expert's last"
+            );
+            covered[e] += len;
+        }
+        assert_eq!(covered, counts, "every slot is in one pair");
+    }
 
     #[test]
     fn even_tiles_cover_the_listed_slots_once() {
