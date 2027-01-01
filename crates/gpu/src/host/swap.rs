@@ -366,8 +366,9 @@ fn quick(delay: u64) -> SwapParams {
 /// landing two passes later costs 1.2 to 1.5 points, the kept rows alone 1.6 to 2.1, counts cleared at
 /// a new sequence 0.3 to 0.8, a cap of 24 0.4 to 0.6. A margin of 1 to 2 and a decay of 0.94 to 0.98
 /// read within 0.2.
-/// The flips land a pass later whatever the model's live delay: a boundary waits for a staging that
-/// is late ([`PassReport::wait_us`]), which a family of larger experts would make it do.
+/// The flips land a pass later whatever the model's live delay, so a family of larger experts makes
+/// fewer of them a plan ([`landing_cap`]): a boundary waits for a staging that is late
+/// ([`PassReport::wait_us`]).
 fn eager(delay: u64) -> SwapParams {
     SwapParams {
         every: 1,
@@ -379,6 +380,21 @@ fn eager(delay: u64) -> SwapParams {
         carry: true,
         ..SwapParams::mid(delay.min(1))
     }
+}
+
+/// The bytes a plan's flips may copy where they land at the next boundary: 7 ms of a PCIe 5.0 link
+/// at the 28 GB/s one expert's copy reads there, inside a pass of the families whose experts are that
+/// large (V4.1 9 to 14 ms).
+const LANDING_BYTES: usize = 200_000_000;
+
+/// The flips of a plan that lands at the next boundary: `cap`, or as many experts of `expert` bytes
+/// as [`LANDING_BYTES`] holds where that is fewer, one at least. 48 up to 4.1 MB an expert, 11 at
+/// V4.1's 16.85 MB.
+/// [derived] V4.1's own chats replayed at 40 and 100 slots a layer under [`RuleSet::Eager`]: a cap of
+/// 11 puts 68.2 and 82.4 % of the picks on the card, 48 69.6 and 82.7 %, 5 64.4 and 80.4 %, and
+/// `mid-p0-s1` 63.9 and 77.2 %.
+fn landing_cap(cap: usize, expert: usize) -> usize {
+    cap.min((LANDING_BYTES / expert.max(1)).max(1))
 }
 
 /// The lend lever (`BLOOMERY_NODE_LEND`): `1` lets the machine lend the
@@ -2603,6 +2619,9 @@ impl SwapMachine {
     /// slot takes no part. `view` and the stacks stay allocated and in place
     /// until the machine is dropped and its copy stream has drained.
     ///
+    /// A rule whose flips land at the next boundary makes no more of them a plan
+    /// than their bytes allow ([`landing_cap`]).
+    ///
     /// A layer whose stage card capacity passes its live count has its slots
     /// past the live ones withdrawn from the start (`SlotMap::reserve_card`:
     /// the stacks reserved for a fill, [`SwapMachine::fill_bytes`]).
@@ -2621,7 +2640,7 @@ impl SwapMachine {
         slots: &mut SlotMap,
         view: &DeviceBuffer<u32>,
         source: Arc<dyn SwapSource>,
-        cfg: MachineCfg,
+        mut cfg: MachineCfg,
     ) -> Result<SwapMachine, GpuError> {
         const WHAT: &str = "SwapMachine::new";
         let layers = slots.layers();
@@ -2716,6 +2735,13 @@ impl SwapMachine {
                 id,
                 HostSite::Load,
             )?;
+        }
+        if cfg.params.delay == 1 {
+            let expert = (layers.clone())
+                .map(|l| source.part_bytes(l).iter().sum())
+                .max()
+                .unwrap_or(0);
+            cfg.params.cap = landing_cap(cfg.params.cap, expert);
         }
         let rule = SwapMachine::rule_of(&layout, &cfg, n_expert, &unrouted, lend)?;
         let events = (0..layers.len() * cfg.params.spares)
@@ -6234,6 +6260,7 @@ mod tests {
     use super::{
         CardTable, CountRows, LATE_RING, LateAt, LateFlip, LateRing, Nvfp4From, Residency, RuleSet,
         SetDiff, SlotLedger, SlotState, SwapParams, TableCheck, TableOff, Tally, Transform,
+        landing_cap,
     };
     use crate::GpuError;
 
@@ -6569,6 +6596,23 @@ mod tests {
         for v in ["off", "mid-p0-s1", "quick-p7-s2", "eager-p0-s1"] {
             assert_eq!(Residency::parse(v).expect("a word").word(), v);
         }
+    }
+
+    /// A plan that lands at the next boundary copies no more than the landing bytes: the word's own cap
+    /// for the small experts of Flash-Next, Mistral 5 Nano, fewer for larger ones, never none. Mutants:
+    /// the cap whatever the bytes; the bound in place of a smaller cap; no flip for an expert past it.
+    #[test]
+    fn a_plan_that_lands_next_is_bound_by_its_bytes() {
+        let eager = |mb: f64| landing_cap(48, (mb * 1e6) as usize);
+        assert_eq!([1.75, 3.34, 4.0].map(eager), [48; 3]);
+        assert_eq!(
+            [4.28, 4.96, 11.89, 15.34, 16.85].map(eager),
+            [46, 40, 16, 13, 11]
+        );
+        assert_eq!(
+            [landing_cap(4, 16_850_000), eager(250.0), landing_cap(48, 0)],
+            [4, 1, 48]
+        );
     }
 
     /// An off tally notes nothing; a live one refuses a slot noted twice, a
