@@ -938,8 +938,12 @@ fn lends(m: &mut Qwen38Model, held: (&[u32], &Stood), off_card: u64) -> Result<b
     Ok(ok)
 }
 
-/// Whether two stores hold the same bits, a selecting store's K/V those of the prompt's rows alone: the rows
-/// past them are what the pages held, and its rings are read by the next rows.
+/// Key/value heads of a selecting store. An f16 plane holds one head's [`CTX`] rows behind the other's.
+const KV_HEADS: usize = 2;
+
+/// Whether two stores hold the same bits, a selecting store's K/V those of the prompt's rows alone, in each
+/// head's part of the plane: the rows past them are what the pages held, and its rings are read by the next
+/// rows.
 fn same_rows(ours: &Store38Host, want: &Store38Host) -> bool {
     let Store38Host::Qsa { k, v, .. } = ours else {
         return ours.same_bits(want);
@@ -947,10 +951,13 @@ fn same_rows(ours: &Store38Host, want: &Store38Host) -> bool {
     let Store38Host::Qsa { k: wk, v: wv, .. } = want else {
         return false;
     };
-    let rows = |p: &[u16]| p.len() / CTX * IDS;
-    [(k, wk), (v, wv)]
-        .into_iter()
-        .all(|(a, b)| a.len() == b.len() && a[..rows(a)] == b[..rows(b)])
+    [(k, wk), (v, wv)].into_iter().all(|(a, b)| {
+        let head = a.len() / KV_HEADS;
+        let rows = head / CTX * IDS;
+        rows > 0
+            && a.len() == b.len()
+            && (a.chunks_exact(head).zip(b.chunks_exact(head))).all(|(a, b)| a[..rows] == b[..rows])
+    })
 }
 
 /// The load whose experts make way for the planes, its card left nothing past its margin: a call as one walk,
@@ -994,20 +1001,22 @@ fn makes_way(
         };
         lent = now;
         let (ours, _) = stores(m)?;
-        let same = id == want.id
-            && same_bits(&logits, &want.logits)
-            && ours.len() == want.stores.len()
+        let said = (id == want.id, same_bits(&logits, &want.logits));
+        let rows = ours.len() == want.stores.len()
             && ours.iter().zip(&want.stores).all(|(a, b)| same_rows(a, b));
+        let same = said.0 && said.1 && rows;
         let walked = (took.ids, took.walks) == (IDS, one.walks)
             && took.lane.experts >= off_card
             && went.is_none();
         println!(
             "{WHAT} {}, {call}: {} ids in {} walks (want {IDS} in {}), {lent} B lent the planes, {hosted} B \
-             of them on the host {room}, said {went:?}; the whole card's id, logits and rows: {same} {}",
+             of them on the host {room}, said {went:?}; the whole card's id {}, logits {}, rows {rows} {}",
             one.name,
             took.ids,
             took.walks,
             one.walks,
+            said.0,
+            said.1,
             verdict(walked && room && same)
         );
         ok &= walked && room && same;
