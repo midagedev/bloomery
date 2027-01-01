@@ -17,7 +17,7 @@
 //! Clause `gguf_states_the_folder` (host, before any card work): over the target's header the
 //! GGUF's keys state the folder config's draft (`hf::dspark::inkling2::read_gguf` equals `read`),
 //! its header holds every tensor the draft reads and no other (`check_gguf`), every F32 and BF16
-//! tensor is the folder's bf16 bit for bit, and every Q8_0 value `d·q` lies within [`Q8_BOUND`]`·d`
+//! tensor is the folder's bf16 bit for bit, and every Q8_0 value `d·q` lies within [`q8_bound`]`·d`
 //! of the folder's bf16 value. A file whose tables are ready (`runtime::dspark::Tables`) states the
 //! same draft but for them: each mix is its `fuse_weight` row's softmax within [`MIX_BOUND`], each
 //! mask row the folder's one and the embedding gain the target's own; its fold, made from the
@@ -103,9 +103,18 @@ mod gate {
     const BAND: f64 = 0.15;
 
     /// A Q8_0 value's distance from the bf16 it was made from, in its block's stored scale `d`: half
-    /// a code, plus the f16 rounding of the scale (2^-11 of it) over at most 127 codes, plus 2^-10 of
-    /// slack for the f32 products the reference rule takes.
-    const Q8_BOUND: f64 = (0.5 + 127.0 / 2048.0) * (1.0 + 1.0 / 1024.0);
+    /// a code, plus the f16 rounding of the scale over at most 127 codes, plus 2^-10 of slack for
+    /// the f32 products the reference rule takes. In codes.
+    ///
+    /// PIN(2027-01-01): the scale's rounding is half the spacing of f16 at `d`: 2^-11 of it, and no
+    /// less than 2^-25, which is more than 2^-11 of a `d` under 2^-14, where f16 is subnormal. The
+    /// bound was 2^-11 at every `d`; the published draft's file has blocks at `d` 4.98e-5 that
+    /// stand 0.5629 codes off, over the 0.5626 that rule gives and under the 0.5766 of this one.
+    /// At 2^-14 and over the two rules are one, so what those blocks are held to is unchanged.
+    fn q8_bound(d: f64) -> f64 {
+        let scale = (d * 2f64.powi(-11)).max(2f64.powi(-25));
+        (0.5 + 127.0 * scale / d) * (1.0 + 2f64.powi(-10))
+    }
 
     /// A ready mix's distance from the softmax of the folder's logits. [derived] Both are f32
     /// softmaxes of a handful of taps: an exponential within 2 ulp, a sum and a division, each within
@@ -344,17 +353,19 @@ mod gate {
                         let d16 = f64::from(gguf::quant::half_to_f32(b.d));
                         for (&q, &v) in b.q.iter().zip(vals) {
                             let off = (d16 * f64::from(q) - f64::from(widen(v))).abs();
-                            if off > Q8_BOUND * d16 {
+                            // A block of zeros has no scale: its values are the file's zeros exactly.
+                            let bound = if d16 > 0.0 { q8_bound(d16) } else { 0.0 };
+                            if off > bound * d16 {
                                 println!(
                                     "clause {FILE_CLAUSE}: {g} holds {} where {name} holds {}, \
-                                     past {Q8_BOUND:.4}·d (d {d16:e})",
+                                     past {bound:.4}·d (d {d16:e})",
                                     d16 * f64::from(q),
                                     widen(v)
                                 );
                                 return Ok(false);
                             }
                             if d16 > 0.0 {
-                                worst = worst.max(off / d16);
+                                worst = worst.max(off / d16 / bound);
                             }
                         }
                     }
@@ -365,7 +376,7 @@ mod gate {
         }
         println!(
             "clause {FILE_CLAUSE}: the GGUF states the folder's draft; {exact} F32/BF16 tensors bit \
-             for bit, {q8} Q8_0 tensors within {worst:.4}·d of the bf16 (bound {Q8_BOUND:.4}), \
+             for bit, {q8} Q8_0 tensors of the bf16, the farthest value at {worst:.4} of its bound, \
              {ready} of its own ({tables:?} tables) {}",
             verdict(true)
         );
