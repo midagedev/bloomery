@@ -1955,7 +1955,8 @@ mod tests {
     /// copy reads the staging as it stood at the launch.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_staged_row_arrives_after_the_launch() {
+    fn hw_held_a_staged_row_arrives_after_the_launch() {
+        crate::checkpoint::hold::require_serial_pass("graph::tests (a staged row)");
         const W: usize = 4096;
         const AT: usize = 5;
         let (ctx, stream) = capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
@@ -1999,7 +2000,7 @@ mod tests {
         graph.launch(&stream).expect("a launch");
         let failed = rows.deliver(1, |_| {
             Err(GpuError::state(
-                "hw_staged_row_arrives_after_the_launch",
+                "hw_held_a_staged_row_arrives_after_the_launch",
                 "a failed write",
             ))
         });

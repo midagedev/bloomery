@@ -1,7 +1,7 @@
 //! Tables of experts' places the host writes and the card's launches read, a word an expert, from card memory.
 //!
 //! A launch reads its table once a block, all of it: in host memory every block takes the link's round trip
-//! (`ds41_ffn_places` over 320 blocks, 390 µs there and 2.1 µs from the card).
+//! (`ds41_ffn_places` over 320 blocks, 390 µs there and 2.1 µs from the card, on an RTX 5090: `docs/cards/placemap-bench.card`).
 //!
 //! **The order.** [`PlaceRows::publish`] enqueues the copy on the stream whose launches read the rows. So it
 //! runs behind every launch enqueued before it, the last readers of what the card rows held among them, and

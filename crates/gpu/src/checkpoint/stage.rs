@@ -3,7 +3,8 @@
 //! A store that the next launch writes again is the mark's only until then, so its copy to the host on the
 //! engine stream holds that launch for the link's time: 150 us for a 3.1 MB state at 21 GB/s. Here the store
 //! is copied card to card first, 3.4 us at 918 GB/s, and the copy to the host reads that on a stream of its
-//! own, under the launches that follow.
+//! own, under the launches that follow. The rates are an RTX 5090's in the trace of a 39,000-id prompt, the
+//! times derived from them.
 
 use std::sync::Arc;
 
