@@ -3454,6 +3454,19 @@ pub const RESIDENCY38_SPARES: usize = 1;
 /// plan's room moves it ([`residency38_at_plan`]): none.
 const RESIDENCY38_PINNED: usize = 0;
 
+/// The rule's set the Qwen3.8 unset word runs on a plan that reads `paged`
+/// expert bytes from the drive: [`RuleSet::Eager`] where every expert is in
+/// host memory, and [`RuleSet::Mid`] where some are not — an expert admitted
+/// from the drive is not read and copied inside the one pass `eager` lands in,
+/// so the boundary would wait for it.
+#[must_use]
+pub const fn residency38_set(paged: u64) -> RuleSet {
+    match paged {
+        0 => RuleSet::Eager,
+        _ => RuleSet::Mid,
+    }
+}
+
 /// The fewest card experts a layer a plan holds for the Qwen3.8 unset word
 /// to run the machine at all (the least fewest [`room_for`] holds its target
 /// and spares at): the count a context's fit leaves the card its experts for,
@@ -3603,8 +3616,8 @@ impl From<RoomShort> for Residency38Why {
 }
 
 /// The residency a `generate_qwen3moe` load runs with [`RESIDENCY`] unset:
-/// `pinned` seed experts a layer under `mid` with [`RESIDENCY38_SPARES`]
-/// spares, `None` for `off`; and why.
+/// `pinned` seed experts a layer under the plan's set ([`residency38_set`])
+/// with [`RESIDENCY38_SPARES`] spares, `None` for `off`; and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Residency38Pick {
     pub pinned: Option<usize>,
@@ -3624,13 +3637,20 @@ impl Residency38Pick {
         hosting(matches!(self.why, Residency38Why::Unhosted(_)))
     }
 
-    /// The word the load runs by: `off` or `mid-p<P>-s<S>`.
+    /// The word a load runs by under `set` ([`residency38_set`]): `off` or
+    /// the set's with the pick's pinned count.
     #[must_use]
-    pub fn word(&self) -> String {
+    pub fn word_under(&self, set: RuleSet) -> String {
         match self.pinned {
             None => "off".to_string(),
-            Some(p) => format!("mid-p{p}-s{RESIDENCY38_SPARES}"),
+            Some(p) => set.word(p, RESIDENCY38_SPARES),
         }
+    }
+
+    /// [`Residency38Pick::word_under`] `mid`: the word of a plan that pages.
+    #[must_use]
+    pub fn word(&self) -> String {
+        self.word_under(RuleSet::Mid)
     }
 }
 
