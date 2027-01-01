@@ -63,7 +63,7 @@ use std::time::{Duration, Instant};
 
 use bloomery_gpu::GpuError;
 use bloomery_gpu::checkpoint::bytes::{Fail, Take};
-use bloomery_gpu::checkpoint::saved::{Pending as Saving, SeqView};
+use bloomery_gpu::checkpoint::saved::{FrontEnd, LaneCopy, Pending as Saving, SaveCost, SeqView};
 use bloomery_gpu::checkpoint::staging::NoRoom;
 use bloomery_gpu::model::{SlotRows, slots_a_pass};
 use bloomery_levers::Levers;
@@ -1794,6 +1794,8 @@ enum Cmd {
     },
     /// The next prompt call's marks ([`Seat::marks`]).
     Marks(Vec<usize>),
+    /// Where the prompt of the next prompt call ends ([`Seat::prompt_ends`]).
+    PromptEnds(usize),
     /// Where the next part, from `at`, of a prompt call of positions `call` told `marks` ends
     /// ([`Seat::prompt_part`]).
     Part {
@@ -2307,6 +2309,13 @@ pub trait Seat: 'static {
     /// Where to cut a prompt call of `first .. end` (from where the model
     /// stands) so the `marks` stay keepable (`serve::Engine::prefill_splits`).
     fn splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize>;
+    /// The fewest ids a cut at a message start keeps for a later request
+    /// (`serve::Engine::least_run`), read once at the load: what one call more
+    /// costs the seat's prompt, in ids of a longer call. The default is 0:
+    /// [`Seat::splits`] is asked for every start.
+    fn least_run(&self) -> usize {
+        0
+    }
     /// Whether the seat's prompt calls are told their marks ([`Seat::marks`]), read once at the load. The
     /// default is no: the seat keeps a mark by a cut ([`Seat::splits`]) or keeps every position.
     fn takes_marks(&self) -> bool {
@@ -2315,6 +2324,16 @@ pub trait Seat: 'static {
     /// The next prompt call's marks (`serve::Engine::prefill_marked`): where it opens a message, absolute
     /// positions, ascending. Told before every such call of a seat that takes them, with none too.
     fn marks(&mut self, _marks: &[usize]) {}
+    /// Whether the seat's prompt calls are told where their prompt ends ([`Seat::prompt_ends`]), read once at the load. The
+    /// default is no: no row the seat's prompt writes depends on how long the prompt is.
+    fn takes_prompt_end(&self) -> bool {
+        false
+    }
+    /// Where the prompt of the next prompt call ends (`serve::Engine::prompt_ends`). Told before every such call of a seat
+    /// that takes it, a call made again included.
+    fn prompt_ends(&mut self, _end: usize) -> Result<(), GateError> {
+        Ok(())
+    }
     /// The sequence state as a value the server's prompt cache holds. A
     /// refusal by name — a `bloomery_gpu::GpuError` of kind `State` (the
     /// model does not hold what the call needs) or `Shape` (a call or a
@@ -2336,8 +2355,9 @@ pub trait Seat: 'static {
     /// [`Seat::snapshot`] whose copy may still run when the call returns:
     /// the state's positions, bytes and rules are known at once, its bytes
     /// are read only after the [`Pending`]'s flight has landed, and the
-    /// slot's rows are not cut, reset or replaced before then
-    /// (`serve::Engine::snapshot_begin`). The default is the snapshot, landed
+    /// slot's rows are not cut, reset or replaced before then, but by a call
+    /// that keeps what the copy's front leaves to it ([`Landing::front`],
+    /// `serve::Engine::snapshot_begin`). The default is the snapshot, landed
     /// already.
     fn snapshot_begin(&mut self) -> Result<Pending, GateError> {
         Ok(Pending::landed(self.snapshot()?))
@@ -2461,6 +2481,8 @@ pub struct SeatEngine {
     quantum: Option<NonZeroUsize>,
     /// [`Seat::prompt_passes`], the opened seat's.
     passes: Option<NonZeroUsize>,
+    /// [`Seat::least_run`], the opened seat's.
+    least_run: usize,
     card: String,
     props: EngineProps,
     cache_ram: u64,
@@ -2473,6 +2495,8 @@ pub struct SeatEngine {
     has_giveback: bool,
     /// The seat's prompt calls are told their marks ([`Seat::takes_marks`]).
     takes_marks: bool,
+    /// The seat's prompt calls are told where their prompt ends ([`Seat::takes_prompt_end`]).
+    takes_prompt_end: bool,
 }
 
 /// The handle's side of the engine thread: its channels and the logits buffer
@@ -2531,9 +2555,9 @@ impl SeatEngine {
                     bool,
                     Option<SharedMediaModel>,
                     Option<String>,
-                    (Option<NonZeroUsize>, Option<NonZeroUsize>),
+                    (Option<NonZeroUsize>, Option<NonZeroUsize>, usize),
                     EngineProps,
-                    (bool, bool),
+                    (bool, bool, bool),
                 ),
                 String,
             >,
@@ -2563,9 +2587,13 @@ impl SeatEngine {
                         g.step_stats() && g.slots() >= 2,
                         g.media_model(),
                         g.media_refusal(),
-                        (g.prompt_quantum(), g.prompt_passes()),
+                        (g.prompt_quantum(), g.prompt_passes(), g.least_run()),
                         g.props(props),
-                        (g.gave_back_bytes().is_some(), g.takes_marks()),
+                        (
+                            g.gave_back_bytes().is_some(),
+                            g.takes_marks(),
+                            g.takes_prompt_end(),
+                        ),
                     )))
                     .is_err()
                 {
@@ -2833,8 +2861,8 @@ impl SeatEngine {
                     return Err("the engine thread ended during the load".into());
                 }
             };
-        let (has_giveback, takes_marks) = more;
-        let (quantum, passes) = cuts;
+        let (has_giveback, takes_marks, takes_prompt_end) = more;
+        let (quantum, passes, least_run) = cuts;
         // The seat counts its rounds and serves several slots: its `slots round` and `slot call`
         // records print from now on.
         if counts {
@@ -2861,6 +2889,7 @@ impl SeatEngine {
             media_refusal: refusal,
             quantum,
             passes,
+            least_run,
             card,
             props,
             cache_ram,
@@ -2868,6 +2897,7 @@ impl SeatEngine {
             reply: None,
             has_giveback,
             takes_marks,
+            takes_prompt_end,
         })
     }
 
@@ -3649,6 +3679,10 @@ fn serve_cmd<S: Seat>(
             g.marks(&marks);
             Ok(0)
         }
+        Cmd::PromptEnds(end) => g
+            .prompt_ends(end)
+            .map(|()| 0)
+            .map_err(|e| format!("the end {end} of the prompt at position {at}: {e}").into()),
         Cmd::Part {
             call,
             at: from,
@@ -4113,6 +4147,22 @@ pub trait Landing: Send + Sync {
     /// Waits for the copy to land and returns what it cost; the same answer
     /// on every call.
     fn land(&self) -> Result<Landed, GpuError>;
+    /// The parts of the copy a call waits for alone, where it has any
+    /// ([`Pending::with_front`]).
+    fn parts(&self) -> Vec<FrontEnd> {
+        Vec::new()
+    }
+}
+
+/// What a copy on a lane cost, as the server notes it.
+fn landed_of(c: SaveCost) -> Landed {
+    Landed {
+        copy_ms: c.copy_ms,
+        slot_ms: c.slot_ms,
+        front_ms: c.front_ms,
+        calls: c.calls,
+        alloc_ms: c.alloc_ms,
+    }
 }
 
 impl<T: Send + Sync> Landing for Saving<T> {
@@ -4121,12 +4171,25 @@ impl<T: Send + Sync> Landing for Saving<T> {
     }
 
     fn land(&self) -> Result<Landed, GpuError> {
-        let c = Saving::land(self)?;
-        Ok(Landed {
-            copy_ms: c.copy_ms,
-            calls: c.calls,
-            alloc_ms: c.alloc_ms,
-        })
+        Saving::land(self).map(landed_of)
+    }
+
+    fn parts(&self) -> Vec<FrontEnd> {
+        Saving::parts(self).cloned().collect()
+    }
+}
+
+impl Landing for LaneCopy {
+    fn ready(&self) -> Result<bool, GpuError> {
+        LaneCopy::ready(self)
+    }
+
+    fn land(&self) -> Result<Landed, GpuError> {
+        LaneCopy::land(self).map(landed_of)
+    }
+
+    fn parts(&self) -> Vec<FrontEnd> {
+        LaneCopy::parts(self).cloned().collect()
     }
 }
 
@@ -4151,6 +4214,21 @@ impl Flight for Flying {
 
     fn wait(&self) -> Result<Landed, StateError> {
         self.0.land().map_err(|e| Flying::failed(&e))
+    }
+}
+
+/// A part of a [`Flying`] copy, whose cost is the whole copy's.
+struct FlyingFront(FrontEnd);
+
+impl Flight for FlyingFront {
+    fn poll(&self) -> Result<Option<Landed>, StateError> {
+        let ready = self.0.ready().map_err(|e| Flying::failed(&e))?;
+        Ok(ready.then(Landed::default))
+    }
+
+    fn wait(&self) -> Result<Landed, StateError> {
+        self.0.wait().map_err(|e| Flying::failed(&e))?;
+        Ok(Landed::default())
     }
 }
 
@@ -4270,7 +4348,9 @@ impl<S: SeqView, D: Send + Sync + 'static> Saved for Cached<S, D> {
 /// body's async save answered, its state and the copy's [`Landing`] or the
 /// pool's [`NoRoom`], which goes up as the seat's error for the server to
 /// read ([`seat_failure`]: evict, retry, then the request path); `side` is
-/// the seat's part of the state, taken once the copy is begun.
+/// the seat's part of the state, taken once the copy is begun. A request goes
+/// on once the parts of the copy that read what it writes have landed
+/// ([`Landing::parts`]).
 pub fn begin<S: SeqView, D: Send + Sync + 'static>(
     copy: Result<(S, Arc<dyn Landing>), NoRoom>,
     side: impl FnOnce() -> Result<D, GateError>,
@@ -4291,7 +4371,11 @@ pub fn begin_with<S: SeqView, D: Send + Sync + 'static>(
         landing: Some(Arc::clone(&landing)),
         put,
     };
-    Ok(Pending::new(Arc::new(cached), Arc::new(Flying(landing))))
+    let parts = landing.parts();
+    let pending = Pending::new(Arc::new(cached), Arc::new(Flying(landing)));
+    Ok(parts.into_iter().fold(pending, |p, part| {
+        p.with_front(part.keeps() as usize, Arc::new(FlyingFront(part)))
+    }))
 }
 
 /// What a seat gives [`put_back`]: the body's state and the seat's side of
@@ -4561,6 +4645,14 @@ impl Engine for SeatEngine {
         self.link
             .call(Cmd::PrefillMedia(ids.to_vec(), media.to_vec()))
             .map(|_| ())
+    }
+
+    /// One command on the engine thread, for a seat that takes it ([`Seat::takes_prompt_end`]).
+    fn prompt_ends(&mut self, end: usize) -> Result<(), EngineError> {
+        if !self.takes_prompt_end {
+            return Ok(());
+        }
+        self.link.call(Cmd::PromptEnds(end)).map(|_| ())
     }
 
     /// [`Engine::prefill`] or [`Engine::prefill_media`], the seat told the marks first where it takes them
@@ -4937,6 +5029,11 @@ impl Engine for SeatEngine {
             }) => at,
             _ => Vec::new(),
         }
+    }
+
+    /// The seat's ([`Seat::least_run`]), read once at the load.
+    fn least_run(&self) -> usize {
+        self.least_run
     }
 
     fn note(&self, note: &CacheNote) {
@@ -6908,6 +7005,8 @@ mod tests {
             Pass,
             /// A prompt call of this many ids.
             Prompt(usize),
+            /// Where the next prompt call's prompt ends.
+            Ends(usize),
             Step,
             Yield(usize),
             Covers(RoomAsk, Vec<usize>),
@@ -6922,6 +7021,8 @@ mod tests {
         struct Short {
             short: Option<usize>,
             resets: bool,
+            /// Whether its prompt calls are told where their prompt ends.
+            takes_end: bool,
             selected: usize,
             did: Arc<Mutex<Vec<Did>>>,
         }
@@ -6981,6 +7082,13 @@ mod tests {
             fn refused_put_resets(&self) -> bool {
                 self.resets
             }
+            fn takes_prompt_end(&self) -> bool {
+                self.takes_end
+            }
+            fn prompt_ends(&mut self, end: usize) -> Result<(), GateError> {
+                self.note(Did::Ends(end));
+                Ok(())
+            }
             fn prefill(&mut self, ids: &[u32]) -> Result<u32, GateError> {
                 self.note(Did::Prompt(ids.len()));
                 Ok(ids[ids.len() - 1] + 1)
@@ -7030,6 +7138,9 @@ mod tests {
             fn splits(&self, _: usize, _: usize, _: &[usize]) -> Vec<usize> {
                 Vec::new()
             }
+            fn least_run(&self) -> usize {
+                400
+            }
             fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
                 Err("this seat serves rounds alone".into())
             }
@@ -7045,8 +7156,25 @@ mod tests {
             engine_of(short, true)
         }
 
+        /// The fewest ids the seat asks of a cut reach the server's engine: the seat's own number, read
+        /// at its open. Mutant: [`SeatEngine`] left to the trait's 0, which cuts at every message start.
+        #[test]
+        fn the_seats_least_run_is_the_engines() {
+            let (e, _) = engine(1);
+            assert_eq!(Engine::least_run(&e), 400);
+        }
+
         /// [`engine`] over a seat whose refused resume its reset clears, or not (`resets`).
         fn engine_of(short: usize, resets: bool) -> (SeatEngine, Arc<Mutex<Vec<Did>>>) {
+            engine_that(short, resets, false)
+        }
+
+        /// [`engine_of`] over a seat whose prompt calls are told where their prompt ends, or not (`takes_end`).
+        fn engine_that(
+            short: usize,
+            resets: bool,
+            takes_end: bool,
+        ) -> (SeatEngine, Arc<Mutex<Vec<Did>>>) {
             let s = |t: &str| Value::String(t.to_owned());
             let k = |k: &str, v: Value| (format!("tokenizer.ggml.{k}"), v);
             let keys = [
@@ -7066,6 +7194,7 @@ mod tests {
             let seat = Short {
                 short: Some(short),
                 resets,
+                takes_end,
                 selected: 0,
                 did: Arc::clone(&did),
             };
@@ -7109,6 +7238,25 @@ mod tests {
                 .collect();
             engine.advance_slots(&mut rows).map_err(|e| e.to_string())?;
             Ok(outs)
+        }
+
+        /// Where a prompt ends reaches the seat ahead of the prompt call it is told for, and only a seat that takes it.
+        /// Mutants: [`SeatEngine`] left to the trait's own `prompt_ends`, which tells nobody; the command sent whether the
+        /// seat takes it or not.
+        #[test]
+        fn a_prompts_end_reaches_a_seat_that_takes_it() {
+            let grow = Did::Grow(vec![0], Upcoming::Rows(3));
+            for takes in [true, false] {
+                let (mut e, did) = engine_that(1, true, takes);
+                e.prompt_ends(40).expect("the end");
+                e.prefill_marked(&[7, 8, 9], &[], &[])
+                    .expect("a prompt call");
+                let told = takes.then_some(Did::Ends(40));
+                let ran: Vec<Did> = (told.into_iter())
+                    .chain([grow.clone(), Did::Prompt(3)])
+                    .collect();
+                assert_eq!(taken(&did), ran, "takes {takes}");
+            }
         }
 
         /// The refusal of slot 1's growth before anything of the call ran.
@@ -7798,6 +7946,8 @@ mod tests {
         /// What a landed copy cost.
         const COST: Landed = Landed {
             copy_ms: 1.5,
+            slot_ms: 1.5,
+            front_ms: None,
             calls: 6,
             alloc_ms: 0.0,
         };

@@ -344,7 +344,8 @@ wait with it: 0.6 to 0.7 s for about 100 MB, as the card is the first to write e
 
 One RTX 5090 (600 W), driver `615.71.09`, 2026-12-23, serving defaults (`ctx=262144`), greedy, one binary, 3 rounds, mean, tok/s. "Before" is `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`,
 what an unset load ran until now; "now" is both unset: on the NVFP4 folder `fp4` and `tiles`, on the GGUF `q8` and `tiles`
-([`glimbulk-ab`](cards/glimbulk-ab.card), [`glimbulk-gguf`](cards/glimbulk-gguf.card)).
+([`glimbulk-ab`](cards/glimbulk-ab.card), [`glimbulk-gguf`](cards/glimbulk-gguf.card)). The GGUF rows are a prompt over the file's own values, which is
+`BLOOMERY_PASS_WEIGHTS=file` since a low-bit GGUF's unset prompt reads NVFP4 made on the card ([`serving.md`](serving.md)); that arm is not in this table.
 
 | File | New prompt ids | Before | Now | | Decode after it |
 |---|---:|---:|---:|---:|---:|

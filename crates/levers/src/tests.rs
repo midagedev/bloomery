@@ -1054,6 +1054,25 @@ fn pass_weights_takes_its_four_words_and_refuses_the_rest() {
     }
 }
 
+/// [`PassWeights::settle`]: unset is `fp4` on a load nothing holds and the file's values, with the word why, on one that is
+/// held; a named word stands on either and carries no why.
+#[test]
+fn an_unset_pass_weights_is_fp4_where_nothing_holds_the_load() {
+    let held = Some("no-room");
+    assert_eq!(PassWeights::settle(None, None), (PassWeights::Fp4, None));
+    assert_eq!(PassWeights::settle(None, held), (PassWeights::File, held));
+    for word in [
+        PassWeights::File,
+        PassWeights::Fp4,
+        PassWeights::Fp4Weights,
+        PassWeights::Fp4Rows,
+    ] {
+        for held in [None, held] {
+            assert_eq!(PassWeights::settle(Some(word), held), (word, None));
+        }
+    }
+}
+
 /// `BLOOMERY_PASS_MLP` names no word unset (the load picks), takes its three words, and refuses any other by name with
 /// the words the row takes.
 #[test]
@@ -3549,12 +3568,12 @@ fn prompt_last_reads_its_words() {
     assert!(e.to_string().contains(PROMPT_LAST), "{e}");
     assert!(read(&env(&[(PROMPT_LAST, "step")]), NO_LEVER).is_ok());
 }
-/// The larger FP4 blocks' reading ([`Scope::Fp4Dense`]): unset is off, `on` and `off` are the two values, anything else
+/// The larger FP4 blocks' reading ([`Scope::Fp4Dense`]): unset is on, `on` and `off` are the two values, anything else
 /// is refused by name, and every binary takes the row.
 #[test]
-fn the_larger_fp4_blocks_are_off_unset() {
+fn the_larger_fp4_blocks_are_on_unset() {
     let of = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Fp4Dense).map(|l| fp4_dense_of(&l));
-    assert!(!of(&[]).unwrap());
+    assert!(of(&[]).unwrap());
     assert!(of(&[(FP4_DENSE, "on")]).unwrap());
     assert!(!of(&[(FP4_DENSE, "off")]).unwrap());
     let e = of(&[(FP4_DENSE, "wide")]).expect_err("a word the row does not take");

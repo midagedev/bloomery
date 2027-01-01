@@ -34,7 +34,8 @@
 //! them as the planes the card writes before its product, over the native FP4
 //! columns, and its dense FFN's gate, up and SwiGLU run as one launch
 //! ([`site::gated_twin`]). A shorter unit, and every gemv, reads the file's
-//! values.
+//! values, and so do a delta layer's sites and an attention layer's k and v in
+//! every unit of a prompt that ends past `body35::TWIN_ALL_TO`.
 //!
 //! Numeric class. A wide op computes a token's values from that token's
 //! inputs alone — the GEMM accumulates each (slot, row) on its own, the
@@ -1952,18 +1953,23 @@ mod tests {
         let bf16 = plan(GqaKind::Gated256, [SiteTy::Q4K; 4], SiteTy::Bf16);
         let why = |p: &LayerPlan, u| twin_why_not(std::slice::from_ref(p), &d, u);
         if !crate::NATIVE_FP4 {
-            assert!(why(&low, 4096).is_some_and(|w| w.contains("no native FP4 product")));
+            let said = Some(("no-fp4-product", "this build has no native FP4 product"));
+            assert_eq!(why(&low, 4096), said);
             return;
         }
         assert_eq!(why(&low, 4096), None);
         assert_eq!(why(&kv8, 4096), None);
-        for (p, u, word) in [
-            (&routed, 4096, "routes experts"),
-            (&neox, 4096, "256-value heads"),
-            (&bf16, 4096, "no NVFP4 twin"),
-            (&low, TWIN_ROWS - 1, "shorter"),
+        for (p, u, word, said) in [
+            (&routed, 4096, "routed-experts", "routes experts"),
+            (&neox, 4096, "attention-kind", "256-value heads"),
+            (&bf16, 4096, "dense-type", "no NVFP4 twin"),
+            (&low, TWIN_ROWS - 1, "short-units", "shorter"),
         ] {
-            assert!(why(p, u).is_some_and(|w| w.contains(word)), "{word}");
+            let held = why(p, u);
+            assert!(
+                held.is_some_and(|(w, s)| w == word && s.contains(said)),
+                "{word}: {held:?}"
+            );
         }
         // An E2M1 half byte a value and a scale byte a sixteen, an f32 frame and peak a site.
         let slot = d.ff * d.hidden * 9 / 16;

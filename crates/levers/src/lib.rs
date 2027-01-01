@@ -865,6 +865,21 @@ impl PassWeights {
     pub fn encodes(self) -> bool {
         matches!(self, PassWeights::Fp4 | PassWeights::Fp4Weights)
     }
+
+    /// The word a load runs, and why an unset one is not `fp4`: `named` is the lever's word and stands as given, for the
+    /// load to refuse by name where it cannot run it; `held` is what keeps the load from NVFP4, one word, `None` where
+    /// nothing does.
+    #[must_use]
+    pub fn settle(
+        named: Option<PassWeights>,
+        held: Option<&'static str>,
+    ) -> (PassWeights, Option<&'static str>) {
+        match (named, held) {
+            (Some(word), _) => (word, None),
+            (None, None) => (PassWeights::Fp4, None),
+            (None, why) => (PassWeights::File, why),
+        }
+    }
 }
 
 /// The words of `BLOOMERY_INK2_PASS_ACT`'s row: which of the Inkling 2 prompt pass's routed-expert
@@ -2388,7 +2403,7 @@ impl Levers {
     }
 
     /// `BLOOMERY_PASS_WEIGHTS`: what a long prompt unit's products read of a low-bit matrix; `None`
-    /// unset.
+    /// unset, which the load settles ([`PassWeights::settle`]).
     #[must_use]
     pub fn pass_weights(&self) -> Option<PassWeights> {
         self.word(PASS_WEIGHTS).map(|w| match w {
@@ -5144,19 +5159,15 @@ pub fn node_lend() -> Result<Option<bool>, LeverError> {
 /// `BLOOMERY_FP4_DENSE` from the process environment ([`FP4_DENSE`]), parsed as
 /// [`at_main`] parses it, and refused when it is set to a value its kind does
 /// not take and when a retired name is set: whether a one-matrix FP4 product
-/// runs in the larger blocks, false when unset. Nothing else.
+/// runs in the larger blocks, true when unset. Nothing else.
 pub fn fp4_dense() -> Result<bool, LeverError> {
     let env = process_env();
     Ok(fp4_dense_of(&read(&env, Scope::Fp4Dense)?))
 }
 
-/// [`fp4_dense`] of a reading that holds the row.
+/// [`fp4_dense`] of a reading that holds the row, whose default is the row's.
 fn fp4_dense_of(levers: &Levers) -> bool {
-    match &levers.entry(FP4_DENSE).value {
-        None => false,
-        Some(Value::Flag(on)) => *on,
-        v => panic!("{FP4_DENSE} holds {v:?}, not on or off"),
-    }
+    levers.flag(FP4_DENSE)
 }
 
 /// Whether a tier's explicit listen or connect address is on a trusted local network:

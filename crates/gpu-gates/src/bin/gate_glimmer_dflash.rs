@@ -300,9 +300,14 @@ mod gate {
         let mut inputs = inputs;
         inputs.room = (PLAN_ROOM, HostRead::Given);
         // The served unit and arms on a load that also holds the split launches' rows: the twin (`exact`) runs the step's arms,
-        // which write a whole unit's gate and up rows. A load made for the fused launch alone is `gate_glimmer_body`'s
-        // `wide_unit_*_fused`.
-        let served = PassShape::served(&inputs, None, None)?;
+        // which write a whole unit's gate and up rows and read the file's weights. A load made for the fused launch alone is
+        // `gate_glimmer_body`'s `wide_unit_*_fused`, one over NVFP4 made of a low-bit file its `mixed_twin_*`.
+        let served = PassShape::served_over(
+            &inputs,
+            Some(bloomery_levers::PassWeights::File),
+            None,
+            None,
+        )?;
         let shape = PassShape {
             dense: DenseArm::Split,
             ..served

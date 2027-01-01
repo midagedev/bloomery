@@ -1190,7 +1190,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               many of a proposal's ids a pass verifies. `cost` \
               (unset) puts the draft behind the width chooser (`runtime::width`): each window \
               verifies the width whose expected kept positions over its measured pass wall is \
-              highest, and none while no width beats the plain step by its margin. A \
+              highest, and none while no width beats the plain step by its margin. On a \
+              Qwen seat wholly on the card a request's first 20 windows run at the widest. A \
               single-sequence pass can cut a full proposal to a prefix. Batched MTP rounds \
               price all active slots together, choose proposal depths before drafting and \
               pack complete windows within the body's row bounds. Where a verify's rows are the \
@@ -1569,7 +1570,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         name: FP4_DENSE,
         class: Class::A,
         kind: Kind::OnOff,
-        default: Unset::Is("off"),
+        default: Unset::Is("on"),
         doc: "Whether a one-matrix NVFP4 product of many columns runs in blocks of 128 rows by 256 columns, \
               or by 128 in a build whose 256 do not fit the registers (`COLS` in \
               `crates/gpu/src/gemm/fp4_dense.rs`), on a card with the FP4 tensor-core instruction: `on` takes them \
@@ -2429,13 +2430,32 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         name: PASS_WEIGHTS,
         class: Class::A,
         kind: Kind::Words(&["file", "fp4", "fp4-weights", "fp4-rows"]),
-        default: Unset::Means("`file`"),
+        default: Unset::Means(
+            "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, else `file`",
+        ),
         doc: "What the matrix products of a long prompt unit read where a site is a low-bit K- or I-quant or \
               Q2_0 (the Glimmer seat reads it, and a dense Qwen3.5 to Qwen3.8 load). `file` reads the file's \
-              values. `fp4` rounds each such matrix to NVFP4 on the card once a unit of 128 rows \
+              values, the exact option. `fp4` rounds each such matrix to NVFP4 on the card once a unit of 128 rows \
               or more, into a scratch the layers take turns in, and reads that with FP4 rows: faster, and an \
               accuracy lever, since a prompt's K/V then comes from rounded weights and rows. Steps, short \
               units and verify passes read the file's values under either word, and Q8_0 sites do everywhere. \
+              What `fp4` costs, on Muse Glimmer 1.5 GSQ-RCO IQ3_XXS and an RTX 5090: over 30 documents of up to \
+              16,384 prompt ids, a mean KL divergence of 0.0100 nat from the exact rows where `file` stands at 0.0014 \
+              and a perplexity ratio of 1.0037 +- 0.0025; at 65,536 ids, six documents against `file`, 0.0114 and \
+              1.0097 +- 0.0050 (the worst two, technical documents, 0.0161 and 1.024). Against `file` up to 16,384 ids, its \
+              IQ2_S file stands at 0.0097 and 1.0062 +- 0.0029, its Q4_K file at 0.0143 and 1.0037 +- 0.0046 (at 65,536, \
+              0.0131 and 1.0042 +- 0.0079). \
+              Unset, a Glimmer load runs `fp4` where it can and `file` elsewhere: a build with no native FP4 \
+              product, dense blocks that are NVFP4 as they are or of a type with no twin, a projection or a dense block of a \
+              type finer than Q4_K (Q5_K, Q6_K; k and v at Q8_0 aside), an integrated card (GB10), a named \
+              `BLOOMERY_PASS_MLP=split`, layers on the host, or a card that holds what the start asks for without the \
+              scratch alone. The load line says why (`pass_weights_why`). \
+              On a dense Qwen3.5 to Qwen3.8 load `fp4` goes by where the prompt ends: up to 16,384 ids every low-bit \
+              matrix is read as NVFP4, past it the delta layers' matrices and the attention's k and v keep the file's \
+              values in every unit of that prompt. Unset, a Qwen3.8-27B load runs it where it can, held as a Glimmer load is, and \
+              any other of those models runs `file`. On Qwen3.8-27B IQ3_XXS against `file`: 0.0104 and 1.0029 +- 0.0026 over 30 \
+              documents of up to 16,384 ids; at 65,536 ids, fifteen documents, 0.0064 and 1.0025 +- 0.0026 for a prompt sent \
+              at once, 0.0064 and 1.0083 +- 0.0037 for one whose first 16,384 ids an earlier turn read. \
               With `fp4` the dense blocks run the fused launch \
               (`BLOOMERY_PASS_MLP`) and a unit is 2,048 rows unless `BLOOMERY_PASS_ROWS` says otherwise; the scratch \
               is about two dense matrices at 4.5 bits a value. A named `fp4` stops the load by name where the build \
@@ -2516,7 +2536,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               power-of-two scale a row, the split one under the row's largest scale, so a prompt's K/V \
               differs slightly. `fused` and `fused-tiles` write the same bytes. Unset runs \
               `fused` where the load can on a card with memory of its own, and `split` on an integrated \
-              one (GB10), where no fused arm has been run; the seat's load line names the word that runs \
+              one (GB10), where no fused arm has been run; low-bit dense blocks take `fused` where the pass reads them \
+              as NVFP4 (`BLOOMERY_PASS_WEIGHTS=fp4`). The seat's load line names the word that runs \
               (`pass_mlp`), and why where unset runs `split` (`pass_mlp_why`). A \
               named fused word stops \
               the load by name where the load cannot run it, and any named word beside \

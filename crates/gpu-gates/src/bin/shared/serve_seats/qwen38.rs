@@ -186,7 +186,11 @@
 //! the chat template have it), where both runs keep at least
 //! `Prompt38::GEMM_FROM` ids, so a later session that shares the system
 //! prompt keeps it; each run is the ubatch walk, whose bits do not depend on
-//! where a call is cut. While another slot is busy generating, a prompt call
+//! where a call is cut. A start that keeps fewer than [`LEAST_RUN`] ids is
+//! not cut at until requests in a row have fed that many again for want of
+//! it (`serve::Engine::least_run`): a system prompt of a line or two is fed
+//! again in the later session's own call, which costs less than the call the
+//! cut adds. While another slot is busy generating, a prompt call
 //! of more than `CHECKPOINT_EVERY` ids runs as calls cut at its multiples,
 //! one a round between the busy slots' rounds (`Q38::prompt_quantum`; except
 //! with `--mmproj`): each cut
@@ -627,6 +631,15 @@ const USAGE: &str = "usage: bloomery-serve-qwen38 [--host H] [--port P] \
 /// offer, the draft's window): the plan every Qwen3.8 measurement ran at, and
 /// `generate_qwen3moe`'s default.
 const CTX: usize = 4096;
+/// The fewest ids a cut at a message start keeps ([`Seat::least_run`]): what
+/// one prompt call more costs, in ids of a longer call. A ubatch walk costs
+/// its launches however few its rows: some 148 a layer, 28 ms over 40 layers
+/// on an RTX 5090, and 0.05 to 0.08 ms an id past them, so one walk more is
+/// the time of 350 to 560 ids [derived: 28 / 0.08 and 28 / 0.05]. A load with
+/// experts on the host pays about 80 ms a walk and 0.23 ms an id: 350 [derived].
+const LEAST_RUN: usize = 400;
+// Each run of a cut that pays is a ubatch walk.
+const _: () = assert!(LEAST_RUN >= Prompt38::GEMM_FROM);
 
 /// Why a cut leaves the MTP draft proposing nothing
 /// ([`SlotDrafts::turn_off`]): the body did not keep its side at the kept
@@ -4286,7 +4299,8 @@ impl Q38 {
 }
 
 /// The cuts of a prompt call of the positions `first..end` fed by `feed`: the
-/// message starts (`marks`) inside the call where both runs keep at least
+/// marks the server asks for (`marks`: an image's ends, and the message starts
+/// worth a walk, [`LEAST_RUN`]) inside the call where both runs keep at least
 /// `Prompt38::GEMM_FROM` ids, so each run is a ubatch walk and the bits are
 /// the uncut call's; under the MTP draft the draft's prompt call joins each
 /// run where the one before left it. None under the step feed, which leaves
@@ -4954,6 +4968,11 @@ impl Seat for Q38 {
     /// [`prompt_cuts`] under the seat's feed.
     fn splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
         prompt_cuts(self.feed, first, end, marks)
+    }
+
+    /// [`LEAST_RUN`].
+    fn least_run(&self) -> usize {
+        LEAST_RUN
     }
 
     /// `/props`' `engine.draft` under the MTP draft: its kind, the draft

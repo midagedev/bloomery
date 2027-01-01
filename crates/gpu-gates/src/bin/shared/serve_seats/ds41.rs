@@ -2179,13 +2179,15 @@ impl Seat for V41 {
                 copy_ms,
                 alloc_ms,
                 waited_ms,
+                slot_ms,
             } => Record::new(&record::CACHE_LANDED)
                 .u("positions", positions)
                 .u("bytes", bytes)
                 .u("calls", calls)
                 .f("copy_ms", *copy_ms)
                 .f("alloc_ms", *alloc_ms)
-                .f("waited_ms", *waited_ms),
+                .f("waited_ms", *waited_ms)
+                .f("slot_ms", *slot_ms),
             CacheNote::Load {
                 positions,
                 common,

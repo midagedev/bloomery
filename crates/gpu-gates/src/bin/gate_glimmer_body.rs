@@ -97,8 +97,10 @@
 //! - `unset_arms`, `gguf_unset_arms`: what a load serves with the pass's levers unset (`set_prompt_arms`, `PassShape::served`): on
 //!   the folder FP4 rows, the joined norm launch and units of [`PASS_ROWS_MAX`] rows through the fused gate and up launch where the
 //!   build has the product and the card is not an integrated one (else 512 rows on the split launches), and the tensor-core
-//!   attention; on the GGUF cut 8-bit rows and split joins, each with its reason, units
-//!   of 512 rows on the split launches, and the tensor-core attention.
+//!   attention; on the GGUF cut 8-bit rows and split joins, each with its reason, over the file's values, and the tensor-core
+//!   attention, the shape of an unset load being NVFP4 made of its Q4_K matrices with the fused launch and units of
+//!   [`PASS_ROWS_MAX`] rows on such a build and card, and units of 512 rows on the split launches over the file's values
+//!   elsewhere and on a load with no room (`PassShape::settled`).
 //!   A body with no prompt pass yet takes neither and refuses a named one, or the load stops.
 //! - `gguf_fp4_refused`: `set_attention_fp4(true)` on the GGUF cut, whose Q4_K projections have no FP4 rows, is refused by name.
 //! - `graph_is_eager`: the captured step (the graph the seat and the timed row replay, taps off) from position 0 over set a's ids,
@@ -163,6 +165,14 @@
 //! - `slots_refused_<load>`: refused by name, with every sequence's next step then its next step alone bit for bit: an id past the
 //!   vocabulary, armed taps, armed draft taps, a sequence that stands elsewhere, the second range of a pass whose first is sound,
 //!   and rows past the context; and before the load made its prompt pass, a pass of two slots.
+//! - `slots_saved_on_a_lane_<load>`: a slot past its ring's rows saved at its prompt's end on a save lane (`seq_save_async`) and
+//!   stepped on as soon as the front of the copy has landed: the state's rows are bit for bit those of the save the model waits for
+//!   (`seq_save`), taken before it; the front fills the bytes of every ring and of the full-attention rows a call that goes on
+//!   from the prompt's end may write; and the state put back on another slot steps as the first did, bit for bit. Mutant: the
+//!   rings laid in the rest of the copy (`gpu-glimmer/src/seq.rs`, `LayerCopy::rows`, the two parts swapped).
+//! - `slots_marked_beside_a_state_<load>`: a save lane (`seq_lane`) has room for every slot's mark of its prompt's end
+//!   (`seq_mark`) beside the bytes it was asked for: with all the marks on it, what is left is those bytes, and a slot's state
+//!   fits them. Mutant: the lane sized to the asked bytes alone: the marks take the state's room, and the save finds none.
 //! - `slots_host_refused`: a load whose first layer the host runs refuses a pass of several slots by name.
 //! - `finite_and_fault_clean`: every row read (taps and logits, both models) is finite and the fault words clean; the slot clauses
 //!   read their own loads' fault words.
@@ -246,7 +256,8 @@ mod gate {
         TapKind, VERIFY_ROWS, attach_host, attach_pass_shaped, attention_narrow_held,
         attention_take_arm_sites, draft_tap_width, pass_graphs, pass_take_arm_sites,
         pass_take_ffn_fused, pass_take_ffn_w4a16, pass_take_joins, prefill_inputs_shaped,
-        price_slots, prompt, prompt_on_card, prompt_steps, prompt_tapped, rows_wide,
+        price_slots, prompt, prompt_on_card, prompt_steps, prompt_tapped, rows_wide, seq_bytes,
+        seq_lane, seq_mark, seq_prompt_end, seq_resume, seq_save, seq_save_async, seq_save_bytes,
         set_attention_fp4, set_attention_narrow, set_attention_tiles, set_draft_taps,
         set_pass_dense, set_pass_join, set_prompt_arms, set_rows_exact, set_slots_exact, set_taps,
         take_taps,
@@ -1243,19 +1254,34 @@ mod gate {
                 .as_ref()
                 .is_some_and(|e| e.contains("BLOOMERY_PROJ_ACT=fp4")),
         );
+        // The arms of this load, whose pass reads the file's values; and the shape a load with nothing set makes: NVFP4 of the
+        // Q4_K matrices where the build has the product and the card its own memory, else this one.
         let arms = set_prompt_arms(g, None, None, None)?;
         let served = PassShape::served(inputs, None, None)?;
+        let integrated = bloomery_gpu::device_integrated(g.gpu().context().ordinal())?;
+        let want = if bloomery_gpu::NATIVE_FP4 && !integrated {
+            PassShape {
+                rows: PASS_ROWS_MAX,
+                dense: DenseArm::Fused(BlockOrder::Rows),
+                weights: PassWeights::Fp4,
+            }
+        } else {
+            PassShape::SPLIT
+        };
+        let (held, why) = PassShape::settled(inputs, None, (None, None), Some("no-room"))?;
         check(
             ok,
             "gguf_unset_arms",
-            &format!("{arms:?}, {served:?}"),
+            &format!("{arms:?}, {served:?}, held {held:?} {why:?}"),
             !arms.fp4
                 && arms.fp4_fallback.is_some()
                 && arms.tiles
                 && arms.tiles_fallback.is_none()
                 && !arms.join
                 && arms.join_fallback.is_some()
-                && served == PassShape::SPLIT,
+                && served == want
+                && held == PassShape::SPLIT
+                && why.is_some(),
         );
         set_prompt_arms(g, Some(false), Some(false), Some(false))?;
         for set in lcpp_sets::SETS {
@@ -2850,6 +2876,8 @@ mod gate {
             )
         };
         let on_file = walk(g, health, false, DenseArm::Split)?;
+        // The count is of this walk alone: `mixed_twin_joined_norm`'s two long units each ran a fused launch a layer.
+        pass_take_ffn_fused(&mut m)?;
         let on_twin = walk(&mut m, health, true, shape.dense)?;
         let fused = pass_take_ffn_fused(&mut m)?;
         let (worst, same, total) = walk_distance(&on_file, &on_twin);
@@ -3033,6 +3061,112 @@ mod gate {
         Ok(())
     }
 
+    /// Clause `slots_saved_on_a_lane_<load>` (the module doc), on the slot whose prompt is past its ring's rows.
+    fn slots_saved_on_a_lane(
+        ok: &mut bool,
+        (m, health): (&mut GlimmerModel, &mut Health),
+        name: &str,
+        (ids, fed): &SlotSeq,
+        (inputs, vocab): (&PlanInputs, usize),
+    ) -> Result<(), GateError> {
+        let mut steps = |m: &mut GlimmerModel| -> Result<Vec<Vec<f32>>, GateError> {
+            let mut rows = Vec::with_capacity(fed.len());
+            for &id in fed {
+                m.step(&[id])?;
+                rows.push(read_row(m, health, vocab, "a step beside a saved state")?);
+            }
+            Ok(rows)
+        };
+        m.select_slot(1)?;
+        m.reset()?;
+        prompt(m, ids)?;
+        seq_prompt_end(m)?;
+        let pos = m.pos();
+        let bytes = seq_save_bytes(m, None)?;
+        let (want, _) = seq_save(m, None)?;
+        let lane = seq_lane(m, 2 * bytes, None)?;
+        let ((got, _), copy) = seq_save_async(m, &lane, None)?.map_err(GateError::from)?;
+        let front = copy.front().ok_or("a copy with no front")?.clone();
+        front.wait()?;
+        let live = steps(m)?;
+        let cost = copy.land()?;
+        let apart = got.first_apart(&want)?;
+        let written = seq_bytes(inputs, CTX, (pos - front.keeps()) as usize);
+        m.select_slot(0)?;
+        m.reset()?;
+        seq_resume(m, &got)?;
+        let back = steps(m)?;
+        let same = live.iter().zip(&back).filter(|(a, b)| same_bits(a, b));
+        let same = same.count();
+        check(
+            ok,
+            &format!("slots_saved_on_a_lane_{name}"),
+            &format!(
+                "{pos} positions, {} bytes in {:.3} ms under {} steps, the first layer apart from the waited save {apart:?}; \
+                 the front keeps {} positions and fills {} bytes (derived {written}); {same} steps bit for bit from the state",
+                cost.bytes,
+                cost.copy_ms,
+                fed.len(),
+                front.keeps(),
+                front.bytes()
+            ),
+            apart.is_none()
+                && cost.bytes == bytes
+                && front.keeps() < pos
+                && front.bytes() == written
+                && same == fed.len(),
+        );
+        Ok(())
+    }
+
+    /// Clause `slots_marked_beside_a_state_<load>` (the module doc).
+    fn slots_marked_beside_a_state(
+        ok: &mut bool,
+        m: &mut GlimmerModel,
+        name: &str,
+        seqs: &[SlotSeq],
+    ) -> Result<(), GateError> {
+        /// What a pool's extents are whole numbers of.
+        const GRAIN: u64 = 2 << 20;
+        let past = 1;
+        m.select_slot(past)?;
+        m.reset()?;
+        prompt(m, &seqs[past].0)?;
+        // One grain for the last in part, one for the planes' cache lines.
+        let asked = (seq_save_bytes(m, None)? / GRAIN + 2) * GRAIN;
+        let lane = seq_lane(m, asked, None)?;
+        for (slot, (ids, _)) in seqs.iter().enumerate() {
+            m.select_slot(slot)?;
+            m.reset()?;
+            prompt(m, ids)?;
+            seq_prompt_end(m)?;
+            seq_mark(m, Some(&lane))?;
+        }
+        let pool = lane.staging().stats();
+        let left = pool.held - pool.lent;
+        m.select_slot(past)?;
+        let short = match seq_save_async(m, &lane, None)? {
+            Ok((_, copy)) => {
+                copy.land()?;
+                None
+            }
+            Err(short) => Some(short.to_string()),
+        };
+        check(
+            ok,
+            &format!("slots_marked_beside_a_state_{name}"),
+            &format!(
+                "{} slots' marks hold {} bytes of a lane of {}, {left} left of the {asked} asked for; the state's save: {}",
+                seqs.len(),
+                pool.lent,
+                pool.held,
+                short.as_deref().unwrap_or("on the lane")
+            ),
+            seqs.len() == m.slots() && pool.lent > 0 && left == asked && short.is_none(),
+        );
+        Ok(())
+    }
+
     /// The clauses of a pass of several slots, on loads of their own: the folder's cut, then the GGUF cut with its
     /// full-attention layer's keys and values quantized, then the GGUF cut behind a host layer.
     fn slots_clauses(
@@ -3091,6 +3225,8 @@ mod gate {
                 (SERVED_BAND, w4a16),
                 dims,
             )?;
+            slots_saved_on_a_lane(ok, (&mut m, &mut *health), name, &seqs[1], (&inputs, vocab))?;
+            slots_marked_beside_a_state(ok, &mut m, name, &seqs)?;
             let poisoned = m.poisoned();
             let fault = m.body_parts(NAME)?.0.fault()?;
             check(

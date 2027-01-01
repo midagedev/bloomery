@@ -35,6 +35,12 @@
 //!   `mark` (the prompt call's end), at most `SAVED_POINTS` points, and as many host bytes as
 //!   `seq_bytes` derives from the hparams alone (the DSA blocks' rows of the positions, the GDP
 //!   stores once for the position and once a point): the figure the seat's cache budget is sized by.
+//! - `state_on_a_lane_is_the_state`: the same state copied on a save lane (`seq_save_async`) while
+//!   the walk goes on from its last point as soon as the front of the copy has landed: its bytes are
+//!   the first state's (`Seq5::put`), its last point is what a call keeps to wait for the front alone,
+//!   and the front fills the derived bytes of every store such a call writes: the GDP stores, the
+//!   points' and the rows from one below the last point on. Mutant: a front whose rows begin at the
+//!   saved position (`Front::rows`), so the rows the walk writes again are read after it.
 //! - `state_resume_is_exact`: the model reset and the whole state put back stands at its
 //!   position, and the same steps answer the truth's ids with every step's logits equal bit for
 //!   bit.
@@ -254,8 +260,8 @@ mod gate {
     };
     use bloomery_gpu_gates::{GateError, model_file, record, ref_model_path};
     use bloomery_gpu_mistral5::body::seq::{
-        SAVED_POINTS, seq_bytes, seq_put, seq_restore, seq_resume, seq_resume_prefix, seq_save,
-        seq_take, skip_gdp,
+        SAVED_POINTS, Seq5, seq_bytes, seq_lane, seq_put, seq_restore, seq_resume,
+        seq_resume_prefix, seq_save, seq_save_async, seq_take, skip_gdp,
     };
     use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
     use model::arch::mistral5::hparams::Hparams;
@@ -635,6 +641,44 @@ mod gate {
                 && s.points().len() <= SAVED_POINTS,
         );
 
+        // The state again, copied on a lane under the walk that goes on from its last point.
+        m.reset()?;
+        seq_resume(m, &s)?;
+        let lane = seq_lane(m, 2 * derived)?;
+        let (beside, copy) = seq_save_async(m, &lane)?.map_err(GateError::from)?;
+        let front = copy.front().ok_or("a copy with no front")?.clone();
+        front.wait()?;
+        m.rollback(front.keeps())?;
+        steps_from(m, &prompt[n - 1..], STEPS)?;
+        let cost = copy.land()?;
+        let bytes_of = |s: &Seq5| -> Result<Vec<u8>, GateError> {
+            let mut out = Vec::new();
+            let mut w = Put::new(&mut out);
+            s.put(&mut w)?;
+            w.flush()?;
+            Ok(out)
+        };
+        let same = bytes_of(&beside)? == bytes_of(&s)?;
+        let last_point = s.points().last().copied();
+        let again = (pos - front.keeps()) as usize + 1;
+        // The front holds the GDP stores at the position alone: the points are read from host slots,
+        // which a call that writes one waits for by itself.
+        let written = seq_bytes(hp, again, (0, false))?;
+        println!(
+            "state: on a lane {} bytes in {} calls, {:.3} ms, under {STEPS} steps from {}; the same bytes \
+             {same}; the front {} bytes (derived {written})",
+            cost.bytes,
+            cost.calls,
+            cost.copy_ms,
+            front.keeps(),
+            front.bytes()
+        );
+        check(
+            ok,
+            "state_on_a_lane_is_the_state",
+            same && last_point == Some(front.keeps()) && front.bytes() == written,
+        );
+
         // The whole state put back on the reset model: the truth's steps again, bit for bit.
         m.reset()?;
         seq_resume(m, &s)?;
@@ -797,6 +841,7 @@ mod gate {
             }
         };
         check(&mut ok, "prompt_cache_hit_answers_as_cold", hit);
+        ok &= serve_gate::saves_leave_the_request_path(&err_log)?;
         Ok(ok)
     }
 

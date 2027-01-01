@@ -4368,6 +4368,7 @@ impl Body38 {
             let streams = Streams {
                 lane,
                 engine: stream,
+                front: None,
             };
             SeqState::save_async(streams, who, pos, lent, current, points, ckpt)
         })?;

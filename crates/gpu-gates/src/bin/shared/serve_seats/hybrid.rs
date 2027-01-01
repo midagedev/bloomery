@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use app::arch::{Batch, HybridCfg, SequenceSlots};
 use app::{Loaded, OpenArgs, OpenLog, Prompt, Session, SessionError};
+use bloomery_gpu::checkpoint::saved::SaveLane;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::host::run::HostRun;
 use bloomery_gpu::host::served::TierBody;
@@ -54,7 +55,7 @@ use runtime::prompt::CallEnd;
 use runtime::width::Mode as WidthMode;
 use serve::StateError;
 use serve::reasoning::ThinkTags;
-use serve::{CacheNote, Drafted, EngineProps, PromptRule, Saved, ServeError};
+use serve::{CacheNote, Drafted, EngineProps, Pending, PromptRule, Saved, ServeError};
 #[cfg(feature = "vision")]
 use {
     bloomery_gpu::media::{MediaBody, MediaSpan},
@@ -577,6 +578,25 @@ pub trait Family: Sized + 'static {
         Err(format!("a snapshot: {}", no_cache::<Self>()).into())
     }
 
+    /// The lane the family's snapshots are copied on off the request path ([`Seat::snapshots_async`]),
+    /// `limit` pinned bytes of states, made at the open of a seat whose prompt cache is on. `None` (the
+    /// default): a snapshot is taken on the request path.
+    fn save_lane(
+        _m: &mut GpuModel<Self::Body>,
+        _limit: u64,
+    ) -> Result<Option<SaveLane>, GateError> {
+        Ok(None)
+    }
+
+    /// [`Family::snapshot`]'s state copied on `lane`, which [`Family::save_lane`] made
+    /// ([`Seat::snapshot_begin`]). The default is the snapshot, taken on the call.
+    fn snapshot_begin(
+        m: &mut GpuModel<Self::Body>,
+        _lane: &SaveLane,
+    ) -> Result<Pending, GateError> {
+        Ok(Pending::landed(Self::snapshot(m)?))
+    }
+
     /// `state`, which [`Family::snapshot`] took of this load, put back on the model after its
     /// reset ([`Seat::resume`]). The default refuses.
     fn resume(_m: &mut GpuModel<Self::Body>, _state: &dyn Saved) -> Result<(), GateError> {
@@ -726,6 +746,9 @@ pub struct Hybrid<F: Family> {
     starts: Vec<usize>,
     /// The next prompt call is a part ([`Seat::prompt_part`]), whose whole call's starts the body was told.
     parted: bool,
+    /// The lane the snapshots off the request path are copied on ([`Family::save_lane`]); none with the
+    /// cache off, and none under a draft whose store the state does not carry.
+    lane: Option<SaveLane>,
 }
 
 /// A question where the next part of a prompt call ends ([`Seat::prompt_part`]).
@@ -1190,6 +1213,11 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         }),
         None => None,
     };
+    let lane = match a.cache_ram {
+        0 => None,
+        _ if drafted.is_some() && !F::DRAFT_IN_STATE => None,
+        ram => F::save_lane(s.model_mut(), ram)?,
+    };
     bloomery_gpu_gates::start::stage("stats");
     let mut census = record::host_tier::CensusSpan::default();
     census.mark(
@@ -1237,6 +1265,7 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         slot: 0,
         starts: Vec::new(),
         parted: false,
+        lane,
     })
 }
 
@@ -1713,6 +1742,21 @@ impl<F: Family> Seat for Hybrid<F> {
     fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
         self.no_draft("a snapshot")?;
         F::snapshot(self.s.model_mut())
+    }
+
+    /// Whether the snapshots copy on the lane: the seat holds one.
+    fn snapshots_async(&self) -> bool {
+        self.lane.is_some()
+    }
+
+    /// The family's state copied on the lane ([`Family::snapshot_begin`]); without a lane, the snapshot
+    /// on the call.
+    fn snapshot_begin(&mut self) -> Result<Pending, GateError> {
+        self.no_draft("a snapshot")?;
+        match &self.lane {
+            Some(lane) => F::snapshot_begin(self.s.model_mut(), lane),
+            None => Ok(Pending::landed(F::snapshot(self.s.model_mut())?)),
+        }
     }
 
     fn resume(&mut self, state: &dyn Saved) -> Result<(), GateError> {

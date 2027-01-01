@@ -2531,7 +2531,7 @@ pub static LISTENING_DECIDE: Kind = Kind {
 pub static LOAD_QWEN3: Kind = Kind {
     name: "load_qwen3",
     head: "load",
-    doc: "The Qwen3 seat's model on device 0: its architecture, resident bytes (every resident sequence's), the K/V planes' format and what chose it (`cache_from`: flag, lever or default, as `setup38`'s), the cache rows the model was loaded with (`ctx`; `slot_ctx` the same number, each resident sequence's), the resident sequences it holds (`slots`; 1 when the server's slots take one sequence in turns), layers, the prompt ubatch, what the prompt's long units read of a low-bit matrix (`pass_weights`, `BLOOMERY_PASS_WEIGHTS`'s word) and the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's pin took (`pinned`), and the load's wall.",
+    doc: "The Qwen3 seat's model on device 0: its architecture, resident bytes (every resident sequence's), the K/V planes' format and what chose it (`cache_from`: flag, lever or default, as `setup38`'s), the cache rows the model was loaded with (`ctx`; `slot_ctx` the same number, each resident sequence's), the resident sequences it holds (`slots`; 1 when the server's slots take one sequence in turns), layers, the prompt ubatch, what the prompt's long units read of a low-bit matrix (`pass_weights`, `BLOOMERY_PASS_WEIGHTS`'s word; `pass_weights_why` why an unset one reads the file's values: `fine-type`, `integrated-card`, `unscored-model`, `no-room` or what the load lacks) and the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's pin took (`pinned`), and the load's wall.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2543,6 +2543,7 @@ pub static LOAD_QWEN3: Kind = Kind {
         key("layers", U64, ""),
         key("ubatch", U64, "positions"),
         opt("pass_weights", Word, ""),
+        opt("pass_weights_why", Word, ""),
         key("graph_nodes", U64, ""),
         key("pin_main", Word, ""),
         key("pinned", Bool, ""),
@@ -2654,6 +2655,7 @@ pub static LOAD_HYBRID: Kind = Kind {
         opt("pass_join", Word, ""),
         opt("pass_join_why", Word, ""),
         opt("pass_weights", Word, ""),
+        opt("pass_weights_why", Word, ""),
         opt("slot_rows", Word, ""),
         lit(" in "),
         pos("load_s", F64(1), "s"),
@@ -3332,7 +3334,7 @@ pub static CACHE_SAVE: Kind = Kind {
 pub static CACHE_LANDED: Kind = Kind {
     name: "cache_landed",
     head: "cache landed",
-    doc: "The copy of a saved state landed on the host: its positions and bytes, the copy calls it took, its time on the copy stream, the pinned staging it allocated for itself, and the time the request path waited for it (0 when it had landed before a request needed it).",
+    doc: "The copy of a saved state landed on the host: its positions and bytes, the copy calls it took, its time on the copy stream, the pinned staging it allocated for itself, the time the request path waited for it (0 when it had landed before a request needed it), and how much of its time it read the slot, which is what a request that starts another conversation waits for.",
     parts: &[
         key("positions", U64, "positions"),
         key("bytes", U64, "B"),
@@ -3340,6 +3342,7 @@ pub static CACHE_LANDED: Kind = Kind {
         key("copy_ms", F64(3), "ms"),
         key("alloc_ms", F64(3), "ms"),
         key("waited_ms", F64(3), "ms"),
+        key("slot_ms", F64(3), "ms"),
     ],
 };
 
@@ -7254,7 +7257,7 @@ mod tests {
     fn an_off_path_save_reads_by_field() {
         let log = Log::of(
             "cache save positions=46 bytes=1000 ms=0.500 entries=2 cache_bytes=2000 off_path=true fallback=none\n\
-             cache landed positions=46 bytes=1000 calls=97 copy_ms=15.000 alloc_ms=0.000 waited_ms=0.000\n\
+             cache landed positions=46 bytes=1000 calls=97 copy_ms=15.000 alloc_ms=0.000 waited_ms=0.000 slot_ms=4.500\n\
              cache load positions=46 common=40 kept=38 slot_kept=10 bytes=1000 ms=1.500 resumed=38 waited_ms=2.500\n\
              cache save positions=60 bytes=1500 ms=9.000 entries=3 cache_bytes=3500 off_path=false fallback=fragmented",
             BLOOMERY_SERVE_DS41,

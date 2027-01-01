@@ -45,8 +45,8 @@ use bloomery_gpu::dspark::dense::{gguf_f32, gguf_tensor};
 use bloomery_gpu::dspark::head::{HeadTail, HeadWeights, MarkovConf, MarkovTail};
 use bloomery_gpu::dspark::stage::{Inbox, put_f32};
 use bloomery_gpu::dspark::{
-    DraftLayers, DsparkBody, EmbedSource, FcWeights, HeadSource, LayersMark, OwnHeld, Q8Rows,
-    TargetHead, planes_to_card, planes_to_host,
+    DraftLayers, DsparkBody, EmbedSource, FcWeights, HeadSource, LayersContext, LayersMark,
+    OwnHeld, Q8Rows, TargetHead, planes_to_card,
 };
 use bloomery_gpu::flash_gqa::FlashGqaKernels;
 use bloomery_gpu::gemm::Gemm32Kernels;
@@ -717,12 +717,12 @@ impl DraftLayers for LingLayers {
 
     /// The rings as they stand. Every slot is a position's by the owner's count, so the planes are the whole
     /// of it.
-    fn mark(&self, gpu: &Gpu, last: Option<LayersMark>) -> Result<Option<LayersMark>, GpuError> {
-        Ok(Some(LayersMark {
-            planes: planes_to_host(gpu, &self.rings(), last)?,
+    fn context(&self) -> Option<LayersContext<'_>> {
+        Some(LayersContext {
             base: self.base,
             count: 0,
-        }))
+            planes: self.rings(),
+        })
     }
 
     fn put(&mut self, gpu: &Gpu, mark: &LayersMark) -> Result<(), GpuError> {

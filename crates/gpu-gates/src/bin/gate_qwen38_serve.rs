@@ -94,8 +94,15 @@
 //! - the positions the server serves: `/props`' `n_ctx` is the context it
 //!   was started at ([`props_ctx`]);
 //! - `shared_system_prompt_stays_in_the_slot`: different questions sharing one
-//!   system message keep its message-start checkpoint in the live slot and
+//!   system message of at least [`LEAST_RUN`] ids keep its message-start
+//!   checkpoint in the live slot and
 //!   answer a fresh run's ids. Removing the message-start registration keeps zero;
+//! - `short_system_prompt_is_one_call`, `short_system_prompt_bits_are_a_cut_calls`
+//!   ([`short_system_prompt`]): under a shorter system message each prompt runs
+//!   as one call and keeps nothing of the other's, and its ids and
+//!   probabilities are bit for bit those of the same prompt run as the two
+//!   calls a cut at the message start makes. FAIL-first: the seat's least run
+//!   at 0 cuts both prompts;
 //! - `systemone_is_the_schema_path` (`shared/systemone_clause.rs`, the clause
 //!   `gate_qwen3_serve` holds too; the plain arm's main server, after
 //!   `cache`): the rows of `tools/ref/clef/suite.jsonl` that fit the
@@ -630,8 +637,8 @@ mod gate {
     use bloomery_gpu_gates::serve_client::{
         LookupCompletion, MAX_CTX, MaxCtx, PrefixRestore, agree, card_bytes_hold_at_max_ctx, curl,
         draft_counts, ids_of, json_of, metric, parse_ids, prefix_restore, server_log,
-        shared_system_prompt, slot_action, slot_erased, sse_event, sse_events, stepped_completion,
-        stop_of, tokenized,
+        shared_system_prompt, short_system_prompt, slot_action, slot_erased, sse_event, sse_events,
+        stepped_completion, stop_of, system_of, tokenized,
     };
     use bloomery_gpu_gates::tier::{self, Tag};
     use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path, verdict};
@@ -711,6 +718,9 @@ mod gate {
     );
     /// The context the servers are started at (`SERVER_ARGS`).
     const CTX: usize = 4096;
+    /// The seat's least run in ids (`LEAST_RUN` in `shared/serve_seats/qwen38.rs`): a system
+    /// message past it is cut after, one short of it is not.
+    const LEAST_RUN: usize = 400;
     /// The slots the seat serves under `--parallel 2`, the count of the slots clause's second
     /// server, which runs the seat at its own defaults.
     const SLOTS_DEFAULT: usize = 2;
@@ -6976,7 +6986,9 @@ mod gate {
 
         ok &= props_ctx(&url)?;
         ok &= cache(&url, &err_log, false, "plain")?;
-        ok &= shared_system_prompt(&url, dir, TURN_A, [TURN_A, TURN_B], N_PREDICT)?;
+        let long = system_of(&url, TURN_A, LEAST_RUN)?;
+        ok &= shared_system_prompt(&url, dir, &long, [TURN_A, TURN_B], N_PREDICT)?;
+        ok &= short_system_prompt(&url, (dir, &err_log), TURN_A, [TURN_A, TURN_B], N_PREDICT)?;
         ok &= fork_item(&url)?;
         check(
             &mut ok,

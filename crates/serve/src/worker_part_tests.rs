@@ -2,12 +2,14 @@
 //! call keeps what its slot held before the call, and the parts of a request's prompt and of an action's
 //! take turns, one a round ([`Worker::part`]).
 
-use std::sync::{Arc, mpsc};
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, mpsc};
 
 use super::stale_tests::{params, submit};
 use super::{Acted, Action, Msg, Resume, Seen, Shared, Worker};
 use crate::api::{Stop, relock};
-use crate::engine::Waits;
+use crate::engine::{EngineError, Tokenizer, Waits};
 use crate::genloop::{Gen, Pace, Prompt, Slot};
 use crate::media::Held;
 use crate::sched::{Board, FifoPicker, Reserve, Use};
@@ -165,6 +167,141 @@ fn a_stop_between_two_parts_keeps_what_the_slot_held_before_the_call() {
             Some(w.slot.held_of(stream).ids.clone()),
             "the stream's slot"
         );
+    }
+}
+
+/// A prompt call as its engine took it: the slot, the call's positions and where the prompt was told to end.
+type Call = (usize, Range<usize>, Option<usize>);
+
+/// An engine that logs its prompt calls, each taking the end told before it ([`Engine::prompt_ends`]).
+struct Ends {
+    inner: MockEngine,
+    at: Vec<usize>,
+    cur: usize,
+    told: Option<usize>,
+    log: Arc<Mutex<Vec<Call>>>,
+}
+
+impl Ends {
+    fn new(inner: MockEngine, slots: usize) -> (Ends, Arc<Mutex<Vec<Call>>>) {
+        let log = Arc::default();
+        let ends = Ends {
+            inner: inner.with_slots(slots),
+            at: vec![0; slots],
+            cur: 0,
+            told: None,
+            log: Arc::clone(&log),
+        };
+        (ends, log)
+    }
+}
+
+impl Engine for Ends {
+    fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+        self.inner.tokenizer()
+    }
+    fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
+        let from = self.at[self.cur];
+        let to = from + ids.len();
+        relock(&self.log).push((self.cur, from..to, self.told.take()));
+        self.at[self.cur] = to;
+        self.inner.prefill(ids)
+    }
+    fn next(&mut self, last: u32, out: Option<&mut [f32]>) -> Result<u32, EngineError> {
+        self.at[self.cur] += 1;
+        self.inner.next(last, out)
+    }
+    fn prompt_ends(&mut self, end: usize) -> Result<(), EngineError> {
+        self.told = Some(end);
+        Ok(())
+    }
+    fn reset(&mut self) -> Result<(), EngineError> {
+        self.at[self.cur] = 0;
+        self.inner.reset()
+    }
+    fn keepable(&self, n: usize) -> usize {
+        self.inner.keepable(n)
+    }
+    fn cut(&mut self, n: usize) -> Result<(), EngineError> {
+        self.at[self.cur] = n;
+        self.inner.cut(n)
+    }
+    fn ctx_max(&self) -> usize {
+        self.inner.ctx_max()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    fn slots(&self) -> usize {
+        self.inner.slots()
+    }
+    fn select_slot(&mut self, slot: usize) -> Result<(), EngineError> {
+        self.cur = slot;
+        self.inner.select_slot(slot)
+    }
+    fn prompt_quantum(&self) -> Option<NonZeroUsize> {
+        self.inner.prompt_quantum()
+    }
+    fn prompt_passes(&self) -> Option<NonZeroUsize> {
+        self.inner.prompt_passes()
+    }
+    fn prompt_part(
+        &mut self,
+        call: Range<usize>,
+        at: usize,
+        marks: &[usize],
+    ) -> Result<usize, EngineError> {
+        self.inner.prompt_part(call, at, marks)
+    }
+}
+
+/// Every call of a prompt is told where the whole prompt ends, its last id's step counted: the one call of a prompt
+/// that runs in one go, each part of one that runs beside a stream, on a grid and as passes, and the calls of a later
+/// turn, which ends further on than the ids it feeds. Mutants: the part's own end told ([`Slot::prefill_range`]); the
+/// closing call told nothing ([`Slot::close_call`]), which then ends its prompt one id short.
+#[test]
+fn every_call_of_a_prompt_is_told_where_the_prompt_ends() {
+    for grid in [true, false] {
+        let engine = MockEngine::new(4096);
+        let (engine, log) = Ends::new(
+            if grid {
+                engine.with_prompt_quantum(Q)
+            } else {
+                engine.with_prompt_passes(Q)
+            },
+            2,
+        );
+        let mut w = worker_over(Box::new(engine), 2);
+        let (stream, _streams) = start(&mut w, STREAM, 400);
+        let whole = STREAM.len();
+        assert_eq!(
+            *relock(&log),
+            [(stream, 0..whole - 1, Some(whole))],
+            "in one go"
+        );
+        let mut turn = ids(35, 0);
+        for first in [true, false] {
+            relock(&log).clear();
+            let (slot, _reads) = start(&mut w, &turn, 1);
+            while relock(&w.sh.board).slots()[slot].state != Use::Free {
+                round(&mut w);
+            }
+            let ran = std::mem::take(&mut *relock(&log));
+            assert!(ran.len() > 1, "grid {grid}: it ran in parts: {ran:?}");
+            assert_eq!(
+                ran[0].1.start == 0,
+                first,
+                "the turn before is kept: {ran:?}"
+            );
+            assert_eq!(ran[ran.len() - 1].1.end, turn.len() - 1, "{ran:?}");
+            assert!(
+                ran.iter()
+                    .all(|(s, _, told)| (*s, *told) == (slot, Some(turn.len()))),
+                "grid {grid}, {} ids: {ran:?}",
+                turn.len()
+            );
+            turn.extend(ids(30, 7));
+        }
     }
 }
 

@@ -408,6 +408,12 @@ fn dense_shortage_fits_the_default_context() {
 
 #[cfg(all(test, feature = "gpu"))]
 #[test]
+fn an_unset_words_twins_give_way_to_the_cards_room() {
+    q3place::tests::an_unset_words_twins_give_way_to_the_cards_room();
+}
+
+#[cfg(all(test, feature = "gpu"))]
+#[test]
 fn a_verdict_that_takes_the_load_hands_over_its_need() {
     q3place::tests::a_verdict_that_takes_the_load_hands_over_its_need();
 }
@@ -3171,7 +3177,7 @@ mod cli {
     ) -> Result<Qwen35moeModel, GateError> {
         let arch = file.architecture().unwrap_or("<missing>").to_owned();
         let o = q3place::serve_open35(&file, ctx, kv, false)?;
-        let o = q3place::dense_open35(&file, o, place.map(|(p, _)| p))?;
+        let (o, mut pass) = q3place::dense_open35(&file, o, place.map(|(p, _)| p))?;
         let dspark = levers.draft() == Some("dspark");
         let mut m = match place {
             None => {
@@ -3206,7 +3212,13 @@ mod cli {
                     for line in q.records(&plan, None)? {
                         line.print();
                     }
-                    match q.whole_card_qwen35(&file, &plan, (ctx, 1), (o, false))? {
+                    let (card, read) = q.whole_read_qwen35(&file, &plan, (ctx, 1), (o, false))?;
+                    pass = read;
+                    let o = bloomery_gpu::arch::qwen3moe::Open35 {
+                        weights: read.weights,
+                        ..o
+                    };
+                    match card {
                         Some(card) => {
                             if dspark {
                                 return Err(dspark_refusal(None));
@@ -3246,7 +3258,7 @@ mod cli {
         println!(
             "load arch={arch} resident_bytes={} ctx={ctx} cache={} layers={} mode={} \
              flash_mma={} store_bytes={} ubatch_attn=gqa_prefill_flash_256 ubatch={} \
-             pass_weights={} in {:.1} s (runtime value)",
+             pass_weights={}{} in {:.1} s (runtime value)",
             m.resident_bytes(),
             kv.name(),
             m.layers().len(),
@@ -3255,6 +3267,7 @@ mod cli {
             body.store_bytes(),
             m.ubatch()?,
             m.pass_weights()?.as_str(),
+            (pass.why).map_or(String::new(), |why| format!(" pass_weights_why={why}")),
             t.elapsed().as_secs_f64()
         );
         if mode == StepMode::Graph {

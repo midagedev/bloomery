@@ -288,6 +288,14 @@ impl GgmlType {
         self.row().map(|r| r.bytes)
     }
 
+    /// Whether a value of this type takes more bytes than one of `than`, a block's scales among them: Q5_K, Q6_K, Q8_0 and
+    /// BF16 are finer than Q4_K; IQ4_XS, Q4_0 and NVFP4 are not. `None` where either is [`GgmlType::Unknown`].
+    #[must_use]
+    pub fn finer_than(self, than: GgmlType) -> Option<bool> {
+        let (a, b) = (self.row()?, than.row()?);
+        Some(a.bytes * b.blck > b.bytes * a.blck)
+    }
+
     /// Whether [`dequant_row`] decodes this type. A named type it does not
     /// decode is sized — a file holding it opens, and its bytes can be moved —
     /// but every decode of it is [`QuantError::Unsupported`].
@@ -2522,6 +2530,30 @@ impl Q8Block {
 
 #[cfg(test)]
 mod tests {
+    /// The order of the types by the bytes a value takes: strict, so two types of one size are neither finer, and a block's
+    /// scales counted (NVFP4's nine bytes a sixteen are Q4_K's 144 a super-block). No answer for a type no table names.
+    #[test]
+    fn a_type_is_finer_by_the_bytes_a_value_takes() {
+        use GgmlType as T;
+        for (ty, finer) in [
+            (T::F32, true),
+            (T::BF16, true),
+            (T::Q8_0, true),
+            (T::Q6_K, true),
+            (T::Q5_K, true),
+            (T::Q4_K, false),
+            (T::Q4_0, false),
+            (T::NVFP4, false),
+            (T::IQ4_XS, false),
+            (T::Q3_K, false),
+            (T::IQ1_S, false),
+        ] {
+            assert_eq!(ty.finer_than(T::Q4_K), Some(finer), "{ty:?}");
+        }
+        assert_eq!(T::Unknown(9999).finer_than(T::Q4_K), None);
+        assert_eq!(T::Q4_K.finer_than(T::Unknown(9999)), None);
+    }
+
     #[test]
     fn activation_roundtrips_refuse_non_finite_blocks() {
         let mut accepted = Vec::new();

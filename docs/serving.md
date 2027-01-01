@@ -733,9 +733,21 @@ llama-server's `-1` (no limit) is refused: the cache is host memory beside the l
   restores.
 - The qwen3 seat keeps only the longest prefix the live slot holds and runs no saved prompt cache. For Qwen3.5 and
   Qwen3.6, when the vocabulary and chat template both carry `<|im_start|>`, it cuts prompt calls at message starts, so
-  a shared system prompt stays in the live slot for another question.
-- Saving runs off the request path. `timings.cache_ms` and `/metrics`' `prompt_cache_seconds_total` count the cache's
-  work.
+  a shared system prompt stays in the live slot for another question. A cut adds a call, so a shorter system prompt is
+  read again with each question instead: one under 400 tokens, there and on the Qwen4 and Qwen3.8-Flash-Next
+  seat, which cuts the same way. Questions in a row that share one get the cut once they have read
+  that many of its tokens again.
+- Saving runs off the request path on the seats with a copy stream of their own (Qwen3.8, GLM-5.3, MiniMax-M3, Muse Spark,
+  Muse Glimmer, Mistral Large 4, Mistral 5): a finished request's state is copied as the server goes on, into host memory the
+  load pins for it, all of `--cache-ram` at once. Muse Glimmer pins more beside it, which the budget does not count: a copy
+  of the window rings a slot, and one of a DFlash2 draft's context, as the last prompt left them, which the next turn goes
+  back to. A request that starts another conversation waits for what is left of the state's
+  copy on the card; the state's checkpoints, which are in host memory already, are copied beside it and not waited for. One
+  that goes on with the same conversation on Muse Glimmer and Mistral 5 waits at most for the copy's front, the parts the
+  conversation writes again (Muse Glimmer's window rings, 102 MB, and the rows of the last reply; Mistral 5's convolution
+  rings and recurrent states), and runs beside the rest. On the other seats (V4.1, MiMo, GLM-5.4, Ling-3.3-flash, Hy4), and
+  on Muse Glimmer with `--host-layers`, the request that takes the slot waits for the copy. `timings.cache_ms` and
+  `/metrics`' `prompt_cache_seconds_total` count the cache's work on a request's path, waits included.
 - A finished request's state is not saved when the wait the save would cost the next request is worth more than reading
   the state's last rows again. This is a bulk job's shape, one long prefix and many short items, where the cache already
   restores all of each item's state but its few last rows and the next item waits for a copy nobody will read (measured
@@ -747,19 +759,20 @@ llama-server's `-1` (no limit) is refused: the cache is host memory beside the l
   does not restore, and
   `avoided > 1.1 × reread`, where `reread` is those rows times the cost of a prompt row (the time over the rows of the
   slot's last eight prompts of 32 rows or more) and `avoided` is the wait the skipped copy would have cost the next
-  request: the copy's time (the snapshot's bytes at the rate of the last copy) less the gap to that request where the
-  copy runs on the card's copy stream, the whole copy's time where the request would wait for it on its own path. The
-  gap is the median of the slot's last three gaps from a request's end to the next arrival, 0 with a request already
-  queued. The read is priced as certain, as if the state were asked for again, and the cost of a row carries a call's
+  request: where the copy runs on the card's copy stream, the time it keeps that request waiting (until the slot is read,
+  at the rate of the last copy; the last copy's front where the slot's last request went on with its conversation and the
+  seat's copies have one) less the gap to that request; the whole copy's time where the request would wait for it on its
+  own path. The gap is the median of the slot's last three gaps from a request's end to the next arrival, 0 with a request
+  already queued. The read is priced as certain, as if the state were asked for again, and the cost of a row carries a call's
   fixed cost, so the rule errs toward saving. A term not known yet (no gap, no copy timed, no prompt timed) saves
   the state as before, and so does a copy rate more than 128 skips old: one copy then reads it again.
-  Which seats ask which question: the seats that copy on a stream of their own (Qwen3.8, GLM-5.3, MiniMax-M3, Muse Spark,
-  Mistral Large 4) ask at the end of each request, with the gap, and again on the request path where a request that
-  cuts the slot would take the snapshot itself (with `--parallel` above 1 for any request that cuts the slot's state, with
-  one slot for one that keeps under half of it, and for one served from a cached state), there without a gap; V4.1 and MiMo copy on the
-  request path only, so they ask only there and judge by the rows and their price, with no arrival to predict. A state
-  that is handed over to the cache as it is, with no copy (a slot's parked state given back for a request that cuts it,
-  a slot given up by the turn-taking table), is kept whatever its tail: a skip would avoid nothing and only lose rows.
+  Which seats ask which question: the seats that copy on a stream of their own (the list above) ask at the end of each
+  request, with the gap, and again on the request path where a request that cuts the slot would take the snapshot itself
+  (with `--parallel` above 1 for any request that cuts the slot's state, with one slot for one that keeps under half of
+  it, and for one served from a cached state), there without a gap; the seats that copy on the request path ask only
+  there and judge by the rows and their price, with no arrival to predict. A state that is handed over to the cache as
+  it is, with no copy (a slot's parked state given back for a request that cuts it, a slot given up by the turn-taking
+  table), is kept whatever its tail: a skip would avoid nothing and only lose rows.
   A request that comes back to a state not saved reads those last rows again, at most `BLOOMERY_CACHE_TAIL` of them;
   what a request restores is otherwise the same. Each skip is one log line (`cache skip positions=N
   why=tail=ROWS limit=T at=seal|save_held avoided_ms=… reread_ms=… copy_est_ms=… [gap_ms=…] …`), counted once in
@@ -1735,7 +1748,8 @@ whose experts are not NVFP4 run the same under all three words. A word that is n
 for a card with FP4 tensor cores, `fp4` quantizes the rows that enter the query, key, value, output-gate and output
 projections of a prompt unit to FP4 and runs those products on the card's FP4 cores, as the dense block's products of the
 same unit already run. `q8` keeps those rows in 8 bits on the integer product. Unset, a load runs `fp4` where it can and
-`q8` elsewhere: a file whose attention projections are not NVFP4 (a GGUF) or a build for a card without FP4 tensor cores.
+`q8` elsewhere: a file whose attention projections are not NVFP4 (a GGUF whose prompt reads the file's own values, see
+`BLOOMERY_PASS_WEIGHTS` below) or a build for a card without FP4 tensor cores.
 `fp4` is faster on a long prompt and rounds the rows more coarsely, so a prompt's first token and the cache it leaves
 differ slightly. Only prompt units of more than 8 rows read it: decode steps and a draft's verify rows run the same under
 both words. A named `fp4` stops the start by name where nothing could read it, `BLOOMERY_PREFILL=steps` included. A word
@@ -1754,7 +1768,8 @@ both words. A named `tiles` beside `BLOOMERY_PREFILL=steps` and a word that is n
 the SwiGLU between them as one launch (`BLOOMERY_PASS_MLP=fused`), a unit holds 2,048 rows (`BLOOMERY_PASS_ROWS=2048`), and
 each residual join runs with the next norm and its FP4 rounding as one launch (`BLOOMERY_PASS_JOIN=fused`). `split` runs
 three launches in each place, and 512 rows is the unit of a load on `split`. Unset, a load runs `fused` where it can and
-`split` elsewhere (a GGUF, or a build for another card), and the rows follow the dense block's word. On an integrated card
+`split` elsewhere (a GGUF whose prompt reads the file's own values, or a build for another card), and the rows follow the
+dense block's word. On an integrated card
 (GB10) the three stay `split`, 512 rows and `split` unless named: no fused arm has been run there. Decode steps and a
 draft's verify rows run the same under every word. A named `fused` the load cannot run, and a named word or count beside
 `BLOOMERY_PREFILL=steps`, stop the start by name.
@@ -1774,21 +1789,75 @@ The fused launch keeps no gate and up rows in the card's memory, so its 2,048-ro
 runs every one of these as separate launches over units of 512 rows.
 
 **A low-bit GGUF's prompt over 4-bit products: `BLOOMERY_PASS_WEIGHTS`.** On Muse Glimmer 1.5 and on a dense Qwen3.5 to
-Qwen3.8 file (the Qwen3.8-27B). `file`, the unset word, reads a prompt with the file's own values. `fp4` makes an NVFP4 copy
+Qwen3.8 file (the Qwen3.8-27B). `fp4` makes an NVFP4 copy
 of each low-bit matrix on the card (IQ1 to IQ4, Q2_0, Q2_K to Q6_K), one matrix at a time, for every prompt unit of 128 rows
-or more, and runs that unit on FP4 products, the dense block's gate, up and SwiGLU as one launch. It needs a build for a card
+or more, and runs that unit on FP4 products, the dense block's gate, up and SwiGLU as one launch. `file` reads the prompt with
+the file's own values. `fp4` needs a build for a card
 with FP4 tensor cores and every layer on the card. The weights and the rows of such a unit are rounded to 4 bits, so the
 first token and the cache a prompt leaves differ from `file`'s. Decode steps, a draft's verify rows, prompt units of fewer
 than 128 rows and Q8_0 matrices read the file's values under both words. The copies take turns in a few matrices' room: about
-0.2 GB for the whole load, whatever the layer count. On Glimmer the word brings the FP4 projections, the 2,048-row units and
-the joined norms with it. A named `fp4` the load cannot run (a file that routes experts, a load with layers on the host), and
-one beside `BLOOMERY_PASS_MLP=split` or `BLOOMERY_PREFILL=steps`, stop the start by name. Its speed and quality are not
-measured yet. Two more words measure its two roundings apart and are slower than it: `fp4-weights` reads the NVFP4 copies with
-8-bit rows, `fp4-rows` the file's values with rows rounded to 4 bits.
+0.2 GB for the whole load, whatever the layer count. On Qwen3.8-27B they take 0.10 GB, and the 4-bit rows beside them 0.23 GB
+at prompt units of 4,096 rows or 0.11 GB at 2,048, as the start counts them. On Glimmer the word brings the FP4 projections, the 2,048-row units and
+the joined norms with it.
+
+Unset, Glimmer runs `fp4` where it can and `file` elsewhere: a build for another card, a file with a matrix finer than Q4_K,
+an integrated card (GB10), a named `BLOOMERY_PASS_MLP=split`, layers on the host, or a card that holds the model, its draft
+and the context asked for only without the copies. A finer matrix is one of Q5_K, Q6_K or more bits in the attention's
+projections or the dense blocks, k and v at Q8_0 aside: no such file is scored, and it has more to lose to the rounding
+(`pass_weights_why=fine-type`). A named `fp4` runs on it. The pass of 2,048 rows with the copies takes about 75 MB less of the
+card than the pass of 512 rows on `file`, so only a load with a DFlash draft, which keeps a unit's rows for the draft, or a
+named `BLOOMERY_PASS_ROWS=512` can lack that room. For the exact values set `BLOOMERY_PASS_WEIGHTS=file`. A named `fp4` the
+load cannot run (a file that routes experts, a load with layers on the host), and one beside `BLOOMERY_PASS_MLP=split` or
+`BLOOMERY_PREFILL=steps`, stop the start by name.
+
+What `fp4` costs on Glimmer, on an RTX 5090, over documents in English, Korean and code (at 65,536 ids English, technical
+notes and code), 128 scored positions each:
+
+| file | prompt ids | documents | against | mean KL divergence, nat | worst group | perplexity ratio | same top token |
+|---|---|---|---|---|---|---|---|
+| `GSQ-RCO IQ3_XXS` | 512 to 16,384 | 30 | the exact rows | 0.0100 ± 0.0008 | 0.0136 | 1.0037 ± 0.0025 | 95.9 % |
+| `GSQ-RCO IQ3_XXS` | 65,536 | 6 | `file` | 0.0114 ± 0.0022 | 0.0161 | 1.0097 ± 0.0050 | 96.4 % |
+| `GSQ-RCO IQ2_S` | 512 to 16,384 | 30 | `file` | 0.0097 ± 0.0008 | 0.0156 | 1.0062 ± 0.0029 | 95.9 % |
+| `INT4-Q4_K` | 512 to 16,384 | 30 | `file` | 0.0143 ± 0.0025 | 0.0313 | 1.0037 ± 0.0046 | 95.2 % |
+| `INT4-Q4_K` | 65,536 | 6 | `file` | 0.0131 ± 0.0015 | 0.0154 | 1.0042 ± 0.0079 | 94.9 % |
+
+`file` itself stands 0.0014 from the exact rows on the `IQ3_XXS`. The worst groups are code at 16,384 ids (both `GSQ-RCO`
+files), the technical notes at 65,536 (both files read there; the perplexity ratio 1.024 on the `IQ3_XXS`, 1.011 on the
+`Q4_K`) and English at 4,096. The `IQ2_S` is not read at 65,536 ids.
+
+Unset, Qwen3.8-27B runs `fp4` where it can too, and keeps `file` for the reasons Glimmer does, in the same words, plus two of
+its own: prompt units of fewer than 128 rows (`-ub 64`: `pass_weights_why=short-units`), and a dense Qwen3.5 to Qwen3.8 file
+that is not Qwen3.8-27B by its size and its `general.basename`, which no one has scored (`unscored-model`). Where the card lacks the room, `fp4` gives way first
+(`no-room`), before a draft nobody asked for and before the context. In this family `fp4` goes by where the prompt ends. A
+prompt that ends at or before position 16,384 reads every low-bit matrix as NVFP4. A longer one reads the delta layers' matrices
+and the attention's k and v at the file's values, in all its units, because their rounding adds up over a long prompt: with
+every matrix rounded the file below stands at 0.0223 ± 0.0043 and a perplexity ratio of 1.037 ± 0.009 at 65,536 ids. What the
+default costs, on the `GSQ-RCO IQ3_XXS` file and an RTX 5090 against `file`:
+
+| prompt | documents | mean KL divergence, nat | worst group | perplexity ratio | same top token |
+|---|---|---|---|---|---|
+| 512 to 16,384 ids | 30 | 0.0104 ± 0.0010 | 0.0234 | 1.0029 ± 0.0026 | 95.9 % |
+| 65,536 ids, sent at once | 15 | 0.0064 ± 0.0010 | 0.0093 | 1.0025 ± 0.0026 | 97.7 % |
+| 65,536 ids, the first 16,384 read by an earlier turn | 15 | 0.0064 ± 0.0010 | 0.0098 | 1.0083 ± 0.0037 | 97.2 % |
+
+An earlier read of six documents of 65,536 ids stood higher, at 0.0127 ± 0.0024 and 1.008 ± 0.005 sent at once and at 0.0147 ± 0.0037 and
+1.021 ± 0.008 in the last row's case. The worst groups are code at 16,384 ids and the technical notes at 65,536. The model's
+other low-bit files are not scored.
+
+The server tells the model where each prompt ends, so a prompt cut into parts, at a checkpoint or for another slot's turn,
+leaves the cache the uncut prompt leaves. A new turn of fewer than 128 ids is read at the file's values, so a conversation's
+cache can differ a little from the one the same text sent at once leaves. A conversation that grows past position 16,384 is the last row of the table: the turns
+before it were read with every matrix rounded, their cache stays as it is, and the next turns read the longer form. Its answer
+can then differ from that of the same conversation sent at once to an empty slot. Set `BLOOMERY_PASS_WEIGHTS=file` where the two
+must agree.
+
+Two more words measure the two roundings apart and
+are slower: `fp4-weights` reads the NVFP4 copies with 8-bit rows, `fp4-rows` the file's values with rows rounded to 4 bits. A
+cache in host memory holds what the running server's word wrote; no server of the two families writes one to a file.
 
 The load line names them (`proj_act=fp4 pass_attn=tiles pass_mlp=fused pass_join=fused`, and `pass_rows=2048`), with the
 reason after a word the load fell back to (`proj_act=q8 proj_act_why=projections-not-nvfp4`,
-`pass_mlp=split pass_mlp_why=integrated-card`).
+`pass_mlp=split pass_mlp_why=integrated-card`, `pass_weights=file pass_weights_why=host-layers`).
 What the first two change in speed and quality is measured, on an RTX 5090 only, in [`numbers.md`](numbers.md#muse-glimmer-15-the-prompt-pass-on-the-tensor-cores-main-after-0413).
 For 8-bit projection rows and the attention a decode step runs, set `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`;
 `BLOOMERY_PROJ_ACT=q8` alone keeps the faster attention, whose rounding the quality check could not see.

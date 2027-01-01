@@ -18,7 +18,8 @@
 //!
 //! A seat that keeps a saved prompt cache (its server prints a `cache` line with a budget) is also
 //! held to what the cache is for: a conversation another one interrupted returns from the cache
-//! ([`saved_state_returns`]); a seat with none skips that clause by name.
+//! ([`saved_state_returns`]); a seat with none skips that clause by name. A seat whose states are
+//! copied off the request path is held to it by its server's log ([`saves_leave_the_request_path`]).
 //!
 //! Every seat is held to its plan's card bytes at the most context it serves
 //! ([`card_bytes_hold_at_max_ctx`], the arm `serve_client` owns).
@@ -592,7 +593,7 @@ pub fn served_with_more(
     if matches!(c.cut, Cut::Checkpoint) && tier::run_clause(REPLY, Tag::SelfConsistency)? {
         check(&mut ok, REPLY, live_slot_resumes_at_the_reply(c, &url, &d)?);
     }
-    ok &= saved_state_returns(c, &err_log, &url, &d)?;
+    ok &= saved_state_returns(&SavedSeat::of(c), &err_log, &url, &d)?;
     ok &= more(&url, &d)?;
     println!("server stopped: {}", s.stop()?);
     ok &= card_bytes_hold_at_max_ctx(
@@ -628,6 +629,86 @@ fn cache_ram_of(err_log: &Path) -> Result<Option<u64>, GateError> {
     Ok(Some(ram))
 }
 
+/// What [`saved_state_returns`] asks of a seat.
+struct SavedSeat {
+    model: &'static str,
+    kinds: &'static [&'static record::Kind],
+    /// The seat's cut is [`Cut::CheckpointBand`].
+    band: bool,
+    /// The body moves no expert, so two runs answer the same ids whatever the residency record says.
+    experts_stay: bool,
+}
+
+impl SavedSeat {
+    fn of(c: &Clauses) -> SavedSeat {
+        SavedSeat {
+            model: c.model,
+            kinds: c.kinds,
+            band: matches!(c.cut, Cut::CheckpointBand),
+            experts_stay: false,
+        }
+    }
+}
+
+/// `saves_leave_the_request_path`, from the stderr log of a server whose requests took each other's
+/// slot: its states were copied beside the requests that followed (`cache save … off_path=true`, one at
+/// least), none on a request's path but by a `fallback` the line names, and a copy landed.
+///
+/// FAIL-first: a seat whose `snapshots_async` says no prints `off_path=false fallback=none` at every
+/// slot taken.
+pub fn saves_leave_the_request_path(err_log: &Path) -> Result<bool, GateError> {
+    let text =
+        std::fs::read_to_string(err_log).map_err(|e| format!("read {}: {e}", err_log.display()))?;
+    let of = |what: &str| {
+        text.lines()
+            .filter(|l| l.contains(what))
+            .collect::<Vec<_>>()
+    };
+    let saves = of("cache save positions=");
+    let landed = of("cache landed positions=");
+    let (beside, on_path): (Vec<&str>, Vec<&str>) =
+        saves.iter().partition(|l| l.contains(" off_path=true"));
+    let unnamed: Vec<&&str> = on_path
+        .iter()
+        .filter(|l| l.ends_with("fallback=none"))
+        .collect();
+    println!(
+        "saves: {} beside the requests, {} on their path ({} with no fallback named: {unnamed:?}), {} \
+         landed; the last landing {:?}",
+        beside.len(),
+        on_path.len(),
+        unnamed.len(),
+        landed.len(),
+        landed.last()
+    );
+    let mut ok = true;
+    check(
+        &mut ok,
+        "saves_leave_the_request_path",
+        !beside.is_empty() && unnamed.is_empty() && !landed.is_empty(),
+    );
+    Ok(ok)
+}
+
+/// [`saved_state_returns`] and [`saves_leave_the_request_path`] on a server of one slot of a seat with no
+/// serve gate of its own, whose body moves no expert.
+pub fn one_slot_saves_beside_its_requests(s: &SecondSlot, dir: &Path) -> Result<bool, GateError> {
+    let d = dir.join("saved");
+    std::fs::create_dir_all(&d)?;
+    let (mut served, addr, err_log) = slots_server(&s.slots(), &d, "one", 1, false)?;
+    let url = |p: &str| format!("http://{addr}{p}");
+    let seat = SavedSeat {
+        model: s.model,
+        kinds: s.kinds,
+        band: false,
+        experts_stay: true,
+    };
+    let mut ok = saved_state_returns(&seat, &err_log, &url, &d)?;
+    ok &= saves_leave_the_request_path(&err_log)?;
+    println!("server stopped: {}", served.stop()?);
+    Ok(ok)
+}
+
 /// `saved_state_returns` on the server of `served_with` (its stderr `err_log`): conversation A of
 /// [`SAVED_A_IDS`] ids, an unrelated conversation B that takes the slot, and A's return from the
 /// saved state. A seat that prints no `cache` line, or a budget of 0, skips the clause by name.
@@ -638,7 +719,8 @@ fn cache_ram_of(err_log: &Path) -> Result<Option<u64>, GateError> {
 /// (`timings.cache_n` at least A's ids less one: restored from the saved state, not fed again;
 /// for [`Cut::CheckpointBand`], one more less: below)
 /// and, with the residency off (the server's `residency lever` record; any other word skips this
-/// half by name, the experts the two runs find on the card may differ), answers the truth's ids.
+/// half by name, the experts the two runs find on the card may differ) or on a body that moves no
+/// expert, answers the truth's ids.
 /// The two runs are the same arithmetic on the same rows by construction: the head's rows (the
 /// rows saved) and then one pass of one id, so the ids are equal on every seat. They are not
 /// compared with an uncached run: the same prompt in other passes, or its answer's stepped rows
@@ -664,7 +746,7 @@ fn cache_ram_of(err_log: &Path) -> Result<Option<u64>, GateError> {
 /// snapshot that returns the refusal it replaced is not this clause's: the engine fails and the
 /// server stops.
 fn saved_state_returns(
-    c: &Clauses,
+    c: &SavedSeat,
     err_log: &Path,
     url: &dyn Fn(&str) -> String,
     dir: &Path,
@@ -719,7 +801,7 @@ fn saved_state_returns(
         .first(&record::RESIDENCY_LEVER)?
         .map(|l| l.word("residency").map(str::to_owned))
         .transpose()?;
-    let same = if word.as_deref() == Some("off") {
+    let same = if c.experts_stay || word.as_deref() == Some("off") {
         println!(
             "saved: the return's ids {:?}, the truth's {:?}",
             back.tokens, truth.tokens
@@ -736,11 +818,7 @@ fn saved_state_returns(
     extended.extend_from_slice(&truth.tokens);
     extended.extend_from_slice(&tail);
     let (longer, _) = greedy(url, extended, SAVED_N, dir, "saved_a_extended", true)?;
-    let least = if matches!(c.cut, Cut::CheckpointBand) {
-        fed - 1
-    } else {
-        fed
-    };
+    let least = fed - u64::from(c.band);
     println!(
         "saved: A {} ids, B {} ids took the slot; A returned kept {} (wants at least {least}) and \
          answers the truth's ids {same}; after B again, A extended kept {} (wants at least {})",
