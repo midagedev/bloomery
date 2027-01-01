@@ -17,7 +17,9 @@
 //!    the card's `lo` and `xn`, and again with the up rows through the dense
 //!    gemv (`q8_0_gemv_mcol`, `bf16_gemv`), each held to the rule of the walk
 //!    it takes (`Site::gemv_dot`); then the head after the site: its `xn` and
-//!    `mixed` the rules', the site's weights left in the scratch.
+//!    `mixed` the rules', the site's weights left in the scratch. Then the
+//!    down partials and `mixed` again at every column count of a launch, 1 to
+//!    8, each count an arm of its own in the kernels.
 //! 3. cols: an eight-column mix is each column's one-column mix bit for bit
 //!    in every output (streams, `xn`, partials, `lo`, weights, `mixed`), and
 //!    a rerun is bit-identical.
@@ -509,6 +511,7 @@ mod gate {
         let mut ok = true;
         ok &= check_band(&mut c, &site)?;
         ok &= check_stages(&mut c, &site)?;
+        ok &= check_counts(&mut c, &site)?;
         ok &= check_cols(&mut c, &site)?;
         ok &= check_combine(&mut c, &site)?;
         ok &= check_refuse(&mut c, &site)?;
@@ -520,6 +523,7 @@ mod gate {
         println!("site=bf16");
         ok &= check_band(&mut c, &bf16)?;
         ok &= check_stages(&mut c, &bf16)?;
+        ok &= check_counts(&mut c, &bf16)?;
         ok &= check_cols(&mut c, &bf16)?;
         ok &= check_wide(&mut c, &bf16)?;
         ok &= check_wide_forms(&mut c, &bf16)?;
@@ -742,6 +746,36 @@ mod gate {
             shown(h.fault),
             verdict(pass)
         );
+        Ok(ok)
+    }
+
+    /// Clause 2's rule at every column count a launch takes, each of which is
+    /// an arm of its own in the kernels: the down partials and `mixed` of
+    /// every column the card rule on the card's readback of their inputs.
+    fn check_counts(c: &mut Ctx, site: &Site) -> Result<bool, GateError> {
+        let res = activations(WIDE, MAX_COLS, 0xc017);
+        let (geo, dot) = (c.geo, site.dot);
+        let mut ok = true;
+        for m in 1..=MAX_COLS {
+            let o = mix(c, site, true, &res[..m * WIDE], Pre::Plain, m)?;
+            let (mut down, mut mixed) = (o.dpart.len() == m * R * S, o.mixed.len() == m * D);
+            for k in 0..m {
+                let xn = col(&o.xn, WIDE, k);
+                down &= bits_equal(
+                    col(&o.dpart, R * S, k),
+                    &card::down_parts_by(geo, dot, &site.down, xn),
+                );
+                let up = (&site.up[..], col(&o.lo, R, k));
+                mixed &= bits_equal(col(&o.mixed, D, k), &card::up_mix_by(geo, dot, up, xn, ACT));
+            }
+            let pass = down && mixed && o.fault.is_none();
+            ok &= pass;
+            println!(
+                "counts[m{m}] down_parts_bit_equal={down} mixed_bit_equal={mixed} fault=\"{}\" {}",
+                shown(o.fault),
+                verdict(pass)
+            );
+        }
         Ok(ok)
     }
 
