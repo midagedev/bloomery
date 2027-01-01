@@ -17,14 +17,17 @@ use super::{SiteAct, dense, q8_act_bytes};
 /// The most rows of these launches.
 pub const COLS: usize = 8;
 
-/// The columns a place of the interleaved form holds, and the most a launch over it takes.
+/// The columns a place of the interleaved form holds, a bank of places; a second bank holds the columns
+/// past them, up to [`COLS`].
 pub const INTERLEAVED_COLS: usize = 4;
+
+const _: () = assert!(COLS == 2 * INTERLEAVED_COLS);
 
 /// The most weights one launch walks.
 pub const RUNS: usize = 5;
 
-/// The types whose gemv over two to [`INTERLEAVED_COLS`] rows reads the interleaved form
-/// (`bloomery_gpu::cols4`, whose entries the build holds to this list).
+/// The types whose gemv past one row reads the interleaved form (`bloomery_gpu::cols4`, whose entries the
+/// build holds to this list).
 pub const INTERLEAVED: [GgmlType; 13] = [
     GgmlType::IQ1_S,
     GgmlType::IQ1_M,
@@ -78,8 +81,8 @@ pub const fn among(ty: GgmlType, list: &[GgmlType]) -> bool {
 pub enum Act {
     /// The q8_1 columns one after another (`Q8Act`), made for this many of them and no other count.
     Columns(usize),
-    /// Up to [`INTERLEAVED_COLS`] q8_1 columns side by side (`Q8Cols`).
-    Interleaved,
+    /// Up to this many q8_1 columns side by side (`Q8Cols`), [`INTERLEAVED_COLS`] in each bank.
+    Interleaved(usize),
 }
 
 impl Act {
@@ -88,25 +91,53 @@ impl Act {
     pub const fn bytes(self, k: u64) -> u64 {
         match self {
             Act::Columns(m) => q8_act_bytes(m as u64, k),
-            Act::Interleaved => {
+            Act::Interleaved(cols) => {
                 let n_sb = k / SUPER_BLOCK;
-                4 * INTERLEAVED_COLS as u64 * (256 * n_sb.div_ceil(4) + 8 * n_sb + 2 * n_sb)
+                let n_grp = n_sb.div_ceil(4);
+                let banks = (cols / INTERLEAVED_COLS) as u64;
+                // A bank begins whole groups of four super-blocks behind the one before.
+                let blocks = 4 * n_grp * (banks - 1) + n_sb;
+                4 * INTERLEAVED_COLS as u64 * (256 * n_grp * banks + (8 + 2) * blocks)
             }
         }
     }
 }
 
-/// The form a weight of type `ty`'s own gemv reads over `m` (1..=[`COLS`]) rows; `None` for one that
-/// reads no q8_1 rows. `row_ahead` says the device asks its memory for each row ahead (an integrated
-/// one, `Gpu::row_prefetch`), whose entries read the columns one after another.
+/// How far past one row a device's launches read the interleaved form (`Gpu::beside`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beside {
+    /// At no row count: a device that asks its memory for each row ahead (an integrated one), whose
+    /// entries read the columns one after another.
+    Never,
+    /// Over the columns of one bank.
+    OneBank,
+    /// Over those of one bank or two.
+    TwoBanks,
+}
+
+impl Beside {
+    /// The most rows such a launch takes.
+    #[must_use]
+    pub const fn rows(self) -> usize {
+        match self {
+            Beside::Never => 1,
+            Beside::OneBank => INTERLEAVED_COLS,
+            Beside::TwoBanks => COLS,
+        }
+    }
+}
+
+/// The form a weight of type `ty`'s own gemv reads over `m` (1..=[`COLS`]) rows on a device of
+/// `beside`; `None` for one that reads no q8_1 rows. The interleaved one has the device's room at
+/// every `m`, so a width holds one.
 #[must_use]
-pub fn by_name(ty: GgmlType, m: usize, row_ahead: bool) -> Option<Act> {
+pub fn by_name(ty: GgmlType, m: usize, beside: Beside) -> Option<Act> {
     if dense(ty)?.reads() != SiteAct::Q8x128 {
         return None;
     }
-    let side_by_side = (2..=INTERLEAVED_COLS).contains(&m) && among(ty, &INTERLEAVED) && !row_ahead;
+    let side_by_side = (2..=beside.rows()).contains(&m) && among(ty, &INTERLEAVED);
     Some(if side_by_side {
-        Act::Interleaved
+        Act::Interleaved(beside.rows())
     } else {
         Act::Columns(m)
     })
@@ -153,7 +184,7 @@ pub fn one_launch(runs: impl IntoIterator<Item = (GgmlType, u64)>, m: usize) -> 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Written {
     columns: Option<usize>,
-    interleaved: bool,
+    interleaved: Option<usize>,
 }
 
 impl Written {
@@ -165,8 +196,8 @@ impl Written {
                 columns: Some(m),
                 ..self
             },
-            Act::Interleaved => Written {
-                interleaved: true,
+            Act::Interleaved(cols) => Written {
+                interleaved: Some(cols),
                 ..self
             },
         }
@@ -177,7 +208,7 @@ impl Written {
     pub fn holds(self, act: Act) -> bool {
         match act {
             Act::Columns(m) => self.columns == Some(m),
-            Act::Interleaved => self.interleaved,
+            Act::Interleaved(cols) => self.interleaved == Some(cols),
         }
     }
 }
@@ -186,8 +217,8 @@ impl Written {
 /// gemv that it is written: the form [`by_name`] says the gemv reads, and no other. `None` where the
 /// gemv reads no q8_1 rows.
 #[must_use]
-pub fn filled(ty: GgmlType, m: usize, row_ahead: bool) -> Option<(Act, Written)> {
-    let act = by_name(ty, m, row_ahead)?;
+pub fn filled(ty: GgmlType, m: usize, beside: Beside) -> Option<(Act, Written)> {
+    let act = by_name(ty, m, beside)?;
     Some((act, Written::default().with(act)))
 }
 
@@ -201,11 +232,11 @@ impl Forms {
     pub fn by_name(
         weights: impl IntoIterator<Item = (GgmlType, u64)>,
         cols: usize,
-        row_ahead: bool,
+        beside: Beside,
     ) -> Forms {
         let mut forms = Forms::default();
         for w in weights {
-            forms.wants_by_name(w, 1..=cols, row_ahead);
+            forms.wants_by_name(w, 1..=cols, beside);
         }
         forms
     }
@@ -217,7 +248,7 @@ impl Forms {
     pub fn joined<'s>(
         sites: impl IntoIterator<Item = &'s [(GgmlType, u64)]>,
         cols: usize,
-        row_ahead: bool,
+        beside: Beside,
     ) -> Forms {
         let mut forms = Forms::default();
         for site in sites {
@@ -228,7 +259,7 @@ impl Forms {
                 }
                 if one != OneLaunch::Always {
                     for &w in site {
-                        forms.wants_by_name(w, m..=m, row_ahead);
+                        forms.wants_by_name(w, m..=m, beside);
                     }
                 }
             }
@@ -240,10 +271,10 @@ impl Forms {
         &mut self,
         (ty, k): (GgmlType, u64),
         rows: std::ops::RangeInclusive<usize>,
-        row_ahead: bool,
+        beside: Beside,
     ) {
         for m in rows {
-            if let Some(act) = by_name(ty, m, row_ahead) {
+            if let Some(act) = by_name(ty, m, beside) {
                 self.wants(act, k);
             }
         }
@@ -279,9 +310,46 @@ mod tests {
 
     const K: u64 = 3072;
 
+    const BESIDE: [Beside; 3] = [Beside::Never, Beside::OneBank, Beside::TwoBanks];
+
     /// Every type a dense site runs in, and one no launch reads.
     fn types() -> impl Iterator<Item = GgmlType> {
         (gguf::QROWS.iter().map(|r| r.ty)).filter(|&ty| dense(ty).is_some())
+    }
+
+    /// An interleaved type's rows past the first stand side by side as far as the device reads them so, in
+    /// one form; no other type's do. Mutant: [`Beside::rows`] of two banks [`INTERLEAVED_COLS`]: IQ1_S
+    /// at 2 rows has room for four.
+    #[test]
+    fn rows_stand_side_by_side_up_to_the_devices_count() {
+        for ty in types() {
+            for beside in BESIDE {
+                for m in 1..=COLS {
+                    let want = match (m, beside) {
+                        (2..=4, Beside::OneBank) => Some(Act::Interleaved(4)),
+                        (2..=8, Beside::TwoBanks) => Some(Act::Interleaved(8)),
+                        _ => None,
+                    };
+                    let want = want.filter(|_| among(ty, &INTERLEAVED));
+                    let got = by_name(ty, m, beside);
+                    let got = got.filter(|a| matches!(a, Act::Interleaved(_)));
+                    assert_eq!(got, want, "{ty}, {m} rows, {beside:?}");
+                }
+            }
+        }
+    }
+
+    /// The bytes of the form's two sizes, a place counted by hand: at 12 super-blocks (three whole groups)
+    /// two banks take twice one's, at 9 the second's sums and scales begin behind 12. Mutant: `blocks`
+    /// of `n_sb` a bank (9 super-blocks at two banks).
+    #[test]
+    fn a_second_bank_begins_behind_whole_groups() {
+        let of = |cols, n_sb: u64| Act::Interleaved(cols).bytes(256 * n_sb);
+        // 16 B a place: 256 of codes a group, 8 of sums and 2 of scales a super-block.
+        assert_eq!(of(4, 12), 16 * (768 + 120));
+        assert_eq!(of(8, 12), 2 * 16 * (768 + 120));
+        assert_eq!(of(4, 9), 16 * (768 + 90));
+        assert_eq!(of(8, 9), 16 * (2 * 768 + 120 + 90));
     }
 
     /// The lists name dense types whose gemv reads q8_1 rows, each once.
@@ -290,7 +358,7 @@ mod tests {
         for list in [&INTERLEAVED[..], &WALKED[..]] {
             for (i, &ty) in list.iter().enumerate() {
                 assert!(!among(ty, &list[..i]), "{ty} twice");
-                assert!(by_name(ty, 1, false).is_some(), "{ty}");
+                assert!(by_name(ty, 1, Beside::TwoBanks).is_some(), "{ty}");
             }
         }
     }
@@ -303,7 +371,7 @@ mod tests {
     /// IQ1_S at 2 rows has no `Columns(2)`.
     #[test]
     fn a_load_of_one_type_holds_what_its_launches_read() {
-        for row_ahead in [false, true] {
+        for beside in BESIDE {
             for ty in types() {
                 for other in types().map(Some).chain([None]) {
                     let site: Vec<_> = [Some(ty), other]
@@ -311,16 +379,16 @@ mod tests {
                         .flatten()
                         .map(|t| (t, K))
                         .collect();
-                    let made = Forms::joined([&site[..]], COLS, row_ahead);
+                    let made = Forms::joined([&site[..]], COLS, beside);
                     for m in 1..=COLS {
                         let one = one_launch(site.iter().copied(), m);
-                        let case = format!("{ty} beside {other:?}, {m} rows, {row_ahead}: {one:?}");
+                        let case = format!("{ty} beside {other:?}, {m} rows, {beside:?}: {one:?}");
                         if one != OneLaunch::Never {
                             assert!(made.holds(Act::Columns(m), K), "{case}");
                         }
                         if one != OneLaunch::Always {
                             for &(ty, k) in &site {
-                                let act = by_name(ty, m, row_ahead);
+                                let act = by_name(ty, m, beside);
                                 assert!(act.is_none_or(|a| made.holds(a, k)), "{case}: {act:?}");
                             }
                         }
@@ -338,13 +406,17 @@ mod tests {
     /// rows on one that asks for each row ahead.
     #[test]
     fn a_form_written_for_a_gemv_is_the_one_it_reads() {
-        let forms = || (1..=COLS).map(Act::Columns).chain([Act::Interleaved]);
-        for row_ahead in [false, true] {
+        let forms = || {
+            (1..=COLS)
+                .map(Act::Columns)
+                .chain([INTERLEAVED_COLS, COLS].map(Act::Interleaved))
+        };
+        for beside in BESIDE {
             for ty in types() {
-                let made = Forms::by_name([(ty, K)], COLS, row_ahead);
+                let made = Forms::by_name([(ty, K)], COLS, beside);
                 for m in 1..=COLS {
-                    let case = format!("{ty}, {m} rows, {row_ahead}");
-                    let (reads, filled) = (by_name(ty, m, row_ahead), filled(ty, m, row_ahead));
+                    let case = format!("{ty}, {m} rows, {beside:?}");
+                    let (reads, filled) = (by_name(ty, m, beside), filled(ty, m, beside));
                     assert_eq!(filled.map(|f| f.0), reads, "{case}");
                     for form in forms() {
                         let written = filled.is_some_and(|f| f.1.holds(form));
@@ -391,7 +463,7 @@ mod tests {
                     let mut written = Written::default();
                     let mut wrote: Vec<Act> = Vec::new();
                     for act in [first, second]
-                        .map(|t| by_name(t, m, false))
+                        .map(|t| by_name(t, m, Beside::TwoBanks))
                         .into_iter()
                         .flatten()
                     {

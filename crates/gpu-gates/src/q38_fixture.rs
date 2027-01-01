@@ -6,6 +6,7 @@
 //! (`tier::witness`).
 
 use crate::GateError;
+use model::placement::kernels::narrow::Beside;
 
 /// The live raw keys of Qwen3.8's unfinished pool, or None for a malformed ring.
 #[cfg(feature = "gpu")]
@@ -104,11 +105,10 @@ pub struct Folds {
 pub struct ByName {
     /// A captured step's, over every layer.
     pub one: usize,
-    /// A captured verify's at two to four rows, over every layer, on a discrete device.
+    /// A captured verify's over every layer, where the device reads its rows side by side.
     pub rows: usize,
-    /// What a verify of more rows, or one on an integrated device, adds to them: its Q4_K and Q6_K
-    /// launches write row-major and copy, where these read the rows side by side and write
-    /// token-major.
+    /// What a verify of more rows than the device reads side by side adds to them: its Q4_K and Q6_K
+    /// launches write row-major and copy, where these write token-major.
     pub copies: usize,
 }
 
@@ -237,7 +237,7 @@ impl Shape {
         2 * (self.n_layer - hostless)
     }
 
-    /// The captured verify's nodes at 2, 3 and 4 rows on a discrete device: a walk's launches (a
+    /// The captured verify's nodes at 2 rows and more that the device reads side by side: a walk's launches (a
     /// delta layer's joined β·α projection is one launch at every row count, its conv and its delta
     /// step one each), the by-name launches of more than one row and the head's row copy.
     #[must_use]
@@ -246,10 +246,11 @@ impl Shape {
     }
 
     /// The copies of a captured verify of `rows` rows past [`Shape::nodes_verify`]'s
-    /// ([`ByName::copies`]): none at two to four on a discrete device.
+    /// ([`ByName::copies`]) on a device of `beside` (`Gpu::beside`): none at the counts it reads side
+    /// by side.
     #[must_use]
-    pub fn by_name_copies(&self, rows: usize, integrated: bool) -> usize {
-        if rows > 4 || integrated {
+    pub fn by_name_copies(&self, rows: usize, beside: Beside) -> usize {
+        if rows > beside.rows() {
             self.by_name.copies
         } else {
             0
@@ -369,8 +370,8 @@ mod tests {
         assert_eq!(q5.nodes_slot(), fix.nodes_slot());
         // Dense sites that read q8_1 rows: a delta layer's q·k·v, z and output and the shared
         // expert's gate and up (five sites) and a selecting layer's six and the same two (eight)
-        // quantize once a launch; past one row a Q3_K site copies token-major too, and past four or
-        // on an integrated device a Q4_K and a Q6_K one.
+        // quantize once a launch; past one row a Q3_K site copies token-major too, and past the rows
+        // the device reads side by side a Q4_K and a Q6_K one.
         let by = fix.clone().with_by_name(ByName {
             one: 2 * 5 + 2 * 8,
             rows: 2 * 5 + 2 * 8 + 3,
@@ -378,10 +379,14 @@ mod tests {
         });
         assert_eq!(by.nodes_decode(), 111 + 26);
         assert_eq!(by.nodes_verify(), 113 + 26 + 3);
-        let copies = |rows, integrated| by.by_name_copies(rows, integrated);
+        let copies = |rows, beside| by.by_name_copies(rows, beside);
         assert_eq!(
-            (copies(4, false), copies(5, false), copies(2, true)),
-            (0, 4, 4)
+            [(4, Beside::OneBank), (8, Beside::TwoBanks)].map(|(n, b)| copies(n, b)),
+            [0, 0]
+        );
+        assert_eq!(
+            [(5, Beside::OneBank), (2, Beside::Never)].map(|(n, b)| copies(n, b)),
+            [4, 4]
         );
         assert_eq!(by.nodes_slot(), 3);
         assert_eq!(by.nodes_decode_card(4), 131 + 26);

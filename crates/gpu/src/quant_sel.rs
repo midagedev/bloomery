@@ -1243,7 +1243,7 @@ macro_rules! quant_sel_module {
             pub(crate) read_once: bool,
             /// The raw types' entries of a dense matrix over several columns.
             raw_cols: RawColsKernels,
-            /// The entries of a dense matrix over two to four interleaved columns.
+            /// The entries of a dense matrix over two to eight interleaved columns.
             pub(crate) cols4: Cols4Kernels,
         }
 

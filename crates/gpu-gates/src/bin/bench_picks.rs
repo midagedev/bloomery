@@ -24,6 +24,10 @@
 //! - `dense_<type>_<shape>`: a dense matrix of Q8_0, Q6_K, Q5_K or Q4_K against one, two, three, four, six and eight rows
 //!   at once, the launch a site of the type runs (`eng_m<m>`) and, for Q5_K, the entry that reads the matrix once for
 //!   them (`once_m<m>`). The `kcal dense` row is `kcal few`'s.
+//! - `beside_<type>_<rows>x<k>`: a dense Q5_K, IQ4_XS, Q4_K or Q6_K matrix of a delta or attention layer against eight rows,
+//!   which stand one after another in the launch a site made of them before `bloomery_gpu::cols4` (`after_m8`, without the
+//!   copy a row-major type makes behind it) and side by side, one matrix row a warp (`one_m8`) or two (`two_m8`); and
+//!   against four, by the rule (`four_m4`): what the second four columns cost. Its rows are `kcal dense`.
 //!
 //! - `headscan`: a head of 248,320 rows of 2,048 Q6_K values at one and three columns, read in two bits a value by a probe
 //!   no engine path launches (`shared/head_scan.rs`): `scan_m<m>`, and `walk4_m<m>` with four rows a warp. `headscan_q6k`
@@ -59,6 +63,7 @@ mod picks {
     use crate::head_scan::{self, HeadScan};
     use bloomery_gpu::arch::qwen3moe::experts::{ExpertKernels, GateUpArgs};
     use bloomery_gpu::autotune::Mcol;
+    use bloomery_gpu::cols4::{self, Cols4Kernels, Q8Cols};
     use bloomery_gpu::fused::readback_q8act;
     use bloomery_gpu::gemm::{
         GEMM_BN, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmKernels,
@@ -74,6 +79,7 @@ mod picks {
     use bloomery_gpu::{DeviceTensor, Gpu, GpuError, Q8Act, Window, WindowMut};
     use bloomery_gpu_gates::{GateError, GateRng};
     use cuda_core::{CudaStream, DeviceBuffer};
+    use gguf::quant::GgmlType;
     use std::cell::RefCell;
     use std::fmt::Write as _;
     use std::time::Instant;
@@ -1748,6 +1754,121 @@ mod picks {
         Ok(())
     }
 
+    /// `(rows, k)` of a 35B mixture's dense sites: the delta and attention outputs, the output gates and the joined inputs.
+    const BESIDE_SHAPES: [(usize, usize); 3] = [(2048, 4096), (4096, 2048), (8192, 2048)];
+    const BESIDE_TYPES: [(&str, GgmlType); 4] = [
+        ("q5k", GgmlType::Q5_K),
+        ("iq4xs", GgmlType::IQ4_XS),
+        ("q4k", GgmlType::Q4_K),
+        ("q6k", GgmlType::Q6_K),
+    ];
+
+    /// `rows` IQ4_XS rows of `k` values: the pattern with each super-block's `d` finite.
+    fn iq4xs_words(rows: usize, k: usize) -> Vec<u32> {
+        let mut w = fill_pattern(rows * 34 * (k / 256));
+        for v in w.iter_mut().step_by(34) {
+            *v = (*v & 0xFFFF_0000) | f16_scale(*v);
+        }
+        w
+    }
+
+    /// A dense matrix against eight rows one after another and side by side, at one and two matrix rows a warp, and
+    /// against four side by side (module doc).
+    fn beside(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let kq = QuantSelKernels::load(gpu.context(), gpu.fault_word())?;
+        let sides = Cols4Kernels::load(gpu.context())?;
+        let one = DeviceBuffer::<u32>::from_host(stream, &[0u32; FEW_COLS])?;
+        let (kq, sides, one) = (&kq, &sides, &one);
+        for (rows, k) in BESIDE_SHAPES {
+            let host = fill_pattern_f32(FEW_COLS * k);
+            let x = DeviceBuffer::from_host(stream, &host)?;
+            let mut after = Q8Act::with_k(stream, FEW_COLS, k)?;
+            gpu.enqueue_quantize_q8_1(&x, &mut after)?;
+            let by_col = (0..FEW_COLS)
+                .map(|c| {
+                    let xc = DeviceBuffer::from_host(stream, &host[c * k..(c + 1) * k])?;
+                    let mut a = Q8Act::with_k(stream, 1, k)?;
+                    gpu.enqueue_quantize_q8_1(&xc, &mut a)?;
+                    stream.synchronize()?;
+                    Ok(a)
+                })
+                .collect::<Result<Vec<_>, GpuError>>()?;
+            let side = |m: usize| {
+                let mut a = Q8Cols::new(stream, k, m)?;
+                sides.enqueue_quantize(stream, &x, m, &mut a, sink)?;
+                Ok::<_, GpuError>(a)
+            };
+            let (four, eight) = (side(cols4::COLS)?, side(cols4::MOST_COLS)?);
+            stream.synchronize()?;
+            let (after, by_col, four, eight) = (&after, &by_col, &four, &eight);
+            for (name, ty) in BESIDE_TYPES {
+                let label = format!("beside_{name}_{rows}x{k}");
+                if !o.keeps(&label) {
+                    continue;
+                }
+                let host = match ty {
+                    GgmlType::Q5_K => q5k_words(rows * 44 * (k / 256), 0),
+                    GgmlType::IQ4_XS => iq4xs_words(rows, k),
+                    GgmlType::Q4_K => q4k_words(rows, k, 0),
+                    _ => q6k_words(rows, k),
+                };
+                let bytes = (4 * host.len()) as u64;
+                let ws = (0..copies(bytes))
+                    .map(|_| DeviceTensor::upload(stream, &host, rows, host.len() / rows))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let ws = &ws;
+                let launch =
+                    move |s: &CudaStream, n: usize, act: &Q8Act, y: &mut DeviceBuffer<f32>| {
+                        let w = &ws[n % ws.len()];
+                        match ty {
+                            GgmlType::Q4_K => gpu.enqueue_gemv_q4k_on(s, w, act, y),
+                            GgmlType::Q6_K => gpu.enqueue_gemv_q6k_on(s, w, act, y),
+                            _ => kq.enqueue_gemv_one_expert(s, ty, (w, act, one), sink, y),
+                        }
+                    };
+                let after_layout = match ty {
+                    GgmlType::Q4_K | GgmlType::Q6_K => Layout::Chunked,
+                    _ => Layout::Col,
+                };
+                let rows_a_warp = |two: bool| -> Enq<'_> {
+                    Box::new(move |s, n, y| {
+                        sides.enqueue_rows(s, ty, (&ws[n % ws.len()], eight), two, y)
+                    })
+                };
+                let mut few = Cand::new(
+                    "four_m4",
+                    Layout::Col,
+                    Box::new(move |s, n, y| sides.enqueue(s, ty, (&ws[n % ws.len()], four), y)),
+                );
+                few.cols = cols4::COLS;
+                let cands = [
+                    Cand::new(
+                        "after_m8",
+                        after_layout,
+                        Box::new(move |s, n, y| launch(s, n, after, y)),
+                    ),
+                    Cand::new("one_m8", Layout::Col, rows_a_warp(false)),
+                    Cand::new("two_m8", Layout::Col, rows_a_warp(true)),
+                    few,
+                ];
+                let oracle = few_oracle(rows, move |s, c, y| launch(s, 0, &by_col[c], y));
+                let cfg = Cfg {
+                    label,
+                    family: "densecols",
+                    fields: format!("shape={rows}x{k} type={name} rows={rows} k={k} ms=8,4"),
+                    rows,
+                    m: FEW_COLS,
+                    copies: ws.len(),
+                    bytes,
+                    rule: "-",
+                };
+                run_cfg_with(gpu, o, &cfg, &cands, Some(&oracle))?;
+            }
+        }
+        Ok(())
+    }
+
     const SCAN_ROWS: usize = 248_320;
     const SCAN_MS: [usize; 2] = [1, 3];
     const SCAN: [&str; 2] = ["scan_m1", "scan_m3"];
@@ -1925,6 +2046,7 @@ mod picks {
         fewrow(&gpu, &o)?;
         moerun(&gpu, &o)?;
         densecols(&gpu, &o)?;
+        beside(&gpu, &o)?;
         headscan(&gpu, &o)?;
         Ok(())
     }

@@ -1441,18 +1441,17 @@ pub fn nvfp4_sel32_gemv_on(
 pub const BY_NAME_COLS: usize = KGEMV_COLS;
 
 /// The launches a [`ByName::gemv`] of a whole weight of type `ty` over `m`
-/// columns makes beyond the one an f32-row site makes, on a device that asks its
-/// memory for each row ahead or not (`row_ahead`, [`Gpu::row_prefetch`]): a K-quant,
-/// raw-block or NVFP4 site quantizes its columns into q8_1 rows first, and where
+/// columns makes beyond the one an f32-row site makes, on a device of
+/// `beside` ([`Gpu::beside`]): a K-quant, raw-block or NVFP4 site quantizes its columns into q8_1 rows first, and where
 /// those stand one after another ([`narrow::by_name`]) a type whose gemv is
 /// row-major ([`kgemv_order`]) copies its result token-major past one column.
 /// A body counts its captured walk's launches by this and the weights'
 /// resident types.
 #[must_use]
-pub fn by_name_extra(ty: SiteTy, m: usize, row_ahead: bool) -> usize {
-    match narrow::by_name(ty.ggml(), m, row_ahead) {
+pub fn by_name_extra(ty: SiteTy, m: usize, beside: narrow::Beside) -> usize {
+    match narrow::by_name(ty.ggml(), m, beside) {
         None => 0,
-        Some(Narrow::Interleaved) => 1,
+        Some(Narrow::Interleaved(_)) => 1,
         Some(Narrow::Columns(m)) => {
             1 + usize::from(m > 1 && kgemv_order(ty) == Some(Order::RowMajor))
         }
@@ -1579,7 +1578,7 @@ impl<'y> Out<'y> {
 /// buffer or a part of a joined layout. The f32-row families are
 /// [`resident_gemv_cols`]'s launches; a K-quant or NVFP4 site quantizes the
 /// columns into the q8_1 form of its width, runs [`kgemv`] and copies a
-/// row-major result token-major ([`kgemv_order`]); two to four columns of a Q4_K,
+/// row-major result token-major ([`kgemv_order`]); two to eight columns of a Q4_K,
 /// Q5_K, Q6_K or raw-block site are quantized interleaved instead and take [`crate::cols4`]'s
 /// launch, token-major itself. Each column is the site's one-column launch on that row bit for bit.
 ///
@@ -1587,7 +1586,7 @@ impl<'y> Out<'y> {
 /// holds are what its launches' rules read over its sites ([`narrow::Forms`]).
 pub struct ByName {
     acts: Vec<Q8Act>,
-    /// The interleaved form of two to four columns, one a width.
+    /// The interleaved form of two columns and more, one a width.
     cols: Vec<Q8Cols>,
     /// A row-major gemv's output, or a part before its strided copy:
     /// `rows · columns` values at the widest site.
@@ -1617,7 +1616,7 @@ impl ByName {
                 sites.push((ty.ggml(), weight.k() as u64));
             }
         }
-        let forms = narrow::Forms::by_name(sites, cols, gpu.row_prefetch());
+        let forms = narrow::Forms::by_name(sites, cols, gpu.beside());
         ByName::over(gpu, &forms, widest, cols)
     }
 
@@ -1643,7 +1642,7 @@ impl ByName {
             match form {
                 Narrow::Columns(1) => acts.push(Q8Act::with_k(stream, 1, k)?),
                 Narrow::Columns(m) => acts.push(Q8Act::with_slots(stream, m, k)?),
-                Narrow::Interleaved => inter.push(Q8Cols::new(stream, k)?),
+                Narrow::Interleaved(room) => inter.push(Q8Cols::new(stream, k, room)?),
             }
         }
         Ok(ByName {
@@ -1736,11 +1735,11 @@ impl ByName {
         const WHAT: &str = "site::ByName::form";
         let weight = w.resident(WHAT, name)?;
         let (ty, k) = (resident_ty(WHAT, (None, weight, name))?, weight.k());
-        let Some((form, written)) = narrow::filled(ty.ggml(), m, gpu.row_prefetch()) else {
+        let Some((form, written)) = narrow::filled(ty.ggml(), m, gpu.beside()) else {
             return Ok(None);
         };
         let form = match form {
-            Narrow::Interleaved => NormOut::Cols4(held_cols(WHAT, &mut self.cols, name, k)?),
+            Narrow::Interleaved(_) => NormOut::Cols4(held_cols(WHAT, &mut self.cols, name, k)?),
             Narrow::Columns(m) => NormOut::Q8(held_act(WHAT, &mut self.acts, name, (k, m))?),
         };
         Ok(Some((form, written)))
@@ -1815,7 +1814,7 @@ impl ByName {
             ));
         }
         let whole = at == 0 && stride == rows;
-        let reads = narrow::by_name(ty.ggml(), m, gpu.row_prefetch());
+        let reads = narrow::by_name(ty.ggml(), m, gpu.beside());
         let held = reads.is_some_and(|form| {
             let held = written.holds(form);
             *written = written.with(form);
@@ -1833,7 +1832,7 @@ impl ByName {
                 launch(gpu, stream, g32, (None, w, name), x, m, &mut self.stage)?;
                 scatter(stream, &self.stage, (rows, m), y, (at, stride))
             }
-            Form::Q8x128 if reads == Some(Narrow::Interleaved) => {
+            Form::Q8x128 if matches!(reads, Some(Narrow::Interleaved(_))) => {
                 let k = k.ok_or(GpuError::state(WHAT, "the by-name kernels"))?;
                 let act = held_cols(WHAT, &mut self.cols, name, weight.k())?;
                 let cols4 = &k.kgemv.kq.cols4;
@@ -3768,7 +3767,7 @@ mod tests {
     use gguf::Split;
     use gguf::quant::{GgmlType, dequant_row};
     use gguf::write::{Layout, TensorDecl};
-    use model::placement::kernels;
+    use model::placement::kernels::{self, narrow::Beside};
 
     /// K and V run beside q where q is one of the low-bit types at whole super-blocks and both are Q8_0: an NVFP4, Q4_K or
     /// Q8_0 q, a k or v of another type and a width of half a super-block each run their launches.
@@ -3851,10 +3850,9 @@ mod tests {
     /// that reads the f32 rows or the q8 blocks of 32, the quantization for a
     /// K-quant, raw-block or NVFP4 site, and the token-major copy past one
     /// column for the row-major types alone (Q3_K, Q4_K, Q6_K), of which Q4_K and
-    /// Q6_K go without it at two to four columns, where their launch reads the
-    /// columns side by side; not on a device that asks for each row ahead.
+    /// Q6_K go without it at the counts whose columns the device reads side by side.
     ///
-    /// Mutant: the copy by [`kgemv_order`] alone (Q4_K at four columns: 2, not 1).
+    /// Mutant: the copy by [`kgemv_order`] alone (Q4_K at two columns: 2, not 1).
     #[test]
     fn a_by_name_projection_counts_its_quantization_and_its_row_major_copy() {
         for (ty, one, few, rows) in [
@@ -3874,11 +3872,15 @@ mod tests {
             (SiteTy::Q2_0, 1, 1, 1),
             (SiteTy::Nvfp4, 1, 1, 1),
         ] {
-            for (m, want) in [(1, one), (2, few), (4, few), (5, rows), (8, rows)] {
-                assert_eq!(by_name_extra(ty, m, false), want, "{ty}, {m} columns");
-            }
-            for (m, want) in [(1, one), (2, rows), (4, rows), (8, rows)] {
-                assert_eq!(by_name_extra(ty, m, true), want, "{ty}, {m}, rows ahead");
+            for (beside, at) in [
+                (Beside::TwoBanks, [one, few, few, few, few]),
+                (Beside::OneBank, [one, few, few, rows, rows]),
+                (Beside::Never, [one, rows, rows, rows, rows]),
+            ] {
+                for (m, want) in [1, 2, 4, 5, 8].into_iter().zip(at) {
+                    let got = by_name_extra(ty, m, beside);
+                    assert_eq!(got, want, "{ty}, {m} columns, {beside:?}");
+                }
             }
         }
     }
@@ -4456,7 +4458,7 @@ mod tests {
         let mut y = DeviceBuffer::<f32>::zeroed(stream, COLS * K).expect("the norm's rows");
         let mut seen = 0;
         for ty in gguf::QROWS.iter().map(|r| r.ty) {
-            if narrow::by_name(ty, 1, false).is_none() || ty == GgmlType::NVFP4 {
+            if narrow::by_name(ty, 1, gpu.beside()).is_none() || ty == GgmlType::NVFP4 {
                 continue;
             }
             seen += 1;

@@ -1,4 +1,4 @@
-//! A dense matrix of Q4_K, Q5_K, Q6_K or raw i-quant, Q2_K or Q2_0 blocks against two to four q8_1
+//! A dense matrix of Q4_K, Q5_K, Q6_K or raw i-quant, Q2_K or Q2_0 blocks against two to eight q8_1
 //! columns whose values stand side by side, its weights asked for ahead of the dots.
 //!
 //! `q4k_gemv_mcol`, `q6k_gemv`, `quant_sel.rs`'s `kq_gemv_q5k_mcol` and `raw_cols.rs`'s entries read
@@ -8,10 +8,14 @@
 //!
 //! - the columns are interleaved ([`Q8Cols`]): the four words of one place are one 16-byte load, so a
 //!   stride's columns arrive in one trip, whatever their number, with no test;
+//! - past four columns the others stand in a second bank of places: a stride's weights are read and
+//!   decoded once, and its second four columns are one more trip into the registers of the first
+//!   (the `*_cols8` entries);
 //! - the quantizer writes that form itself (`quantize_q8_1_cols4`), one launch as before;
 //! - a pass holds several strides' weights and reads them all before its first dot: four strides of a
 //!   raw type and of Q6_K, whose stride is two super-blocks; two of Q4_K and of Q5_K, whose dots take
-//!   eight registers of codes and forty of columns beside a stride's own twelve and twenty;
+//!   eight registers of codes and forty of columns beside a stride's own twelve and twenty; of a pair
+//!   of rows half as many, and one where the two rows' codes wait for the second bank;
 //! - a large matrix's warp walks two rows ([`pairs`]), whose dots share each stride's columns;
 //! - the first pass's weights, which no launch writes, are asked for before the launch waits for the
 //!   quantizer ([`crate::overlap`]);
@@ -40,6 +44,7 @@ use crate::kquant::walk::{Q4k, store_token_major};
 use crate::quant_sel::{ROWS_PER_BLOCK, THREADS};
 use crate::tensor::check_alignment;
 use crate::{DeviceTensor, Gpu, GpuError, Q8Act, launch_u32};
+use bloomery_levers::Cols8;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D, sys};
 use cuda_device::vector::{F32x4, U32x4};
 use cuda_device::{
@@ -50,11 +55,14 @@ use gguf::quant::GgmlType;
 use model::placement::kernels::narrow;
 use std::sync::Arc;
 
-/// The columns a place of the form holds, and the most a launch takes.
+/// The columns a place of the form holds: a bank of places.
 pub const COLS: usize = narrow::INTERLEAVED_COLS;
 
-// The entries' launch contracts spell the columns as literals.
-const _: () = assert!(COLS == 4);
+/// The most columns a form holds and a launch takes, in two banks.
+pub const MOST_COLS: usize = narrow::COLS;
+
+// The entries' launch contracts spell the columns and the banks as literals.
+const _: () = assert!(COLS == 4 && MOST_COLS == 2 * COLS);
 
 // An entry a type the rule sends here, and no other.
 const _: () = {
@@ -66,9 +74,11 @@ const _: () = {
     }
 };
 
-/// Up to [`COLS`] q8_1 columns of `k` values, interleaved: place `p` of column `c` is element `4p + c`
-/// of each plane. The places are a [`Q8Act`] column's: `q` its q4 plane's slots, `s8` the 32-value sums,
-/// `d8` the 128-value scales. A place's columns past the quantized ones hold what they held.
+/// Up to [`MOST_COLS`] q8_1 columns of `k` values, interleaved by [`COLS`]: place `p` of column `c < 4` is
+/// element `4p + c` of each plane. The places are a [`Q8Act`] column's: `q` its q4 plane's slots, `s8` the
+/// 32-value sums, `d8` the 128-value scales. Columns 4 to 7 stand in a second bank, the places behind
+/// whole groups of four super-blocks of the first ([`seat`]). A place's columns past the quantized ones
+/// hold what they held.
 pub struct Q8Cols {
     q: DeviceBuffer<u32>,
     s8: DeviceBuffer<i32>,
@@ -76,16 +86,26 @@ pub struct Q8Cols {
     /// The columns the last quantization wrote.
     m: usize,
     n_sb: usize,
+    /// Its banks: one, or two.
+    banks: usize,
 }
 
 impl Q8Cols {
-    /// The planes for columns of `k` values, a multiple of 256. Load-time only.
-    pub fn new(stream: &CudaStream, k: usize) -> Result<Q8Cols, GpuError> {
-        Q8Cols::alloc(stream, k, lens(k / 256))
+    /// The planes for up to `cols` (1..=[`MOST_COLS`]) columns of `k` values, a multiple of 256.
+    /// Load-time only.
+    pub fn new(stream: &CudaStream, k: usize, cols: usize) -> Result<Q8Cols, GpuError> {
+        if !(1..=MOST_COLS).contains(&cols) {
+            return Err(GpuError::shape(
+                "Q8Cols::new",
+                format!("room for {cols} columns; the interleaved form holds 1..={MOST_COLS}"),
+            ));
+        }
+        let banks = cols.div_ceil(COLS);
+        Q8Cols::alloc(stream, k, banks, lens(k / 256, banks))
     }
 
-    /// The planes in the device bytes of a [`Q8Act`] of `m` columns of `k` values, `None` where they
-    /// do not fit in them: for an owner whose plan counts its quantized rows before it knows which of
+    /// The planes for `m` (1..=[`MOST_COLS`]) columns of `k` values in the device bytes of a [`Q8Act`] of
+    /// them, `None` where they do not fit in them: for an owner whose plan counts its quantized rows before it knows which of
     /// the two forms its card reads ([`runs`]). Load-time only.
     pub fn in_place_of(
         stream: &CudaStream,
@@ -93,11 +113,16 @@ impl Q8Cols {
         k: usize,
     ) -> Result<Option<Q8Cols>, GpuError> {
         lens_in_place_of(m, k)
-            .map(|lens| Q8Cols::alloc(stream, k, lens))
+            .map(|lens| Q8Cols::alloc(stream, k, m.div_ceil(COLS), lens))
             .transpose()
     }
 
-    fn alloc(stream: &CudaStream, k: usize, [q, s8, d8]: [usize; 3]) -> Result<Q8Cols, GpuError> {
+    fn alloc(
+        stream: &CudaStream,
+        k: usize,
+        banks: usize,
+        [q, s8, d8]: [usize; 3],
+    ) -> Result<Q8Cols, GpuError> {
         const WHAT: &str = "Q8Cols::alloc";
         if k == 0 || !k.is_multiple_of(256) {
             return Err(GpuError::shape(
@@ -111,6 +136,7 @@ impl Q8Cols {
             d8: DeviceBuffer::zeroed(stream, d8)?,
             m: 0,
             n_sb: k / 256,
+            banks,
         };
         // The entries read each plane four elements a load.
         check_alignment::<U32x4, _>(WHAT, "q", &cols.q)?;
@@ -125,17 +151,27 @@ impl Q8Cols {
         256 * self.n_sb
     }
 
-    /// The planes `q`, `s8` and `d8` for a launch that writes columns `0 .. m` (1..=[`COLS`]) itself, by
-    /// [`quantize_quads`], recorded as the form's columns; another `m` is refused by name as `what`'s.
+    /// The columns it has room for.
+    #[must_use]
+    pub(crate) fn room(&self) -> usize {
+        COLS * self.banks
+    }
+
+    /// The planes `q`, `s8` and `d8` for a launch that writes columns `0 .. m` (1..=[`Q8Cols::room`])
+    /// itself, by [`quantize_quads`] at their [`seat`]s, recorded as the form's columns; another `m` is
+    /// refused by name as `what`'s.
     pub(crate) fn planes_mut(
         &mut self,
         what: &'static str,
         m: usize,
     ) -> Result<ColsPlanes<'_>, GpuError> {
-        if !(1..=COLS).contains(&m) {
+        if !(1..=self.room()).contains(&m) {
             return Err(GpuError::shape(
                 what,
-                format!("{m} columns; the interleaved form holds 1..={COLS}"),
+                format!(
+                    "{m} columns; the interleaved form holds 1..={}",
+                    self.room()
+                ),
             ));
         }
         self.m = m;
@@ -162,19 +198,25 @@ pub(crate) type ColsPlanes<'a> = (
     &'a mut DeviceBuffer<f32>,
 );
 
-/// The elements, four bytes each, of the planes `q`, `s8` and `d8` for columns of `n_sb` super-blocks.
-const fn lens(n_sb: usize) -> [usize; 3] {
-    [
-        COLS * 256 * n_sb.div_ceil(4),
-        COLS * 8 * n_sb,
-        COLS * 2 * n_sb,
-    ]
+/// The elements, four bytes each, of the planes `q`, `s8` and `d8` for `banks` banks of columns of `n_sb`
+/// super-blocks, each bank behind whole groups of four of the one before.
+const fn lens(n_sb: usize, banks: usize) -> [usize; 3] {
+    let n_grp = n_sb.div_ceil(4);
+    let n_sb = 4 * n_grp * (banks - 1) + n_sb;
+    [COLS * 256 * n_grp * banks, COLS * 8 * n_sb, COLS * 2 * n_sb]
 }
 
-/// [`lens`] for columns of `k` values with `q` as long as the three planes need to hold the bytes of
+/// Where a form of columns of `n_grp` (begun) groups of four super-blocks holds block `b` (128 values) of
+/// column `col`: the column of a place, and the block its places are those of.
+#[inline(always)]
+pub(crate) fn seat((col, b): (usize, usize), n_grp: usize) -> (usize, usize) {
+    (col % COLS, b + 8 * n_grp * (col / COLS))
+}
+
+/// [`lens`] for `m` columns of `k` values with `q` as long as the three planes need to hold the bytes of
 /// a [`Q8Act`] of `m` columns; `None` where that is shorter than the form's own.
 const fn lens_in_place_of(m: usize, k: usize) -> Option<[usize; 3]> {
-    let [q, s8, d8] = lens(k / 256);
+    let [q, s8, d8] = lens(k / 256, m.div_ceil(COLS));
     match (Q8Act::bytes_at(m, k) / 4).checked_sub(s8 + d8) {
         Some(room) if room >= q => Some([room, s8, d8]),
         _ => None,
@@ -183,10 +225,13 @@ const fn lens_in_place_of(m: usize, k: usize) -> Option<[usize; 3]> {
 
 /// Whether `gpu` projects a dense site of type `ty` over `m` columns through this form
 /// ([`narrow::by_name`]). An integrated device keeps the entries that ask L2 for each row ahead
-/// ([`crate::row_prefetch`]).
+/// ([`Gpu::beside`]).
 #[must_use]
 pub fn runs(gpu: &Gpu, ty: GgmlType, m: usize) -> bool {
-    narrow::by_name(ty, m, gpu.row_prefetch()) == Some(narrow::Act::Interleaved)
+    matches!(
+        narrow::by_name(ty, m, gpu.beside()),
+        Some(narrow::Act::Interleaved(_))
+    )
 }
 
 /// The warps of the entries a multiprocessor holds at once: two blocks, at up to 128 registers a
@@ -198,6 +243,15 @@ const HELD_WARPS: usize = 2 * ROWS_PER_BLOCK;
 /// weights in flight and halves the reads of the columns.
 const fn pairs(rows: usize, units: usize) -> bool {
     rows >= 2 * HELD_WARPS * units
+}
+
+/// Whether a warp of a launch over `m` columns walks two of a matrix's `rows`: [`pairs`], unless the
+/// columns are past one bank and `asked` names the form.
+const fn walks_two((rows, m): (usize, usize), units: usize, asked: Option<bool>) -> bool {
+    match asked {
+        Some(two) if m > COLS => two,
+        _ => pairs(rows, units),
+    }
 }
 
 /// A stride's activation for one lane: its 32-value sub-block's eight words, sum and scale, each of
@@ -298,7 +352,9 @@ trait Ahead {
     type Raw: Copy;
     /// What the decode reads besides them.
     type Tab: Copy;
-    /// A sub-block's activation, of all four columns.
+    /// A sub-block's codes and factors.
+    type Codes: Copy;
+    /// A sub-block's activation, of a bank's four columns.
     type Act;
 
     /// The words of sub-block `ib` of the super-block at byte `x` of `w`.
@@ -309,24 +365,21 @@ trait Ahead {
     /// `ib <` [`Ahead::SUBS`].
     unsafe fn ask(w: &[u32], x: usize, ib: usize) -> Self::Raw;
 
-    /// The places of sub-block `b` of the columns.
+    /// The places of sub-block `b` of a bank's columns, the second bank's counted on behind the first's
+    /// whole groups of four super-blocks ([`seat`]).
     ///
     /// # Safety
     ///
-    /// `act` is a [`Q8Cols`]' planes of more than `b /` [`Ahead::SUBS`] super-blocks.
+    /// `act` is a [`Q8Cols`]' planes that hold more than `b /` [`Ahead::SUBS`] super-blocks so counted.
     unsafe fn take(act: (&[u32], &[i32], &[f32]), b: usize) -> Self::Act;
 
-    /// The lane's sums `f` with the sub-block's term against each column of `a`: the terms and the
+    /// The codes of the sub-block at `at`, [`Ahead::ask`]'s `x` and `ib`, out of its words.
+    fn decode(raw: Self::Raw, at: (usize, usize), tab: Self::Tab) -> Self::Codes;
+
+    /// The lane's sums `f` with the term of the codes `v` against each column of `a`: the terms and the
     /// rounding of the type's one-column walk. `split` is `kquant::walk`'s: the stride is the first
     /// of a pair of whole ones.
-    fn fold(
-        f: [f32; 4],
-        raw: Self::Raw,
-        at: (usize, usize),
-        tab: Self::Tab,
-        a: &Self::Act,
-        split: bool,
-    ) -> [f32; 4];
+    fn dot(f: [f32; 4], v: &Self::Codes, a: &Self::Act, split: bool) -> [f32; 4];
 }
 
 impl<D: RawSb> Ahead for D {
@@ -335,6 +388,7 @@ impl<D: RawSb> Ahead for D {
     const DEEP: bool = true;
     type Raw = <D as RawSb>::Raw;
     type Tab = <D as RawSb>::Tab;
+    type Codes = ([u32; 8], <D as RawSb>::Fac, f32);
     type Act = Places;
 
     #[inline(always)]
@@ -349,18 +403,15 @@ impl<D: RawSb> Ahead for D {
     }
 
     #[inline(always)]
-    fn fold(
-        f: [f32; 4],
-        raw: Self::Raw,
-        (x, ib): (usize, usize),
-        tab: Self::Tab,
-        a: &Places,
-        _: bool,
-    ) -> [f32; 4] {
-        let (wv, fac, d) = D::decode(raw, x, ib, tab);
+    fn decode(raw: Self::Raw, (x, ib): (usize, usize), tab: Self::Tab) -> Self::Codes {
+        <D as RawSb>::decode(raw, x, ib, tab)
+    }
+
+    #[inline(always)]
+    fn dot(f: [f32; 4], (wv, fac, d): &Self::Codes, a: &Places, _: bool) -> [f32; 4] {
         macro_rules! one {
             ($c:literal) => {
-                <D as RawSb>::fold(f[$c], (&wv, fac, d), (&col!(a, $c), a.d[$c]))
+                <D as RawSb>::fold(f[$c], (wv, *fac, *d), (&col!(a, $c), a.d[$c]))
             };
         }
         [one!(0), one!(1), one!(2), one!(3)]
@@ -387,6 +438,7 @@ impl Ahead for Q4k {
     /// The header and the two halves of the nibbles.
     type Raw = [[u32; 4]; 3];
     type Tab = ();
+    type Codes = ([u32; 8], (f32, f32));
     type Act = Places;
 
     #[inline(always)]
@@ -410,14 +462,7 @@ impl Ahead for Q4k {
     }
 
     #[inline(always)]
-    fn fold(
-        f: [f32; 4],
-        [h, n0, n1]: [[u32; 4]; 3],
-        (_, ib): (usize, usize),
-        (): (),
-        a: &Places,
-        split: bool,
-    ) -> [f32; 4] {
+    fn decode([h, n0, n1]: [[u32; 4]; 3], (_, ib): (usize, usize), (): ()) -> Self::Codes {
         let (d, dmin) = (
             half_bits_to_f32(h[0] as u16),
             half_bits_to_f32((h[0] >> 16) as u16),
@@ -434,7 +479,12 @@ impl Ahead for Q4k {
             q4k_nibble(n1[2], nib),
             q4k_nibble(n1[3], nib),
         ];
-        walk_a(f, &v, q4k_coeff(d, dmin, sc, mi), a, split)
+        (v, q4k_coeff(d, dmin, sc, mi))
+    }
+
+    #[inline(always)]
+    fn dot(f: [f32; 4], (v, k): &Self::Codes, a: &Places, split: bool) -> [f32; 4] {
+        walk_a(f, v, *k, a, split)
     }
 }
 
@@ -450,6 +500,7 @@ impl Ahead for Q6k {
     /// its scale's and `d`'s: a super-block starts on 2 bytes.
     type Raw = [u32; 12];
     type Tab = ();
+    type Codes = ([u32; 4], (f32, i32));
     type Act = Places16;
 
     #[inline(always)]
@@ -488,14 +539,11 @@ impl Ahead for Q6k {
     }
 
     #[inline(always)]
-    fn fold(
-        f: [f32; 4],
+    fn decode(
         [l0, l1, l2, l3, l4, h0, h1, h2, h3, h4, sw, dw]: [u32; 12],
         (x, ib): (usize, usize),
         (): (),
-        a: &Places16,
-        _: bool,
-    ) -> [f32; 4] {
+    ) -> Self::Codes {
         // The super-block starts a word or half a word in, and with it each of its windows.
         let sh = 8 * (x & 2) as u32;
         let (nib, pair) = (((ib >> 2) & 1) as u32 * 4, 2 * ((ib >> 1) & 3) as u32);
@@ -511,11 +559,15 @@ impl Ahead for Q6k {
             code!(l3 l4, h3 h4),
         ];
         let sc = (sw >> (8 * ((x + ib) & 3) as u32)) as u8 as i8 as i32;
-        let d = half_bits_to_f32((dw >> sh) as u16);
+        (v, (half_bits_to_f32((dw >> sh) as u16), sc))
+    }
+
+    #[inline(always)]
+    fn dot(f: [f32; 4], (v, k): &Self::Codes, a: &Places16, _: bool) -> [f32; 4] {
         macro_rules! one {
             ($c:literal) => {{
-                let i = q6k_chain(&v, &[a.q[0][$c], a.q[1][$c], a.q[2][$c], a.q[3][$c]]);
-                q6k_acc(f[$c], i, a.d[$c], (d, sc))
+                let i = q6k_chain(v, &[a.q[0][$c], a.q[1][$c], a.q[2][$c], a.q[3][$c]]);
+                q6k_acc(f[$c], i, a.d[$c], *k)
             }};
         }
         [one!(0), one!(1), one!(2), one!(3)]
@@ -529,6 +581,7 @@ impl Ahead for Q5k {
     /// The header, the two halves of the fifth bits and of the nibbles.
     type Raw = [[u32; 4]; 5];
     type Tab = ();
+    type Codes = ([u32; 8], (f32, f32));
     type Act = Places;
 
     #[inline(always)]
@@ -559,14 +612,7 @@ impl Ahead for Q5k {
     }
 
     #[inline(always)]
-    fn fold(
-        f: [f32; 4],
-        [h, b0, b1, n0, n1]: [[u32; 4]; 5],
-        (_, ib): (usize, usize),
-        (): (),
-        a: &Places,
-        split: bool,
-    ) -> [f32; 4] {
+    fn decode([h, b0, b1, n0, n1]: [[u32; 4]; 5], (_, ib): (usize, usize), (): ()) -> Self::Codes {
         let k = q5k_scales(h, ib);
         let (nib, bit) = ((ib as u32 & 1) * 4, ib as u32);
         let v = [
@@ -579,29 +625,37 @@ impl Ahead for Q5k {
             q5k_code(n1[2], b1[2], nib, bit),
             q5k_code(n1[3], b1[3], nib, bit),
         ];
-        walk_a(f, &v, k, a, split)
+        (v, k)
+    }
+
+    #[inline(always)]
+    fn dot(f: [f32; 4], (v, k): &Self::Codes, a: &Places, split: bool) -> [f32; 4] {
+        walk_a(f, v, *k, a, split)
     }
 }
 
-/// Lane `lane`'s partial sums of the row at byte `at.0` of `w` against the four columns `act`, and of
-/// the row at `at.1` when `TWO`, the caller reducing each over the warp. The first pass waits for the
-/// grids this one depends on between its weights and its columns, which the caller handed to
-/// [`still_written`], so nothing a launch writes is read before.
+/// A lane's partial sums of a row against a form's columns, a bank each.
+type Sums = ([f32; 4], [f32; 4]);
+
+/// Lane `lane`'s partial sums of the row at byte `at.0` of `w` against the four columns of `act`'s first
+/// bank and, when `WIDE`, of its second, and of the row at `at.1` when `TWO`, the caller reducing each
+/// over the warp. The first pass waits for the grids this one depends on between its weights and its
+/// columns, which the caller handed to [`still_written`], so nothing a launch writes is read before.
 ///
 /// # Safety
 ///
 /// `w` starts on 16 bytes and holds `n_sb` super-blocks of [`Ahead::BYTES`] from each of `at`,
-/// multiples of that; `act` is a [`Q8Cols`]' planes of `n_sb` super-blocks; `n_grp = ceil(n_sb / 4)`;
-/// `lane < 32`; `tab` is `T`'s table, filled.
+/// multiples of that; `act` is a [`Q8Cols`]' planes of `n_sb` super-blocks, of two banks when `WIDE`;
+/// `n_grp = ceil(n_sb / 4)`; `lane < 32`; `tab` is `T`'s table, filled.
 #[inline(always)]
-unsafe fn walk<T: Ahead, const TWO: bool>(
+unsafe fn walk<T: Ahead, const TWO: bool, const WIDE: bool>(
     w: &[u32],
     act: (&[u32], &[i32], &[f32]),
     at: (usize, usize),
     (n_sb, n_grp): (usize, usize),
     lane: usize,
     tab: T::Tab,
-) -> ([f32; 4], [f32; 4]) {
+) -> (Sums, Sums) {
     // A stride's super-blocks, the whole strides of the row and all of them.
     let stride = 32 / T::SUBS;
     let full = n_sb / stride;
@@ -611,10 +665,13 @@ unsafe fn walk<T: Ahead, const TWO: bool>(
         n_sb.div_ceil(stride)
     };
     let (sb, ib) = (lane / T::SUBS, lane % T::SUBS);
+    // The sub-blocks the second bank stands behind the first ([`seat`]).
+    let far = 4 * T::SUBS * n_grp;
     let (mut f, mut g) = ([0.0f32; 4], [0.0f32; 4]);
+    let (mut f_far, mut g_far) = ([0.0f32; 4], [0.0f32; 4]);
     let mut it = 0usize;
     // Strides `it + p` for the listed p, each lane live in every one: their weights, the wait of the
-    // first pass, then a stride's columns and its terms at a time.
+    // first pass, then a stride's columns and its terms at a time, a bank after the other.
     macro_rules! pass {
         ($($p:literal $split:expr, $f:ident $g:ident;)*) => {{
             $(
@@ -630,12 +687,30 @@ unsafe fn walk<T: Ahead, const TWO: bool>(
             }
             $(
                 let x = T::BYTES * (stride * (it + $p) + sb);
+                let b = 32 * (it + $p) + lane;
                 // SAFETY: the lane's sub-block of that super-block, inside the planes by this fn's
                 // contract.
-                let a = unsafe { T::take(act, 32 * (it + $p) + lane) };
-                f = T::fold(f, $f, (at.0 + x, ib), tab, &a, $split);
-                if TWO {
-                    g = T::fold(g, $g, (at.1 + x, ib), tab, &a, $split);
+                let a = unsafe { T::take(act, b) };
+                let u = T::decode($f, (at.0 + x, ib), tab);
+                if WIDE {
+                    // Both rows' codes ahead of the dots: they stay for the second bank, their words,
+                    // which are more, do not.
+                    let v = if TWO { T::decode($g, (at.1 + x, ib), tab) } else { u };
+                    f = T::dot(f, &u, &a, $split);
+                    if TWO {
+                        g = T::dot(g, &v, &a, $split);
+                    }
+                    // SAFETY: the same sub-block of the second bank, which the planes hold when `WIDE`.
+                    let a = unsafe { T::take(act, far + b) };
+                    f_far = T::dot(f_far, &u, &a, $split);
+                    if TWO {
+                        g_far = T::dot(g_far, &v, &a, $split);
+                    }
+                } else {
+                    f = T::dot(f, &u, &a, $split);
+                    if TWO {
+                        g = T::dot(g, &T::decode($g, (at.1 + x, ib), tab), &a, $split);
+                    }
                 }
             )*
         }};
@@ -646,7 +721,7 @@ unsafe fn walk<T: Ahead, const TWO: bool>(
             it += 4;
         }
     }
-    if T::DEEP || !TWO {
+    if !TWO || (T::DEEP && !WIDE) {
         while it + 2 <= full {
             pass!(0 true, f0 g0; 1 false, f1 g1;);
             it += 2;
@@ -661,19 +736,19 @@ unsafe fn walk<T: Ahead, const TWO: bool>(
         }
         it += 1;
     }
-    (f, g)
+    ((f, f_far), (g, g_far))
 }
 
 /// Thread `at`'s part of an entry: `y[c · rows + r]` = row `r` of `w` against column `c < m` of `act`,
-/// one row a warp, or two when `TWO`.
+/// one row a warp, or two when `TWO`, over one bank of columns, or two when `WIDE`.
 ///
 /// # Safety
 ///
 /// `w` starts on 16 bytes and holds `rows` rows of `n_sb` super-blocks of [`Ahead::BYTES`] back to
-/// back; `act`, `n_sb`, `n_grp` and `tab` as [`walk`]'s; `1 <= m <= 4`; `y.len() >= rows · m`; every
-/// thread of the 256-thread block calls it with its own global index.
+/// back; `act`, `n_sb`, `n_grp` and `tab` as [`walk`]'s; `1 <= m <= 4`, or `<= 8` when `WIDE`;
+/// `y.len() >= rows · m`; every thread of the 256-thread block calls it with its own global index.
 #[inline(always)]
-unsafe fn thread_rows<T: Ahead, const TWO: bool>(
+unsafe fn thread_rows<T: Ahead, const TWO: bool, const WIDE: bool>(
     w: &[u32],
     act: (&[u32], &[i32], &[f32]),
     at: usize,
@@ -691,14 +766,14 @@ unsafe fn thread_rows<T: Ahead, const TWO: bool>(
     let next = if TWO && row + 1 < rows { row + 1 } else { row };
     let bytes = T::BYTES * n_sb;
     // The columns past `m`, and what a place holds there, are not stored.
-    let m = m.min(COLS);
+    let m = m.min(if WIDE { MOST_COLS } else { COLS });
     // The quantizer writes the planes while this grid asks for its weights.
     still_written(act.0);
     still_written(act.1);
     still_written(act.2);
     // SAFETY: row, next < rows, so their blocks lie inside w; the rest is this fn's contract.
     let (f, g) = unsafe {
-        walk::<T, TWO>(
+        walk::<T, TWO, WIDE>(
             w,
             act,
             (row * bytes, next * bytes),
@@ -707,26 +782,32 @@ unsafe fn thread_rows<T: Ahead, const TWO: bool>(
             tab,
         )
     };
-    let f = [f[0], f[1], f[2], f[3], 0.0, 0.0, 0.0, 0.0];
-    // SAFETY: row < rows, m <= 4 is launch-wide, y holds rows · m values, and row row's are this warp's
+    // SAFETY: row < rows, m <= 8 is launch-wide, y holds rows · m values, and row row's are this warp's
     // alone, whose 32 lanes are all here (the return above is warp-uniform).
-    unsafe { store_token_major(&f, m, (rows, row), lane, y) };
+    unsafe { store_token_major(&eight(f), m, (rows, row), lane, y) };
     if TWO && next != row {
-        let g = [g[0], g[1], g[2], g[3], 0.0, 0.0, 0.0, 0.0];
         // SAFETY: as above, of row next, which this warp alone holds.
-        unsafe { store_token_major(&g, m, (rows, next), lane, y) };
+        unsafe { store_token_major(&eight(g), m, (rows, next), lane, y) };
     }
 }
 
-/// The module and its launcher: a line a type, `bb` its super-block bytes as the literal the launch
-/// contract needs, then its entries of one and of two rows a warp; `tab` the ones that fill
-/// IQ2_XXS's table.
+/// The sums a column each.
+#[inline(always)]
+fn eight((a, b): Sums) -> [f32; 8] {
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+}
+
+/// The module and its launcher: a type with `bb` its super-block bytes as the literal the launch
+/// contract needs, then its entries, a line each: whether a warp walks two rows, and the banks of
+/// columns it reads; `tab` the types that fill IQ2_XXS's table.
 macro_rules! cols4_module {
     (
-        plain { $( $D:ident $ggml:ident bb $bb:tt
-            $one:ident $one_prep:ident $two:ident $two_prep:ident; )* }
-        tab { $( $TD:ident $tggml:ident bb $tbb:tt
-            $tone:ident $tone_prep:ident $ttwo:ident $ttwo_prep:ident; )* }
+        plain { $( $D:ident $ggml:ident bb $bb:tt {
+            $( $entry:ident $prep:ident two $two:tt banks $banks:tt; )*
+        } )* }
+        tab { $( $TD:ident $tggml:ident bb $tbb:tt {
+            $( $tentry:ident $tprep:ident two $ttwo:tt banks $tbanks:tt; )*
+        } )* }
     ) => {
         $( const _: () = assert!(<$D as Ahead>::BYTES == $bb); )*
         $( const _: () = assert!(<$TD as Ahead>::BYTES == $tbb); )*
@@ -739,11 +820,11 @@ macro_rules! cols4_module {
         mod cols4 {
             use super::*;
 
-            /// The first `m_cols` columns of `x`, `256 · n_sb` values each back to back, as q8_1 in a
-            /// [`Q8Cols`]' planes: each value's code, each 32-value sum and each 128-value scale the
-            /// one `q3k_quantize_q8_1` stores, a block with a non-finite value refused as it refuses
-            /// it (a NaN scale over zero codes, [`FaultSite::QuantColumn`] raised). One warp a
-            /// 128-value block. Its dependents may start while it runs.
+            /// The first `m_cols` columns of `x`, `256 · n_sb` values each back to back, as q8_1 in
+            /// `banks` banks of a [`Q8Cols`]' planes: each value's code, each 32-value sum and each
+            /// 128-value scale the one `q3k_quantize_q8_1` stores, a block with a non-finite value
+            /// refused as it refuses it (a NaN scale over zero codes, [`FaultSite::QuantColumn`]
+            /// raised). One warp a 128-value block. Its dependents may start while it runs.
             #[allow(
                 clippy::too_many_arguments,
                 reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -755,11 +836,11 @@ macro_rules! cols4_module {
                 block = (256, 1, 1),
                 requires = (
                     x.len() >= m_cols * 256 * n_sb,
-                    q.len() >= 4 * 256 * n_grp,
-                    s8.len() >= 4 * 8 * n_sb,
-                    d8.len() >= 4 * 2 * n_sb,
+                    q.len() >= 4 * 256 * n_grp * banks,
+                    s8.len() + 128 * n_grp >= 128 * n_grp * banks + 32 * n_sb,
+                    d8.len() + 32 * n_grp >= 32 * n_grp * banks + 8 * n_sb,
                     m_cols >= 1,
-                    m_cols <= 4
+                    m_cols <= 4 * banks
                 )
             )]
             pub fn quantize_q8_1_cols4(
@@ -767,14 +848,15 @@ macro_rules! cols4_module {
                 m_cols: u32,
                 n_sb: u32,
                 n_grp: u32,
+                banks: u32,
                 mut q: DisjointSlice<u32>,
                 mut s8: DisjointSlice<i32>,
                 mut d8: DisjointSlice<f32>,
                 fault: FaultSink,
             ) {
                 next_may_start();
-                // n_grp only bounds the lengths in the launch contract.
-                let _ = n_grp;
+                // It only bounds the lengths in the launch contract.
+                let _ = banks;
                 let blk = thread::index_1d().get() / 32;
                 let blocks = 2 * n_sb as usize;
                 if blk >= m_cols as usize * blocks {
@@ -782,16 +864,17 @@ macro_rules! cols4_module {
                 }
                 let (col, b) = (blk / blocks, blk % blocks);
                 let lane = warp::lane_id() as usize;
-                // SAFETY: col < m_cols <= 4 and b < 2 · n_sb, so the contract bounds x and the
+                let size = (n_sb as usize, n_grp as usize);
+                // SAFETY: col < m_cols <= 4 · banks and b < 2 · n_sb, so the contract bounds x and the
                 // planes, n_grp the host's ceil(n_sb / 4); one warp a block, `lane` its lane.
                 unsafe {
-                    quantize_block(x, (col, b), n_sb as usize, lane, (&mut q, &mut s8, &mut d8), fault);
+                    quantize_block(x, (col, b), size, lane, (&mut q, &mut s8, &mut d8), fault);
                 }
             }
 
-            $(
-                /// `y[c · n_rows + r]` = row `r` of the matrix against column `c < m_cols`, a row a
-                /// warp (module doc).
+            $($(
+                /// `y[c · n_rows + r]` = row `r` of the matrix against column `c < m_cols` of a form of
+                /// the entry's banks, a row a warp, or two (module doc).
                 #[allow(
                     clippy::too_many_arguments,
                     reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -803,15 +886,15 @@ macro_rules! cols4_module {
                     block = (256, 1, 1),
                     requires = (
                         4 * w.len() >= n_rows * $bb * n_sb,
-                        q.len() >= 4 * 256 * n_grp,
-                        s8.len() >= 4 * 8 * n_sb,
-                        d8.len() >= 4 * 2 * n_sb,
+                        q.len() >= 4 * 256 * n_grp * $banks,
+                        s8.len() + 128 * n_grp >= 128 * n_grp * $banks + 32 * n_sb,
+                        d8.len() + 32 * n_grp >= 32 * n_grp * $banks + 8 * n_sb,
                         y.len() >= n_rows * m_cols,
                         m_cols >= 1,
-                        m_cols <= 4
+                        m_cols <= 4 * $banks
                     )
                 )]
-                pub fn $one(
+                pub fn $entry(
                     w: &[u32],
                     q: &[u32],
                     s8: &[i32],
@@ -827,52 +910,15 @@ macro_rules! cols4_module {
                     let (dims, sb) = ((n_rows as usize, m_cols as usize), (n_sb as usize, n_grp as usize));
                     // SAFETY: the launch contract, and the launcher's checks of the alignment and of
                     // n_grp = ceil(n_sb / 4).
-                    unsafe { thread_rows::<$D, false>(w, (q, s8, d8), at, dims, sb, (), &mut y) };
+                    unsafe {
+                        thread_rows::<$D, $two, { $banks == 2 }>(w, (q, s8, d8), at, dims, sb, (), &mut y);
+                    }
                 }
+            )*)*
 
-                /// The same rows' bits, two rows a warp.
-                #[allow(
-                    clippy::too_many_arguments,
-                    reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
-                )]
-                #[kernel]
-                #[launch_bounds(256)]
-                #[launch_contract(
-                    domain = 1,
-                    block = (256, 1, 1),
-                    requires = (
-                        4 * w.len() >= n_rows * $bb * n_sb,
-                        q.len() >= 4 * 256 * n_grp,
-                        s8.len() >= 4 * 8 * n_sb,
-                        d8.len() >= 4 * 2 * n_sb,
-                        y.len() >= n_rows * m_cols,
-                        m_cols >= 1,
-                        m_cols <= 4
-                    )
-                )]
-                pub fn $two(
-                    w: &[u32],
-                    q: &[u32],
-                    s8: &[i32],
-                    d8: &[f32],
-                    n_rows: u32,
-                    m_cols: u32,
-                    n_sb: u32,
-                    n_grp: u32,
-                    mut y: DisjointSlice<f32>,
-                ) {
-                    next_may_start();
-                    let at = thread::index_1d().get();
-                    let (dims, sb) = ((n_rows as usize, m_cols as usize), (n_sb as usize, n_grp as usize));
-                    // SAFETY: the launch contract, and the launcher's checks of the alignment and of
-                    // n_grp = ceil(n_sb / 4).
-                    unsafe { thread_rows::<$D, true>(w, (q, s8, d8), at, dims, sb, (), &mut y) };
-                }
-            )*
-
-            $(
-                /// `y[c · n_rows + r]` = row `r` of the matrix against column `c < m_cols`, a row a
-                /// warp (module doc).
+            $($(
+                /// `y[c · n_rows + r]` = row `r` of the matrix against column `c < m_cols` of a form of
+                /// the entry's banks, a row a warp, or two (module doc).
                 #[allow(
                     clippy::too_many_arguments,
                     reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -884,15 +930,15 @@ macro_rules! cols4_module {
                     block = (256, 1, 1),
                     requires = (
                         4 * w.len() >= n_rows * $tbb * n_sb,
-                        q.len() >= 4 * 256 * n_grp,
-                        s8.len() >= 4 * 8 * n_sb,
-                        d8.len() >= 4 * 2 * n_sb,
+                        q.len() >= 4 * 256 * n_grp * $tbanks,
+                        s8.len() + 128 * n_grp >= 128 * n_grp * $tbanks + 32 * n_sb,
+                        d8.len() + 32 * n_grp >= 32 * n_grp * $tbanks + 8 * n_sb,
                         y.len() >= n_rows * m_cols,
                         m_cols >= 1,
-                        m_cols <= 4
+                        m_cols <= 4 * $tbanks
                     )
                 )]
-                pub fn $tone(
+                pub fn $tentry(
                     w: &[u32],
                     q: &[u32],
                     s8: &[i32],
@@ -912,52 +958,11 @@ macro_rules! cols4_module {
                     let (dims, sb) = ((n_rows as usize, m_cols as usize), (n_sb as usize, n_grp as usize));
                     // SAFETY: the launch contract, and the launcher's checks of the alignment and of
                     // n_grp = ceil(n_sb / 4).
-                    unsafe { thread_rows::<$TD, false>(w, (q, s8, d8), at, dims, sb, tab, &mut y) };
+                    unsafe {
+                        thread_rows::<$TD, $ttwo, { $tbanks == 2 }>(w, (q, s8, d8), at, dims, sb, tab, &mut y);
+                    }
                 }
-
-                /// The same rows' bits, two rows a warp.
-                #[allow(
-                    clippy::too_many_arguments,
-                    reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
-                )]
-                #[kernel]
-                #[launch_bounds(256)]
-                #[launch_contract(
-                    domain = 1,
-                    block = (256, 1, 1),
-                    requires = (
-                        4 * w.len() >= n_rows * $tbb * n_sb,
-                        q.len() >= 4 * 256 * n_grp,
-                        s8.len() >= 4 * 8 * n_sb,
-                        d8.len() >= 4 * 2 * n_sb,
-                        y.len() >= n_rows * m_cols,
-                        m_cols >= 1,
-                        m_cols <= 4
-                    )
-                )]
-                pub fn $ttwo(
-                    w: &[u32],
-                    q: &[u32],
-                    s8: &[i32],
-                    d8: &[f32],
-                    n_rows: u32,
-                    m_cols: u32,
-                    n_sb: u32,
-                    n_grp: u32,
-                    mut y: DisjointSlice<f32>,
-                ) {
-                    static mut TAB: SharedArray<u32, IQ2XXS_TAB_WORDS> = SharedArray::UNINIT;
-                    next_may_start();
-                    // SAFETY: TAB is this block's alone; every thread of the 256-thread block fills
-                    // it here, before any return, out of a constant table.
-                    let tab = unsafe { Iq2XxsTab::fill(SharedArray::as_raw_mut_ptr(&raw mut TAB)) };
-                    let at = thread::index_1d().get();
-                    let (dims, sb) = ((n_rows as usize, m_cols as usize), (n_sb as usize, n_grp as usize));
-                    // SAFETY: the launch contract, and the launcher's checks of the alignment and of
-                    // n_grp = ceil(n_sb / 4).
-                    unsafe { thread_rows::<$TD, true>(w, (q, s8, d8), at, dims, sb, tab, &mut y) };
-                }
-            )*
+            )*)*
         }
 
         /// The types an entry reads, in the table's order, each with its name and the bytes of a
@@ -979,11 +984,12 @@ macro_rules! cols4_module {
                 (w, act): (&DeviceTensor<u32>, &Q8Cols),
                 y: &mut DeviceBuffer<f32>,
             ) -> Result<(), GpuError> {
-                self.enqueue_rows(stream, ty, (w, act), pairs(w.rows(), self.units), y)
+                let two = walks_two((w.rows(), act.m), self.units, self.asked);
+                self.enqueue_rows(stream, ty, (w, act), two, y)
             }
 
-            /// [`Cols4Kernels::enqueue`] at two rows a warp when `two`, else one.
-            fn enqueue_rows(
+            /// [`Cols4Kernels::enqueue`] at two rows a warp when `two`, else one: the same bits.
+            pub fn enqueue_rows(
                 &self,
                 stream: &CudaStream,
                 ty: GgmlType,
@@ -1017,35 +1023,23 @@ macro_rules! cols4_module {
                 let n_sb = launch_u32(WHAT, "n_sb", n_sb)?;
                 let n_grp = n_sb.div_ceil(4);
                 let (q, s8, d8) = (&act.q, &act.s8, &act.d8);
-                match (ty, two) {
-                    $(
-                        (GgmlType::$ggml, false) => {
-                            let prep = self.module.$one_prep(cfg)?;
-                            self.module.$one(
+                match (ty, two, act.m.div_ceil(COLS)) {
+                    $($(
+                        (GgmlType::$ggml, $two, $banks) => {
+                            let prep = self.module.$prep(cfg)?;
+                            self.module.$entry(
                                 stream, &prep, w.buf(), q, s8, d8, n_rows, m, n_sb, n_grp, y,
                             )?;
                         }
-                        (GgmlType::$ggml, true) => {
-                            let prep = self.module.$two_prep(cfg)?;
-                            self.module.$two(
+                    )*)*
+                    $($(
+                        (GgmlType::$tggml, $ttwo, $tbanks) => {
+                            let prep = self.module.$tprep(cfg)?;
+                            self.module.$tentry(
                                 stream, &prep, w.buf(), q, s8, d8, n_rows, m, n_sb, n_grp, y,
                             )?;
                         }
-                    )*
-                    $(
-                        (GgmlType::$tggml, false) => {
-                            let prep = self.module.$tone_prep(cfg)?;
-                            self.module.$tone(
-                                stream, &prep, w.buf(), q, s8, d8, n_rows, m, n_sb, n_grp, y,
-                            )?;
-                        }
-                        (GgmlType::$tggml, true) => {
-                            let prep = self.module.$ttwo_prep(cfg)?;
-                            self.module.$ttwo(
-                                stream, &prep, w.buf(), q, s8, d8, n_rows, m, n_sb, n_grp, y,
-                            )?;
-                        }
-                    )*
+                    )*)*
                     _ => {
                         return Err(GpuError::state(WHAT, "a type of the table without its launch"));
                     }
@@ -1062,14 +1056,14 @@ macro_rules! cols4_module {
 ///
 /// # Safety
 ///
-/// `x` holds columns `0 ..= col` of `256 · n_sb` values, the planes four columns of `n_sb`
-/// super-blocks, `col < 4`, `b < 2 · n_sb`; the 32 lanes of one warp call it for a block, and no other
-/// warp for that block.
+/// `x` holds columns `0 ..= col` of `256 · n_sb` values, the planes [`seat`]'s banks of `n_sb`
+/// super-blocks up to `col`'s, `n_grp = ceil(n_sb / 4)`, `b < 2 · n_sb`; the 32 lanes of one warp call it
+/// for a block, and no other warp for that block.
 #[inline(always)]
 unsafe fn quantize_block(
     x: &[f32],
     (col, b): (usize, usize),
-    n_sb: usize,
+    (n_sb, n_grp): (usize, usize),
     lane: usize,
     (q, s8, d8): (
         &mut DisjointSlice<u32>,
@@ -1089,14 +1083,15 @@ unsafe fn quantize_block(
         ]
     };
     // SAFETY: this fn's contract, `v` the lane's four values of the block.
-    unsafe { quantize_quads(v, (col, b), lane, (q, s8, d8), fault) }
+    unsafe { quantize_quads(v, seat((col, b), n_grp), lane, (q, s8, d8), fault) }
 }
 
-/// [`quantize_block`] of values the warp holds: `v` is values `4 · lane ..` of block `b` of column `col`.
+/// [`quantize_block`] of values the warp holds: `v` is values `4 · lane ..` of the block whose [`seat`] is
+/// column `col` of block `b`'s places.
 ///
 /// # Safety
 ///
-/// The planes hold four columns of more than `b / 2` super-blocks, `col < 4`; the 32 lanes of one warp
+/// The planes hold the places of block `b`, `col < 4`; the 32 lanes of one warp
 /// call it for a block, and no other warp for that block.
 #[inline(always)]
 pub(crate) unsafe fn quantize_quads(
@@ -1120,8 +1115,8 @@ pub(crate) unsafe fn quantize_quads(
         (word, sum, d)
     };
     let slot = q4_slot((32 * b + lane) as u32) as usize;
-    // SAFETY: q4_slot permutes the column's 64 · n_sb words onto places below 256 · ceil(n_sb / 4),
-    // and element col of a place is this column's alone.
+    // SAFETY: q4_slot permutes the words of each group of four super-blocks onto that group's 256
+    // places, all there where one of its blocks is, and element col of a place is this column's alone.
     unsafe { *q.get_unchecked_mut(4 * slot + col) = word };
     // The octet's sum, on each of its lanes.
     let mut g = sum;
@@ -1129,11 +1124,11 @@ pub(crate) unsafe fn quantize_quads(
     g += warp::shuffle_xor(g as u32, 2) as i32;
     g += warp::shuffle_xor(g as u32, 4) as i32;
     if lane & 7 == 0 {
-        // SAFETY: 32-value group 4b + lane / 8 < 8 · n_sb, one lane a group.
+        // SAFETY: 32-value group 4b + lane / 8 is one of block b's four, one lane a group.
         unsafe { *s8.get_unchecked_mut(4 * (4 * b + (lane >> 3)) + col) = g };
     }
     if lane == 0 {
-        // SAFETY: b < 2 · n_sb, one lane a block.
+        // SAFETY: block b's scale, one lane a block.
         unsafe { *d8.get_unchecked_mut(4 * b + col) = d };
         if refused {
             fault.raise(FaultSite::QuantColumn);
@@ -1146,6 +1141,8 @@ pub struct Cols4Kernels {
     module: cols4::LoadedModule,
     /// Multiprocessors of the context's device ([`pairs`]).
     units: usize,
+    /// Whether a warp walks two rows past one bank of columns, where `BLOOMERY_COLS8` names the form.
+    asked: Option<bool>,
 }
 
 impl Cols4Kernels {
@@ -1162,11 +1159,22 @@ impl Cols4Kernels {
         let units = usize::try_from(units).map_err(|_| {
             GpuError::shape("Cols4Kernels::load", format!("{units} multiprocessors"))
         })?;
-        Ok(Cols4Kernels { module, units })
+        let cols8 =
+            bloomery_levers::cols8().map_err(|e| GpuError::plan("Cols4Kernels::load", e))?;
+        let asked = match cols8 {
+            Cols8::OneRow => Some(false),
+            Cols8::TwoRows => Some(true),
+            Cols8::Ruled | Cols8::Off => None,
+        };
+        Ok(Cols4Kernels {
+            module,
+            units,
+            asked,
+        })
     }
 
-    /// `act` = the first `m` (1..=[`COLS`]) columns of the f32 rows `x`, a block with a non-finite value
-    /// raising into `fault`. Asynchronous, allocation-free, capturable.
+    /// `act` = the first `m` (1..= its [`Q8Cols::room`]) columns of the f32 rows `x`, a block with a
+    /// non-finite value raising into `fault`. Asynchronous, allocation-free, capturable.
     pub fn enqueue_quantize(
         &self,
         stream: &CudaStream,
@@ -1176,13 +1184,14 @@ impl Cols4Kernels {
         fault: FaultSink,
     ) -> Result<(), GpuError> {
         const WHAT: &str = "Cols4Kernels::enqueue_quantize";
-        if !(1..=COLS).contains(&m) || x.len() < m * act.k() {
+        if !(1..=act.room()).contains(&m) || x.len() < m * act.k() {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
-                    "{m} columns of {} values out of {}; the form holds 1..={COLS}",
+                    "{m} columns of {} values out of {}; the form holds 1..={}",
                     act.k(),
-                    x.len()
+                    x.len(),
+                    act.room()
                 ),
             ));
         }
@@ -1202,6 +1211,7 @@ impl Cols4Kernels {
             launch_u32(WHAT, "m", m)?,
             n_sb,
             n_sb.div_ceil(4),
+            launch_u32(WHAT, "banks", m.div_ceil(COLS))?,
             &mut act.q,
             &mut act.s8,
             &mut act.d8,
@@ -1214,27 +1224,95 @@ impl Cols4Kernels {
 
 cols4_module! {
     plain {
-        Iq1S IQ1_S bb 50 iq1_s_cols4 prepare_iq1_s_cols4 iq1_s_cols4_two prepare_iq1_s_cols4_two;
-        Iq1M IQ1_M bb 56 iq1_m_cols4 prepare_iq1_m_cols4 iq1_m_cols4_two prepare_iq1_m_cols4_two;
-        Iq2Xs IQ2_XS bb 74 iq2_xs_cols4 prepare_iq2_xs_cols4 iq2_xs_cols4_two prepare_iq2_xs_cols4_two;
-        Iq2S IQ2_S bb 82 iq2_s_cols4 prepare_iq2_s_cols4 iq2_s_cols4_two prepare_iq2_s_cols4_two;
-        Iq3Xxs IQ3_XXS bb 98 iq3_xxs_cols4 prepare_iq3_xxs_cols4 iq3_xxs_cols4_two prepare_iq3_xxs_cols4_two;
-        Iq3S IQ3_S bb 110 iq3_s_cols4 prepare_iq3_s_cols4 iq3_s_cols4_two prepare_iq3_s_cols4_two;
-        Iq4Xs IQ4_XS bb 136 iq4_xs_cols4 prepare_iq4_xs_cols4 iq4_xs_cols4_two prepare_iq4_xs_cols4_two;
-        Q2k Q2_K bb 84 q2_k_cols4 prepare_q2_k_cols4 q2_k_cols4_two prepare_q2_k_cols4_two;
-        Q2_0 Q2_0 bb 72 q2_0_cols4 prepare_q2_0_cols4 q2_0_cols4_two prepare_q2_0_cols4_two;
-        Q4k Q4_K bb 144 q4_k_cols4 prepare_q4_k_cols4 q4_k_cols4_two prepare_q4_k_cols4_two;
-        Q5k Q5_K bb 176 q5_k_cols4 prepare_q5_k_cols4 q5_k_cols4_two prepare_q5_k_cols4_two;
-        Q6k Q6_K bb 210 q6_k_cols4 prepare_q6_k_cols4 q6_k_cols4_two prepare_q6_k_cols4_two;
+        Iq1S IQ1_S bb 50 {
+            iq1_s_cols4 prepare_iq1_s_cols4 two false banks 1;
+            iq1_s_cols4_two prepare_iq1_s_cols4_two two true banks 1;
+            iq1_s_cols8 prepare_iq1_s_cols8 two false banks 2;
+            iq1_s_cols8_two prepare_iq1_s_cols8_two two true banks 2;
+        }
+        Iq1M IQ1_M bb 56 {
+            iq1_m_cols4 prepare_iq1_m_cols4 two false banks 1;
+            iq1_m_cols4_two prepare_iq1_m_cols4_two two true banks 1;
+            iq1_m_cols8 prepare_iq1_m_cols8 two false banks 2;
+            iq1_m_cols8_two prepare_iq1_m_cols8_two two true banks 2;
+        }
+        Iq2Xs IQ2_XS bb 74 {
+            iq2_xs_cols4 prepare_iq2_xs_cols4 two false banks 1;
+            iq2_xs_cols4_two prepare_iq2_xs_cols4_two two true banks 1;
+            iq2_xs_cols8 prepare_iq2_xs_cols8 two false banks 2;
+            iq2_xs_cols8_two prepare_iq2_xs_cols8_two two true banks 2;
+        }
+        Iq2S IQ2_S bb 82 {
+            iq2_s_cols4 prepare_iq2_s_cols4 two false banks 1;
+            iq2_s_cols4_two prepare_iq2_s_cols4_two two true banks 1;
+            iq2_s_cols8 prepare_iq2_s_cols8 two false banks 2;
+            iq2_s_cols8_two prepare_iq2_s_cols8_two two true banks 2;
+        }
+        Iq3Xxs IQ3_XXS bb 98 {
+            iq3_xxs_cols4 prepare_iq3_xxs_cols4 two false banks 1;
+            iq3_xxs_cols4_two prepare_iq3_xxs_cols4_two two true banks 1;
+            iq3_xxs_cols8 prepare_iq3_xxs_cols8 two false banks 2;
+            iq3_xxs_cols8_two prepare_iq3_xxs_cols8_two two true banks 2;
+        }
+        Iq3S IQ3_S bb 110 {
+            iq3_s_cols4 prepare_iq3_s_cols4 two false banks 1;
+            iq3_s_cols4_two prepare_iq3_s_cols4_two two true banks 1;
+            iq3_s_cols8 prepare_iq3_s_cols8 two false banks 2;
+            iq3_s_cols8_two prepare_iq3_s_cols8_two two true banks 2;
+        }
+        Iq4Xs IQ4_XS bb 136 {
+            iq4_xs_cols4 prepare_iq4_xs_cols4 two false banks 1;
+            iq4_xs_cols4_two prepare_iq4_xs_cols4_two two true banks 1;
+            iq4_xs_cols8 prepare_iq4_xs_cols8 two false banks 2;
+            iq4_xs_cols8_two prepare_iq4_xs_cols8_two two true banks 2;
+        }
+        Q2k Q2_K bb 84 {
+            q2_k_cols4 prepare_q2_k_cols4 two false banks 1;
+            q2_k_cols4_two prepare_q2_k_cols4_two two true banks 1;
+            q2_k_cols8 prepare_q2_k_cols8 two false banks 2;
+            q2_k_cols8_two prepare_q2_k_cols8_two two true banks 2;
+        }
+        Q2_0 Q2_0 bb 72 {
+            q2_0_cols4 prepare_q2_0_cols4 two false banks 1;
+            q2_0_cols4_two prepare_q2_0_cols4_two two true banks 1;
+            q2_0_cols8 prepare_q2_0_cols8 two false banks 2;
+            q2_0_cols8_two prepare_q2_0_cols8_two two true banks 2;
+        }
+        Q4k Q4_K bb 144 {
+            q4_k_cols4 prepare_q4_k_cols4 two false banks 1;
+            q4_k_cols4_two prepare_q4_k_cols4_two two true banks 1;
+            q4_k_cols8 prepare_q4_k_cols8 two false banks 2;
+            q4_k_cols8_two prepare_q4_k_cols8_two two true banks 2;
+        }
+        Q5k Q5_K bb 176 {
+            q5_k_cols4 prepare_q5_k_cols4 two false banks 1;
+            q5_k_cols4_two prepare_q5_k_cols4_two two true banks 1;
+            q5_k_cols8 prepare_q5_k_cols8 two false banks 2;
+            q5_k_cols8_two prepare_q5_k_cols8_two two true banks 2;
+        }
+        Q6k Q6_K bb 210 {
+            q6_k_cols4 prepare_q6_k_cols4 two false banks 1;
+            q6_k_cols4_two prepare_q6_k_cols4_two two true banks 1;
+            q6_k_cols8 prepare_q6_k_cols8 two false banks 2;
+            q6_k_cols8_two prepare_q6_k_cols8_two two true banks 2;
+        }
     }
     tab {
-        Iq2Xxs IQ2_XXS bb 66 iq2_xxs_cols4 prepare_iq2_xxs_cols4 iq2_xxs_cols4_two prepare_iq2_xxs_cols4_two;
+        Iq2Xxs IQ2_XXS bb 66 {
+            iq2_xxs_cols4 prepare_iq2_xxs_cols4 two false banks 1;
+            iq2_xxs_cols4_two prepare_iq2_xxs_cols4_two two true banks 1;
+            iq2_xxs_cols8 prepare_iq2_xxs_cols8 two false banks 2;
+            iq2_xxs_cols8_two prepare_iq2_xxs_cols8_two two true banks 2;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{COLS, Cols4Kernels, HELD_WARPS, Q8Cols, TYPES, lens_in_place_of, pairs};
+    use super::{
+        COLS, Cols4Kernels, HELD_WARPS, MOST_COLS, Q8Cols, TYPES, lens, lens_in_place_of, pairs,
+        seat, walks_two,
+    };
     use crate::fault::FaultSink;
     use crate::graph::Graph;
     use crate::linear::norm_gate::{GdnGate, NormGateArgs, NormGateKernels, NormOut};
@@ -1248,6 +1326,14 @@ mod tests {
     use gguf::quant::{GgmlType, dequant_row};
     use model::placement::heads::{HeadForm, HeadReads, head_part};
     use std::cell::RefCell;
+
+    /// The columns and the rows a warp of a type's four entries.
+    const WALKS: [(usize, bool); 4] = [
+        (COLS, false),
+        (COLS, true),
+        (MOST_COLS, false),
+        (MOST_COLS, true),
+    ];
 
     /// The words of `rows` rows of `bytes`, padded to whole words a row.
     fn words(bytes: &[u8], rows: usize) -> Vec<u32> {
@@ -1274,14 +1360,30 @@ mod tests {
         }
     }
 
+    /// A form asked for by name is every matrix's past four columns, and no launch's up to them. Mutant:
+    /// `walks_two` without `m > COLS` (2,048 rows at four columns walk two).
+    #[test]
+    fn a_named_form_is_the_wide_launches_alone() {
+        for rows in [2048, 4096, 8192] {
+            for m in 1..=MOST_COLS {
+                let ruled = pairs(rows, 170);
+                assert_eq!(walks_two((rows, m), 170, None), ruled, "{rows} x {m}");
+                for two in [false, true] {
+                    let want = if m > 4 { two } else { ruled };
+                    assert_eq!(walks_two((rows, m), 170, Some(two)), want, "{rows} x {m}");
+                }
+            }
+        }
+    }
+
     /// A one-expert head's quantized rows take the bytes its plan counts in either form: the plan is
-    /// drawn before the card, which picks the form, is known. The interleaved form fits in them past two
-    /// columns of 512 values, where the head keeps the other. Mutant: `lens_in_place_of` with the form's
-    /// own `lens` (4,576 B, not the planned 6,384, at two rows of 768 values).
+    /// drawn before the card, which picks the form, is known. The interleaved form fits in them but at two
+    /// columns of 512 values or fewer, where the head keeps the other. Mutant: `lens_in_place_of` with the
+    /// form's own `lens` (4,576 B, not the planned 6,384, at two rows of 768 values).
     #[test]
     fn a_heads_rows_take_their_planned_bytes_in_either_form() {
         const VOCAB: usize = 1_000;
-        for (m, n_sb) in (2..=COLS).flat_map(|m| (1..=64).map(move |n_sb| (m, n_sb))) {
+        for (m, n_sb) in (2..=MOST_COLS).flat_map(|m| (1..=64).map(move |n_sb| (m, n_sb))) {
             let k = 256 * n_sb;
             let part = |reads| {
                 let form = HeadForm {
@@ -1302,18 +1404,41 @@ mod tests {
         }
     }
 
-    /// Every type over two to four columns, a row and two rows a warp: column `c`'s rows are the
+    /// The blocks of a form's columns have places of their own inside its planes, those of the second bank
+    /// behind all of the first's, at whole and begun groups of four super-blocks; a form's planes end with
+    /// its last block's. Mutant: `seat` with `8 * (n_grp - 1)` a bank (column 4's first block on column
+    /// 0's).
+    #[test]
+    fn a_columns_blocks_have_places_of_their_own() {
+        for (n_sb, cols) in (1..=9).flat_map(|n| (1..=MOST_COLS).map(move |c| (n, c))) {
+            let [q, s8, d8] = lens(n_sb, cols.div_ceil(COLS));
+            let mut seen = std::collections::HashSet::new();
+            let (mut groups, mut last) = (0, 0);
+            for (c, b) in (0..cols).flat_map(|c| (0..2 * n_sb).map(move |b| (c, b))) {
+                let (col, b) = seat((c, b), n_sb.div_ceil(4));
+                assert!(col < COLS && seen.insert((col, b)), "{n_sb}: column {c}");
+                (groups, last) = (groups.max(b / 8 + 1), last.max(b + 1));
+            }
+            let want = [4 * 256 * groups, 4 * 4 * last, 4 * last];
+            assert_eq!([q, s8, d8], want, "{cols} columns of {n_sb} super-blocks");
+        }
+    }
+
+    /// Every type over two to eight columns, a row and two rows a warp: column `c`'s rows are the
     /// one-column launch's on that column bit for bit, over widths of every pass (four strides, two,
     /// one, a partial last one) and an odd row count that does not fill the last block, nothing past the
     /// columns written; the values are the row's own dequantization's within the rounding of the
-    /// columns' eight bits. The form is quantized to four columns first, so a launch over fewer reads
+    /// columns' eight bits. The form is quantized to eight columns first, so a launch over fewer reads
     /// places whose other columns hold values.
     ///
     /// Mutants: `places` with `4 * (slot + 32 * $i)` one place on (another lane's codes); its scales
     /// at `4 * (b >> 3)`; `quantize_block`'s sums at `4 * (4 * b) + col` (Q4_K and Q5_K part); `split`
     /// false in the two-stride pass (Q4_K and Q5_K alone part); `thread_rows` storing `f` for the
     /// pair's second row; `Q6k`'s `sh` 0 (Q6_K alone parts, at two super-blocks and past them);
-    /// `places16`'s scales at `4 * (b >> 2)` (Q6_K alone).
+    /// `places16`'s scales at `4 * (b >> 2)` (Q6_K alone); `walk`'s `far` 0 (column 4 is column 0);
+    /// its `far` by 32 for `4 * T::SUBS` (Q6_K alone parts, from column 4 on); `g_far` of `u` for `v`
+    /// (two rows a warp, from column 4 on); `thread_rows`'s `m.min(COLS)` at either width (column 4
+    /// holds the sentinel).
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
     fn hw_a_gemv_of_interleaved_columns_is_each_column_alone() {
@@ -1334,10 +1459,10 @@ mod tests {
                 let words = words(&bytes, ROWS);
                 let w =
                     DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS).expect("matrix");
-                let x: Vec<f32> = (0..COLS * k)
+                let x: Vec<f32> = (0..MOST_COLS * k)
                     .map(|_| rng.half_to_one_and_a_half() - 1.0)
                     .collect();
-                let alone: Vec<Vec<f32>> = (0..COLS)
+                let alone: Vec<Vec<f32>> = (0..MOST_COLS)
                     .map(|c| {
                         let x = DeviceBuffer::from_host(stream, &x[c * k..(c + 1) * k]).expect("x");
                         let mut act = Q8Act::with_slots(stream, 1, k).expect("act");
@@ -1363,10 +1488,12 @@ mod tests {
                         y.to_host_vec(stream).expect("rows")
                     })
                     .collect();
-                assert!(
-                    alone[0] != alone[1],
-                    "{name} {n_sb}: two columns of one value"
-                );
+                for c in 1..MOST_COLS {
+                    assert!(
+                        !alone[..c].contains(&alone[c]),
+                        "{name} {n_sb}: two columns of one value"
+                    );
+                }
                 let mut wv = vec![0.0f32; k];
                 for r in 0..ROWS {
                     let rb = bb * n_sb;
@@ -1385,8 +1512,8 @@ mod tests {
                     }
                 }
                 let xb = DeviceBuffer::from_host(stream, &x).expect("x");
-                let mut act = Q8Cols::new(stream, k).expect("the form");
-                for m in (2..=COLS).rev() {
+                let mut act = Q8Cols::new(stream, k, MOST_COLS).expect("the form");
+                for m in (2..=MOST_COLS).rev() {
                     kernels
                         .enqueue_quantize(stream, &xb, m, &mut act, sink())
                         .expect("quantize");
@@ -1434,16 +1561,18 @@ mod tests {
         let k = 2048;
         let words = words(&matrix(GgmlType::Q5_K, 176, ROWS, 8, &mut rng), ROWS);
         let w = DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS).expect("matrix");
-        let mut x: Vec<f32> = (0..3 * k)
+        // A column of either bank, each with others beside it.
+        let (m, refused) = (7, [1, 5]);
+        let mut x: Vec<f32> = (0..m * k)
             .map(|_| rng.half_to_one_and_a_half() - 1.0)
             .collect();
-        let mut act = Q8Cols::new(stream, k).expect("the form");
+        let mut act = Q8Cols::new(stream, k, MOST_COLS).expect("the form");
         let mut run = |x: &[f32]| {
             let x = DeviceBuffer::from_host(stream, x).expect("x");
-            let mut y = DeviceBuffer::<f32>::zeroed(stream, 3 * ROWS).expect("y");
+            let mut y = DeviceBuffer::<f32>::zeroed(stream, m * ROWS).expect("y");
             let sink = gpu.unlabelled_sink();
             kernels
-                .enqueue_quantize(stream, &x, 3, &mut act, sink)
+                .enqueue_quantize(stream, &x, m, &mut act, sink)
                 .expect("quantize");
             kernels
                 .enqueue(stream, GgmlType::Q5_K, (&w, &act), &mut y)
@@ -1452,20 +1581,26 @@ mod tests {
         };
         let clean = run(&x);
         assert!(gpu.take_fault().expect("fault word").is_none(), "a fault");
-        x[k + 700] = f32::INFINITY;
+        for c in refused {
+            x[c * k + 700] = f32::INFINITY;
+        }
         let got = run(&x);
         assert!(gpu.take_fault().expect("fault word").is_some(), "no fault");
-        assert!(
-            got[ROWS..2 * ROWS].iter().all(|v| v.is_nan()),
-            "a plausible row"
-        );
-        assert_eq!(got[..ROWS], clean[..ROWS]);
-        assert_eq!(got[2 * ROWS..], clean[2 * ROWS..]);
+        for (c, (got, clean)) in got.chunks(ROWS).zip(clean.chunks(ROWS)).enumerate() {
+            if refused.contains(&c) {
+                assert!(
+                    got.iter().all(|v| v.is_nan()),
+                    "column {c}: a plausible row"
+                );
+            } else {
+                assert_eq!(got, clean, "column {c}");
+            }
+        }
     }
 
     /// The product set up while its quantizer runs reads what that one wrote: the pair captured and
     /// replayed over a form cleared before each replay leaves the eager pair's bits, a row and two rows
-    /// a warp. Mutant: `walk`'s wait moved behind its first pass.
+    /// a warp, over a bank of columns and two. Mutant: `walk`'s wait moved behind its first pass.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
     fn hw_the_product_waits_for_its_quantizer() {
@@ -1475,7 +1610,7 @@ mod tests {
         let stream = gpu.stream();
         let kernels = Cols4Kernels::load(gpu.context()).expect("module");
         let mut rng = Lcg(0x5eed_0054);
-        let x: Vec<f32> = (0..COLS * K)
+        let x: Vec<f32> = (0..MOST_COLS * K)
             .map(|_| rng.half_to_one_and_a_half() - 1.0)
             .collect();
         let x = DeviceBuffer::from_host(stream, &x).expect("x");
@@ -1487,12 +1622,12 @@ mod tests {
         for (ty, bb) in types {
             let words = words(&matrix(ty, bb, ROWS, K / 256, &mut rng), ROWS);
             let w = DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS).expect("matrix");
-            for two in [false, true] {
-                let act = RefCell::new(Q8Cols::new(stream, K).expect("the form"));
-                let y = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, COLS * ROWS).expect("y"));
+            for (m, two) in WALKS {
+                let act = RefCell::new(Q8Cols::new(stream, K, m).expect("the form"));
+                let y = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, m * ROWS).expect("y"));
                 let pair = |s: &CudaStream| {
                     let act = &mut act.borrow_mut();
-                    kernels.enqueue_quantize(s, &x, COLS, act, gpu.unlabelled_sink())?;
+                    kernels.enqueue_quantize(s, &x, m, act, gpu.unlabelled_sink())?;
                     kernels.enqueue_rows(s, ty, (&w, act), two, &mut y.borrow_mut())
                 };
                 pair(stream).expect("the eager pair");
@@ -1502,7 +1637,11 @@ mod tests {
                 let graph = Graph::capture(stream, pair).expect("the capture");
                 assert_eq!(graph.node_count(), 2);
                 let early = usize::from(cfg!(bloomery_grid_wait));
-                assert_eq!(graph.overlapped(), early, "{ty} two={two}: set up early");
+                assert_eq!(
+                    graph.overlapped(),
+                    early,
+                    "{ty} m={m} two={two}: set up early"
+                );
                 for r in 0..20 {
                     {
                         let act = &mut act.borrow_mut();
@@ -1514,18 +1653,18 @@ mod tests {
                     stream.synchronize().expect("the replay's end");
                     let got = bits(stream, &y.borrow());
                     let off = got.iter().zip(&want).filter(|(g, w)| g != w).count();
-                    assert_eq!(off, 0, "{ty} two={two} replay {r}: {off} values part");
+                    assert_eq!(off, 0, "{ty} m={m} two={two} replay {r}: {off} values part");
                 }
             }
         }
     }
 
     /// The gated norm that writes its rows' form leaves the rows, the planes and the fault of the norm and
-    /// then the form's quantizer, interleaved at two to four rows and as the by-name gemv's form at one and
+    /// then the form's quantizer, interleaved at two to eight rows and as the by-name gemv's form at one and
     /// three, under both gates; a head with a NaN is refused alike. Set up while that norm runs, the product
     /// over the interleaved form leaves the bits it leaves behind the ended norm. Mutants:
-    /// `gdn_norm_gate_cols4` handing `quantize_quads` block `wi` for `wi % n_v`; `walk`'s wait moved behind
-    /// its first pass.
+    /// `gdn_norm_gate_cols4` handing `seat` block `wi` for `wi % n_v`; the same without `seat` (the planes
+    /// part at five rows); `walk`'s wait moved behind its first pass.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
     fn hw_the_gated_norm_fills_the_form_its_quantizer_does() {
@@ -1558,7 +1697,7 @@ mod tests {
         let mut rng = Lcg(0x5eed_0056);
         let mut values =
             |n: usize| -> Vec<f32> { (0..n).map(|_| rng.half_to_one_and_a_half() - 1.0).collect() };
-        let (rows, z, gain) = (values(COLS * K), values(COLS * K), values(128));
+        let (rows, z, gain) = (values(MOST_COLS * K), values(MOST_COLS * K), values(128));
         let z = DeviceBuffer::from_host(stream, &z).expect("z");
         let gain = DeviceBuffer::from_host(stream, &gain).expect("the gain");
         let planes = |a: &Q8Cols| {
@@ -1578,7 +1717,16 @@ mod tests {
             )
         };
         for gate in [GdnGate::Silu, GdnGate::Sigmoid] {
-            for (m, nan) in [(1, false), (2, false), (3, false), (3, true), (4, false)] {
+            for (m, nan) in [
+                (1, false),
+                (2, false),
+                (3, false),
+                (3, true),
+                (4, false),
+                (5, false),
+                (8, true),
+                (8, false),
+            ] {
                 let what = format!("{gate:?} m={m} nan={nan}");
                 let mut o = rows.clone();
                 if nan {
@@ -1586,13 +1734,13 @@ mod tests {
                 }
                 let o = DeviceBuffer::from_host(stream, &o).expect("o");
                 let fault = || gpu.take_fault().expect("fault word").is_some();
-                let zeros = || DeviceBuffer::<f32>::zeroed(stream, COLS * K).expect("y");
+                let zeros = || DeviceBuffer::<f32>::zeroed(stream, MOST_COLS * K).expect("y");
                 let (mut y, mut y_into) = (zeros(), zeros());
                 norm.enqueue_norm_gate(stream, args((&o, &z, &gain), (gate, m), sink, &mut y))
                     .expect("the norm");
                 assert_eq!(fault(), nan, "{what}: the norm's fault");
                 if m > 1 {
-                    let form = || Q8Cols::new(stream, K).expect("the form");
+                    let form = || Q8Cols::new(stream, K, m).expect("the form");
                     let (mut want, mut got) = (form(), form());
                     kernels
                         .enqueue_quantize(stream, &y, m, &mut want, sink)
@@ -1630,13 +1778,13 @@ mod tests {
         let words = words(&matrix(GgmlType::Q5_K, 176, ROWS, K / 256, &mut rng), ROWS);
         let w = DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS).expect("matrix");
         let o = DeviceBuffer::from_host(stream, &rows).expect("o");
-        let act = RefCell::new(Q8Cols::new(stream, K).expect("the form"));
-        let normed = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, COLS * K).expect("y"));
-        let out = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, COLS * ROWS).expect("out"));
+        let act = RefCell::new(Q8Cols::new(stream, K, MOST_COLS).expect("the form"));
+        let normed = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, MOST_COLS * K).expect("y"));
+        let out = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, MOST_COLS * ROWS).expect("out"));
         let pair = |s: &CudaStream| {
             let act = &mut act.borrow_mut();
             let y = &mut normed.borrow_mut();
-            let args = args((&o, &z, &gain), (GdnGate::Sigmoid, COLS), sink, y);
+            let args = args((&o, &z, &gain), (GdnGate::Sigmoid, MOST_COLS), sink, y);
             norm.enqueue_norm_gate_into(s, args, NormOut::Cols4(act))?;
             kernels.enqueue_rows(s, GgmlType::Q5_K, (&w, act), false, &mut out.borrow_mut())
         };
@@ -1662,7 +1810,7 @@ mod tests {
 
     /// The product set up while a slow launch writes the scales it reads: captured behind it and replayed
     /// over scales cleared before each replay, it leaves the bits it leaves when that launch has ended,
-    /// a row and two rows a warp. The quantizer ends too soon to hold the product at its wait each time;
+    /// by each of a type's entries. The quantizer ends too soon to hold the product at its wait each time;
     /// this writer runs far longer than a launch takes to set up. Mutants: `walk` without its
     /// `still_written(act.2)`, so that the scales are loaded ahead of the wait whatever the order in the
     /// source; its wait moved behind its first pass.
@@ -1676,21 +1824,23 @@ mod tests {
         let kernels = Cols4Kernels::load(gpu.context()).expect("module");
         let slow = Slow::new(stream);
         let mut rng = Lcg(0x5eed_0055);
-        let x: Vec<f32> = (0..COLS * K)
+        let x: Vec<f32> = (0..MOST_COLS * K)
             .map(|_| rng.half_to_one_and_a_half() - 1.0)
             .collect();
         let x = DeviceBuffer::from_host(stream, &x).expect("x");
-        let mut act = Q8Cols::new(stream, K).expect("the form");
+        let mut act = Q8Cols::new(stream, K, MOST_COLS).expect("the form");
         kernels
-            .enqueue_quantize(stream, &x, COLS, &mut act, gpu.unlabelled_sink())
+            .enqueue_quantize(stream, &x, MOST_COLS, &mut act, gpu.unlabelled_sink())
             .expect("quantize");
         act.d8 = DeviceBuffer::zeroed(stream, HANDED).expect("room for all the slow launch writes");
         let act = RefCell::new(act);
         for &(ty, name, bb) in TYPES {
             let words = words(&matrix(ty, bb, ROWS, K / 256, &mut rng), ROWS);
             let w = DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS).expect("matrix");
-            for two in [false, true] {
-                let y = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, COLS * ROWS).expect("y"));
+            for (m, two) in WALKS {
+                // The first `m` of the form's columns.
+                act.borrow_mut().m = m;
+                let y = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, m * ROWS).expect("y"));
                 let product = |s: &CudaStream| {
                     kernels.enqueue_rows(s, ty, (&w, &act.borrow()), two, &mut y.borrow_mut())
                 };
@@ -1707,13 +1857,20 @@ mod tests {
                 .expect("the capture");
                 assert_eq!(graph.node_count(), 2);
                 let early = usize::from(cfg!(bloomery_grid_wait));
-                assert_eq!(graph.overlapped(), early, "{name} two={two}: set up early");
+                assert_eq!(
+                    graph.overlapped(),
+                    early,
+                    "{name} m={m} two={two}: set up early"
+                );
                 for r in 0..20 {
                     act.borrow_mut().d8.zero_raw(stream).expect("zeros");
                     graph.launch(stream).expect("a replay");
                     let got = bits(stream, &y.borrow());
                     let off = got.iter().zip(&want).filter(|(g, w)| g != w).count();
-                    assert_eq!(off, 0, "{name} two={two} replay {r}: {off} values part");
+                    assert_eq!(
+                        off, 0,
+                        "{name} m={m} two={two} replay {r}: {off} values part"
+                    );
                 }
             }
         }
@@ -1728,7 +1885,12 @@ mod tests {
         const LEAST: usize = 3;
         let entries = compiled();
         for (_, name, _) in TYPES {
-            for (suffix, least) in [("cols4", LEAST), ("cols4_two", 2 * LEAST)] {
+            for (suffix, least) in [
+                ("cols4", LEAST),
+                ("cols4_two", 2 * LEAST),
+                ("cols8", LEAST),
+                ("cols8_two", 2 * LEAST),
+            ] {
                 let name = format!("{}_{suffix}", name.to_lowercase());
                 let entry = entries.iter().find(|e| e.0 == name);
                 let (_, body) = entry.unwrap_or_else(|| panic!("no entry {name}"));

@@ -84,6 +84,7 @@ fn pool(r: &LeverSpec) -> bool {
         || r.name == WORD_OPS
         || r.name == OVERLAP
         || r.name == BEHIND
+        || r.name == COLS8
         || r.name == KV_BESIDE
         || r.name == PROMPT_ATTENTION
         || r.name == PROMPT_LAST
@@ -815,6 +816,7 @@ fn accessors_read_their_rows() {
             WORD_OPS,
             OVERLAP,
             BEHIND,
+            COLS8,
             KV_BESIDE,
             PROMPT_ATTENTION,
             PROMPT_LAST,
@@ -3520,6 +3522,25 @@ fn products_run_behind_only_when_told() {
     let e = of(&[(BEHIND, "least")]).expect_err("a word the row does not take");
     assert!(e.to_string().contains(BEHIND), "{e}");
     assert!(read(&env(&[(BEHIND, "on")]), NO_LEVER).is_ok());
+}
+
+/// The reading of the five to eight rows' lever ([`Scope::Cols8`]): unset is on, each of its four words is its own
+/// reading, anything else is refused by name, and every binary's `main` takes it. Mutant: the row's default `off`.
+#[test]
+fn rows_past_four_stand_side_by_side_unless_asked_not_to() {
+    let of = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Cols8).map(|l| cols8_of(&l));
+    assert_eq!(of(&[]).unwrap(), Cols8::Ruled);
+    for (word, want) in [
+        ("on", Cols8::Ruled),
+        ("one", Cols8::OneRow),
+        ("two", Cols8::TwoRows),
+        ("off", Cols8::Off),
+    ] {
+        assert_eq!(of(&[(COLS8, word)]).unwrap(), want, "{word}");
+    }
+    let e = of(&[(COLS8, "4")]).expect_err("a word the row does not take");
+    assert!(e.to_string().contains(COLS8), "{e}");
+    assert!(read(&env(&[(COLS8, "off")]), NO_LEVER).is_ok());
 }
 
 /// K and V beside q ([`Scope::Overlap`]'s other row): off unless asked for, a third value refused by name, and neither row

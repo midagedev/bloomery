@@ -26,7 +26,7 @@
 //! (the scale is NaN) rather than as a zero head.
 
 use super::{BLOCK, GATE_SIGMOID, GATE_SILU, HEAD, sigmoid, silu};
-use crate::cols4::{COLS, Q8Cols, quantize_quads};
+use crate::cols4::{COLS, Q8Cols, quantize_quads, seat};
 use crate::cores::next_may_start;
 use crate::fault::{FaultSink, FaultSite};
 use crate::gemm::{GemmActPlanesMut, q8_planes};
@@ -437,11 +437,11 @@ mod norm_gate_kernels {
         }
     }
 
-    /// [`gdn_norm_gate_q32`] writing up to four tokens' rows as the next
-    /// site's interleaved q8_1 columns instead (a `Q8Cols` of K = `128·n_v`,
-    /// `n_sb` its super-blocks, `n_grp` their quarters): head `h` is block
-    /// `h`, the bytes, refusal and fault `quantize_q8_1_cols4` gives the
-    /// stored rows. Its dependents may start while it runs, as that one's.
+    /// [`gdn_norm_gate_q32`] writing up to `4 · banks` tokens' rows as the
+    /// next site's interleaved q8_1 columns instead (a `Q8Cols` of K =
+    /// `128·n_v`, `n_sb` its super-blocks, `n_grp` their quarters): head `h`
+    /// is block `h`, the bytes, refusal and fault `quantize_q8_1_cols4` gives
+    /// the stored rows. Its dependents may start while it runs, as that one's.
     #[allow(
         clippy::too_many_arguments,
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -457,10 +457,10 @@ mod norm_gate_kernels {
             w.len() >= 128,
             y.len() >= m * n_v * 128,
             n_v == 2 * n_sb,
-            m <= 4,
-            q.len() >= 4 * 256 * n_grp,
-            s8.len() >= 4 * 8 * n_sb,
-            d8.len() >= 4 * 2 * n_sb
+            m <= 4 * banks,
+            q.len() >= 4 * 256 * n_grp * banks,
+            s8.len() + 128 * n_grp >= 128 * n_grp * banks + 32 * n_sb,
+            d8.len() + 32 * n_grp >= 32 * n_grp * banks + 8 * n_sb
         )
     )]
     pub fn gdn_norm_gate_cols4(
@@ -475,13 +475,14 @@ mod norm_gate_kernels {
         mut y: DisjointSlice<f32>,
         n_sb: u32,
         n_grp: u32,
+        banks: u32,
         mut q: DisjointSlice<u32>,
         mut s8: DisjointSlice<i32>,
         mut d8: DisjointSlice<f32>,
     ) {
         next_may_start();
         // They only bound the lengths in the launch contract.
-        let _ = (n_sb, n_grp);
+        let _ = (n_sb, banks);
         let tid = thread::threadIdx_x() as usize;
         let wi = thread::blockIdx_x() as usize * 4 + tid / 32;
         let n_v = n_v as usize;
@@ -493,12 +494,12 @@ mod norm_gate_kernels {
         // lengths cover o, z, w and y; head wi of y is this warp's.
         let v = unsafe { norm_gate_words(wi, lane, (o, z, w), eps, act, fault, &mut y) };
         // SAFETY: the warp enters with one (token, head): the token is below
-        // m <= 4, the head below n_v = 2·n_sb blocks, which the planes hold by
-        // the launch contract, n_grp the launcher's ⌈n_sb / 4⌉.
+        // m <= 4·banks, the head below n_v = 2·n_sb blocks, whose seats the
+        // planes hold by the launch contract, n_grp the launcher's ⌈n_sb / 4⌉.
         unsafe {
             quantize_quads(
                 v,
-                (wi / n_v, wi % n_v),
+                seat((wi / n_v, wi % n_v), n_grp as usize),
                 lane,
                 (&mut q, &mut s8, &mut d8),
                 fault,
@@ -748,7 +749,7 @@ impl NormGateKernels {
                 )?;
             }
             NormOut::Cols4(a) => {
-                q8_1_shape(what, (COLS, a.k()), (m, k))?;
+                q8_1_shape(what, (a.room(), a.k()), (m, k))?;
                 let n_sb = launch_u32(what, "n_sb", k / 256)?;
                 let (q, s8, d8) = a.planes_mut(what, m)?;
                 let prep = self.module.prepare_gdn_norm_gate_cols4(cfg)?;
@@ -766,6 +767,7 @@ impl NormGateKernels {
                     y,
                     n_sb,
                     n_sb.div_ceil(4),
+                    launch_u32(what, "banks", m.div_ceil(COLS))?,
                     q,
                     s8,
                     d8,

@@ -23,6 +23,7 @@
               and the link keeps the name checkable"
 )]
 
+use ::model::placement::kernels::narrow::Beside;
 use cuda_core::{CudaContext, CudaModule, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::float::add_rn_f32;
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread, warp};
@@ -2571,6 +2572,18 @@ pub(crate) fn row_prefetch(ctx: &CudaContext) -> Result<bool, GpuError> {
     raw_device_integrated(ctx.cu_device())
 }
 
+/// How far past one row the dense launches read their rows side by side on `ctx`'s device
+/// ([`cols4`]): at no count on one whose entries ask for each row ahead ([`row_prefetch`]), else to
+/// eight rows, or to four where `BLOOMERY_COLS8` says so. Load-time only.
+pub(crate) fn beside(ctx: &CudaContext) -> Result<Beside, GpuError> {
+    let cols8 = bloomery_levers::cols8().map_err(|e| GpuError::plan("Gpu::beside", e))?;
+    Ok(match (row_prefetch(ctx)?, cols8) {
+        (true, _) => Beside::Never,
+        (false, bloomery_levers::Cols8::Off) => Beside::OneBank,
+        (false, _) => Beside::TwoBanks,
+    })
+}
+
 /// Whether the launches whose form is a device's choice run, on `ctx`'s device,
 /// the entries that read each weight once: a run of experts whose slots repeat
 /// one (else a read a slot), and a dense Q5_K matrix at one column, for the
@@ -2864,6 +2877,8 @@ pub struct Gpu {
     fault: Arc<DeviceBuffer<u32>>,
     /// [`row_prefetch`] of this context's device, for the decode gemvs.
     row_prefetch: bool,
+    /// [`beside`] of this context's device, for the dense sites' gemvs.
+    beside: Beside,
     /// The device's free bytes read on this context once it opened, before
     /// its first allocation (the fault word): what the card-byte invariant
     /// takes the bytes a run made from ([`card_bytes`]). `None` on an
@@ -3358,6 +3373,7 @@ impl Gpu {
         let quiet = ctx.new_stream()?;
         Ok(Gpu {
             row_prefetch: row_prefetch(&ctx)?,
+            beside: beside(&ctx)?,
             q4k_sel: q4k_sel::Q4kSelKernels::load(&ctx, &fault)?,
             q5: q5::Q5Kernels::load(&ctx, &fault)?,
             q8f32: q8f32::Q8F32Kernels::load(&ctx, &fault)?,
@@ -3622,6 +3638,13 @@ impl Gpu {
     /// ([`row_prefetch`]), the names a launch order then holds.
     pub fn row_prefetch(&self) -> bool {
         self.row_prefetch
+    }
+
+    /// How far past one row this context's dense launches read their rows side by side
+    /// ([`beside`]): what the rules of [`model::placement::kernels::narrow`] are asked with.
+    #[must_use]
+    pub fn beside(&self) -> Beside {
+        self.beside
     }
 
     /// The bytes a new allocation on this context's device can take now:

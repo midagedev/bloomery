@@ -82,6 +82,8 @@ pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
 /// Whether the experts' large products run behind the path beside them ([`crate::behind`]).
 pub const BEHIND: &str = "BLOOMERY_BEHIND";
 pub const KV_BESIDE: &str = "BLOOMERY_KV_BESIDE";
+/// Whether a dense product over five to eight rows reads them side by side.
+pub const COLS8: &str = "BLOOMERY_COLS8";
 pub const PROMPT_ATTENTION: &str = "BLOOMERY_PROMPT_ATTENTION";
 /// The word an unset [`PROMPT_ATTENTION`] stands for.
 pub const PROMPT_ATTENTION_UNSET: &str = "rows";
@@ -860,6 +862,23 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               priority where another path runs beside it (`crates/gpu/src/behind.rs`): `on` lets the other path's \
               launches have the next free slots, `off` places the blocks in launch order, the same-binary arm. Both \
               write the same bits. Read once, where the first graph is captured.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: COLS8,
+        class: Class::A,
+        kind: Kind::Words(&["on", "one", "two", "off"]),
+        default: Unset::Is("on"),
+        doc: "Whether a dense product of Q4_K, Q5_K, Q6_K, Q2_K, Q2_0 or a raw i-quant over 5 to 8 rows, a site's own or a \
+              one-expert head's, reads the rows side by side, as it does at 2 to 4 (`crates/gpu/src/cols4.rs`): `on` is \
+              the entries over two banks of four rows, a warp walking one matrix row or two by the matrix's rows and the \
+              card's multiprocessors; `one` and `two` are the same entries at that many matrix rows a warp for every \
+              matrix, the arms that time the two forms; `off` the entries that read a row after another, the same-binary \
+              arm. All write the same bits. An integrated device runs the last either way. Read where a card's context \
+              is opened and where the entries are loaded.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

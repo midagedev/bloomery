@@ -27,6 +27,7 @@ use model::arch::models::{
     Act, DeltaKind, Extra, Ffn, GdnGate, Gqa, HcKind, KHeadMap as SpecMap, Mixer, ModelSpec,
     NgramRule, OutGate, PoolRule, Residual, RouterNorm, Score, Selector,
 };
+use model::placement::kernels::narrow::Beside;
 use runtime::hc_gated::Geometry;
 
 /// The activation of `z` that gates a delta layer's normed output: the
@@ -732,15 +733,15 @@ fn gqa_fits(g: &Gqa) -> bool {
 /// β·α stack is of an f32 rows' family (`site::BY_NAME`). An HC matrix is one
 /// `HcMatrix::of` reads. The gains, the conv and the injects are F32 (the
 /// load widens a BF16 one, `ModelTensors::bf16_words`); the router is F32 or
-/// a BF16 one's words, which its kernels read either way. `row_ahead` is
-/// [`crate::Gpu::row_prefetch`]'s, by which a by-name projection picks its launch
+/// a BF16 one's words, which its kernels read either way. `beside` is
+/// [`crate::Gpu::beside`]'s, by which a by-name projection picks its launch
 /// ([`ByLaunches`]).
 pub(super) fn plans(
     w: &Weights,
     kinds: &[Kind38],
     ple: usize,
     g: Geo38,
-    row_ahead: bool,
+    beside: Beside,
 ) -> Result<Vec<Layer38>, GpuError> {
     use geo::{HEAD, IDX_DIM, IDX_HEADS, KV, STREAMS};
     let (hidden, rank, wide) = (g.hidden, g.rank, g.wide());
@@ -869,7 +870,7 @@ pub(super) fn plans(
                 ple,
                 by: ByLaunches::default(),
             };
-            layer.by = by_launches(w, &layer, row_ahead)?;
+            layer.by = by_launches(w, &layer, beside)?;
             Ok(layer)
         })
         .collect::<Result<Vec<Layer38>, GpuError>>()?;
@@ -926,13 +927,13 @@ pub(super) fn q8_1_sites<'p>(w: &Weights, plans: &'p [Layer38]) -> Result<Vec<&'
 }
 
 /// The extra launches of `layer`'s by-name projections from its sites'
-/// resident types, on a device of `row_ahead` ([`dense::by_name_extra`]).
-fn by_launches(w: &Weights, layer: &Layer38, row_ahead: bool) -> Result<ByLaunches, GpuError> {
+/// resident types, on a device of `beside` ([`dense::by_name_extra`]).
+fn by_launches(w: &Weights, layer: &Layer38, beside: Beside) -> Result<ByLaunches, GpuError> {
     let mut by = ByLaunches::default();
     for name in layer.projected() {
         let ty = dense::resident_type(w, WHAT, name)?;
         for (m, n) in (1..).zip(&mut by.0) {
-            *n += dense::by_name_extra(ty, m, row_ahead);
+            *n += dense::by_name_extra(ty, m, beside);
         }
     }
     // The gated norm of a delta layer quantizes its output projection's rows.
