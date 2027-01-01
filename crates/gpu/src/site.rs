@@ -919,6 +919,13 @@ pub fn a16_fits(ty: SiteTy, k: usize) -> bool {
     }
 }
 
+/// Whether the gemv of the resident weight `name` is one launch over the f32 rows themselves, which holds no form and no
+/// staging a [`ByName`] shares: a BF16 site's. A name `w` does not hold is a named error.
+pub(crate) fn reads_rows_alone(w: &Weights, name: &str) -> Result<bool, GpuError> {
+    let weight = w.resident("site::reads_rows_alone", name)?;
+    Ok(matches!(weight, DevWeight::Bf16 { .. }))
+}
+
 /// Whether [`narrow_on`] runs the resident weight `name`: a Q8_0 site over rows of a multiple
 /// of 128 values. A name `w` does not hold is a named error.
 pub fn narrow_fits(w: &Weights, name: &str) -> Result<bool, GpuError> {
