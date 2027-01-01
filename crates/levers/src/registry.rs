@@ -1417,7 +1417,13 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               kept row in place of every 4, an expert admitted at a count of 1 that clears its \
               victim's by 1 in place of 2 and 3, counts that fade over 34 plans in place of 7. It \
               follows a text's experts sooner and copies two to three times as many; Mistral 5 \
-              Nano serves by `quick-p0-s2` unset. `mid`'s cap \
+              Nano serves by `quick-p0-s2` unset. `eager-p<P>-s<S>` is the third set: a plan at \
+              every pass whose experts are on the card at the next one (two passes later under the \
+              other sets), up to 48 a plan in place of 24, every row a pass ran counted, the \
+              drafted rows the verify turned down too, and the counts kept when a new request \
+              begins; Qwen3.8-Flash-Next serves by `eager-p0-s1` unset. A family whose 48 experts \
+              do not cross the card's link within a pass waits for them at each boundary under it. \
+              `mid`'s cap \
               is a churn guard, not link-sized: the copies one planning pass issues are a few \
               percent of what the card's link and the host's staging land inside the live \
               delay, so the link never sizes it. V4.1 under `--place a` and \
@@ -1445,7 +1451,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               the route trace and the step feed. Qwen3.8 (`generate_qwen3moe` on a qwen4exp \
               file, `--place a` or `gate`, plain or `BLOOMERY_DRAFT=mtp`): unset follows the \
               plan (`bloomery_levers::residency38_unset`, `residency38_at_plan`) — under \
-              `--place a` `mid-p<P>-s1`, P 0 where the host room of the plan the load runs \
+              `--place a` `eager-p<P>-s1`, or `mid-p<P>-s1` where the plan reads experts from the \
+              drive (`residency38_set`), P 0 where the host room of the plan the load runs \
               (the plain or the MTP plan, at its `--ctx`) takes the churn pool and the first P \
               whose pool fits where it does not, derived at load so the default always fits the \
               plan; `off` under `--place gate`, beside \
@@ -1457,8 +1464,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               `MemAvailable` leaves past the plan's host need — never a refusal; the word and \
               why print as a `residency unset` record after the `plan` line (on a qwen3moe or \
               qwen35moe file, and under `--dump-taps`, before the load). \
-              `mid-p0-s1` is the word a set lever names for plan (a) where its host takes the \
-              pool; set, \
+              `mid-p0-s1` is the word a set lever names for the slower rule on plan (a) where its \
+              host takes the pool; set, \
               `mid-…` runs the same machine over the card's routed stacks, the load's host set \
               holds the churn pool, refused by name as above, and prints `residency host`, and \
               each arm prints its `residency pass` records after its lines; an arm's clear \

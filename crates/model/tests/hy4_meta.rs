@@ -403,7 +403,6 @@ fn hy4_plan_counts_its_rooms_at_the_floor() {
         held_by: None,
         integrated: false,
         margin_bytes: None,
-        compute_capability: None,
         granule_bytes: workstation::GRANULE,
     };
     let split = header("hy4-plan-floor");
@@ -475,7 +474,6 @@ fn hy4_card_whole_pass_plans_only_on_a_whole_load() {
         held_by: None,
         integrated: false,
         margin_bytes: None,
-        compute_capability: None,
         granule_bytes: workstation::GRANULE,
     };
     let split = header("hy4-card-whole");
@@ -532,7 +530,6 @@ fn hy4_page_locked_pass_bytes_are_out_of_the_host_room() {
         held_by: None,
         integrated: false,
         margin_bytes: None,
-        compute_capability: None,
         granule_bytes: workstation::GRANULE,
     };
     let split = header("hy4-pass-host");
@@ -591,7 +588,6 @@ fn hy4_pass_inputs_keep_the_ring_after_the_pass_bytes() {
         held_by: None,
         integrated: false,
         margin_bytes: None,
-        compute_capability: None,
         granule_bytes: workstation::GRANULE,
     };
     let split = header("hy4-pass-ring");
@@ -1318,7 +1314,6 @@ fn card_of(total: u64) -> CardSpec {
         held_by: None,
         integrated: false,
         margin_bytes: None,
-        compute_capability: None,
         granule_bytes: workstation::GRANULE,
     }
 }

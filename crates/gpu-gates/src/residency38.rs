@@ -17,7 +17,7 @@ use crate::residency::PlanRoom;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_levers::{
     ChurnHosting, RESIDENCY38_SPARES, Residency38Pick, Residency38Why, ResidencyWord, Room,
-    UnhostedPool, residency_word, residency38_at_plan, room_for,
+    UnhostedPool, residency_word, residency38_at_plan, residency38_set, room_for,
 };
 use model::placement::churn::ChurnPool;
 use model::placement::workstation::TierBatchBytes;
@@ -205,12 +205,13 @@ pub enum Lever38<'a> {
 /// pool unhosted ([`set_hosting`]); unset, the rule's before the plan or on
 /// plan (a) from it (`residency38_at_plan`: P 0, the first P whose pool fits
 /// the plan's host headroom and the host's room where P 0 does not, `off` with
-/// why where the card slots leave no room), always hosted — its
+/// why where the card slots leave no room) under the plan's set
+/// ([`residency38_set`]), always hosted — its
 /// `residency unset` record handed to `emit`, the hosting the pick's
 /// ([`Residency38Pick::pool`]), which the load takes. `carry` is the loading
 /// body's capability: a word that asks for its pool unhosted is refused by
 /// name where the body hosts every pool it runs.
-/// Under `mid`, the `residency host` record of `plan` follows: the churn
+/// Under a machine's word, the `residency host` record of `plan` follows: the churn
 /// pool (card [`CARD38`]'s experts past the pinned ones) the load's host set
 /// holds beside the plan's host segments, which the load refuses by name for
 /// a set word when the plan's host headroom cannot take it. `emit` is where
@@ -249,12 +250,18 @@ pub fn residency38(
                     (pick, Some(climb))
                 }
             };
-            emit(record::residency_unset(&pick, climb.as_ref()));
+            let set = residency38_set(plan.host.nvme_expert_bytes);
+            let word = pick.word_under(set);
+            emit(record::residency_unset(&word, pick.why, climb.as_ref()));
             let residency = match pick.pinned {
                 None => Residency::Off,
-                Some(pinned) => Residency::mid(pinned, RESIDENCY38_SPARES),
+                Some(pinned) => Residency::Mid {
+                    set,
+                    pinned,
+                    spares: RESIDENCY38_SPARES,
+                },
             };
-            (residency, pick.word(), pick.pool())
+            (residency, word, pick.pool())
         }
     };
     residency_set(plan, CARD38, residency, hosting, &word, 0, emit)?;

@@ -461,7 +461,7 @@ impl Kind {
             }
             Kind::Residency => {
                 format!(
-                    "off, or mid-p<P>-s<S> or quick-p<P>-s<S>, optionally ending in -unhosted, \
+                    "off, or mid-p<P>-s<S>, quick-p<P>-s<S> or eager-p<P>-s<S>, optionally ending in -unhosted, \
                      with P and S whole numbers ({DIGITS}), S at least 1"
                 )
             }
@@ -495,10 +495,13 @@ pub enum RuleSet {
     /// `quick`: plans at every kept row, admits on a lower count and margin,
     /// moves more a pass.
     Quick,
+    /// `eager`: plans at every pass and lands a pass later, counts every row a
+    /// pass ran, and keeps its counts from one sequence to the next.
+    Eager,
 }
 
 impl RuleSet {
-    const ALL: [RuleSet; 2] = [RuleSet::Mid, RuleSet::Quick];
+    const ALL: [RuleSet; 3] = [RuleSet::Mid, RuleSet::Quick, RuleSet::Eager];
 
     /// The set's part of a word.
     #[must_use]
@@ -506,6 +509,7 @@ impl RuleSet {
         match self {
             RuleSet::Mid => "mid",
             RuleSet::Quick => "quick",
+            RuleSet::Eager => "eager",
         }
     }
 
@@ -521,7 +525,7 @@ impl RuleSet {
 pub const UNHOSTED_SUFFIX: &str = "-unhosted";
 
 /// `v` in the residency lever's grammar, the one owner of it: `off`, or
-/// a set's name ([`RuleSet`]: `mid` or `quick`) and `-p<P>-s<S>` with `P` and
+/// a set's name ([`RuleSet`]: `mid`, `quick` or `eager`) and `-p<P>-s<S>` with `P` and
 /// `S` whole numbers in base 10 with no sign or leading zero and `S` at least
 /// 1, optionally followed by [`UNHOSTED_SUFFIX`]; `None` for anything else.
 #[must_use]
@@ -3450,6 +3454,19 @@ pub const RESIDENCY38_SPARES: usize = 1;
 /// plan's room moves it ([`residency38_at_plan`]): none.
 const RESIDENCY38_PINNED: usize = 0;
 
+/// The rule's set the Qwen3.8 unset word runs on a plan that reads `paged`
+/// expert bytes from the drive: [`RuleSet::Eager`] where every expert is in
+/// host memory, and [`RuleSet::Mid`] where some are not — an expert admitted
+/// from the drive is not read and copied inside the one pass `eager` lands in,
+/// so the boundary would wait for it.
+#[must_use]
+pub const fn residency38_set(paged: u64) -> RuleSet {
+    match paged {
+        0 => RuleSet::Eager,
+        _ => RuleSet::Mid,
+    }
+}
+
 /// The fewest card experts a layer a plan holds for the Qwen3.8 unset word
 /// to run the machine at all (the least fewest [`room_for`] holds its target
 /// and spares at): the count a context's fit leaves the card its experts for,
@@ -3599,8 +3616,8 @@ impl From<RoomShort> for Residency38Why {
 }
 
 /// The residency a `generate_qwen3moe` load runs with [`RESIDENCY`] unset:
-/// `pinned` seed experts a layer under `mid` with [`RESIDENCY38_SPARES`]
-/// spares, `None` for `off`; and why.
+/// `pinned` seed experts a layer under the plan's set ([`residency38_set`])
+/// with [`RESIDENCY38_SPARES`] spares, `None` for `off`; and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Residency38Pick {
     pub pinned: Option<usize>,
@@ -3620,13 +3637,20 @@ impl Residency38Pick {
         hosting(matches!(self.why, Residency38Why::Unhosted(_)))
     }
 
-    /// The word the load runs by: `off` or `mid-p<P>-s<S>`.
+    /// The word a load runs by under `set` ([`residency38_set`]): `off` or
+    /// the set's with the pick's pinned count.
     #[must_use]
-    pub fn word(&self) -> String {
+    pub fn word_under(&self, set: RuleSet) -> String {
         match self.pinned {
             None => "off".to_string(),
-            Some(p) => format!("mid-p{p}-s{RESIDENCY38_SPARES}"),
+            Some(p) => set.word(p, RESIDENCY38_SPARES),
         }
+    }
+
+    /// [`Residency38Pick::word_under`] `mid`: the word of a plan that pages.
+    #[must_use]
+    pub fn word(&self) -> String {
+        self.word_under(RuleSet::Mid)
     }
 }
 

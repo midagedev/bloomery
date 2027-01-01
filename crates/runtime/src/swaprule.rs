@@ -1,7 +1,8 @@
 //! The adaptive expert residency rule: which routed experts each layer keeps
 //! on the card, as a pure function of the routing history.
 //!
-//! The rule counts every kept row's routed ids per layer. Every
+//! The rule counts every kept row's routed ids per layer, and the other rows
+//! the pass ran too where its parameters say so ([`SwapParams::rows`]). Every
 //! [`SwapParams::every`] kept rows (the clock counts kept rows, not passes,
 //! so a drafted pass of several kept rows swaps at the same kept-token rate
 //! a plain one does) it pairs each layer's most-used experts off the
@@ -62,6 +63,24 @@ pub struct SwapParams {
     pub spares: usize,
     /// Passes from the boundary that makes a flip to the one it goes live at.
     pub delay: u64,
+    /// Which rows of a pass the counts take.
+    pub rows: CountRows,
+    /// Whether the counts outlive the sequence they were made on: a call at
+    /// position 0 keeps them ([`SwapRule::call_history`]) in place of
+    /// clearing them, so the next sequence's first plans rank the card's
+    /// experts by what the sequences before it used.
+    pub carry: bool,
+}
+
+/// Which rows of a pass the rule counts ([`SwapParams::rows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountRows {
+    /// The kept rows alone.
+    Kept,
+    /// Every row the pass ran: a drafted row the verify turned down was served
+    /// by the same experts at the same cost, so what it routed to counts.
+    /// [`SwapRule::usage`] and the planning clock stay the kept rows'.
+    Ran,
 }
 
 impl SwapParams {
@@ -77,6 +96,8 @@ impl SwapParams {
             decay: 0.9,
             spares: 1,
             delay,
+            rows: CountRows::Kept,
+            carry: false,
         }
     }
 }
@@ -607,6 +628,10 @@ pub struct SwapRule {
     passes: u64,
     /// Kept rows the ended passes have kept past the last plan's.
     since: u64,
+    /// A row was kept, or a stream opened on a prior, since the last call at
+    /// position 0: the sequence the counts belong to has decoded, where the
+    /// counts outlive one ([`SwapParams::carry`]).
+    decoded: bool,
     /// The last boundary planned.
     planned: u64,
     cand: Vec<(f64, u32)>,
@@ -637,6 +662,7 @@ impl PartialEq for SwapRule {
             && self.pass_rows == o.pass_rows
             && self.passes == o.passes
             && self.since == o.since
+            && (self.decoded == o.decoded || !self.params.carry)
             && self.planned == o.planned
             && self.flips == o.flips
             && self.observed().eq(o.observed())
@@ -898,6 +924,7 @@ impl SwapRule {
             pass_rows: 0,
             passes: 0,
             since: 0,
+            decoded: false,
             planned: 0,
             cand: Vec::with_capacity(params.spares),
             vict: Vec::with_capacity(params.spares),
@@ -1047,6 +1074,7 @@ impl SwapRule {
         }
         self.live[stream] = true;
         self.expected[stream] = expected;
+        self.decoded |= self.holds_rows(stream);
         Ok(())
     }
 
@@ -1450,29 +1478,31 @@ impl SwapRule {
                 }
             }
         }
-        for row in 0..self.shape.max_rows {
-            if !kept.keeps(row) {
-                continue;
-            }
+        // A row the pass ran and did not keep counts as heat alone, and only
+        // where a layer observed it: nothing refuses a pass for such a row.
+        let ran = self.params.rows == CountRows::Ran;
+        let counts = |row: usize| ran || kept.keeps(row);
+        for row in (0..self.pass_rows).filter(|&row| counts(row)) {
             let heat = stream_of(row) * cells;
             for layer in 0..l_n {
-                if self.unrouted[layer] {
+                let cell = row * l_n + layer;
+                if self.unrouted[layer] || !self.seen[cell] {
                     continue;
                 }
-                let cell = row * l_n + layer;
                 for &id in &self.rows[cell * top_k..cell * top_k + self.weighed[cell]] {
                     self.heat[heat + layer * e + id as usize] += 1.0;
-                    self.usage[layer * e + id as usize] += 1;
+                    self.usage[layer * e + id as usize] += u64::from(kept.keeps(row));
                 }
             }
         }
         for &(cell, id) in &self.again {
             let (row, layer) = (cell / l_n, cell % l_n);
-            if kept.keeps(row) {
+            if counts(row) {
                 self.heat[stream_of(row) * cells + layer * e + id as usize] += 1.0;
-                self.usage[layer * e + id as usize] += 1;
+                self.usage[layer * e + id as usize] += u64::from(kept.keeps(row));
             }
         }
+        self.decoded |= kept.count() > 0;
         self.again.clear();
         self.seen[..self.pass_rows * l_n].fill(false);
         self.pass_rows = 0;
@@ -1938,13 +1968,17 @@ impl SwapRule {
         Ok(cap)
     }
 
-    /// Whether the rule holds any decode history: a live stream's heat over 0,
-    /// which only a kept row's fold writes ([`SwapRule::end_pass`]; a prompt
-    /// call's rows are not counted, and its picks move no count), a stream's
-    /// prior opens with ([`SwapRule::stream_open`]) and a reset or a stream's
-    /// close clears.
+    /// Whether the rule holds any decode history of the sequence at hand: a
+    /// live stream's heat over 0, which only an ended pass's fold writes
+    /// ([`SwapRule::end_pass`]; a prompt call's rows are not counted, and its
+    /// picks move no count), a stream's prior opens with
+    /// ([`SwapRule::stream_open`]) and a reset or a stream's close clears.
+    /// Counts carried over from the sequences before
+    /// ([`SwapParams::carry`]) are no history of this one: there a row must
+    /// have been kept since the last call at position 0 too.
     pub fn has_history(&self) -> bool {
-        (0..self.live.len()).any(|stream| self.holds_rows(stream))
+        (self.decoded || !self.params.carry)
+            && (0..self.live.len()).any(|stream| self.holds_rows(stream))
     }
 
     /// Cancel every flip currently in flight: each admitting expert stays `Slot::Off` and each
@@ -1974,13 +2008,18 @@ impl SwapRule {
     /// placement returned to where it began (true) or kept for the decode
     /// after it (false): what a call's end reads, once, at its start. A call
     /// at position 0 begins a sequence, and the heat the rule holds is
-    /// another sequence's, so it is cleared and the call keeps its pick; a
-    /// call past 0 continues a sequence whose decode routing is its own, so
-    /// the call returns its pick when the rule holds any heat.
+    /// another sequence's, so the call keeps its pick and the heat is cleared,
+    /// or kept as what the card's experts are ranked by until this sequence
+    /// has decoded ([`SwapParams::carry`]); a call past 0 continues a sequence
+    /// whose decode routing is its own, so the call returns its pick when the
+    /// rule holds any heat of it ([`SwapRule::has_history`]).
     pub fn call_history(&mut self, start: u32) -> bool {
         if start == 0 {
             self.keep_prior();
-            self.clear_heat();
+            self.decoded = false;
+            if !self.params.carry {
+                self.clear_heat();
+            }
         }
         self.has_history()
     }
@@ -2057,6 +2096,7 @@ impl SwapRule {
         self.pass_rows = 0;
         self.passes = 0;
         self.since = 0;
+        self.decoded = false;
         self.planned = 0;
         self.cand.clear();
         self.vict.clear();
@@ -2068,7 +2108,8 @@ impl SwapRule {
 #[cfg(test)]
 mod tests {
     use super::{
-        Flip, KeptRows, Pair, Shape, Slot, SwapParams, SwapRule, SwapRuleError, pair_order,
+        CountRows, Flip, KeptRows, Pair, Shape, Slot, SwapParams, SwapRule, SwapRuleError,
+        pair_order,
     };
 
     // The residency rule's hand-computed cases, its protocol, and its refusals.
@@ -2087,6 +2128,8 @@ mod tests {
             decay,
             spares: 1,
             delay: 0,
+            rows: CountRows::Kept,
+            carry: false,
         }
     }
 
@@ -3143,7 +3186,7 @@ mod tests {
     }
 
     mod fixture {
-        use super::super::{Flip, KeptRows, Shape, SwapParams, SwapRule};
+        use super::super::{CountRows, Flip, KeptRows, Shape, SwapParams, SwapRule};
 
         // The residency rule against the fixtures of `tools/ref/router-residency.py`
         // (`tests/data/swaprule-fixture.json` for `plan`, `swaprule-open-fixture.json`
@@ -3352,6 +3395,8 @@ mod tests {
                 decay: p.get("decay").num(),
                 spares: p.get("spares").int() as usize,
                 delay: p.get("d").int(),
+                rows: CountRows::Kept,
+                carry: false,
             };
             let trace = f.get("trace").arr();
             let kept = usizes(f.get("kept"));
@@ -3860,6 +3905,8 @@ mod tests {
                 decay: [1.0, 0.98, 0.5][draw(3)],
                 spares: 1 + draw(4),
                 delay: draw(3) as u64,
+                rows: CountRows::Kept,
+                carry: false,
             };
             let shape = Shape {
                 experts,
@@ -4475,6 +4522,78 @@ mod tests {
         let mut b = a.clone();
         b.counts[0] = 99.0;
         assert_eq!(a, b, "the blend is scratch");
+    }
+
+    /// A row the pass ran and did not keep is heat under [`CountRows::Ran`] and nothing under
+    /// [`CountRows::Kept`], later visits of a looped layer included; the usage a profile is made of
+    /// and the planning clock are the kept rows' under both. A layer that did not observe such a row
+    /// refuses nothing. Mutants: the rows counted whatever `rows` says; the usage counting every row
+    /// that ran; the clock moved by the rows that ran.
+    #[test]
+    fn rows_the_verify_turned_down_count_only_where_asked() {
+        for (rows, heat) in [
+            (CountRows::Kept, [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]),
+            (CountRows::Ran, [0.0, 1.0, 1.0, 2.0, 2.0, 0.0]),
+        ] {
+            let p = SwapParams {
+                rows,
+                ..params(2, 2, 1.0, 1.0, 1.0)
+            };
+            let mut r = rule(p, 6, 2, &[&[0, 1], &[0, 1]]);
+            for layer in 0..2 {
+                r.observe(layer, 0, &[1, 2]).unwrap();
+            }
+            // Two rows of a drafted window the verify turned down, the second seen by layer 0 alone.
+            r.observe(0, 1, &[3, 4]).unwrap();
+            r.observe(1, 1, &[3, 4]).unwrap();
+            r.observe(0, 2, &[3, 4]).unwrap();
+            r.observe_again(1, 1, 5).unwrap();
+            r.end_pass(KeptRows::prefix(1)).unwrap();
+            assert_eq!(r.heat[..6], heat, "{rows:?}");
+            let again = f64::from(u8::from(rows == CountRows::Ran));
+            assert_eq!(r.heat[6 + 3..], [again, again, again], "{rows:?}");
+            assert_eq!(r.usage()[..6], [0, 1, 1, 0, 0, 0], "{rows:?}");
+            assert_eq!(r.usage()[6..], [0, 1, 1, 0, 0, 0], "{rows:?}");
+            // One kept row of the two a plan waits for.
+            assert_eq!(r.plan(1).unwrap(), [], "{rows:?}");
+        }
+    }
+
+    /// Counts kept from one sequence to the next ([`SwapParams::carry`]) rank the card's experts and
+    /// are no history of the new sequence: its first call keeps its pick and so does a later piece of
+    /// the prompt, until a row of its own is kept. Cleared counts answer the same. Mutants: a call at
+    /// position 0 clearing the counts whatever `carry` says; `has_history` reading the counts alone; a
+    /// reset leaving the sequence's mark.
+    #[test]
+    fn carried_counts_rank_and_are_no_history_of_a_new_sequence() {
+        for carry in [false, true] {
+            let p = SwapParams {
+                carry,
+                ..params(1, 1, 1.5, 2.0, 1.0)
+            };
+            let mut r = rule(p, 6, 2, &[&[0, 1]]);
+            let pass = |r: &mut SwapRule| {
+                r.observe(0, 0, &[4, 5]).unwrap();
+                r.end_pass(KeptRows::prefix(1)).unwrap();
+                let b = r.passes();
+                r.plan(b).unwrap().len()
+            };
+            assert_eq!(pass(&mut r), 0, "one use is under the least count");
+            assert!(r.has_history());
+            assert!(!r.call_history(0), "carry {carry}: a new sequence");
+            assert!(!r.call_history(64), "carry {carry}: a prompt's next piece");
+            assert_eq!(r.heat[4], f64::from(u8::from(carry)));
+            // The second use reaches the least count only on counts that were kept.
+            assert_eq!(pass(&mut r), usize::from(carry));
+            assert!(r.call_history(65), "carry {carry}: after its own decode");
+            r.reset();
+            assert!(!r.has_history());
+            assert_eq!(r.heat[4], 0.0);
+            assert!(
+                r == rule(p, 6, 2, &[&[0, 1]]),
+                "carry {carry}: a reset is a fresh rule"
+            );
+        }
     }
 
     /// Cancelling in-flight flips restores every admitting expert to `Slot::Off` and every

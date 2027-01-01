@@ -4282,7 +4282,17 @@ mod gate {
                 ))
             })
             .transpose()?;
-        println!("churn-unset-climbs: residency unset why {why:?}, residency host {host:?}");
+        // The set the unset word runs on this plan: a paged one keeps `mid`.
+        let paged = log
+            .first(&record::PAGED_EXPERTS)?
+            .map(|p| p.u64("paged"))
+            .transpose()?
+            .unwrap_or(0);
+        let set = bloomery_levers::residency38_set(paged);
+        println!(
+            "churn-unset-climbs: residency unset why {why:?}, residency host {host:?}, {paged} B \
+             paged"
+        );
         // `unset: p0→p<q> (host: the churn pool did not fit, raised)`.
         let climbed = why.as_deref().and_then(|w| {
             let q = w.strip_prefix("unset: p0→p")?;
@@ -4297,7 +4307,11 @@ mod gate {
             climbed.is_some_and(|q| {
                 q > 0
                     && host.as_ref().is_some_and(|(word, hosted, pinned)| {
-                        hosted == "hosted" && *pinned == q && *word == format!("mid-p{q}-s1")
+                        hosted == "hosted"
+                            && *pinned == q
+                            && usize::try_from(q).is_ok_and(|q| {
+                                *word == set.word(q, bloomery_levers::RESIDENCY38_SPARES)
+                            })
                     })
             }),
         );

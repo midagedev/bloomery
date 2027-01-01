@@ -139,7 +139,6 @@ mod tests {
         held_by: None,
         integrated: false,
         margin_bytes: None,
-        compute_capability: None,
         granule_bytes: workstation::GRANULE,
     };
 

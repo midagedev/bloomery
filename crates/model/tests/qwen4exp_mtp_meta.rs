@@ -219,7 +219,10 @@ const LIST_ROWS: u32 = 40_960;
 // PIN(2027-01-01): a plan whose card the token embedding does not fit reads it on the host,
 // CARD_TABLE_GRANULES, 24,424.3 positions at 27,648 B: the room before the passes' heads holds
 // 1,409,284 and 483,284; the pin is one fewer.
-const CARD_MAX_CTX_MTP: [(&str, u64); 2] = [("A6000", 1_409_283), ("3090", 483_283)];
+// PIN(2027-01-01): the target walk's shared room leaves its scratch (qwen4exp_meta's CARD_SCRATCH),
+// 1,208,172,544 B at 4,096 positions, 43,698.4 positions at 27,648 B: the room before the passes'
+// heads holds 1,452,982 and 526,983; the pin is one fewer.
+const CARD_MAX_CTX_MTP: [(&str, u64); 2] = [("A6000", 1_452_981), ("3090", 526_982)];
 // PIN(2027-01-01): what the card gives up by reading the target's token embedding on the host, in
 // granules [derived: qwen4exp_meta's CARD_DENSE + CARD_ROUNDING less the same without the table,
 // 5,507,121,152 − 4,831,838,208 B].
@@ -632,8 +635,11 @@ fn hw_qwen4exp_mtp_plan() {
 // 404 on the first 24 layers and 403 on the rest: the stage reads the target's token embedding on the
 // host (qwen4exp_meta's CARD_TABLE); the tier keeps its 7,234 experts on other layers [derived: as
 // BP_PLAIN].
+// PIN(2027-01-01): the A6000 262 on the first 40 layers and 261 on the rest, both cards
+// 413 on the first 26 layers and 412 on the rest: the stage's walk cuts its sets from one room; the tier
+// keeps its 7,234 experts on other layers [derived: as BP_PLAIN].
 const BP_DRAFTED: (u64, usize, u64, u64, usize, u64, u64, u64) =
-    (253, 38, 252, 404, 24, 7_234, 22_670_745_600, 139_976_704);
+    (262, 40, 261, 413, 26, 7_234, 22_670_745_600, 139_976_704);
 
 /// Plan (b′) of the Qwen3.8 file with the shared draft (`place::machine_bp`
 /// with `MtpInputs::card_bytes` as the A6000's reserve, `plan_mtp_with`

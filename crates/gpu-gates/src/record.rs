@@ -1626,7 +1626,8 @@ pub static RESIDENCY_UNSET: Kind = Kind {
     name: "residency_unset",
     head: "residency unset",
     doc: "What BLOOMERY_RESIDENCY unset resolved to in generate_qwen3moe: the word the load runs \
-          by (off, or mid-p<P>-s1 on plan (a), P half the plan's fewest card experts a layer) \
+          by (off, or on plan (a) eager-p<P>-s1, mid-p<P>-s1 where the plan reads experts from the \
+          drive, P 0 or half the plan's fewest card experts a layer) \
           and why, the condition that picked it (the placement, the flags, the file, or the plan: \
           no card expert, no room, or the churn pool past the plan's host headroom or past what \
           the host's room leaves: P raised to the first count whose pool fits, or off where none \
@@ -5180,16 +5181,14 @@ fn with_climb(r: Record, climb: Option<&ClimbRead>) -> Record {
 }
 
 /// The record of what the residency lever unset resolved to in
-/// `generate_qwen3moe`, with the climb's host reading when the plan decided
-/// the pick.
-pub fn residency_unset(
-    pick: &bloomery_levers::Residency38Pick,
-    climb: Option<&ClimbRead>,
-) -> Record {
+/// `generate_qwen3moe`, the word the load runs by and why, with the climb's
+/// host reading when the plan decided the pick
+/// ([`bloomery_levers::Residency38Pick`]).
+pub fn residency_unset(word: &str, why: impl Display, climb: Option<&ClimbRead>) -> Record {
     with_climb(
         Record::new(&RESIDENCY_UNSET)
-            .w("residency", pick.word())
-            .w("why", pick.why),
+            .w("residency", word)
+            .w("why", why),
         climb,
     )
 }

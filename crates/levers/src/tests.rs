@@ -4096,6 +4096,24 @@ fn cli_prints_the_table_before_refusing_a_direct_value() {
     }
 }
 
+/// The set Flash-Next's unset word runs is the plan's: `eager` where every expert is in host memory,
+/// `mid` where the plan reads any from the drive, and the pick's word carries the set, the count the
+/// plan left and the spares. Mutants: `eager` on a paged plan; the word under `mid` whatever the set.
+#[test]
+fn the_qwen38_unset_word_runs_the_plans_set() {
+    assert_eq!(residency38_set(0), RuleSet::Eager);
+    assert_eq!(residency38_set(1), RuleSet::Mid);
+    let pick = |pinned| Residency38Pick {
+        pinned,
+        why: Residency38Why::PlanA { fewest: 264 },
+    };
+    for (paged, word) in [(0, "eager-p0-s1"), (1 << 30, "mid-p0-s1")] {
+        assert_eq!(pick(Some(0)).word_under(residency38_set(paged)), word);
+        assert_eq!(pick(None).word_under(residency38_set(paged)), "off");
+    }
+    assert_eq!(pick(Some(7)).word_under(RuleSet::Eager), "eager-p7-s1");
+}
+
 /// The residency grammar's one owner reads each model's derived word (a P no
 /// list could name ahead) and the spares, and refuses S = 0.
 /// Mutants: a closed word list — `mid-p33-s1` refused; the set's name read as
@@ -4109,6 +4127,7 @@ fn residency_words_take_any_p_and_s_at_least_1() {
         ("mid-p138-s2", RuleSet::Mid, 138, 2),
         ("quick-p0-s2", RuleSet::Quick, 0, 2),
         ("quick-p7-s1", RuleSet::Quick, 7, 1),
+        ("eager-p0-s1", RuleSet::Eager, 0, 1),
     ] {
         assert_eq!(set.word(pinned, spares), v);
         assert_eq!(
@@ -4140,6 +4159,7 @@ fn residency_words_take_any_p_and_s_at_least_1() {
     for v in [
         "mid-p33-s0",
         "quick-p0-s0",
+        "eager-p0-s0",
         "quick",
         "quickmid-p0-s1",
         "fast-p0-s1",

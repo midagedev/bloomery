@@ -13,7 +13,12 @@ use cuda_core::{CudaStream, DeviceBuffer, DriverError, memory, sys};
 /// The raw twins of `DeviceBuffer::zero_async` and `DeviceBuffer::copy_from_device_async`.
 pub trait DeviceBufferRaw<T> {
     /// Zeroes every byte of the buffer, enqueued on `stream`, with no lease on it.
-    fn zero_raw(&mut self, stream: &CudaStream) -> Result<(), DriverError>;
+    fn zero_raw(&mut self, stream: &CudaStream) -> Result<(), DriverError> {
+        self.fill_raw(0, stream)
+    }
+
+    /// Writes `byte` to every byte of the buffer, enqueued on `stream`, with no lease on it.
+    fn fill_raw(&mut self, byte: u8, stream: &CudaStream) -> Result<(), DriverError>;
 
     /// Copies `other` into `self` device-to-device, enqueued on `stream`, with no lease on either.
     /// Panics if the lengths differ; refuses overlapping ranges and a buffer of another context.
@@ -25,7 +30,7 @@ pub trait DeviceBufferRaw<T> {
 }
 
 impl<T> DeviceBufferRaw<T> for DeviceBuffer<T> {
-    fn zero_raw(&mut self, stream: &CudaStream) -> Result<(), DriverError> {
+    fn fill_raw(&mut self, byte: u8, stream: &CudaStream) -> Result<(), DriverError> {
         let bytes = self.num_bytes();
         if bytes == 0 {
             return Ok(());
@@ -35,7 +40,7 @@ impl<T> DeviceBufferRaw<T> for DeviceBuffer<T> {
         }
         stream.context().bind_to_thread()?;
         // SAFETY: the buffer's `bytes` bytes at its device pointer, in the stream's context.
-        unsafe { memory::memset_d8_async(self.cu_deviceptr(), 0, bytes, stream.cu_stream()) }
+        unsafe { memory::memset_d8_async(self.cu_deviceptr(), byte, bytes, stream.cu_stream()) }
     }
 
     fn copy_from_device_raw(

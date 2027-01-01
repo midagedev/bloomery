@@ -621,6 +621,12 @@ between steps. A prompt call streams its hottest host experts onto the card, so 
 with `--place` unset, `a` or `bp`. On Qwen3.8 a call that arrives once decode has routed experts of its own puts the
 pool back where it found it at its end, so a long prompt does not reset the placement its reply decodes from.
 
+Qwen3.8-Flash-Next moves its experts by a faster rule than the other families (`eager-p0-s1`, unset): it plans after
+every pass, its experts are on the card one pass later, and it remembers what earlier requests used. Replayed over the
+model's own routes at 12,665 card experts, the card holds 93 to 94 % of what a pass reads, against 87 to 88 % under
+`BLOOMERY_RESIDENCY=mid-p0-s1`, the rule of the other families, which brings the earlier one back [derived]. A plan that
+reads experts from the drive keeps `mid-p0-s1`.
+
 Residency makes tokens depend on history: section 12 says how, and `BLOOMERY_RESIDENCY=off` gives repeatable tokens at
 its cost in speed. `POST /residency/reset` returns to the load's placement.
 
