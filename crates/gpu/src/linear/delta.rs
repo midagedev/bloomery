@@ -88,9 +88,10 @@
 //!
 //! The prompt form ([`DeltaKernels::enqueue_delta_prompt`]) runs an
 //! in-place call as the chunked delta rule over chunks of
-//! [`CHUNK_ROWS`](super::CHUNK_ROWS) tokens, its products on BF16 tensor
-//! cores with f32 accumulation. In a chunk that starts from the state `S`,
-//! with `Dₜ` the product of the chunk's decays up to row `t` and `A[t][j] =
+//! [`CHUNK_ROWS`](super::CHUNK_ROWS) tokens: the chunk's own products on
+//! BF16 tensor cores with f32 accumulation, the three with the state on int8
+//! ones with integer sums. In a chunk that starts from the state `S`, with
+//! `Dₜ` the product of the chunk's decays up to row `t` and `A[t][j] =
 //! βₜ·(Dₜ/Dⱼ)·kₜ·kⱼ` for `j < t`:
 //! - the solved rows `u = (I + A)⁻¹·r`, `rₜ = βₜ·(vₜ − Dₜ·Sᵀkₜ)`;
 //! - `oₜ = Dₜ·Sᵀqₜ + Σ_{j ≤ t} (Dₜ/Dⱼ)·(qₜ·kⱼ)·uⱼ`;
@@ -99,23 +100,28 @@
 //! `gdn_chunk_prepare`, one block a (chunk, value head), all chunks at once,
 //! writes a record of `work` from the chunk's own rows: the inverse (by
 //! forward substitution in f32), the causal product
-//! `(Dₜ/Dⱼ)·qₜ·kⱼ` (`j ≤ t`) and the decays. `gdn_delta_prepared`, two blocks
-//! a value head of 64 columns each, walks the chunks in order with its
-//! columns' state in f32 registers, read once and written once, under
-//! `gdn_delta_lanes`'s lane and stamp rules. Each F32 operand is three BF16
-//! parts, its high part and the BF16 of each remainder in turn
-//! ([`chunk_plane`]), so the parts hold all of its 24 bits. A product takes
-//! the six terms down to `2⁻¹⁶` of it ([`SPLIT_TERMS`]), the smallest first
-//! (`Sᵀk` and `Sᵀq` the same within each eight keys). The chunk's
-//! `Dₜ·Sᵀqₜ` and `D·S` join the products' smaller terms in one f32 rounding
-//! and seed the high parts' term ([`split_mma`]), so a sum the one-token
-//! rule keeps finite stays finite while the terms cancel against them, and
-//! only the high term's sum aligns to the seed. The sum order differs from
-//! `gdn_delta_lanes`: `gate_linear`'s `prompt` clause holds `o` and the
-//! state within a band of [`delta_host`]. A non-finite `o`
-//! or state value raises [`FaultSite::LinearDelta`] once per thread; a
-//! non-finite `v` reaches its column of `o` from its chunk's first row on
-//! (the tensor cores' `0·∞`) and that column of the state.
+//! `(Dₜ/Dⱼ)·qₜ·kⱼ` (`j ≤ t`) and the decays' products, each with the
+//! rounding its factors leave carried beside it. `gdn_delta_staged`
+//! ([`super::delta_staged`]), two blocks a value head of 64 columns each,
+//! walks the chunks in order with its columns' state in f32 registers, read
+//! once and written once, under `gdn_delta_lanes`'s lane and stamp rules,
+//! while the other half of its warps stage the chunk ahead. The products
+//! with the state take each operand as three 8-bit digits and leave out the
+//! digit products of least weight; the rest are summed in integers, each sum
+//! rounded to nearest as it is scaled to one i32 and as it becomes an f32. What the digits lose follows the largest value of
+//! a state column and of a row, not each value's own size
+//! ([`super::delta_staged`], "Error"). The records'
+//! products take each F32 operand as three BF16 parts, its high part and the
+//! BF16 of each remainder in turn ([`chunk_plane`]), so the parts hold all
+//! of its 24 bits, and the six terms down to `2⁻¹⁶` of the product
+//! ([`SPLIT_TERMS`]), the smallest first. The chunk's `Dₜ·Sᵀqₜ` and `D·S`
+//! each join their product in one f32 rounding, so terms that cancel against
+//! them do not overflow on the way. The sum order differs from
+//! `gdn_delta_lanes`: `gate_linear`'s `prompt` clause holds `o` and the state
+//! within a band of [`delta_host`].
+//! A non-finite `o` or state value raises [`FaultSite::LinearDelta`] once
+//! per thread; a non-finite `v` reaches its column of `o` from its chunk's
+//! first row on (the tensor cores' `0·∞`) and that column of the state.
 //!
 //! Carry. A token's bits do not depend on the calls a prompt is cut into: a
 //! prompt's chunks start at the multiples of
@@ -140,6 +146,7 @@
 //! call after any other writer of the lane starts a chunk of its own. The
 //! carry moves with the lane wherever a state is copied.
 
+use super::delta_staged::{STAGED_BLOCK, WALK_COLUMNS, staged_kernels};
 use super::delta_verify::{DeltaVerifyArgs, DeltaVerifyKernels};
 use super::{
     BLOCK, CARRY_HEAD, CARRY_ROWS, CHUNK_ROWS as CHUNK, DECAY_HEAD, DECAY_KEY, HEAD, KHeadMap,
@@ -147,7 +154,7 @@ use super::{
 };
 use crate::GpuError;
 use crate::cores::global_addr;
-use crate::fault::{FaultSink, FaultSite, quad_finite};
+use crate::fault::{FaultSink, FaultSite};
 use crate::launch_u32;
 use crate::seq_rows::{SEQ_WORDS, SeqRows};
 use crate::tensor::check_alignment;
@@ -233,6 +240,22 @@ pub(super) unsafe fn ld4<const NC: bool>(g: u64) -> [f32; 4] {
         }
     }
     [a, b, c, d]
+}
+
+/// One f32 at global address `g`, through the read-only data path.
+///
+/// # Safety
+///
+/// `g` is 4-byte aligned and addresses an f32 of global memory no thread
+/// writes while the kernel runs.
+#[inline(always)]
+pub(super) unsafe fn ld1(g: u64) -> f32 {
+    let v: f32;
+    // SAFETY: the caller's contract.
+    unsafe {
+        ptx_asm!("ld.global.nc.f32 %0, [%1];", out("=f") v, in("l") g);
+    }
+    v
 }
 
 /// Lane `j`'s sixteen keys of the `HEAD`-value vector at global address
@@ -465,16 +488,24 @@ unsafe fn delta_body<const DECAY: u32>(
 }
 
 /// u32 words of one (chunk, value head) record `gdn_chunk_prepare` writes
-/// and `gdn_delta_prepared` reads: the f32 bits of the inverse, then of the
+/// and `gdn_delta_staged` reads: the f32 bits of the inverse, then of the
 /// causal product, each row-major with sixteen words a row; then the
 /// cumulative decays
 /// `Dₜ`, the β values and the factors `D/Dₜ` (`D` the chunk's last row's),
 /// sixteen f32 bits each.
-const CHUNK_WORDS: usize = 4 * CHUNK * CHUNK / 2 + 3 * CHUNK;
+pub(super) const CHUNK_WORDS: usize = 4 * CHUNK * CHUNK / 2 + 3 * CHUNK;
 
-/// Value columns of one `gdn_delta_prepared` block: four warps of two
-/// eight-column tiles.
-const PREPARED_COLUMNS: usize = 64;
+/// One decay more on a running product `(p, e)`, `e` what rounding has taken
+/// from `p` so far: `p + e` rounded is the product of the decays to within a
+/// unit in the last place, where sixteen roundings in a row would drift by
+/// several. The walk puts one such product on every cell of the state a chunk,
+/// so its error does not average out over them. Every step names its rounding:
+/// a product the compiler fused into the last sum would count `e` twice.
+#[inline(always)]
+fn decayed((p, e): (f32, f32), d: f32) -> (f32, f32) {
+    let next = mul_rn_f32(p, d);
+    (next, fma_rn_f32(e, d, fma_rn_f32(p, d, -next)))
+}
 
 /// Row stride, in BF16 pairs, of a packed tile of [`HEAD`]-wide rows; the
 /// four spare words keep a warp's fragment loads off one bank.
@@ -529,13 +560,13 @@ unsafe fn carried_rows(carry: &[f32], p0: u32) -> Option<usize> {
 /// any other row `r − lead` of `qkv` (`ch` words a row: the query, key and
 /// value heads).
 #[derive(Clone, Copy)]
-struct CallRows {
-    qkv: u64,
-    old: u64,
-    lead: usize,
-    ch: usize,
-    kv: usize,
-    nk: usize,
+pub(super) struct CallRows {
+    pub(super) qkv: u64,
+    pub(super) old: u64,
+    pub(super) lead: usize,
+    pub(super) ch: usize,
+    pub(super) kv: usize,
+    pub(super) nk: usize,
 }
 
 impl CallRows {
@@ -551,20 +582,20 @@ impl CallRows {
 
     /// Key head `kh` of row `r`.
     #[inline(always)]
-    fn key(self, r: usize, kh: usize) -> u64 {
+    pub(super) fn key(self, r: usize, kh: usize) -> u64 {
         self.kv_row(r) + 4 * (kh * HEAD) as u64
     }
 
     /// Value word `at` (`h·HEAD` plus a column) of row `r`.
     #[inline(always)]
-    fn value(self, r: usize, at: usize) -> u64 {
+    pub(super) fn value(self, r: usize, at: usize) -> u64 {
         self.kv_row(r) + 4 * (self.nk * HEAD + at) as u64
     }
 
     /// Query head `kh` of row `r >= lead`: a carried row keeps no query, its
     /// output written by the call that carried it.
     #[inline(always)]
-    fn query(self, r: usize, kh: usize) -> u64 {
+    pub(super) fn query(self, r: usize, kh: usize) -> u64 {
         self.qkv + 4 * ((r - self.lead) * self.ch + kh * HEAD) as u64
     }
 }
@@ -610,18 +641,19 @@ unsafe fn chunk_mma(a: *const u32, b: *const u32, mut c: [f32; 4]) -> [f32; 4] {
 }
 
 /// BF16 parts of an F32 operand in the prompt form's products (module doc).
-const PLANES: usize = 3;
+pub(super) const PLANES: usize = 3;
 
 /// The products' terms `(A's part, B's part)` of three-part operands, the
 /// smallest first: the four of order `2⁻¹⁶`, the two cross terms, then the
 /// high parts. The three terms below `2⁻¹⁶` are left out.
-const SPLIT_TERMS: [(usize, usize); 6] = [(1, 1), (2, 0), (0, 2), (1, 0), (0, 1), (0, 0)];
+pub(super) const SPLIT_TERMS: [(usize, usize); 6] =
+    [(1, 1), (2, 0), (0, 2), (1, 0), (0, 1), (0, 0)];
 
 /// Part `plane` of two F32 operands as a BF16 pair: part 0 rounds them to
 /// BF16, each later part the remainder the parts before it leave (each
 /// remainder is exact in f32).
 #[inline(always)]
-fn chunk_plane(mut a: f32, mut b: f32, plane: usize) -> u32 {
+pub(super) fn chunk_plane(mut a: f32, mut b: f32, plane: usize) -> u32 {
     let mut pair = chunk_pair(a, b);
     for _ in 0usize..plane {
         cuda_device::thread::__unroll_config::<0>();
@@ -673,54 +705,8 @@ fn frag_a(lo: [f32; 4], hi: [f32; 4], plane: usize) -> [u32; 4] {
 
 /// [`frag_a`]'s three parts.
 #[inline(always)]
-fn frag_parts(lo: [f32; 4], hi: [f32; 4]) -> [[u32; 4]; PLANES] {
+pub(super) fn frag_parts(lo: [f32; 4], hi: [f32; 4]) -> [[u32; 4]; PLANES] {
     [frag_a(lo, hi, 0), frag_a(lo, hi, 1), frag_a(lo, hi, 2)]
-}
-
-/// A warp's 16 × 8 step `A·B + c` over 16 values: `a` a [`frag_a`]
-/// fragment, `b` this lane's B row (column `l / 4`), its pairs `l % 4` and
-/// `l % 4 + 4` at `b` and `b + 4`.
-///
-/// # Safety
-///
-/// `b` and `b + 4` address initialized shared words, and every lane of the
-/// warp executes the call.
-#[inline(always)]
-unsafe fn frag_mma(a: [u32; 4], b: *const u32, c: [f32; 4]) -> [f32; 4] {
-    // SAFETY: the caller's two words of this lane's B row.
-    let bf = unsafe { [*b, *b.add(4)] };
-    // SAFETY: every lane runs this step with its documented fragments.
-    unsafe { cuda_device::wmma::mma_m16n8k16_f32_bf16(c, a, bf) }
-}
-
-/// [`frag_mma`]'s [`SPLIT_TERMS`] over three-part operands onto `c`, `a`
-/// [`frag_parts`] and `b` each part's row: the terms below the high parts'
-/// from a zero accumulator, then `c` in one f32 rounding, then the high
-/// parts' term, so only that term's sum aligns to `c`.
-///
-/// # Safety
-///
-/// As [`frag_mma`]'s, for each of `b`'s rows.
-#[inline(always)]
-#[allow(
-    clippy::needless_range_loop,
-    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
-)]
-unsafe fn split_mma(a: [[u32; 4]; PLANES], b: [*const u32; PLANES], c: [f32; 4]) -> [f32; 4] {
-    let mut low = [0.0; 4];
-    for i in 0usize..SPLIT_TERMS.len() - 1 {
-        cuda_device::thread::__unroll_config::<0>();
-        let (pa, pb) = SPLIT_TERMS[i];
-        // SAFETY: the caller's row of part pb.
-        low = unsafe { frag_mma(a[pa], b[pb], low) };
-    }
-    for i in 0usize..4 {
-        cuda_device::thread::__unroll_config::<0>();
-        low[i] += c[i];
-    }
-    let (pa, pb) = SPLIT_TERMS[SPLIT_TERMS.len() - 1];
-    // SAFETY: the caller's row of part pb.
-    unsafe { frag_mma(a[pa], b[pb], low) }
 }
 
 /// One thread's eight 4-key pieces of a chunk's query rows (the first four)
@@ -790,103 +776,6 @@ unsafe fn chunk_qk_store(packed: *mut u32, v: [[f32; 4]; 8], plane: usize) {
         unsafe { *packed.add(at + 1) = p1 };
     }
 }
-
-/// Transpose the complete K tile at `src` into pairs of consecutive time
-/// rows at `dst`: word `8·key + t / 2` holds rows `t` and `t + 1` of a key.
-///
-/// # Safety
-///
-/// `packed` holds a complete PTILE-word K tile at `src`. `dst .. dst +
-/// HEAD * 8` is writable shared memory disjoint from it, and no thread
-/// reads the destination until the next block barrier.
-#[inline(always)]
-#[allow(
-    clippy::needless_range_loop,
-    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
-)]
-unsafe fn chunk_keys_by_time(packed: *mut u32, src: usize, dst: usize) {
-    let tid = thread::threadIdx_x() as usize;
-    for i in 0usize..4 {
-        cuda_device::thread::__unroll_config::<0>();
-        let f = tid + 128 * i;
-        let (kp, p) = (f % 64, f / 64);
-        // SAFETY: f < 512 gives kp < 64 < PSTRIDE and p < 8, so row 2p < CHUNK: key pair kp of
-        // that row of the complete K tile at src.
-        let w0 = unsafe { *packed.add(src + 2 * p * PSTRIDE + kp) };
-        // SAFETY: p < 8 gives row 2p + 1 < CHUNK and kp < 64 < PSTRIDE: key pair kp of that row of
-        // the complete K tile at src.
-        let w1 = unsafe { *packed.add(src + (2 * p + 1) * PSTRIDE + kp) };
-        // SAFETY: kp < 64 and p < 8 bound this word of key 2kp within dst .. dst + HEAD*8, disjoint
-        // from K; this thread alone writes it.
-        unsafe { *packed.add(dst + 2 * kp * 8 + p) = (w0 & 0xffff) | (w1 << 16) };
-        // SAFETY: kp < 64 and p < 8 bound this word of key 2kp + 1 within dst .. dst + HEAD*8,
-        // disjoint from K; this thread alone writes it.
-        unsafe { *packed.add(dst + (2 * kp + 1) * 8 + p) = (w0 >> 16) | (w1 & 0xffff_0000) };
-    }
-}
-
-/// One thread's global reads of chunk `chunk`'s `count` rows for
-/// `gdn_delta_prepared` (value head `h` of `nv`, key head `kh`, the
-/// block's columns from `col0`): [`chunk_qk_regs`]'s pieces, two four-column
-/// pieces of the value tile (rows past `count` zero), and the record's
-/// inverse and causal cells `2·tid` and `2·tid + 1` (one BF16 pair word
-/// `tid` of each), then, below `3·CHUNK`, word `tid` of the decays, β and
-/// final factors.
-///
-/// # Safety
-///
-/// Rows `start .. start + count` of `rows` lie inside its buffers, 16-byte
-/// aligned, the chunk's record lies inside `work`, and no thread writes
-/// either while the kernel runs; the block is 128 threads.
-#[inline(always)]
-unsafe fn prepared_reads(
-    rows: CallRows,
-    work: &[u32],
-    (chunk, count): (usize, usize),
-    (h, kh, col0, nv): (usize, usize, usize, usize),
-) -> ([[f32; 4]; 8], [[f32; 4]; 2], [u32; 5]) {
-    let tid = thread::threadIdx_x() as usize;
-    let start = chunk * CHUNK;
-    // SAFETY: the caller's rows.
-    let qk = unsafe { chunk_qk_regs(rows, (start, count), kh) };
-    let value = |f: usize| {
-        if f / 16 < count {
-            let at = rows.value(start + f / 16, h * HEAD + col0 + 4 * (f % 16));
-            // SAFETY: four of the block's columns of the row, at a
-            // multiple of four floats from an aligned base.
-            unsafe { ld4::<true>(at) }
-        } else {
-            [0.0f32; 4]
-        }
-    };
-    let vr = [value(tid), value(tid + 128)];
-    let rec = (chunk * nv + h) * CHUNK_WORDS;
-    let meta = if tid < 3 * CHUNK {
-        work[rec + 512 + tid]
-    } else {
-        0
-    };
-    let words = [
-        work[rec + 2 * tid],
-        work[rec + 2 * tid + 1],
-        work[rec + 256 + 2 * tid],
-        work[rec + 256 + 2 * tid + 1],
-        meta,
-    ];
-    (qk, vr, words)
-}
-
-/// Shared words of `gdn_delta_prepared`: each part's Q and K tiles, each
-/// part's keys by time, each part's inverse and causal pairs, and the
-/// record's decays, β and final factors.
-const PREPARED_WORDS: usize = PLANES * (2 * PTILE + HEAD * 8 + 2 * 128) + 3 * CHUNK;
-
-/// Row stride of `gdn_delta_prepared`'s value tile: the four spare floats
-/// keep a warp's fragment reads off one bank.
-const USTRIDE: usize = PREPARED_COLUMNS + 4;
-
-/// Shared f32s of `gdn_delta_prepared`: the values, `[CHUNK][USTRIDE]`.
-const PREPARED_FLOATS: usize = CHUNK * USTRIDE;
 
 /// Words of `work` the prompt form takes for a call of `m` rows at `shape`
 /// ([`DeltaKernels::enqueue_delta_prompt`]): the records of the most chunks
@@ -1598,21 +1487,21 @@ mod delta_kernels {
         }
         thread::sync_threads();
         if tid < CHUNK {
-            let mut product = 1.0;
-            let mut between = 1.0;
+            let mut product = (1.0, 0.0);
+            let mut between = (1.0, 0.0);
             for t in 0..CHUNK {
                 // SAFETY: row t of the decays, complete past the barrier.
                 let d = unsafe { *sm.add(DR + t) };
-                product *= d;
+                product = decayed(product, d);
                 if tid == 0 {
                     // SAFETY: thread 0 alone writes D.
-                    unsafe { *sm.add(D + t) = product };
+                    unsafe { *sm.add(D + t) = product.0 + product.1 };
                 }
                 if t > tid {
-                    between *= d;
+                    between = decayed(between, d);
                 }
                 // SAFETY: thread tid alone writes column tid of G.
-                unsafe { *sm.add(G + t * CHUNK + tid) = between };
+                unsafe { *sm.add(G + t * CHUNK + tid) = between.0 + between.1 };
             }
         }
         thread::sync_threads();
@@ -1721,330 +1610,6 @@ mod delta_kernels {
             // SAFETY: block owns this record and 544+tid < CHUNK_WORDS; thread tid alone writes
             // this factor word.
             unsafe { *work.add(base + 544 + tid) = end.to_bits() };
-        }
-    }
-
-    /// The prompt form's second launch (module doc): block `b` walks value
-    /// head `b / 2`'s 64 columns `64·(b % 2) ..` through the call's chunks
-    /// (module doc, "Carry"), the records `gdn_chunk_prepare` wrote into
-    /// `work` for the same rows, in order, warp `w` the sixteen columns
-    /// `16·w ..`, their state transposed in registers from the first chunk
-    /// to the last (each product's accumulator is the next one's A operand,
-    /// so past a chunk's staging barriers a warp reads only shared tiles),
-    /// a last chunk the call leaves incomplete, or keeps, left out of it. The next
-    /// chunk's global reads are issued after the chunk's state projections.
-    /// The lane and stamp rules are `gdn_delta_lanes`'s in place mode (block
-    /// 0's thread 0 alone touches the stamps).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
-    )]
-    #[allow(
-        clippy::needless_range_loop,
-        reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
-    )]
-    #[kernel]
-    #[launch_bounds(128, 2)]
-    #[launch_contract(
-        domain = 1,
-        block = (128, 1, 1),
-        requires = (
-            qkv.len() >= m * (2 * n_k + n_v) * 128,
-            carry.len() >= 4 + 16 * ((n_k + n_v) * 128 + 2 * n_v),
-            work.len() >= chunks * n_v * 560 + 1,
-            chunks * 16 >= m + 16,
-            lane.len() >= lane_at + 1,
-            lanes >= 1,
-            pos.len() >= 1,
-            o.len() >= m * n_v * 128,
-            state.len() >= lanes * n_v * 16384,
-            stamp.len() >= lanes
-        )
-    )]
-    pub fn gdn_delta_prepared(
-        qkv: &[f32],
-        carry: &[f32],
-        work: &[u32],
-        lane: &[u32],
-        lane_at: u32,
-        lanes: u32,
-        n_k: u32,
-        n_v: u32,
-        grouped: u32,
-        m: u32,
-        chunks: u32,
-        keep: u32,
-        pos: &[u32],
-        fault: FaultSink,
-        mut o: DisjointSlice<f32>,
-        mut state: DisjointSlice<f32>,
-        mut stamp: DisjointSlice<u32>,
-    ) {
-        static mut PACKED: SharedArray<u32, PREPARED_WORDS> = SharedArray::UNINIT;
-        static mut SCRATCH: SharedArray<f32, PREPARED_FLOATS> = SharedArray::UNINIT;
-        // Offsets into PACKED, in the order PREPARED_WORDS counts them.
-        // Part p's Q and K tiles lie at 2·PTILE·p, its keys by time at KT +
-        // HEAD·8·p, its inverse and causal pairs at IP + 256·p.
-        const COLS: usize = PREPARED_COLUMNS;
-        const KT: usize = PLANES * 2 * PTILE;
-        const IP: usize = KT + PLANES * HEAD * 8;
-        const D: usize = IP + PLANES * 256;
-        const B: usize = D + CHUNK;
-        const END: usize = B + CHUNK;
-        // SAFETY: PACKED is this block's own shared allocation.
-        let packed = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PACKED) };
-        // SAFETY: SCRATCH is this block's own shared allocation.
-        let values = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SCRATCH) };
-        let o = o.as_mut_ptr();
-        let state = state.as_mut_ptr();
-        let stamp = stamp.as_mut_ptr();
-        let tid = thread::threadIdx_x() as usize;
-        let lane_id = tid % 32;
-        let (g, q) = (lane_id / 4, lane_id % 4);
-        let wc = tid / 32 * 16;
-        let block = thread::blockIdx_x() as usize;
-        let h = block / 2;
-        let col0 = block % 2 * COLS;
-        let (nk, nv, m) = (n_k as usize, n_v as usize, m as usize);
-        let kh = if grouped != 0 { h / (nv / nk) } else { h % nk };
-        // SAFETY: the lead word, inside work by the contract.
-        let lead = unsafe { *work.get_unchecked(chunks as usize * nv * CHUNK_WORDS) } as usize;
-        let all = lead + m;
-        let rows = CallRows {
-            qkv: global_addr(qkv.as_ptr()),
-            old: global_addr(carry.as_ptr()),
-            lead,
-            ch: (2 * nk + nv) * HEAD,
-            kv: (nk + nv) * HEAD,
-            nk,
-        };
-        let word = lane[lane_at as usize];
-        let slot = (word % lanes) as usize;
-        if block == 0 && tid == 0 {
-            if word >= lanes {
-                fault.raise(FaultSite::DeltaLane);
-            }
-            // SAFETY: slot < lanes, inside the stamps; block 0's thread 0 is
-            // their only reader and writer in the launch.
-            let at = unsafe { *stamp.add(slot) };
-            if at != pos[0] {
-                fault.raise(FaultSite::DeltaStamp);
-            }
-            // SAFETY: slot < lanes bounds this stamp; block 0's thread 0 alone writes it after
-            // reading its old value.
-            unsafe { *stamp.add(slot) = pos[0].wrapping_add(m as u32) };
-        }
-        // The warp's sixteen columns' state, transposed: tile `kt` holds the
-        // MMA accumulator fragment of columns `wc ..` by keys `8·kt ..`, so a
-        // pair of tiles is a product's A fragment as it stands (`frag_a`).
-        let s_base = slot * nv * HEAD * HEAD + (h * HEAD + col0 + wc) * HEAD;
-        let mut st = [[0.0f32; 4]; 16];
-        for kt in 0usize..16 {
-            cuda_device::thread::__unroll_config::<0>();
-            for i in 0usize..4 {
-                cuda_device::thread::__unroll_config::<0>();
-                let (col, key) = (g + i / 2 * 8, kt * 8 + 2 * q + i % 2);
-                // SAFETY: the grid gives each (key, column) of lane slot one
-                // thread, which reads it here and writes it after the walk.
-                st[kt][i] = unsafe { *state.add(s_base + col * HEAD + key) };
-            }
-        }
-        let mut raised = false;
-        // The first chunk's global reads; each later chunk's are issued
-        // inside the chunk before it.
-        // SAFETY: the chunk's rows of the carry, qkv and work, by the contract.
-        let mut next =
-            unsafe { prepared_reads(rows, work, (0, all.min(CHUNK)), (h, kh, col0, nv)) };
-        for chunk in 0..all.div_ceil(CHUNK) {
-            let start = chunk * CHUNK;
-            let count = (all - start).min(CHUNK);
-            let (qk, vr, words) = next;
-            // Past this barrier no warp reads the previous chunk's tiles.
-            thread::sync_threads();
-            for plane in 0usize..PLANES {
-                cuda_device::thread::__unroll_config::<0>();
-                // SAFETY: part plane's Q and K tiles at 2*PTILE*plane, read
-                // by no thread before the following barrier.
-                unsafe { chunk_qk_store(packed.add(2 * PTILE * plane), qk, plane) };
-                let cell = |i: usize| f32::from_bits(words[i]);
-                let inv = chunk_plane(cell(0), cell(1), plane);
-                let causal = chunk_plane(cell(2), cell(3), plane);
-                // SAFETY: IP + 256·plane + tid < D; thread tid owns pair word
-                // tid of part plane's inverse plane, read only after the
-                // following barrier.
-                unsafe { *packed.add(IP + 256 * plane + tid) = inv };
-                // SAFETY: IP + 256·plane + 128 + tid < D; thread tid owns pair
-                // word tid of part plane's causal plane, read only after the
-                // following barrier.
-                unsafe { *packed.add(IP + 256 * plane + 128 + tid) = causal };
-            }
-            if tid < 3 * CHUNK {
-                // SAFETY: D + tid < PREPARED_WORDS for tid < 48; thread tid
-                // owns this word, read only after the following barrier.
-                unsafe { *packed.add(D + tid) = words[4] };
-            }
-            for i in 0usize..2 {
-                cuda_device::thread::__unroll_config::<0>();
-                let f = tid + 128 * i;
-                for e in 0usize..4 {
-                    cuda_device::thread::__unroll_config::<0>();
-                    // SAFETY: row f / 16 of the value tile; each thread owns four cells.
-                    unsafe { *values.add(f / 16 * USTRIDE + 4 * (f % 16) + e) = vr[i][e] };
-                }
-            }
-            thread::sync_threads();
-            for plane in 0usize..PLANES {
-                cuda_device::thread::__unroll_config::<0>();
-                // SAFETY: part plane's complete K tile; its keys by time at
-                // KT + HEAD*8*plane lie past every tile, read by no thread
-                // before the next barrier.
-                unsafe {
-                    chunk_keys_by_time(packed, 2 * PTILE * plane + PTILE, KT + HEAD * 8 * plane)
-                };
-            }
-            thread::sync_threads();
-            // From here a warp reads the chunk's tiles and writes only its
-            // own registers and its own sixteen columns of `o`.
-            // Sᵀk and Sᵀq over the keys in order, each eight keys' SPLIT_TERMS
-            // terms of the state's parts by the keys' and queries' (one key
-            // block's parts live at a time); tile `tt` holds rows `8·tt ..`.
-            let mut kp = [[0.0f32; 4]; 2];
-            let mut qp = [[0.0f32; 4]; 2];
-            for kb in 0usize..8 {
-                cuda_device::thread::__unroll_config::<0>();
-                let parts = frag_parts(st[2 * kb], st[2 * kb + 1]);
-                for term in 0usize..SPLIT_TERMS.len() {
-                    cuda_device::thread::__unroll_config::<0>();
-                    let (ps, pk) = SPLIT_TERMS[term];
-                    for tt in 0usize..2 {
-                        cuda_device::thread::__unroll_config::<0>();
-                        let row = 2 * PTILE * pk + (8 * tt + g) * PSTRIDE + 8 * kb + q;
-                        // SAFETY: row 8·tt + g of part pk's complete K tile.
-                        kp[tt] = unsafe { frag_mma(parts[ps], packed.add(PTILE + row), kp[tt]) };
-                        // SAFETY: the same row of part pk's complete Q tile.
-                        qp[tt] = unsafe { frag_mma(parts[ps], packed.add(row), qp[tt]) };
-                    }
-                }
-            }
-            // The next chunk's global reads, issued once the projections'
-            // fragments are dead, so they stay out of the walk's register
-            // peak and their latency hides behind the rest of the chunk.
-            if start + CHUNK < all {
-                let n = (all - start - CHUNK).min(CHUNK);
-                // SAFETY: the next chunk's rows, by the contract.
-                next = unsafe { prepared_reads(rows, work, (chunk + 1, n), (h, kh, col0, nv)) };
-            }
-            // rᵀ: βₜ·(vₜ − Dₜ·Sᵀkₜ), cell (column, time) of the fragments.
-            let mut rt = [[0.0f32; 4]; 2];
-            for tt in 0usize..2 {
-                cuda_device::thread::__unroll_config::<0>();
-                for i in 0usize..4 {
-                    cuda_device::thread::__unroll_config::<0>();
-                    let (col, t) = (wc + g + i / 2 * 8, 8 * tt + 2 * q + i % 2);
-                    // SAFETY: rows t of β and D, complete past the barrier.
-                    let (b, d) = unsafe {
-                        (
-                            f32::from_bits(*packed.add(B + t)),
-                            f32::from_bits(*packed.add(D + t)),
-                        )
-                    };
-                    // SAFETY: row t of the warp's own value column.
-                    let v = unsafe { *values.add(t * USTRIDE + col) };
-                    rt[tt][i] = b * (v - d * kp[tt][i]);
-                }
-            }
-            // Row 8·tt + g of each part's plane at `at` (the inverse at 0,
-            // the causal product at 128).
-            let planes = |at: usize, tt: usize| {
-                let row = packed
-                    .cast_const()
-                    .wrapping_add(IP + at + (8 * tt + g) * 8 + q);
-                [row, row.wrapping_add(256), row.wrapping_add(512)]
-            };
-            // uᵀ = rᵀ·(I + A)⁻ᵀ.
-            let r_split = frag_parts(rt[0], rt[1]);
-            let mut ut = [[0.0f32; 4]; 2];
-            for tt in 0usize..2 {
-                cuda_device::thread::__unroll_config::<0>();
-                // SAFETY: row 8·tt + g of the complete inverse planes.
-                ut[tt] = unsafe { split_mma(r_split, planes(0, tt), [0.0; 4]) };
-            }
-            let u_split = frag_parts(ut[0], ut[1]);
-            // oᵀ = Dₜ·Sᵀqₜ + uᵀ·Pᵀ, P the causal product.
-            for tt in 0usize..2 {
-                cuda_device::thread::__unroll_config::<0>();
-                let mut acc = [0.0f32; 4];
-                for i in 0usize..4 {
-                    cuda_device::thread::__unroll_config::<0>();
-                    let t = 8 * tt + 2 * q + i % 2;
-                    // SAFETY: row t of D, complete past the barrier.
-                    acc[i] = unsafe { f32::from_bits(*packed.add(D + t)) } * qp[tt][i];
-                }
-                // SAFETY: row 8·tt + g of the complete causal product planes.
-                let y = unsafe { split_mma(u_split, planes(128, tt), acc) };
-                for i in 0usize..4 {
-                    cuda_device::thread::__unroll_config::<0>();
-                    let (col, t) = (wc + g + i / 2 * 8, 8 * tt + 2 * q + i % 2);
-                    // A carried row's output is the carrying call's.
-                    if t < count && start + t >= lead {
-                        if !y[i].is_finite() && !raised {
-                            fault.raise(FaultSite::LinearDelta);
-                            raised = true;
-                        }
-                        let row = start + t - lead;
-                        // SAFETY: row < m, a column of head h: inside o, one
-                        // lane a cell.
-                        unsafe { *o.add((row * nv + h) * HEAD + col0 + col) = y[i] };
-                    }
-                }
-            }
-            // A chunk the call leaves incomplete stays out of the state: the
-            // carry holds its rows for the call that completes it. So does
-            // the last chunk of a call that keeps it.
-            if count < CHUNK || keep != 0 && start + CHUNK == all {
-                continue;
-            }
-            // The state after the chunk: D·Sᵀ + (u ⊙ D/Dₜ)ᵀ·K.
-            for tt in 0usize..2 {
-                cuda_device::thread::__unroll_config::<0>();
-                for i in 0usize..4 {
-                    cuda_device::thread::__unroll_config::<0>();
-                    let t = 8 * tt + 2 * q + i % 2;
-                    // SAFETY: row t of the final factors, complete past the barrier.
-                    ut[tt][i] *= unsafe { f32::from_bits(*packed.add(END + t)) };
-                }
-            }
-            let e_split = frag_parts(ut[0], ut[1]);
-            // SAFETY: the chunk's last row of D.
-            let d = unsafe { f32::from_bits(*packed.add(D + CHUNK - 1)) };
-            for kt in 0usize..16 {
-                cuda_device::thread::__unroll_config::<0>();
-                let row = packed.cast_const().wrapping_add(KT + (8 * kt + g) * 8 + q);
-                let keys = [
-                    row,
-                    row.wrapping_add(HEAD * 8),
-                    row.wrapping_add(2 * HEAD * 8),
-                ];
-                for i in 0usize..4 {
-                    cuda_device::thread::__unroll_config::<0>();
-                    st[kt][i] *= d;
-                }
-                // SAFETY: keys 8·kt + g of each part's complete keys by time.
-                st[kt] = unsafe { split_mma(e_split, keys, st[kt]) };
-                if !quad_finite(st[kt]) && !raised {
-                    fault.raise(FaultSite::LinearDelta);
-                    raised = true;
-                }
-            }
-        }
-        for kt in 0usize..16 {
-            cuda_device::thread::__unroll_config::<0>();
-            for i in 0usize..4 {
-                cuda_device::thread::__unroll_config::<0>();
-                let (col, key) = (g + i / 2 * 8, kt * 8 + 2 * q + i % 2);
-                // SAFETY: the cell this thread read before the walk.
-                unsafe { *state.add(s_base + col * HEAD + key) = st[kt][i] };
-            }
         }
     }
 
@@ -2320,6 +1885,7 @@ pub(crate) struct DeltaSeqsArgs<'a, 's> {
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.
 pub struct DeltaKernels {
     module: delta_kernels::LoadedModule,
+    staged: staged_kernels::LoadedModule,
     verify: DeltaVerifyKernels,
 }
 
@@ -2329,8 +1895,14 @@ impl DeltaKernels {
         // SAFETY: this package owns the embedded device bundle produced for
         // the module above; the launcher checks its launch contract.
         let module = unsafe { crate::shared_module!(delta_kernels, ctx)? };
+        // SAFETY: as above, for `delta_staged`'s module.
+        let staged = unsafe { crate::shared_module!(staged_kernels, ctx)? };
         let verify = DeltaVerifyKernels::load(ctx)?;
-        Ok(DeltaKernels { module, verify })
+        Ok(DeltaKernels {
+            module,
+            staged,
+            verify,
+        })
     }
 
     /// Enqueue the delta step of `args.m` tokens with one decay per value
@@ -3355,13 +2927,16 @@ pub struct KdaLanesArgs<'a> {
 impl DeltaKernels {
     /// Enqueue the in-place call `args` in the prompt form (module doc):
     /// `gdn_chunk_prepare` over `⌈(m + 16) / 16⌉·n_v` blocks writing their
-    /// records and the lead word into `work`, `gdn_delta_prepared` over
+    /// records and the lead word into `work`, `gdn_delta_staged` over
     /// `2·n_v` blocks, which takes the rows `carry` holds for `pos[0]` first,
     /// then `gdn_carry_keep` over `n_k + n_v + 1` blocks, which leaves in
     /// `carry` the rows of a chunk the call does not complete, or of its
-    /// last chunk when `keep` (module doc, "Carry"). Refused by name: what `enqueue_delta_lanes` refuses, row
-    /// mode, a carry shorter than the shape's and a `work` shorter than
-    /// [`prompt_work_len`]. Asynchronous, allocation-free.
+    /// last chunk when `keep` (module doc, "Carry"). The three are on one
+    /// stream, each reading what the one before it wrote. Refused by name,
+    /// before the first launch: what `enqueue_delta_lanes` refuses, row
+    /// mode, a carry shorter than the shape's, a `work` shorter than
+    /// [`prompt_work_len`] and one that is not 8-byte aligned (the walk reads
+    /// its records two words at a time). Asynchronous, allocation-free.
     pub fn enqueue_delta_prompt(
         &self,
         stream: &CudaStream,
@@ -3404,6 +2979,7 @@ impl DeltaKernels {
                 format!("work.len() {} < {need}", work.len()),
             ));
         }
+        check_alignment::<u64, _>(WHAT, "work", work)?;
         let chunks = (m + CARRY_ROWS).div_ceil(CHUNK);
         let nk = launch_u32(WHAT, "n_k", shape.n_k)?;
         let nv = launch_u32(WHAT, "n_v", shape.n_v)?;
@@ -3417,49 +2993,23 @@ impl DeltaKernels {
         self.module.gdn_chunk_prepare(
             stream, &prep, qkv, beta, decay, carry, pos, nk, nv, map, rows, count, fault, work,
         )?;
-        let grid = launch_u32(WHAT, "walk grid", shape.n_v * (HEAD / PREPARED_COLUMNS))?;
-        let prep = self
-            .module
-            .prepare_gdn_delta_prepared(LaunchConfig1D::new(grid, BLOCK, 0))?;
-        self.module.gdn_delta_prepared(
-            stream,
-            &prep,
-            qkv,
-            carry,
-            work,
-            lane,
-            launch_u32(WHAT, "lane_at", lane_at)?,
-            launch_u32(WHAT, "lanes", lanes)?,
-            nk,
-            nv,
-            map,
-            rows,
-            count,
-            u32::from(keep),
-            pos,
-            fault,
-            o,
-            state,
-            stamp,
+        let grid = launch_u32(WHAT, "walk grid", shape.n_v * (HEAD / WALK_COLUMNS))?;
+        let lane_at = launch_u32(WHAT, "lane_at", lane_at)?;
+        let lanes = launch_u32(WHAT, "lanes", lanes)?;
+        let keep = u32::from(keep);
+        let prep =
+            self.staged
+                .prepare_gdn_delta_staged(LaunchConfig1D::new(grid, STAGED_BLOCK, 0))?;
+        self.staged.gdn_delta_staged(
+            stream, &prep, qkv, carry, work, lane, lane_at, lanes, nk, nv, map, rows, count, keep,
+            pos, fault, o, state, stamp,
         )?;
         let grid = launch_u32(WHAT, "carry grid", shape.n_k + shape.n_v + 1)?;
         let prep = self
             .module
             .prepare_gdn_carry_keep(LaunchConfig1D::new(grid, BLOCK, 0))?;
         self.module.gdn_carry_keep(
-            stream,
-            &prep,
-            qkv,
-            beta,
-            decay,
-            work,
-            pos,
-            nk,
-            nv,
-            rows,
-            count,
-            u32::from(keep),
-            carry,
+            stream, &prep, qkv, beta, decay, work, pos, nk, nv, rows, count, keep, carry,
         )?;
         Ok(())
     }
