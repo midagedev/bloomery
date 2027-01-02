@@ -1225,10 +1225,6 @@ generate_ds41 hc_gated_up_mma_mix_4_scaled 0 0
 generate_ds41 int8_twin_bf16 0 0
 generate_ds41 int8_twin_f32 0 0
 generate_ds41 int8_twin_gemm_parts 0 0
-# PIN(2027-01-02): the int8 product's held walk (gemm/twin/int8/tile.rs, a bench's alone): unmeasured on this arch/capability; strict 0/0 pins until the scan [derived: about 230 registers of 255], not a measured no-spill claim.
-generate_ds41 int8_twin_gemm_held 0 0
-generate_ds41 int8_twin_gemm_held_bf16 0 0
-generate_ds41 int8_twin_gemm_held_parts 0 0
 # PIN(2027-01-02): the long prompt's kernels: unmeasured on this arch/capability; strict 0/0 pins until the scan, not a measured no-spill claim.
 generate_ds41 fp8_twin_iq1m 0 0
 generate_ds41 fp8_twin_iq1s 0 0

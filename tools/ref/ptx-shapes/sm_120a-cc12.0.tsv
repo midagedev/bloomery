@@ -1330,11 +1330,8 @@ generate_ds41 hc_gated_norm_4w16_int8 0 0
 generate_ds41 hc_gated_up_mma_mix_4_scaled 160 80
 generate_ds41 int8_twin_bf16 0 0
 generate_ds41 int8_twin_f32 0 0
+# PIN(2027-01-02): int8_twin_gemm_parts: the tile's body is another than that scan read (its products stand between a stage's other works, gemm/twin/int8/tile.rs): a strict 0/0 pin until gate-ptx-spill reads it, not a measured no-spill claim.
 generate_ds41 int8_twin_gemm_parts 0 0
-# PIN(2027-01-02): the int8 product's held walk (gemm/twin/int8/tile.rs, a bench's alone): unmeasured on this arch/capability; strict 0/0 pins until the scan [derived: about 230 registers of 255], not a measured no-spill claim.
-generate_ds41 int8_twin_gemm_held 0 0
-generate_ds41 int8_twin_gemm_held_bf16 0 0
-generate_ds41 int8_twin_gemm_held_parts 0 0
 # PIN(2027-01-02): a long prompt's kernels, their first reading, by the gate-ptx-spill scan on this table's card (ptxas 13.3.73, driver 615.71.09): the MXFP8 copies of the dense matrices and of the routed stacks (gemm/twin), the route table made by blocks side by side (gemm_route_{count,scan,fill}), the selected flash's one-tile form and the tensor cores' block score. All 0/0.
 generate_ds41 fp8_twin_iq1m 0 0
 generate_ds41 fp8_twin_iq1s 0 0

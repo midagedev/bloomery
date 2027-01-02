@@ -5,7 +5,7 @@
 use super::fp8::Fp8Twin;
 #[cfg(not(bloomery_nvfp4_mma))]
 use super::int8::NATIVE;
-use super::int8::{Int8Host, Int8Twin, Int8Walk, Outliers, ValueRows, scales};
+use super::int8::{Int8Host, Int8Twin, Outliers, ValueRows, scales};
 use super::stack::StackTwin;
 use crate::fault::FaultSink;
 use crate::gemm::{
@@ -180,21 +180,6 @@ impl Int8Arm {
             "Int8Arm::gemm",
             "the int8 form of the columns",
         ))
-    }
-
-    /// The order the blocks of every product from here on walk their stages in, and a down's ([`Int8Arm::down`]). Refused
-    /// by name on a build without the native tensor-core products.
-    pub fn set_walk(&mut self, walk: Int8Walk) -> Result<(), GpuError> {
-        #[cfg(bloomery_nvfp4_mma)]
-        {
-            self.twin.set_walk(walk);
-            Ok(())
-        }
-        #[cfg(not(bloomery_nvfp4_mma))]
-        {
-            let _ = walk;
-            Err(GpuError::state("Int8Arm::set_walk", NATIVE))
-        }
     }
 
     /// [`Int8Arm::gemm`] in `parts` products, each over its part of the rows' runs into its `n · rows` cells of `y`, as a

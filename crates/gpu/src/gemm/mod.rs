@@ -124,7 +124,7 @@ pub(crate) use swiglu::q8_planes;
 pub use swiglu32::SwigluSlots;
 pub(crate) use twin::TwinPlanes;
 pub use twin::arm::{Int8Arm, TWIN_SLOTS, TwinArm};
-pub use twin::int8::{Int8Host, Int8Walk, Outliers, ValueRows};
+pub use twin::int8::{Int8Host, Outliers, ValueRows};
 pub use twin::sites::{Twin8Sites, TwinOf};
 pub use twin::{Nvfp4Twin, TWIN_ROWS, finer_than_twin, slot_bytes as twin_slot_bytes};
 pub use wide::DenseForm;
