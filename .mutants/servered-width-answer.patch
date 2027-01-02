@@ -1,0 +1,11 @@
+--- a/crates/gpu-gates/src/bin/gate_qwen38_serve.rs
++++ b/crates/gpu-gates/src/bin/gate_qwen38_serve.rs
+@@ -710,7 +710,7 @@
+     /// steps behind 4 windows that kept 12.
+     /// FAIL-first: `.mutants/servered-width-answer.patch` is those 16.
+     const WIDTH_PREDICT: usize =
+-        1 + (runtime::width::Rule::DEFAULT.min_timings + 1) * <Body38 as MtpBody>::VERIFY_ROWS;
++        runtime::width::Rule::DEFAULT.min_timings * <Body38 as MtpBody>::VERIFY_ROWS;
+     /// The answer `continued_drafted_or_stepped` continues, in ids.
+     const ANSWER: usize = 8;
+     /// The ids `continued_drafted_or_stepped` adds past the answer: calls of

@@ -5,5 +5,5 @@ yield_first: free >= need @@ free + margin >= asks
 yield_first: (need - free) @@ (need - free - 1)
 yield_first: .min(gives) @@ 
 quantum: layers.saturating_mul(slot_bytes) @@ layers.wrapping_mul(slot_bytes)
-fill_slots: FILL_KEEP_QUANTA.saturating_mul(q) @@ q
-fill_slots: k.min(withdrawn) @@ k
+fill_room: FILL_KEEP_QUANTA.saturating_mul(q) @@ q
+fill_room: free.saturating_sub(keep) @@ free.saturating_sub(keep) / q * q
