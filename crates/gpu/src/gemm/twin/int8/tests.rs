@@ -296,8 +296,9 @@ fn hw_an_int8_product_is_its_rule_at_every_width() -> Result<(), crate::GpuError
 }
 
 /// On a card whose every core holds a block, a column's cells keep the bits they have in a product of its tile alone: the
-/// walk holds products over a barrier, so its blocks must not lean on a quiet card. Every cell, of 4,096 columns.
-/// Mutants: a stage's held rows read behind the barrier, out of the next stage's buffer.
+/// walk holds products over a barrier, so its blocks must not lean on a quiet card. Every cell, of 4,096 columns. A defect
+/// that both products share is the rule's to find ([`hw_an_int8_product_is_its_rule_at_every_width`]).
+/// Mutant: the columns a tile reads wrapped at 2,048, which no narrower product shows.
 #[cfg(bloomery_nvfp4_mma)]
 #[test]
 #[ignore = "needs a card with the native tensor-core products"]
