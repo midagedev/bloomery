@@ -159,7 +159,7 @@ def self_test():
         ("a proved function with another signature", "crates/gpu/src/arch/qwen3moe/body35.rs", "pos0: u32, n: u32) -> Result<u32,", "pos0: u32, n: u32) -> Result<u64,"),
         ("a proved constant that is gone", "crates/gpu/src/arch/qwen3moe/body35.rs", "const TWIN_ALL_TO:", "const TWIN_TO:"),
         ("a planted defect whose place is gone", "crates/gpu/src/arch/qwen3moe/wide38.rs", ".div_ceil(2)", ".next_multiple_of(2) / 2"),
-        ("a renamed contract", "proof/room/lib.rt.in", "fn fill_slots", "fn fill"),
+        ("a renamed contract", "proof/room/lib.rt.in", "fn fill_room", "fn fill"),
         ("a property the runner no longer checks", MODELS, " CardDrains'", "'"),
         ("a renamed recipe", "justfile", "\ngate-gpu-hc-gated:", "\ngate-gpu-hc:"),
         ("a row of nothing", DOC, "| **", "| **Nothing** | a | b | c | d | e |\n| **"),

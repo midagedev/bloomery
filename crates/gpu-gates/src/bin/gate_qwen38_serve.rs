@@ -699,6 +699,18 @@ mod gate {
     const POLL: Duration = Duration::from_secs(5);
     /// The greedy requests' length, `generate_qwen3moe -n 16`'s.
     const N_PREDICT: usize = 16;
+    /// The width clause's answer, in ids: the least that owes a cut window on
+    /// any text. The chooser's warm-up reads the widest width
+    /// `min_timings` times before it runs a narrower one, whatever the draft
+    /// is worth, so a cut is owed from window `min_timings + 1` on. A window
+    /// keeps at most `VERIFY_ROWS` ids, and none starts unless the ids left
+    /// hold all its rows (the seat steps its answer's tail), so past the
+    /// prompt's own id and `min_timings` windows that kept every row, one
+    /// more window's rows are still to come: 21. [`N_PREDICT`]'s 16 end in 3
+    /// steps behind 4 windows that kept 12.
+    /// FAIL-first: `.mutants/servered-width-answer.patch` is those 16.
+    const WIDTH_PREDICT: usize =
+        1 + (runtime::width::Rule::DEFAULT.min_timings + 1) * <Body38 as MtpBody>::VERIFY_ROWS;
     /// The answer `continued_drafted_or_stepped` continues, in ids.
     const ANSWER: usize = 8;
     /// The ids `continued_drafted_or_stepped` adds past the answer: calls of
@@ -4926,7 +4938,10 @@ mod gate {
     /// never a token), its draft counts carried, and the record the
     /// chooser's own: its windows the widths above 0 it names, E inside the
     /// window's rows, and at least one pass of a width below the draft's
-    /// own (the warm-up rotation's measurements, on this server too). The
+    /// own (the warm-up rotation's measurements, on this server too). That
+    /// cut is owed for the answer's length alone ([`WIDTH_PREDICT`]), so the
+    /// clause prints whether the run reached the window that owes it: an
+    /// answer the model ended before it is red and says so. The
     /// per-window width is the CLI gate's clause (its window records); this
     /// server's records are the chooser's aggregates. The fixture tier
     /// defers the four clauses by name: the draft is the real file's, which
@@ -4967,7 +4982,7 @@ mod gate {
         };
         let url = |p: &str| format!("http://{addr}{p}");
         let mut ok = true;
-        let (reference, steps_draft_n) = steps_of(&url, &tokenized(&url, prompt)?, N_PREDICT)?;
+        let (reference, steps_draft_n) = steps_of(&url, &tokenized(&url, prompt)?, WIDTH_PREDICT)?;
         println!("width-cost steps {reference:?} draft_n={steps_draft_n}");
         check(
             &mut ok,
@@ -4975,7 +4990,7 @@ mod gate {
             steps_draft_n == 0,
         );
         let completion = json!({
-            "prompt": prompt, "n_predict": N_PREDICT, "temperature": 0, "return_tokens": true,
+            "prompt": prompt, "n_predict": WIDTH_PREDICT, "temperature": 0, "return_tokens": true,
             "cache_prompt": false,
         });
         let (st, body) = curl(&url("/completion"), Some(&completion), false)?;
@@ -5039,6 +5054,19 @@ mod gate {
             windows > 0
                 && windows == widths.iter().skip(1).sum::<u64>()
                 && (1.0..=4.0).contains(&e),
+        );
+        // PIN(2027-01-02): the answer is `WIDTH_PREDICT` ids, was `N_PREDICT`'s 16, whose text
+        // under a moved plan ran 4 windows and owed no cut; the assertion is the same.
+        let owed = runtime::width::Rule::DEFAULT.min_timings as u64 + 1;
+        println!(
+            "width-cost a cut is owed from window {owed} on: {windows} ran over {} of \
+             {WIDTH_PREDICT} ids (stop_type={stop}), the premise {}",
+            ids.len(),
+            if windows >= owed {
+                "holds"
+            } else {
+                "does not hold"
+            }
         );
         check(
             &mut ok,

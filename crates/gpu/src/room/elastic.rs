@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 pub use ::model::placement::elastic::{ElasticStats, LentRoom};
-use ::model::placement::elastic::{GiveBackRule, fill_allowed, fill_slots};
+use ::model::placement::elastic::{GiveBackRule, fill_allowed, fill_room};
 
 use super::is_out_of_memory;
 use super::kv::{FreedBytes, KvRoomBody};
@@ -266,9 +266,13 @@ pub struct FilledBytes {
     pub layers: usize,
 }
 
-/// Why a settle held when the free bytes above the margin hold no whole quantum past the
-/// keep: the common case of a card that is full enough, which a quiet boundary does not print.
+/// Why a settle held when the free bytes above the margin hold no quantum past the keep, or not
+/// the pages one more slot on every layer takes: the common case of a card that is full enough,
+/// which a quiet boundary does not print.
 pub const HELD_NO_QUANTUM: &str = "the free bytes above the margin hold no quantum past the keep";
+
+/// Why a settle held when some layer has no slot left to restore.
+const HELD_NONE_WITHDRAWN: &str = "some layer holds no withdrawn slot";
 
 /// One move of the tenant, reported to the caller for its record line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -452,11 +456,13 @@ pub fn free_for_card<B: ElasticBody>(
 /// (after the warm-up, and at a quiet residency boundary): with `free` card
 /// bytes and a `margin` to keep, a card below the margin gives the shortfall
 /// back (`site` names the settle) and a card above it fills the withdrawn
-/// slots the room past the margin and the keep allows
-/// (`placement::elastic::fill_slots`), the fill held for the boundaries
-/// after a give-back (`fill_allowed`), on the body's own boundary clock
+/// slots the room past the margin and the keep allows: all of that room
+/// (`placement::elastic::fill_room`) is the machine's to count in slots, which
+/// it backs in whole pages. The fill is held for the boundaries after a
+/// give-back (`fill_allowed`), on the body's own boundary clock
 /// ([`ElasticStats::boundary`]). The move, or why none ran, goes to `report`
-/// and the counters; the card counts as read ([`ElasticStats::settled`]).
+/// and the counters, a fill that restored no slot as [`Elastic::Held`]; the
+/// card counts as read ([`ElasticStats::settled`]).
 ///
 /// # Errors
 ///
@@ -496,20 +502,26 @@ pub fn settle_to_margin<B: ElasticBody>(
         });
         return Ok(());
     }
-    let slots = fill_slots(free, margin, layers, slot_bytes, usize::MAX);
-    if slots == 0 {
+    let room = fill_room(free, margin, layers, slot_bytes);
+    let why = match (room, body.withdrawn_slots()) {
+        (0, _) => Some(HELD_NO_QUANTUM),
+        (_, 0) => Some(HELD_NONE_WITHDRAWN),
+        _ => None,
+    };
+    if let Some(why) = why {
         report(Elastic::Held {
             site,
-            why: HELD_NO_QUANTUM.to_owned(),
+            why: why.to_owned(),
         });
         return Ok(());
     }
-    let room = (slots as u64).saturating_mul(layers.saturating_mul(slot_bytes));
     match body.fill_expert_bytes(room) {
+        Ok(filled) if filled.slots == 0 => report(Elastic::Held {
+            site,
+            why: HELD_NO_QUANTUM.to_owned(),
+        }),
         Ok(filled) => {
-            if filled.slots > 0 {
-                body.elastic_stats().filled(filled.bytes);
-            }
+            body.elastic_stats().filled(filled.bytes);
             report(Elastic::Fill {
                 site,
                 boundary: stats.boundary,
@@ -685,6 +697,9 @@ mod tests {
         withdrawn: usize,
         /// Slots a fill restores a layer (0: the room holds none), and whether it is refused.
         fills: usize,
+        /// What the pages of the first 1, 2, … slots on every layer take, for a fill that counts
+        /// its slots by them (`fills` unread); empty: a slot takes what the room is.
+        pages: Vec<u64>,
         fill_refused: bool,
         /// Fills the driver still refuses for memory.
         fill_ooms: usize,
@@ -749,10 +764,16 @@ mod tests {
                 self.fill_ooms -= 1;
                 return Err(driver_oom());
             }
-            let slots = self.fills.min(self.withdrawn);
+            let (slots, bytes) = if self.pages.is_empty() {
+                (self.fills.min(self.withdrawn), room)
+            } else {
+                let fit = self.pages.iter().take(self.withdrawn);
+                fit.take_while(|&&b| b <= room)
+                    .fold((0, 0), |(k, _), &b| (k + 1, b))
+            };
             self.withdrawn -= slots;
             Ok(FilledBytes {
-                bytes: room,
+                bytes,
                 slots,
                 layers: 3,
             })
@@ -797,6 +818,7 @@ mod tests {
             quantum: Some((3, 100)),
             withdrawn: 4,
             fills: 1,
+            pages: Vec::new(),
             fill_refused: false,
             fill_ooms: 0,
             seeded: 0,
@@ -829,6 +851,51 @@ mod tests {
             .expect("the hold");
         assert!(held.calls.is_empty());
         assert!(matches!(seen.last(), Some(Elastic::Held { .. })));
+    }
+
+    /// A settle offers the machine every byte past the margin and the keep, since a slot takes
+    /// whole pages and can pass a quantum, and a fill that restored nothing is held, not a fill.
+    /// The numbers are one real load's: 48 layers of a 3,993,600-byte widest slot, the card's
+    /// free bytes after its warm-up, and the pages of the first two slots past a plan of 5,091
+    /// experts.
+    ///
+    /// FAIL-first: a room cut down to whole quanta (`.mutants/servered-settle-in-quanta.patch`)
+    /// asks 191,692,800 bytes and fills nothing; a fill of no slot reported as one
+    /// (`.mutants/servered-empty-fill.patch`) is an [`Elastic::Fill`] in the second part.
+    #[test]
+    fn a_settle_offers_all_its_room_and_a_fill_of_nothing_is_held() {
+        let (free, margin) = (1_698_693_120, 1 << 30);
+        let run = |pages: [u64; 2], withdrawn: usize| {
+            let mut b = body(true);
+            b.quantum = Some((48, 3_993_600));
+            (b.pages, b.withdrawn) = (pages.to_vec(), withdrawn);
+            let mut seen = Vec::new();
+            settle_to_margin(&mut b, "warm", free, margin, |e| seen.push(e)).expect("a settle");
+            (b, seen)
+        };
+        let (b, seen) = run([207_618_048, 304_087_040], 10);
+        assert_eq!(b.calls, ["fill 241565696"]);
+        assert!(matches!(
+            seen.as_slice(),
+            [Elastic::Fill { filled, .. }] if (filled.slots, filled.bytes) == (1, 207_618_048)
+        ));
+        assert_eq!((b.stats.fills, b.stats.fill_bytes), (1, 207_618_048));
+        assert_eq!(b.withdrawn, 9);
+
+        let (b, seen) = run([304_087_040, 331_350_016], 10);
+        assert!(matches!(
+            seen.as_slice(),
+            [Elastic::Held { why, .. }] if why == HELD_NO_QUANTUM
+        ));
+        assert_eq!((b.stats.fills, b.stats.fill_bytes), (0, 0));
+
+        let (b, seen) = run([207_618_048, 304_087_040], 0);
+        assert!(b.calls.is_empty());
+        assert!(matches!(
+            seen.as_slice(),
+            [Elastic::Held { why, .. }] if why == HELD_NONE_WITHDRAWN
+        ));
+        assert_eq!(b.stats.fills, 0);
     }
 
     /// A reset's give-back restores at the boundary the demotion was made at (the rule's hold
