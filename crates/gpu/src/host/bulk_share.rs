@@ -26,6 +26,12 @@
 //! a layer's chunk down only once the host has summed the same chunk of the layer before, so a
 //! buffer has one layer's rows at a time. A chunk that comes down on one still in use is refused by
 //! name.
+//!
+//! **Rows out of a borrowed room.** A family may cut the rows it sends down out of the card's expert
+//! slots ([`super::bulk::BulkHost::open`]). A call that succeeds has waited for every one of them
+//! ([`BulkShare::split`]); one that fails leaves some on their way, and the slots' way back waits for
+//! those, since a share has host rows only once its lane knows the stream they come down on
+//! ([`BulkShare::fit`]).
 
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
@@ -103,16 +109,17 @@ pub struct BulkShare {
 
 impl BulkShare {
     /// One share of `shape` that takes every layer of a pass, split at `prices` (whose `expert_b`
-    /// a layer's own bytes replace), with the host rows of `chunks` chunks of `rows` rows.
-    /// Load-time only. Refused by name: a size of zero.
+    /// a layer's own bytes replace), with the host rows of `chunks` chunks of `rows` rows, its copies
+    /// through `lane`. Load-time only. Refused by name: a size of zero.
     pub fn new(
         gpu: &Gpu,
+        lane: &mut BulkLane,
         shape: ShareShape,
         prices: Constants,
         (rows, chunks): (usize, usize),
     ) -> Result<BulkShare, GpuError> {
         let [mut share] = BulkShare::over(gpu, shape, prices)?;
-        BulkShare::fit(std::slice::from_mut(&mut share), gpu, rows, chunks)?;
+        BulkShare::fit(std::slice::from_mut(&mut share), (gpu, lane), rows, chunks)?;
         Ok(share)
     }
 
@@ -178,11 +185,12 @@ impl BulkShare {
 
     /// The host rows of passes of up to `chunks` chunks of `rows` rows for `shares`, one alone or a
     /// whole pair, pinned memory alone: nothing where they hold as many. The ones they held go
-    /// first, so it is between passes only, and an error leaves the shares without any. Refused by
-    /// name: a size of zero, no share.
+    /// first, so it is between passes only, and an error leaves the shares without any. `lane`, which
+    /// their layers' copies go through, learns the stream the rows come down on
+    /// ([`BulkLane::beside`]). Refused by name: a size of zero, no share.
     pub fn fit(
         shares: &mut [BulkShare],
-        gpu: &Gpu,
+        (gpu, lane): (&Gpu, &mut BulkLane),
         rows: usize,
         chunks: usize,
     ) -> Result<(), GpuError> {
@@ -194,6 +202,7 @@ impl BulkShare {
         }
         let first =
             (shares.first()).ok_or_else(|| GpuError::state("BulkShare::fit", "a share to fit"))?;
+        lane.beside(&first.rows.down)?;
         let held = (first.rows.rows, first.rows.chunks.len());
         if held.0 >= rows && held.1 >= chunks {
             return Ok(());
@@ -246,8 +255,9 @@ impl BulkShare {
         std::mem::take(&mut self.stats)
     }
 
-    /// Forget a layer a failed call left open. Its rows still on their way are written over behind
-    /// it, on the one stream both shares' rows come down on.
+    /// Forget a layer a failed call left open. Nothing here waits for its rows still on their way: on
+    /// the host the next ones are written over them in order, on the one stream both shares' rows come
+    /// down on, and a room they come out of goes back behind them ([`BulkLane::beside`]).
     pub fn abandon(&mut self) {
         self.open = 0;
         self.rows.free(self.half);
@@ -498,6 +508,22 @@ impl BulkShare {
         let mut rows = self.rows.chunk(c, WHAT)?;
         rows.sums
             .upload_range(stream, of.start * n, hsum, 0, of.len() * n)
+    }
+}
+
+/// What a test of a failed call's rows looks at.
+#[cfg(test)]
+impl BulkShare {
+    /// The stream the rows come down on.
+    pub(super) fn down(&self) -> &Arc<CudaStream> {
+        &self.rows.down
+    }
+
+    /// The activations that came down for chunk `c`, once the stream has run dry.
+    pub(super) fn came_down(&self, c: usize) -> Result<Vec<f32>, GpuError> {
+        self.rows.down.synchronize()?;
+        let rows = self.rows.chunk(c, "BulkShare::came_down")?;
+        Ok(rows.x.as_slice().to_vec())
     }
 }
 

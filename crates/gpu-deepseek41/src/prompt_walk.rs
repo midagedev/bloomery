@@ -696,7 +696,7 @@ impl BatchBufs {
             })
             .collect::<Result<_, _>>()?;
         bulk.share = Some(Shared {
-            share: BulkShare::new(gpu, size, arm.prices, (rows, unions))?,
+            share: (bulk.layers).share(gpu, size, arm.prices, (rows, unions))?,
             arm,
             unions,
             picks,

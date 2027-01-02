@@ -14,10 +14,13 @@
 //!
 //! **What keeps a mapping from going under the card's work** is one record: a call uses the range
 //! from [`Lease::begin`] to [`Lease::rest`], and no mapping changes meanwhile. The caller rests it
-//! once the copies back into the pages have landed, which wait for every launch over the range, so
-//! nothing here waits for the card. A stack's release has a second wait of its own: the residency
-//! machine drains its copies, behind every launch before them, ahead of any page it frees
-//! ([`super::StackRoom::release_from`]'s contract).
+//! once the copies back into the pages have landed. Those wait for everything the call had the card
+//! do in the range, whatever the call came to: its launches, and its copies between the range and the
+//! host, which run on streams of their own and which a call that failed leaves on their way
+//! ([`crate::host::bulk::BulkHost::give_back`]). So nothing here waits for the card. A stack's release
+//! has a second wait of its own: the residency machine drains its copies, behind every launch before
+//! them, ahead of any page it frees ([`super::StackRoom::release_from`]'s contract). That one does not
+//! reach the copies to and from the host.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -116,12 +119,10 @@ impl Alias {
         out
     }
 
-    /// `places` empty, and how many of them held a page. No work runs over them. An error is the
-    /// driver's, by its call's name: the place it stopped at and the ones behind it keep their pages,
-    /// and the hold on their memory.
-    fn clear(&mut self, places: impl IntoIterator<Item = usize>) -> Result<usize, GpuError> {
+    /// `places` empty. No work runs over them. An error is the driver's, by its call's name: the place
+    /// it stopped at and the ones behind it keep their pages, and the hold on their memory.
+    fn clear(&mut self, places: impl IntoIterator<Item = usize>) -> Result<(), GpuError> {
         self.ctx.bind_to_thread()?;
-        let mut cleared = 0;
         for place in places {
             let Some(at) = self.places.get_mut(place) else {
                 continue;
@@ -130,10 +131,9 @@ impl Alias {
                 map.unmap()?;
                 self.of.remove(&memory.handle());
                 *at = None;
-                cleared += 1;
             }
         }
-        Ok(cleared)
+        Ok(())
     }
 
     /// The places of `run` that hold no page, as runs of neighbours.
@@ -276,8 +276,9 @@ impl Lease {
         Ok(span)
     }
 
-    /// The call is done with the range: every launch over it has run, and every copy into its pages has
-    /// landed. From here on mappings change with no wait for the card.
+    /// The call is done with the range: every launch over it and every copy out of it or into it has run,
+    /// on whichever stream, and every copy into its pages has landed. From here on mappings change with no
+    /// wait for the card.
     pub(crate) fn rest(&self) {
         self.held().used = false;
     }
@@ -294,9 +295,11 @@ impl Lease {
         let places: Vec<usize> = (handles.iter())
             .filter_map(|h| l.map.of.get(h).copied())
             .collect();
+        let lay = l.map.of.len();
         let cleared = l.map.clear(places);
-        l.gone += l.or_stuck(cleared)?;
-        Ok(())
+        // The places emptied ahead of one the driver did not unmap are gone too.
+        l.gone += lay - l.map.of.len();
+        l.or_stuck(cleared)
     }
 
     /// The places [`Lease::give_up`] emptied since the last reading.
@@ -384,9 +387,11 @@ mod tests {
     }
 
     /// The driver refuses to unmap the last of a stack's four pages from the range: the release that
-    /// asked for the two topmost ones is refused with the call's name and frees neither, and no call
-    /// borrows the range again, though every page a smaller one needs is there. Once the driver unmaps
-    /// it, the same release frees both. FAIL-first: an unmapping whose failure is printed and no more.
+    /// asked for the two topmost ones is refused with the call's name and frees neither. The one that
+    /// left the range is counted and the range holds the other's memory, and no call borrows the range
+    /// again, though every page a smaller one needs is there. Once the driver unmaps it, the same release
+    /// frees both. FAIL-first: an unmapping whose failure is printed and no more, one whose place lets go
+    /// of the memory ahead of the driver, and a count that an error skips.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_a_page_that_does_not_unmap_is_not_freed_and_the_span_not_lent_again() {
@@ -397,10 +402,12 @@ mod tests {
         let (buf, room) =
             StackRoom::new(Arc::clone(&stream), words, "the tests' stack").expect("a room");
         let memory = room.tail_memory(0, 4 * page).expect("four pages");
-        let freed = || memory.iter().skip(2).all(|m| Arc::strong_count(m) == 1);
+        // Who holds the two topmost pages' memory: this test, the stack, the range.
+        let holds = || [2, 3].map(|i| Arc::strong_count(&memory[i]));
         let lease = Arc::new(Lease::new(Alias::new(&stream, 4).expect("a range")));
         assert_eq!(lease.hold(0, &memory).expect("four places"), 4);
         room.lend(&lease);
+        assert_eq!(holds(), [3, 3]);
         let plant = |bytes: usize| {
             let mut l = lease.held();
             let (map, _) = l.map.places[3].as_mut().expect("the last page's mapping");
@@ -415,7 +422,8 @@ mod tests {
             .to_string();
         assert!(refused.contains("cuMemUnmap"), "{refused}");
         assert_eq!(room.backed().expect("backed"), 4 * page, "nothing freed");
-        assert!(!freed(), "the range keeps the page's memory");
+        assert_eq!(holds(), [2, 3], "the range keeps the stuck page's alone");
+        assert_eq!(lease.take_gone(), 1, "the page ahead of it left");
         assert!(lease.stands(0..2), "the other pages stand");
         // SAFETY: refused.
         let lent = unsafe { lease.begin(0..2) };
@@ -425,7 +433,8 @@ mod tests {
 
         assert_eq!(plant(whole), page / 2);
         let bytes = room.release_from(2 * page).expect("the driver unmaps it");
-        assert_eq!((bytes, freed()), (2 * page as u64, true));
+        assert_eq!((bytes, holds()), (2 * page as u64, [1, 1]));
+        assert_eq!(lease.take_gone(), 1, "the page that was stuck");
         // SAFETY: refused.
         assert!(unsafe { lease.begin(0..2) }.is_err(), "for good");
         stream.synchronize().expect("the room's work finished");

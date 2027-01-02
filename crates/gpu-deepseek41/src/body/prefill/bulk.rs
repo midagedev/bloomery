@@ -1049,19 +1049,11 @@ impl Bulk {
     }
 
     /// The part of the host's half of a pass of size `at` beside the union's
-    /// ([`Body::bulk_host`]): the shares' rows, the engram rows' room, and the
-    /// lane where no call made it.
+    /// ([`Body::bulk_host`]): the lane where no call made it, the shares' rows,
+    /// and the engram rows' room. The lane knows the streams of the host's half,
+    /// which copy between the pass's room and the host ([`BulkLane::beside`]).
     fn ready(&mut self, gpu: &Gpu, at: usize) -> Result<(), GpuError> {
         let t0 = Instant::now();
-        let (rows, chunks) = bulk_chunks(self.sizes[at].rows);
-        BulkShare::fit(&mut self.shares, gpu, rows, chunks)?;
-        let tokens = self.sizes[at].lens.sets * T_MAX;
-        if let Some(rows) = &self.site_rows
-            && self.row_stage.as_ref().is_none_or(|s| s.tokens() < tokens)
-        {
-            self.row_stage = None;
-            self.row_stage = Some(RowStage::new(gpu, rows, tokens)?);
-        }
         self.room = match std::mem::replace(&mut self.room, Room::Gone) {
             Room::Waiting(loan) => {
                 let lane = lane_over(gpu, &self.source, self.first + self.tails.len())?;
@@ -1069,6 +1061,17 @@ impl Bulk {
             }
             r => r,
         };
+        let lane = self.room.span()?.lane();
+        lane.beside(&self.host.up)?;
+        let (rows, chunks) = bulk_chunks(self.sizes[at].rows);
+        BulkShare::fit(&mut self.shares, (gpu, lane), rows, chunks)?;
+        let tokens = self.sizes[at].lens.sets * T_MAX;
+        if let Some(rows) = &self.site_rows
+            && self.row_stage.as_ref().is_none_or(|s| s.tokens() < tokens)
+        {
+            self.row_stage = None;
+            self.row_stage = Some(RowStage::new(gpu, rows, tokens)?);
+        }
         self.host_made.pin(self.sizes[at].host);
         self.loans.ready_us += micros(t0);
         Ok(())

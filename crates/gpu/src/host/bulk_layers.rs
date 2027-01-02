@@ -33,12 +33,13 @@ use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, sys};
 use runtime::span::tail_room;
+use runtime::xsplit::Constants;
 
 use super::bulk::{
     BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, LoanStep, Ring, Rooms,
     Segment,
 };
-use super::bulk_share::{BulkShare, Copier};
+use super::bulk_share::{BulkShare, Copier, ShareShape};
 use super::place_rows::PlaceRows;
 use super::slots::{HOST, Slot, SlotMap};
 use super::swap::{SwapMachine, SwapSource};
@@ -450,6 +451,19 @@ impl BulkLayers {
             begin_lands: false,
             cfg,
         }))
+    }
+
+    /// A share of these layers with the host ([`BulkLayers::split`]): [`BulkShare::new`] over their lane.
+    /// Load-time only.
+    pub fn share(
+        &mut self,
+        gpu: &Gpu,
+        shape: ShareShape,
+        prices: Constants,
+        (rows, chunks): (usize, usize),
+    ) -> Result<BulkShare, GpuError> {
+        let lane = self.room.lane_mut();
+        BulkShare::new(gpu, lane, shape, prices, (rows, chunks))
     }
 
     /// Bytes a call's segments borrow of the card's experts.

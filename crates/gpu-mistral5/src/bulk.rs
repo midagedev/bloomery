@@ -403,7 +403,7 @@ impl Bulk {
             blocks,
             BulkCfg::default(),
         )?;
-        let host = BulkHost::new(gpu.context(), lane, loan)?;
+        let mut host = BulkHost::new(gpu.context(), lane, loan)?;
         let share = ShareShape {
             hidden: body.prog.latent(),
             used: N_USED,
@@ -434,6 +434,7 @@ impl Bulk {
                 .collect::<Result<Vec<_>, _>>()?,
             share: BulkShare::new(
                 gpu,
+                &mut host.lane,
                 share,
                 share_prices(expert, 2 * widths.latent * widths.expert_ff),
                 (limits.chunk_rows, widest.chunks()),
