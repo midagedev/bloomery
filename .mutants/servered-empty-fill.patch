@@ -1,0 +1,11 @@
+--- a/crates/gpu/src/room/elastic.rs
++++ b/crates/gpu/src/room/elastic.rs
+@@ -516,7 +516,7 @@
+         return Ok(());
+     }
+     match body.fill_expert_bytes(room) {
+-        Ok(filled) if filled.slots == 0 => report(Elastic::Held {
++        Ok(filled) if filled.slots == 0 && filled.bytes > 0 => report(Elastic::Held {
+             site,
+             why: HELD_NO_PAGES.to_owned(),
+         }),

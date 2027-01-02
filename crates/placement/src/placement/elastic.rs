@@ -1,9 +1,8 @@
-//! The elastic expert tenant's arithmetic, pure: how many withdrawn slots a
-//! layer may fill from the card's free bytes, and whether a fill may run at
-//! this boundary. The residency machine (`bloomery_gpu::host::swap`) gives
+//! The elastic expert tenant's arithmetic, pure: the bytes a fill may take of
+//! the card's free ones, and whether a fill may run at this boundary. The residency machine (`bloomery_gpu::host::swap`) gives
 //! slots back when a later allocation does not fit and fills them again when
-//! the card has room; this module decides the counts, nothing here touches a
-//! device.
+//! the card has room, and counts the slots that fit in the bytes this module
+//! offers. Nothing here touches a device.
 //!
 //! A quantum is one slot on every layer the machine holds stacks of: the
 //! smallest give-back, and the unit a fill is counted in. A fill never takes
@@ -169,19 +168,21 @@ pub fn quantum(layers: u64, slot_bytes: u64) -> u64 {
     layers.saturating_mul(slot_bytes)
 }
 
-/// The slots a layer may fill now: the largest `k ≤ withdrawn` whose
-/// `k` quanta fit in `free − margin − FILL_KEEP_QUANTA × quantum`; 0 when
-/// nothing fits, when the margin is not met, or when a quantum is 0 (no layer
-/// or no stack bytes: the machine fills nothing and says so).
+/// The bytes a fill may take now: every byte of `free` past the margin and a
+/// keep of [`FILL_KEEP_QUANTA`] quanta; 0 when nothing is past them, or when a
+/// quantum is 0 (no layer or no stack bytes: there is nothing to fill). Bytes,
+/// not slots: a slot is backed in whole pages, so what it takes depends on
+/// where each layer's stacks end inside a page and can pass a quantum. The
+/// machine that holds the pages counts the slots, and a room cut down to whole
+/// quanta can hide from it a slot the card has the room for.
 #[must_use]
-pub fn fill_slots(free: u64, margin: u64, layers: u64, slot_bytes: u64, withdrawn: usize) -> usize {
+pub fn fill_room(free: u64, margin: u64, layers: u64, slot_bytes: u64) -> u64 {
     let q = quantum(layers, slot_bytes);
     if q == 0 {
         return 0;
     }
     let keep = margin.saturating_add(FILL_KEEP_QUANTA.saturating_mul(q));
-    let room = free.saturating_sub(keep);
-    usize::try_from(room / q).map_or(withdrawn, |k| k.min(withdrawn))
+    free.saturating_sub(keep)
 }
 
 /// The bytes a K/V fit takes off the experts before it backs its pages: 0
@@ -483,27 +484,43 @@ mod tests {
     }
 
     /// The fill keeps the margin and two quanta: with 10 quanta of free bytes
-    /// above a margin, 8 slots fill, never 9.
+    /// above a margin, it may take 8, never 9.
     ///
-    /// FAIL-first: a `fill_slots` that forgets `FILL_KEEP_QUANTA` returns 10 and the
-    /// first assertion goes red; one that forgets the margin returns 9 on the second.
+    /// FAIL-first: a `fill_room` that forgets `FILL_KEEP_QUANTA` returns 10 quanta and the
+    /// first assertion goes red; one that forgets the margin returns 3,200 on the second.
     #[test]
     fn a_fill_keeps_the_margin_and_two_quanta() {
         let (layers, slot) = (4, 100);
         let q = quantum(layers, slot);
         assert_eq!(q, 400);
-        assert_eq!(fill_slots(1_000 + 10 * q, 1_000, layers, slot, 64), 8);
-        assert_eq!(fill_slots(10 * q, 1_000, layers, slot, 64), 5);
-        assert_eq!(fill_slots(1_000 + 3 * q, 1_000, layers, slot, 64), 1);
-        assert_eq!(fill_slots(1_000 + 2 * q, 1_000, layers, slot, 64), 0);
+        assert_eq!(fill_room(1_000 + 10 * q, 1_000, layers, slot), 8 * q);
+        assert_eq!(fill_room(10 * q, 1_000, layers, slot), 2_200);
+        assert_eq!(fill_room(1_000 + 2 * q + 1, 1_000, layers, slot), 1);
+        assert_eq!(fill_room(1_000 + 2 * q, 1_000, layers, slot), 0);
+        assert_eq!(fill_room(900, 1_000, layers, slot), 0);
     }
 
-    /// A fill never passes the slots withdrawn, and a zero quantum fills nothing.
+    /// The room a fill is offered is all of it, not the whole quanta in it: a card whose free
+    /// bytes leave 241,565,696 past the margin and the keep holds the 207,618,048 bytes of
+    /// pages one more slot takes on 48 layers that end where a plan of 5,091 experts ends
+    /// them, more than the 191,692,800 of the one quantum in that room.
+    ///
+    /// FAIL-first (`.mutants/servered-room-in-quanta.patch`): a room cut down to whole quanta
+    /// is 191,692,800 and holds no slot.
     #[test]
-    fn a_fill_is_bounded_by_the_withdrawn_slots_and_a_zero_quantum() {
-        assert_eq!(fill_slots(u64::MAX, 0, 4, 100, 3), 3);
-        assert_eq!(fill_slots(u64::MAX, 0, 0, 100, 3), 0);
-        assert_eq!(fill_slots(u64::MAX, 0, 4, 0, 3), 0);
+    fn a_fills_room_is_not_cut_down_to_whole_quanta() {
+        let (layers, slot) = (48, 3_993_600);
+        let room = fill_room(1_698_693_120, 1 << 30, layers, slot);
+        assert_eq!((quantum(layers, slot), room), (191_692_800, 241_565_696));
+        assert!(room >= 207_618_048);
+    }
+
+    /// A zero quantum fills nothing, and a quantum past 64 bits leaves no room.
+    #[test]
+    fn a_zero_quantum_and_one_past_64_bits_fill_nothing() {
+        assert_eq!(fill_room(u64::MAX, 0, 0, 100), 0);
+        assert_eq!(fill_room(u64::MAX, 0, 4, 0), 0);
+        assert_eq!(fill_room(u64::MAX, 0, 1 << 40, 1 << 40), 0);
     }
 
     /// The reclaimable bytes are the assumed terms and the headroom past the

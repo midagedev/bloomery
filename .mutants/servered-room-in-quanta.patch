@@ -1,0 +1,11 @@
+--- a/crates/placement/src/placement/elastic.rs
++++ b/crates/placement/src/placement/elastic.rs
+@@ -183,7 +183,7 @@
+         return 0;
+     }
+     let keep = margin.saturating_add(FILL_KEEP_QUANTA.saturating_mul(q));
+-    free.saturating_sub(keep)
++    free.saturating_sub(keep) / q * q
+ }
+ 
+ /// The bytes a K/V fit takes off the experts before it backs its pages: 0
