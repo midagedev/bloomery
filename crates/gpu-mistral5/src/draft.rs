@@ -752,11 +752,14 @@ impl Body {
         let mut w = source.load(stream, &prefix)?;
         let qkv = [names::ATTN_Q, names::ATTN_K, names::ATTN_V].map(|s| nb(b, s));
         let refs: Vec<&str> = qkv.iter().map(String::as_str).collect();
-        let mut joins = Joins::default();
-        joins.join(stream, &mut w, &refs, attn_qkv(b))?;
         let kw = [names::INDEXER_K, names::INDEXER_W].map(|s| nb(b, s));
-        let refs: Vec<&str> = kw.iter().map(String::as_str).collect();
-        joins.join(stream, &mut w, &refs, indexer_kw(b))?;
+        let kw_refs: Vec<&str> = kw.iter().map(String::as_str).collect();
+        let joins = w.derived(stream, |stream, w| {
+            let mut joins = Joins::default();
+            joins.join(stream, w, &refs, attn_qkv(b))?;
+            joins.join(stream, w, &kw_refs, indexer_kw(b))?;
+            Ok(joins)
+        })?;
         let host = |name: &str| -> Result<Vec<f32>, GpuError> {
             to_host(stream, w.f32_buf(WHAT, &nb(b, name))?)
         };

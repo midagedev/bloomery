@@ -599,9 +599,15 @@ impl GpuModel<Body> {
         let n_layers = Hparams::read(&file)
             .map_err(|e| GpuError::plan(WHAT, e))?
             .n_layer;
-        GpuModel::load_blocks(gpu, &file, ctx, 0..n_layers, true, |gpu, w| {
-            Body::load(gpu, &file, w, ctx, Open::Whole)
-        })
+        GpuModel::load_blocks(
+            gpu,
+            &file,
+            ctx,
+            0..n_layers,
+            true,
+            |_, _| Ok(()),
+            |gpu, w, ()| Body::load(gpu, &file, w, ctx, Open::Whole),
+        )
     }
 
     /// Card `card` of `plan` resident: the weights the plan puts on the card

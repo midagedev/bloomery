@@ -978,22 +978,22 @@ impl<B: ChainBody> GpuModel<B> {
 
     /// Blocks `layers` of the one-shard `file` resident on `gpu`: every
     /// tensor of that range plus the globals in its kernels' device format
-    /// ([`Weights::load`]), then `body` over them — the constructor's own
-    /// derived weights filed into the set, and the body with its caches, its
-    /// m = 1 arena and its step module — and, when `head`, the output head
-    /// over those same weights, normalizing with the epsilon the body read.
+    /// ([`Weights::load`]), then what `derive` makes of them, the body `body`
+    /// builds over them and, when `head`, the output head
+    /// ([`GpuModel::load_over`]).
     /// The geometry checks run before anything is uploaded: a cache of 0
     /// rows, a range outside the file, a file of several shards (a model of
     /// several shards loads by its placement plan, [`GpuModel::load_placed`]).
     /// Public because an architecture crate's whole-card body opens through
     /// it, as the in-crate ones do.
-    pub fn load_blocks(
+    pub fn load_blocks<D>(
         gpu: Gpu,
         file: &Split,
         ctx_max: usize,
         layers: Range<usize>,
         head: bool,
-        body: impl FnOnce(&Gpu, &mut Weights) -> Result<B, GpuError>,
+        derive: impl FnOnce(&CudaStream, &mut Weights) -> Result<D, GpuError>,
+        body: impl FnOnce(&Gpu, &Weights, D) -> Result<B, GpuError>,
     ) -> Result<GpuModel<B>, GpuError> {
         GpuModel::load_blocks_from(
             gpu,
@@ -1002,6 +1002,7 @@ impl<B: ChainBody> GpuModel<B> {
             ctx_max,
             layers,
             head,
+            derive,
             body,
         )
     }
@@ -1012,14 +1013,19 @@ impl<B: ChainBody> GpuModel<B> {
     /// format the whole-fit verdict sizes) and in its type's own where `card` gives none. A folder
     /// loads the whole model, every layer and the head: a part of its layers, and a head tied to
     /// the token embedding (which its part load does not alias), are refused by name.
-    pub(crate) fn load_blocks_from(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the card, the file and where its card bytes come from, the context, the layers, the head and the load's two parts (rust-quality R8)"
+    )]
+    pub(crate) fn load_blocks_from<D>(
         gpu: Gpu,
         file: &Split,
         (bytes, card): (CardBytes<'_>, CardOf<'_>),
         ctx_max: usize,
         layers: Range<usize>,
         head: bool,
-        body: impl FnOnce(&Gpu, &mut Weights) -> Result<B, GpuError>,
+        derive: impl FnOnce(&CudaStream, &mut Weights) -> Result<D, GpuError>,
+        body: impl FnOnce(&Gpu, &Weights, D) -> Result<B, GpuError>,
     ) -> Result<GpuModel<B>, GpuError> {
         let what = "GpuModel::load_blocks";
         if ctx_max == 0 {
@@ -1033,20 +1039,41 @@ impl<B: ChainBody> GpuModel<B> {
             ));
         }
         one_shard(file, what)?;
-        let mut weights = match bytes {
+        let weights = match bytes {
             CardBytes::File => Weights::load_as(gpu.stream(), file, layers, true, card)?,
             CardBytes::Parts(parts) => {
                 refuse_partial_folder(file, &layers, n_layers, head)?;
                 parts.load_whole(gpu.stream(), card)?
             }
         };
+        GpuModel::load_over((gpu, weights), ctx_max, head, derive, body)
+    }
+
+    /// The load of a whole model on one card after the upload of its `weights`, by whatever reader:
+    /// the weights `derive` makes of them, with the wait for those it replaced
+    /// ([`Weights::derived`]), so the body's free-room readings count none of them unless that wait
+    /// runs out of its bound; the body `body` builds over the set and what `derive` handed on — its
+    /// caches, its m = 1 arena and its step module; and, when `head`, the output head over the same
+    /// weights, normalizing as the body says. A refusal of card memory that no site named is named by its part, as a placed load's is
+    /// ([`GpuModel::load_placed`]).
+    pub fn load_over<D>(
+        (gpu, mut weights): (Gpu, Weights),
+        ctx_max: usize,
+        head: bool,
+        derive: impl FnOnce(&CudaStream, &mut Weights) -> Result<D, GpuError>,
+        body: impl FnOnce(&Gpu, &Weights, D) -> Result<B, GpuError>,
+    ) -> Result<GpuModel<B>, GpuError> {
         load_progress::step(Step::Kv);
-        let body = body(&gpu, &mut weights)?;
-        let head = if head {
-            Some(Head::of(&gpu, &weights, body.head_eps(), body.head_norm())?)
-        } else {
-            None
-        };
+        let (body, head) = load_parts(
+            "GpuModel::load_over",
+            &mut weights,
+            |w| w.derived(gpu.stream(), derive),
+            |w, made| body(&gpu, w, made),
+            |w, body: &B| {
+                head.then(|| Head::of(&gpu, w, body.head_eps(), body.head_norm()))
+                    .transpose()
+            },
+        )?;
         Ok(GpuModel::new(Resident {
             gpu,
             weights,
@@ -1096,7 +1123,8 @@ impl<B: ChainBody> GpuModel<B> {
         let (p, residency) =
             placed_pre(&file, bytes, plan, card, host, (&[], 0), &[], None, derive)?;
         let t_body = Instant::now();
-        let body = body(&p.gpu, file, &p.weights, residency).map_err(body_oom)?;
+        let body = body(&p.gpu, file, &p.weights, residency)
+            .map_err(|e| LoadPart::Body.oom(LOAD_PLACED, e))?;
         placed_done(p, body, t_body.elapsed())
     }
 
@@ -1282,7 +1310,8 @@ impl<B: ChainBody> GpuModel<B> {
                 )
             }
         };
-        let body = body(&p.gpu, &file, &p.weights, set, glue).map_err(body_oom)?;
+        let body = body(&p.gpu, &file, &p.weights, set, glue)
+            .map_err(|e| LoadPart::Body.oom(LOAD_PLACED, e))?;
         placed_done(p, body, t_body.elapsed())
     }
 
@@ -3527,8 +3556,11 @@ fn placed_pre(
         };
         let upload = t.elapsed();
         let t = Instant::now();
-        derive(gpu.stream(), file, layers.clone(), &mut weights)
-            .map_err(|e| crate::room::elastic::load_oom(what, "a derived weight", e))?;
+        weights
+            .derived(gpu.stream(), |stream, w| {
+                derive(stream, file, layers.clone(), w)
+            })
+            .map_err(|e| LoadPart::Derived.oom(what, e))?;
         Ok((gpu, weights, [context, upload, t.elapsed()], read))
     };
     let (card_side, host_side, host_set) = if extra.is_empty() && !in_order {
@@ -3756,10 +3788,41 @@ fn stage_rows(what: &'static str, plan: &Plan<'_>, card: usize) -> Result<u64, G
 /// The entry point a placed load's errors name.
 const LOAD_PLACED: &str = "GpuModel::load_placed";
 
-/// A body's construction error on a placed load, with a refusal of card memory that no site named
-/// under the body's name.
-fn body_oom(e: GpuError) -> GpuError {
-    crate::room::elastic::load_oom(LOAD_PLACED, "the body's caches, scratch and graphs", e)
+/// A part of a load after its upload: what a refusal of memory that no site named is named by.
+#[derive(Clone, Copy, Debug)]
+enum LoadPart {
+    Derived,
+    Body,
+    Head,
+}
+
+impl LoadPart {
+    /// This part's error `e` in the load `what`, by the part's name where it is memory running out
+    /// with no buffer named ([`crate::room::elastic::load_oom`]).
+    fn oom(self, what: &'static str, e: GpuError) -> GpuError {
+        let part = match self {
+            LoadPart::Derived => "a derived weight",
+            LoadPart::Body => "the body's caches, scratch and graphs",
+            LoadPart::Head => "the output head",
+        };
+        crate::room::elastic::load_oom(what, part, e)
+    }
+}
+
+/// The parts of the load `what` over its uploaded weights `w`, in order, each part's refusal of
+/// memory under its name ([`LoadPart`]): what `derive` makes of the weights, the body over them,
+/// and the head over the same weights.
+fn load_parts<D, B, H>(
+    what: &'static str,
+    w: &mut Weights,
+    derive: impl FnOnce(&mut Weights) -> Result<D, GpuError>,
+    body: impl FnOnce(&Weights, D) -> Result<B, GpuError>,
+    head: impl FnOnce(&Weights, &B) -> Result<H, GpuError>,
+) -> Result<(B, H), GpuError> {
+    let made = derive(w).map_err(|e| LoadPart::Derived.oom(what, e))?;
+    let body = body(w, made).map_err(|e| LoadPart::Body.oom(what, e))?;
+    let head = head(w, &body).map_err(|e| LoadPart::Head.oom(what, e))?;
+    Ok((body, head))
 }
 
 /// The placed load after its body, which took `built`: the output head the
@@ -3784,7 +3847,7 @@ fn placed_done<B: ChainBody>(
     let head = match head {
         HeadSite::Card => Some(
             Head::of(&gpu, &weights, body.head_eps(), body.head_norm())
-                .map_err(|e| crate::room::elastic::load_oom(LOAD_PLACED, "the output head", e))?,
+                .map_err(|e| LoadPart::Head.oom(LOAD_PLACED, e))?,
         ),
         HeadSite::Elsewhere => None,
         // The plan reads the head on the host and this load ends the pipeline: a body that hands
@@ -4454,7 +4517,7 @@ impl<B: Instrumented> Engine for GpuModel<B> {
 mod tests {
     use super::{
         ChainBody, FirstUse, GpuModel, NoHost, PoisonWhy, Resident, Rollback, SlotFault, SlotSet,
-        Unmade, beside, refuse_partial_folder, refuse_reserve_past, refuse_tier_cols,
+        Unmade, beside, load_parts, refuse_partial_folder, refuse_reserve_past, refuse_tier_cols,
         sidecar_unread_note, try_card_room, with_card_room,
     };
     use crate::head::Head;
@@ -4734,6 +4797,41 @@ mod tests {
         let e = model.grow(1).expect_err("a poisoned model");
         assert!(!matches!(e, GpuError::SlotRoom { .. }), "{e}");
         assert!(model.body.grown.is_empty(), "the body is asked nothing");
+    }
+
+    /// A load's parts run in order, each on what the one before made, and a refusal of memory that
+    /// no site named says its part's name, whichever part it ends; any other error is as it was.
+    ///
+    /// FAIL-first: a part without its `oom` in `load_parts` says the driver's code alone.
+    #[test]
+    fn a_loads_refusal_names_the_part_that_ran_out() {
+        let full = || {
+            GpuError::from(cuda_core::DriverError(
+                cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY,
+            ))
+        };
+        let run = |at: usize, e: &dyn Fn() -> GpuError| {
+            let part = |i: usize, made: usize| if at == i { Err(e()) } else { Ok(made + i) };
+            load_parts(
+                "test",
+                &mut Weights::empty(),
+                |_| part(1, 0),
+                |_, derived| part(2, derived),
+                |_, body| part(3, *body),
+            )
+        };
+        assert_eq!(run(0, &full).expect("the load"), (3, 6));
+        for (at, part) in [
+            (1, "a derived weight"),
+            (2, "the body's caches, scratch and graphs"),
+            (3, "the output head"),
+        ] {
+            let e = run(at, &full).expect_err("no memory");
+            assert!(crate::is_card_oom(&e), "{e}");
+            assert!(e.to_string().contains(&format!(" for {part}: ")), "{e}");
+            let e = run(at, &|| GpuError::state("test", "a shape")).expect_err("another");
+            assert!(matches!(e, GpuError::State { .. }), "{e}");
+        }
     }
 
     /// A capture the card has no room for ends no call: the call and those after it go on with none
@@ -5030,6 +5128,26 @@ mod tests {
         .expect_err("original OOM stands");
         assert!(matches!(e, GpuError::Driver { .. }), "{e}");
         assert_eq!(t.asks, [("heads", 64)]);
+
+        // The host's memory running out gives no expert back: the error stands, no full card.
+        let mut t = ElasticToy {
+            has_machine: true,
+            fail_free: false,
+            asks: Vec::new(),
+        };
+        let e = try_card_room(&mut t, "test", "best", 64, |_| -> Result<(), _> {
+            Err(crate::room::elastic::no_pinned(
+                "cuMemAllocHost (the best logits)",
+                4096,
+                cuda_core::DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY),
+            ))
+        })
+        .expect_err("the host's refusal");
+        assert!(t.asks.is_empty(), "the machine is not asked: {:?}", t.asks);
+        let Unmade::Failed(e) = e else {
+            panic!("the card is not full: {e:?}");
+        };
+        assert!(e.to_string().contains("page-locked host memory"), "{e}");
 
         // 4. Machine refusal is named alongside the original OOM.
         let mut t = ElasticToy {

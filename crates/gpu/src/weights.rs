@@ -459,9 +459,8 @@ pub struct Weights {
     /// The table the plan leaves on the host for the card to read in place ([`HostTable`]): its
     /// weight is a view of it, so it too drops after the map.
     table: Option<HostTable>,
-    /// Device bytes of the weights this set dropped since it last waited for their frees
-    /// ([`Weights::owe`]): the most the card may still hold of them.
-    owed: usize,
+    /// The weights this set dropped since it last waited for their frees.
+    owed: Owed,
 }
 
 /// Device bytes of replaced weights a set leaves to cuda-core's retirement thread before it waits
@@ -471,9 +470,60 @@ pub struct Weights {
 /// parts of every rewrite the thread is behind on, up to all of them, and no plan term counts those.
 /// With the wait the card holds at most this much, the parts being rewritten and what is made of
 /// them: what the plan keeps for the caches, the scratch and its margin, which a load allocates
-/// after its rewrites or not at all, has room for it. Under it nothing is waited for, so a set of
-/// small joins pays no wait.
+/// after its rewrites or not at all, has room for it. Under it the rewrites go on, and the load waits
+/// once, after the last of them ([`Weights::derived`]): what it makes next, and the free bytes it
+/// reads to size that, have the card without them, or beside at most this much where that wait runs
+/// out of its bound.
 pub(crate) const OWED: usize = 64 << 20;
+
+/// The weights a set dropped and has not waited for: their device bytes, the most the card may still
+/// hold of them, and the name of the last, which a wait that runs out of its bound names.
+#[derive(Default)]
+struct Owed {
+    bytes: usize,
+    last: String,
+}
+
+impl Owed {
+    /// Count `bytes` of weights just dropped, the last of them `name`, and past [`OWED`] owed `wait`
+    /// for all.
+    fn add(
+        &mut self,
+        name: &str,
+        bytes: usize,
+        wait: impl FnOnce() -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        if bytes > 0 {
+            self.bytes = self.bytes.saturating_add(bytes);
+            name.clone_into(&mut self.last);
+        }
+        if self.bytes > OWED {
+            self.settle(wait)?;
+        }
+        Ok(())
+    }
+
+    /// `wait` for the frees of what is owed, nothing where nothing is. An error of the wait names the
+    /// last weight dropped, and the bytes stay owed.
+    fn settle(&mut self, wait: impl FnOnce() -> Result<(), GpuError>) -> Result<(), GpuError> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        wait().map_err(|e| e.for_buffer(&self.last))?;
+        self.bytes = 0;
+        Ok(())
+    }
+
+    /// What a load says that goes on with these bytes owed, its last wait ended by `late`, which
+    /// names the last weight dropped.
+    fn goes_on(&self, late: &GpuError) -> String {
+        format!(
+            "weights: the load goes on with up to {} B of the weights it replaced still on the card, \
+             and free room is used as read: {late}",
+            self.bytes
+        )
+    }
+}
 
 /// A card's dense tensors in one allocation ([`DenseSlab`], which the plan counts): each weight it
 /// holds is a view of its place here, which a drop frees nothing of. It is zeroed whole at the
@@ -794,7 +844,7 @@ impl Weights {
             room_stream: None,
             slab: None,
             table: None,
-            owed: 0,
+            owed: Owed::default(),
         }
     }
 }
@@ -1053,28 +1103,74 @@ impl Weights {
     /// Take the weights `names` out of the set and free them, the last step of a rewrite: the
     /// copies that read them have drained. An error is [`Weights::owe`]'s.
     fn free_replaced(&mut self, stream: &CudaStream, names: &[&str]) -> Result<(), GpuError> {
-        let dropped = names
-            .iter()
-            .filter_map(|&name| self.by_name.remove(name))
-            .map(|w| w.resident_bytes())
-            .sum();
-        self.owe(stream, dropped)
+        let (mut last, mut dropped) = ("", 0);
+        for &name in names {
+            if let Some(w) = self.by_name.remove(name) {
+                last = name;
+                dropped += w.resident_bytes();
+            }
+        }
+        self.owe(stream, last, dropped)
     }
 
-    /// Count `dropped` device bytes of weights just dropped, and past [`OWED`] of them wait until
-    /// cuda-core's retirement thread has freed every one.
+    /// Count `bytes` device bytes of weights just dropped, the last of them `name`, and past
+    /// [`OWED`] of them wait until cuda-core's retirement thread has freed every one.
     ///
     /// # Errors
     ///
-    /// [`GpuError::Retirement`] when the thread did not get to them within its bound. The set is
-    /// then between two forms and must not be used, as after any error of a rewrite.
-    fn owe(&mut self, stream: &CudaStream, dropped: usize) -> Result<(), GpuError> {
-        self.owed = self.owed.saturating_add(dropped);
-        if self.owed > OWED {
-            crate::tensor::try_settle_retirements(stream)?;
-            self.owed = 0;
+    /// [`GpuError::Retirement`], naming the weight, when the thread did not get to them within its
+    /// bound. The set is then between two forms and must not be used, as after any error of a rewrite.
+    fn owe(&mut self, stream: &CudaStream, name: &str, bytes: usize) -> Result<(), GpuError> {
+        (self.owed).add(name, bytes, || {
+            crate::tensor::try_settle_retirements(stream)
+        })
+    }
+
+    /// What `derive` makes of this set, a load's rewrites of the weights it uploaded, and then the
+    /// wait for the frees of those they replaced, where any are still owed: what the load allocates
+    /// next, and the card's free bytes it reads to size that, have the card without them. A rewrite
+    /// made outside it leaves the card up to [`OWED`] bytes behind for a moment.
+    ///
+    /// A last wait that runs out of its bound ends no load: no more than [`OWED`] bytes are owed
+    /// then, so the load goes on, the free bytes used as they read. It says so in one line on stderr,
+    /// with the last weight's name and the bytes, which stay owed.
+    ///
+    /// # Errors
+    ///
+    /// `derive`'s, a wait between two of its rewrites among them ([`Weights::owe`]), and any of the
+    /// last wait but [`GpuError::Retirement`].
+    pub fn derived<D>(
+        &mut self,
+        stream: &CudaStream,
+        derive: impl FnOnce(&CudaStream, &mut Weights) -> Result<D, GpuError>,
+    ) -> Result<D, GpuError> {
+        self.derived_then(
+            |w| derive(stream, w),
+            || crate::tensor::try_settle_retirements(stream),
+            |line| eprintln!("{line}"),
+        )
+    }
+
+    /// [`Weights::derived`] with the wait, and what takes its line, arguments.
+    fn derived_then<D>(
+        &mut self,
+        derive: impl FnOnce(&mut Weights) -> Result<D, GpuError>,
+        wait: impl FnOnce() -> Result<(), GpuError>,
+        say: impl FnOnce(String),
+    ) -> Result<D, GpuError> {
+        let made = derive(self)?;
+        match self.owed.settle(wait) {
+            Err(late @ GpuError::Retirement { .. }) => say(self.owed.goes_on(&late)),
+            settled => settled?,
         }
-        Ok(())
+        Ok(made)
+    }
+
+    /// The device bytes of replaced weights this set has not waited for: 0 once a load has handed
+    /// it on ([`Weights::derived`]).
+    #[cfg(test)]
+    pub(crate) fn owed_bytes(&self) -> usize {
+        self.owed.bytes
     }
 
     /// Upload `parts` in the place of the weights held under their names: a load that reads a
@@ -1220,7 +1316,7 @@ impl Weights {
             if let Some(room) = room {
                 self.rooms.insert(half.clone(), Arc::new(room));
                 // The half's plain buffer went with the copy into its room.
-                self.owe(stream, plain)?;
+                self.owe(stream, half, plain)?;
             }
         }
         Ok((gate, up))
@@ -1273,7 +1369,7 @@ impl Weights {
             room_stream: None,
             slab: None,
             table: None,
-            owed: 0,
+            owed: Owed::default(),
         })
     }
 
@@ -3617,9 +3713,9 @@ pub fn q8_0_planes(blocks: &[Q8Block]) -> (Vec<u32>, Vec<u16>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Buffers, DevWeight, HEAD_TENSOR, Homes, OWED, PlaneFormat, Q8Block, TensorPart, UploadRing,
-        Weights, derived_slot_free, file_slot, head_tensor, part_format, part_formats, q8_0_planes,
-        upload_budget, upload_rows, upload_split, upload_whole,
+        Buffers, DevWeight, HEAD_TENSOR, Homes, OWED, Owed, PlaneFormat, Q8Block, TensorPart,
+        UploadRing, Weights, derived_slot_free, file_slot, head_tensor, part_format, part_formats,
+        q8_0_planes, upload_budget, upload_rows, upload_split, upload_whole,
     };
     use cuda_core::DeviceBuffer;
     use gguf::Split;
@@ -3628,17 +3724,176 @@ mod tests {
     use gguf::{GgmlType, TensorInfo};
     use std::collections::BTreeMap;
 
-    /// A load that joins its weights one after another holds at most [`OWED`] device bytes of the
-    /// parts it replaced, however far cuda-core's retirement thread is behind: here the thread
-    /// sleeps a second while six pairs of 20 MiB parts are joined, and the free bytes read after
-    /// each join lack no more than that. Runs alone (`hw_held_`): it waits for the retirement
-    /// thread and reads the card's free bytes.
+    /// A load waits for what its rewrites dropped: past [`OWED`] bytes between two of them, and once
+    /// after the last where anything is still owed, before what is made of the weights is handed
+    /// on. A load that dropped nothing waits for nothing, and a derive that fails is its own error.
     ///
-    /// FAIL-first: a [`Weights::owe`] that does not wait leaves every part on the card, and the
-    /// second join reads 80 MiB missing.
+    /// FAIL-first: a `derived_then` without its `settle` hands on a set that still owes, and the
+    /// first count is 0 waits; a `settle` without its test for 0 waits for a load of no rewrite.
+    #[test]
+    fn a_load_waits_once_after_its_last_rewrite_for_what_it_still_owes() {
+        use std::cell::Cell;
+        let waits = Cell::new(0);
+        let wait = || {
+            waits.set(waits.get() + 1);
+            Ok(())
+        };
+        let quiet = |line: String| panic!("a wait that ran says nothing: {line}");
+        let mut w = Weights::empty();
+        let rewrites = |w: &mut Weights| {
+            w.owed.add("blk.0.attn_q.weight", 4096, wait)?;
+            w.owed.add("blk.0.attn_k.weight", 4096, wait)?;
+            assert_eq!((waits.get(), w.owed.bytes), (0, 8192), "under the bound");
+            Ok("the joints")
+        };
+        let made = w.derived_then(rewrites, wait, quiet).expect("made");
+        assert_eq!(made, "the joints");
+        assert_eq!((waits.get(), w.owed.bytes), (1, 0), "the last settle");
+
+        w.derived_then(|_| Ok(()), wait, quiet).expect("no rewrite");
+        assert_eq!(waits.get(), 1, "nothing owed, nothing waited for");
+
+        let past = |w: &mut Weights| w.owed.add("blk.1.ffn_down.weight", OWED + 1, wait);
+        w.derived_then(past, wait, quiet)
+            .expect("one large rewrite");
+        assert_eq!((waits.get(), w.owed.bytes), (2, 0), "waited for once");
+
+        let fails = |w: &mut Weights| {
+            w.owed.add("blk.2.attn_q.weight", 4096, wait)?;
+            Err::<(), _>(crate::GpuError::state("test", "a shape"))
+        };
+        let e = (w.derived_then(fails, wait, quiet)).expect_err("the derive's");
+        assert!(e.to_string().contains("a shape"), "{e}");
+        assert_eq!(waits.get(), 2, "no wait after a failed derive");
+    }
+
+    /// A wait for the retirement thread that ran out of its bound.
+    fn late() -> crate::GpuError {
+        use std::time::Duration;
+        crate::GpuError::Retirement {
+            name: None,
+            marker: 1,
+            waited: Duration::from_millis(10_010),
+            bound: Duration::from_secs(10),
+            polls: 1_000,
+            held_polls: 0,
+            held_now: 0,
+        }
+    }
+
+    /// A load's last wait that runs out of its bound ends no load: what was made is handed on, one
+    /// line says the last weight's name, the bytes and that free room is used as read, and the bytes
+    /// stay owed, for the set's next wait. Any other error of that wait ends the load, and so does
+    /// every error of a wait past [`OWED`] between two rewrites.
+    ///
+    /// FAIL-first: a `derived_then` that returns every error of the last wait ends the first load
+    /// with a `Retirement`; one that takes every error for a late thread goes on with the second;
+    /// one that forgets the bytes reads 0 owed after the first.
+    #[test]
+    fn a_last_wait_past_its_bound_ends_no_load_and_says_what_is_owed() {
+        let mut w = Weights::empty();
+        let mut said = Vec::new();
+        let rewrite = |w: &mut Weights| {
+            w.owed.add("blk.3.gdp_q.weight", 4096, || Ok(()))?;
+            Ok("the joint")
+        };
+        let made = w.derived_then(rewrite, || Err(late()), |line| said.push(line));
+        assert_eq!(made.expect("the load goes on"), "the joint");
+        assert_eq!(w.owed_bytes(), 4096, "the bytes stay owed");
+        let [line] = &said[..] else {
+            panic!("one line: {said:?}");
+        };
+        for part in [
+            "the load goes on with up to 4096 B of the weights it replaced still on the card",
+            "free room is used as read",
+            "the last blk.3.gdp_q.weight: cuda-core's retirement thread had not run marker 1 of 2",
+        ] {
+            assert!(line.contains(part), "{line}, without {part:?}");
+        }
+        assert!(!line.contains('\n'), "{line}");
+
+        let quiet = |line: String| panic!("no load goes on: {line}");
+        let refused = || Err(crate::GpuError::state("test", "a frees hold"));
+        let e = (w.derived_then(|_| Ok(()), refused, quiet)).expect_err("another error");
+        assert!(matches!(e, crate::GpuError::State { .. }), "{e}");
+        assert_eq!(w.owed_bytes(), 4096, "and they are still owed");
+
+        let past = |w: &mut Weights| w.owed.add("blk.4.gdp_q.weight", OWED, || Err(late()));
+        let last = || panic!("no last wait after a failed derive");
+        let e = (w.derived_then(past, last, quiet)).expect_err("past the bound of the owed");
+        assert!(matches!(e, crate::GpuError::Retirement { .. }), "{e}");
+        assert!(
+            e.to_string().contains("the last blk.4.gdp_q.weight: "),
+            "{e}"
+        );
+    }
+
+    /// A wait for dropped weights that runs out of its bound names the last one that was dropped,
+    /// between two rewrites and after the last, and the bytes stay owed; a wait of no load names
+    /// none.
+    ///
+    /// FAIL-first: a `settle` without its `for_buffer` says no name; a `for_buffer` without its
+    /// `Retirement` arm the same.
+    #[test]
+    fn a_wait_past_its_bound_names_the_last_weight_dropped() {
+        let says = |e: crate::GpuError, name: &str| {
+            let (text, want) = (e.to_string(), format!("the last {name}: cuda-core's"));
+            assert!(text.contains(&want), "{text}");
+            assert!(text.contains("had not run marker 1 of 2 after"), "{text}");
+        };
+        let mut owed = Owed::default();
+        owed.add("blk.3.gdp_q.weight", 4096, || Ok(()))
+            .expect("under");
+        let e = owed.settle(|| Err(late())).expect_err("the last wait");
+        says(e, "blk.3.gdp_q.weight");
+        assert_eq!(owed.bytes, 4096, "still owed");
+        let e = (owed.add("blk.3.gdp_v.weight", OWED, || Err(late()))).expect_err("past the bound");
+        says(e, "blk.3.gdp_v.weight");
+        let bare = late().to_string();
+        assert!(
+            bare.starts_with("settle_retirements: cuda-core's retirement thread"),
+            "{bare}"
+        );
+    }
+
+    /// A load's last rewrite is off the card when what it makes is handed on, however far
+    /// cuda-core's retirement thread is behind: the thread sleeps a second while one pair of 20 MiB
+    /// parts is joined, under [`OWED`], and the free bytes read after lack nothing. Runs alone
+    /// (`hw_held_`): it waits for the retirement thread and reads the card's free bytes.
+    ///
+    /// FAIL-first: [`Weights::derived`] without its last wait reads the parts' 40 MiB missing.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_held_a_load_of_joins_holds_a_bounded_share_of_the_parts_it_freed() {
+    fn hw_held_a_loads_last_rewrite_is_off_the_card_when_it_is_handed_on() {
+        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let (mut w, before) = joins_behind_a_busy_thread(&stream, 1);
+        w.derived(&stream, |stream, w| {
+            let [a, b, joint] = ["a", "b", "joint"].map(|part| test_part(0, part));
+            w.join_rows(stream, &[&a, &b], joint)
+        })
+        .expect("the join");
+        let held = before.saturating_sub(free_bytes());
+        assert_eq!(held, 0, "{held} B are still held beside the joined weights");
+        drop(w);
+        crate::tensor::settle_retirements(&stream);
+    }
+
+    /// The name of part `part` of test join `j`.
+    fn test_part(j: usize, part: &str) -> String {
+        format!("derived.test.{j}.{part}")
+    }
+
+    /// The card's free bytes now.
+    fn free_bytes() -> usize {
+        crate::current_mem_info().expect("the card's free bytes").0
+    }
+
+    /// `joins` pairs of 20 MiB parts resident ([`test_part`]), cuda-core's retirement thread put to
+    /// sleep for a second behind them, and the card's free bytes before it slept.
+    fn joins_behind_a_busy_thread(
+        stream: &cuda_core::CudaStream,
+        joins: usize,
+    ) -> (Weights, usize) {
         use crate::DeviceTensor;
         use std::sync::mpsc;
         use std::time::Duration;
@@ -3652,34 +3907,47 @@ mod tests {
             }
         }
 
-        const JOINS: usize = 6;
         // BF16 rows of 2,048 values, 4 KiB each: 20 MiB a part, a whole number of 2 MiB granules.
         const K: usize = 2048;
         const ROWS: usize = (20 << 20) / (2 * K);
-        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
         let mut w = Weights::empty();
-        let name = |j: usize, part: &str| format!("derived.test.{j}.{part}");
-        for j in 0..JOINS {
+        for j in 0..joins {
             for part in ["a", "b"] {
-                let t = DeviceTensor::<u32>::zeroed(&stream, ROWS, K / 2).expect("a part");
-                w.insert_derived(name(j, part), DevWeight::Bf16 { w: t, k: K })
+                let t = DeviceTensor::<u32>::zeroed(stream, ROWS, K / 2).expect("a part");
+                w.insert_derived(test_part(j, part), DevWeight::Bf16 { w: t, k: K })
                     .expect("a free name");
             }
         }
         stream.synchronize().expect("the parts are zeroed");
-        crate::tensor::settle_retirements(&stream);
-        let free = || crate::current_mem_info().expect("the card's free bytes").0;
-        let before = free();
+        crate::tensor::settle_retirements(stream);
+        let before = free_bytes();
         let (started, busy) = mpsc::channel();
-        cuda_core::completion::retain_until_complete(Busy(started), &stream)
+        cuda_core::completion::retain_until_complete(Busy(started), stream)
             .expect("work for the retirement thread");
         busy.recv_timeout(Duration::from_secs(5))
             .expect("the retirement thread is busy");
+        (w, before)
+    }
+
+    /// A load that joins its weights one after another holds at most [`OWED`] device bytes of the
+    /// parts it replaced, however far cuda-core's retirement thread is behind: here the thread
+    /// sleeps a second while six pairs of 20 MiB parts are joined, and the free bytes read after
+    /// each join lack no more than that. Runs alone (`hw_held_`): it waits for the retirement
+    /// thread and reads the card's free bytes.
+    ///
+    /// FAIL-first: a [`Weights::owe`] that does not wait leaves every part on the card, and the
+    /// second join reads 80 MiB missing.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_load_of_joins_holds_a_bounded_share_of_the_parts_it_freed() {
+        const JOINS: usize = 6;
+        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let (mut w, before) = joins_behind_a_busy_thread(&stream, JOINS);
         for j in 0..JOINS {
-            let (a, b) = (name(j, "a"), name(j, "b"));
-            w.join_rows(&stream, &[&a, &b], name(j, "joint"))
+            let (a, b) = (test_part(j, "a"), test_part(j, "b"));
+            w.join_rows(&stream, &[&a, &b], test_part(j, "joint"))
                 .expect("the join");
-            let held = before.saturating_sub(free());
+            let held = before.saturating_sub(free_bytes());
             assert!(
                 held <= OWED,
                 "after join {j} the card holds {held} B beside the joined weights, over {OWED}"

@@ -155,11 +155,18 @@ impl GpuModel<Body> {
         // The trunk's blocks: the next-token block a file may close with is
         // carried, never loaded.
         let hp = Hparams::read(&file).map_err(|e| GpuError::plan(WHAT, e))?;
-        GpuModel::load_blocks(gpu, &file, ctx, 0..hp.n_trunk, true, |gpu, w| {
-            Body::derive(gpu.stream(), &file, w)?;
-            sel32_words(gpu.stream(), &file, w, &hp)?;
-            Body::load(gpu, &file, w, ctx, Open::Whole { pass_rows })
-        })
+        GpuModel::load_blocks(
+            gpu,
+            &file,
+            ctx,
+            0..hp.n_trunk,
+            true,
+            |stream, w| {
+                Body::derive(stream, &file, w)?;
+                sel32_words(stream, &file, w, &hp)
+            },
+            |gpu, w, ()| Body::load(gpu, &file, w, ctx, Open::Whole { pass_rows }),
+        )
     }
 
     /// Card `card` of `plan` resident: the weights the plan puts on the card

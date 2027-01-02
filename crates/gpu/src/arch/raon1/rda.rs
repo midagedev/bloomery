@@ -61,7 +61,7 @@ const DENSE: &[SiteTy] = &[
 
 /// The joined conv taps of RDA layer `l`'s q, k and v, in the conv's channel
 /// order: the one weight the mixer's conv reads, made at load ([`derive`]).
-fn conv_joined(l: usize) -> String {
+pub(super) fn conv_joined(l: usize) -> String {
     format!("derived.blk.{l}.ssm_conv1d_qkv")
 }
 

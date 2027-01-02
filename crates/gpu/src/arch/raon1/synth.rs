@@ -6,10 +6,15 @@
 
 use super::body::Body;
 use super::rda::tests::{Lcg, f32s, q6k, q8_0, same};
+use super::rda::{self, conv_joined};
 use crate::model::GpuModel;
+use crate::weights::Weights;
 use crate::{Gpu, GpuError};
+use bloomery_levers::HostCfg;
 use gguf::write::{Layout, TensorDecl, Writer};
 use gguf::{GgmlType, Split, Value};
+use model::arch::raon1::place::PlanInputs;
+use model::placement::{PlanLevers, devices, workstation};
 use std::path::PathBuf;
 
 /// Two Q6_K super-blocks a row: the K-quant gemv's even count.
@@ -31,6 +36,11 @@ const STREAMS: usize = 4;
 const VOCAB: usize = 512;
 /// A delta layer with the dense block, a delta layer and a latent layer with the routed one.
 const LAYERS: usize = 3;
+/// The file's delta layers: every one but the last.
+const DELTAS: usize = LAYERS - 1;
+/// The device bytes of the conv weights a load joins and drops: three parts of [`CONV`] f32 taps
+/// over [`INNER`] rows a delta layer.
+const CONV_PARTS: usize = DELTAS * 3 * CONV * INNER * size_of::<f32>();
 const CTX: usize = 128;
 
 /// `n` values of type `ty` as the file holds them: F32 values in `range`, or blocks of random
@@ -173,7 +183,7 @@ fn tensors(out: GgmlType) -> Vec<Spec<String>> {
 }
 
 /// The file's keys: the widths above, delta layers at 0 and 1 and a latent one at 2, the first
-/// layer dense.
+/// layer dense, and the two tokenizer keys a plan's description reads.
 fn keys() -> Vec<(String, Value)> {
     let u = |v: usize| Value::U32(u32::try_from(v).expect("a width"));
     let kv: Vec<Value> = (0..LAYERS)
@@ -184,6 +194,14 @@ fn keys() -> Vec<(String, Value)> {
         (
             gguf::GENERAL_ARCHITECTURE.to_owned(),
             Value::String("raon1".to_owned()),
+        ),
+        (
+            "tokenizer.ggml.pre".to_owned(),
+            Value::String("raon".to_owned()),
+        ),
+        (
+            "tokenizer.chat_template".to_owned(),
+            Value::String("{{ messages }}".to_owned()),
         ),
         k("block_count", u(LAYERS)),
         k("context_length", u(4096)),
@@ -267,6 +285,16 @@ fn open(tag: &str, out: GgmlType) -> Result<GpuModel<Body>, GpuError> {
     m
 }
 
+/// A load's rewrites were made over `w`, the delta layers' conv weights joined, and `w` owes the card
+/// nothing of the [`CONV_PARTS`] bytes they replaced.
+fn owes_nothing(w: &Weights) {
+    for l in 0..DELTAS {
+        assert!(w.get(&conv_joined(l)).is_some(), "layer {l}'s conv weights");
+    }
+    let owed = w.owed_bytes();
+    assert_eq!(owed, 0, "of the {CONV_PARTS} B the load replaced");
+}
+
 /// A prompt of `n` ids of the file's vocabulary.
 fn prompt(n: usize) -> Vec<u32> {
     (0..n).map(|i| ((7 * i + 3) % VOCAB) as u32).collect()
@@ -276,11 +304,17 @@ fn prompt(n: usize) -> Vec<u32> {
 /// arm refuses, loads with the wide arm off, names the layer, and runs a prompt of nine ids and
 /// one past a staging group as the rows pass: the argmax and the last logits row of the steps, by
 /// bits. The same file with Q8_0 there (Raon's) loads with the wide arm on and runs the nine ids
-/// as a wide unit, to finite logits.
+/// as a wide unit, to finite logits. Each load joins its delta layers' conv weights and owes nothing
+/// of the parts once it is open. Runs alone (`hw_held_`): the loads wait for cuda-core's retirement
+/// thread.
+///
+/// FAIL-first: a `GpuModel::load_over` that calls its `derive` without [`Weights::derived`] leaves
+/// the parts owed, [`CONV_PARTS`] bytes.
 #[test]
 #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-fn hw_a_file_the_wide_arm_refuses_runs_every_prompt_as_passes() {
+fn hw_held_a_file_the_wide_arm_refuses_runs_every_prompt_as_passes() {
     let mut m = open("q6k", GgmlType::Q6_K).expect("a file the loader admits");
+    owes_nothing(m.weights());
     let body = m.body("synth").expect("the body");
     assert!(
         !body.wide_ok(),
@@ -307,6 +341,7 @@ fn hw_a_file_the_wide_arm_refuses_runs_every_prompt_as_passes() {
     }
     drop(m);
     let mut m = open("q8", GgmlType::Q8_0).expect("a file of Raon's types");
+    owes_nothing(m.weights());
     let body = m.body("synth").expect("the body");
     assert!(body.wide_ok(), "{:?}", body.wide_off());
     m.reset().expect("a reset");
@@ -316,4 +351,51 @@ fn hw_a_file_the_wide_arm_refuses_runs_every_prompt_as_passes() {
         row.iter().all(|v| v.is_finite()),
         "the wide unit's logits are finite"
     );
+}
+
+/// A placed load hands its body weights that owe the card nothing: the same file planned whole on
+/// device 0, the delta layers' conv weights joined in its `derive`, and the count read where the body
+/// is built. No Raon-1 body loads by a plan, so the load ends there, by the test's own error. Runs
+/// alone (`hw_held_`): the load waits for cuda-core's retirement thread.
+///
+/// FAIL-first: a `placed_pre` that calls its `derive` without [`Weights::derived`] hands the body
+/// weights that owe [`CONV_PARTS`] bytes.
+#[test]
+#[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+fn hw_held_a_placed_load_hands_its_body_weights_that_owe_nothing() {
+    let path = write("placed", GgmlType::Q8_0);
+    let split = Split::open(&path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    let inputs = PlanInputs::describe(&split).expect("the file described");
+    let census = crate::census().expect("the card census");
+    let spec = devices::spec_of_device(census.first().expect("device 0"));
+    let machine = workstation::placed_on(spec, LAYERS, workstation::SCRATCH);
+    let plan = inputs
+        .plan(&machine, CTX as u64, &PlanLevers::default())
+        .expect("a plan of the small file");
+    let host = HostCfg {
+        populate: false,
+        lock: false,
+        card_dontneed: false,
+        r8: false,
+        route_trace: false,
+    };
+    let mut built = false;
+    let e = GpuModel::<Body>::load_placed(
+        split,
+        &plan,
+        0,
+        host,
+        |stream, _, layers, w| {
+            (layers.filter(|&l| l < DELTAS)).try_for_each(|l| rda::derive(stream, w, l))
+        },
+        |_, _, w, _| {
+            owes_nothing(w);
+            built = true;
+            Err(GpuError::state("the placed test", "a body"))
+        },
+    )
+    .err()
+    .expect("the test's own error");
+    let _ = std::fs::remove_file(&path);
+    assert!(built, "the load ended before its body: {e}");
 }
