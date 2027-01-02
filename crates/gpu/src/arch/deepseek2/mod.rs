@@ -32,15 +32,14 @@ pub use model::arch::deepseek2::attn::MlaParams;
 pub use names::derived_name;
 pub use taps::{Block0Taps, LayerTaps};
 
-use crate::head::Head;
 use crate::hybrid::{
     Boundary, BoundaryShape, Chain, HostExperts, HostResidency, Hybrid, HybridConfig, HybridStats,
     HybridWords, Refusal, SlotMap,
 };
 use crate::model::probe::Observer;
 use crate::model::{
-    ChainBody, GpuModel, HostServed, Instrumented, Probed, Resident, StepKernels, StepProbe,
-    block_count, one_shard,
+    ChainBody, GpuModel, HostServed, Instrumented, Probed, StepKernels, StepProbe, block_count,
+    one_shard,
 };
 use crate::tensor::DeviceTensor;
 use crate::weights::{DevWeight, Weights, q8_0_planes};
@@ -329,10 +328,15 @@ impl GpuModel<Body> {
         head: bool,
     ) -> Result<GpuModel<Body>, GpuError> {
         let gpu = Gpu::new()?;
-        GpuModel::load_blocks(gpu, file, ctx_max, layers.clone(), head, |gpu, w| {
-            Body::derive(gpu.stream(), file, layers.clone(), w)?;
-            Body::load(gpu, file, w, layers, ctx_max)
-        })
+        GpuModel::load_blocks(
+            gpu,
+            file,
+            ctx_max,
+            layers.clone(),
+            head,
+            |stream, w| Body::derive(stream, file, layers.clone(), w),
+            |gpu, w, ()| Body::load(gpu, file, w, layers.clone(), ctx_max),
+        )
     }
 
     /// Every block of `file` resident, plus the output head, with each MoE
@@ -350,16 +354,19 @@ impl GpuModel<Body> {
         }
         let n_layers = block_count(&file, what)?;
         let gpu = Gpu::new()?;
-        let mut weights = Body::hybrid_weights(gpu.stream(), &file, 0..n_layers, cfg.n_l)?;
-        let body = Body::load_hybrid(&gpu, file, &mut weights, 0..n_layers, ctx_max, cfg)?;
-        let head = Head::new(&gpu, &weights, body.head_eps())?;
-        Ok(GpuModel::new(Resident {
-            gpu,
-            weights,
-            body,
-            head: Some(head),
+        let weights = Body::hybrid_weights(gpu.stream(), &file, 0..n_layers, cfg.n_l)?;
+        // One `Derived` serves both the derived weights and the host tier's expert plans.
+        let derived = Derived::new(one_shard(&file, what)?)?;
+        GpuModel::load_over(
+            (gpu, weights),
             ctx_max,
-        }))
+            true,
+            |stream, w| {
+                derive_blocks(stream, &derived, 0..n_layers, w)?;
+                Ok(derived)
+            },
+            |gpu, w, derived| Body::load_hybrid(gpu, (file, derived), w, 0..n_layers, ctx_max, cfg),
+        )
     }
 }
 
@@ -418,23 +425,20 @@ impl Body {
         Weights::load_rows(stream, file, &model, &rows, 0)
     }
 
-    /// [`Body::derive`] and [`Body::load`] of a hybrid load in one: the
-    /// derived weights filed into `w`, then the body over them, whose routed
-    /// layers hand experts `[cfg.n_l, n_expert)` to a host tier that keeps
-    /// `file`. One `Derived` serves both the derived weights and the host
-    /// tier's expert plans.
+    /// [`Body::load`] of a hybrid load, over the weights already loaded and
+    /// derived: a body whose routed layers hand experts `[cfg.n_l, n_expert)`
+    /// to a host tier that keeps `file` and takes its expert plans from
+    /// `derived`, what the derived weights were made from.
     fn load_hybrid(
         gpu: &Gpu,
-        file: Split,
-        w: &mut Weights,
+        (file, derived): (Split, Derived),
+        w: &Weights,
         layers: Range<usize>,
         ctx_max: usize,
         cfg: HybridConfig,
     ) -> Result<Body, GpuError> {
         let what = "Body::load_hybrid";
         let gguf = one_shard(&file, what)?;
-        let derived = Derived::new(gguf)?;
-        derive_blocks(gpu.stream(), &derived, layers.clone(), w)?;
         let mut body = Body::assemble(gpu, gguf, w, layers.clone(), ctx_max, Some(cfg.n_l))?;
         let (n_used, n_expert, ff) = body
             .moe

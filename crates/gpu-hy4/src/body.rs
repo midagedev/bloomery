@@ -44,7 +44,7 @@ use bloomery_gpu::kpool::KpoolKernels;
 use bloomery_gpu::latent::{INDEX_HEAD, INDEX_ROW, LatentKernels, POOL};
 use bloomery_gpu::linear::out_gate::{OutGateKernels, OutGateQuantKernels};
 use bloomery_gpu::model::{
-    ChainBody, HostServed, Resident, Rollback, Slots, StepKernels, refuse_reserve_past, stage_run,
+    ChainBody, HostServed, Rollback, Slots, StepKernels, refuse_reserve_past, stage_run,
 };
 use bloomery_gpu::qsa::QsaKernels;
 use bloomery_gpu::rope_table::{Direction, RopeRows, RopeSpec, RopeTable};
@@ -842,15 +842,13 @@ impl Body {
         let weights = Weights::load_where_as(gpu.stream(), &file, |name| !host_side(name), &|t| {
             roles::card_format(&hp, &t.name, t.ty)
         })?;
-        let body = Body::load(&gpu, Arc::new(file), &weights, (&hp, ctx), kv)?;
-        let head = Head::of(&gpu, &weights, body.head_eps(), body.head_norm())?;
-        Ok(GpuModel::new(Resident {
-            gpu,
-            weights,
-            body,
-            head: Some(head),
-            ctx_max: ctx,
-        }))
+        GpuModel::load_over(
+            (gpu, weights),
+            ctx,
+            true,
+            |_, _| Ok(()),
+            |gpu, w, ()| Body::load(gpu, Arc::new(file), w, (&hp, ctx), kv),
+        )
     }
 }
 
