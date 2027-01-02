@@ -78,6 +78,7 @@ When a round ends without merging its speed claim, add its row here in the same 
 | The down over pairs of tiles under 160 columns an expert | The same | 0.74 and 0.83 of the tiles' speed at 32 columns ([`downpair`](cards/downpair.card)) | The tile has less fixed cost to save | — |
 | The gate and up of Q4_K and Q5_K over pairs of tiles | The grouped GEMM's tile entries over many experts, 5090 | 0.71 to 0.86 and 0.79 to 0.99 of the tiles' speed at 32 to 640 columns, in two forms of the step (`gate_gemm --bench-arm gate_up_pair_`) | The cause was not traced | — |
 | The fine tile for the cut rows of the hyper-connections' down past 1,024 columns | Flash-Next, 5090 | A mix takes 24, 19 and 72 us longer at 1,536, 2,107 and 4,096 columns ([`hcdown-tile`](cards/hcdown-tile.card)) | It reads each row again for every 64 columns | — |
+| The delta layers' prompt walk with the state's products in three 8-bit digits, each warp staging a quarter of the next chunk | `gdn_delta_prepared`'s launch, Flash-Next, 5090 | 1,636 us a call of 4,096 rows against 1,458 by BF16 parts; predicted 450 to 640 ([`delta-staged`](cards/delta-staged.card)) | The tensor work fell from 9,984 to 4,096 cycles a chunk and the chunk rose from 16,155 to 17,907: 540 B of spill reloaded behind the next chunk's global loads, byte stores by time that met on two banks, and 3,311 instructions a chunk instead of 2,369 | — (the digits go on in the walk with staging warps) |
 
 ### Host CPU tier and thread pool
 

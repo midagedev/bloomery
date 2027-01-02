@@ -110,12 +110,13 @@
 //!     carry the one-lane rule's; lane 2's stamp one past the call's first
 //!     position raising `delta_stamp` and a NaN value raising `linear_delta`
 //!     with what it reaches non-finite (its column of `o` from its chunk's
-//!     first row on and of lane 2's state) and every other value the clean
-//!     launch's, judged as clause 7; the launcher's refusals of a short
-//!     record buffer, a carry one short and q·k·v rows one short of the call;
-//!     and the four delta launchers' refusals, before launch, of a q·k·v,
-//!     state or carry window (the recovery launcher's of a record window
-//!     too) 4, 8 or 12 bytes past a 16-byte boundary.
+//!     first row on and of lane 2's state, `o` alone where the call leaves that
+//!     chunk incomplete) and every other value the clean launch's, judged as
+//!     clause 7; the launcher's refusals of a short record buffer, a carry one
+//!     short and q·k·v rows one short of the call; and the four delta
+//!     launchers' refusals, before launch, of a q·k·v, state or carry window
+//!     (the recovery launcher's of a record window too) 4, 8 or 12 bytes past a
+//!     16-byte boundary.
 //!
 //! 17. `recovery`: a four-row verify records into a buffer of its own and
 //!     leaves every state lane untouched, and its replay leaves the chosen
@@ -831,7 +832,7 @@ mod gate {
             "gdn_delta_verify",
             "gdn_chunk_prepare",
             "gdn_delta_prepared",
-            "gdn_delta_digits",
+            "gdn_delta_staged",
             "gdn_carry_keep",
             "kda_delta_lanes",
             "kda_conv_prep_sp2",
@@ -864,7 +865,7 @@ mod gate {
         for pass in sp2_fault_clauses(&cx)? {
             tally(pass);
         }
-        for walk in [PromptWalk::Parts, PromptWalk::Digits] {
+        for walk in [PromptWalk::Parts, PromptWalk::Staged] {
             println!("prompt clauses, walk {walk:?} (the engine's: {PROMPT_WALK:?})");
             for pass in prompt_clauses(&Ctx { walk, ..cx })? {
                 tally(pass);
@@ -3582,9 +3583,10 @@ mod gate {
     /// state. By [`PromptWalk::Parts`] each operand the tensor cores take is
     /// three BF16 parts holding all of its f32 bits, so what is left is the
     /// f32 sum order of the chunked form and the tensor cores' truncating
-    /// accumulator. By [`PromptWalk::Digits`] the state's sums are exact and
-    /// what is left is their operands' rounding to three 8-bit digits; the
-    /// readings below are the parts'.
+    /// accumulator. By [`PromptWalk::Staged`] the state's sums are exact and
+    /// what is left is their operands' rounding to three 8-bit digits and the
+    /// digit products of least weight, which the sums leave out; the readings
+    /// below are the parts'.
     // PIN(2026-11-03): measured on the RTX 5090 at 7.2e-7 (16 rows), 5.7e-7
     // (1,000 and 4,096) and 1.1e-6 (4,096, keys near one direction) for `o`
     // and 1.7e-7 to 6.9e-7 for the lane; an RTX 3090 read 1.3× the RTX 5090
@@ -3692,7 +3694,7 @@ mod gate {
         const MOST: usize = 4096;
         const CALLS: usize = 8;
         const ROUNDS: usize = 8;
-        const WALKS: [PromptWalk; 2] = [PromptWalk::Parts, PromptWalk::Digits];
+        const WALKS: [PromptWalk; 2] = [PromptWalk::Parts, PromptWalk::Staged];
         let s = cx.stream();
         let unl = cx.gpu.unlabelled_sink();
         println!(
@@ -3784,7 +3786,7 @@ mod gate {
                 );
             }
             println!(
-                "walk bench m={m}: parts - digits {:.1} us a call, x_call {:.3}",
+                "walk bench m={m}: parts - staged {:.1} us a call, x_call {:.3}",
                 mean[0] - mean[1],
                 mean[0] / mean[1]
             );
@@ -3998,35 +4000,48 @@ mod gate {
 
         // Lane 2's stamp one past the call's position, then a NaN value of
         // head 5, column 70, token 37 (chunk 2, rows 32 on): what the word
-        // names and what the value reaches.
+        // names and what the value reaches; the same value in a call of 40,
+        // which leaves chunk 2 out of the state, so only `o` shows it.
         let m = 80;
         let t = st.slice(0, m);
-        let (clean, _) = cx.delta_lanes(unl, &t, (&lanes, &stamps), prompt(m), m)?;
         let (h_nan, c_nan, t_nan) = (5usize, 70usize, 37usize);
         let mut bad_v = t.slice(0, m);
         bad_v.qkv[t_nan * ch + 2 * K1_SHAPE.n_k * HEAD + h_nan * HEAD + c_nan] = f32::NAN;
         let mut stale = stamps;
         stale[c] = p0 + 1;
-        let o_hit: Vec<usize> = (t_nan / 16 * 16..m)
-            .map(|r| (r * nv + h_nan) * HEAD + c_nan)
-            .collect();
+        let o_hit = |m: usize| -> Vec<usize> {
+            (t_nan / 16 * 16..m)
+                .map(|r| (r * nv + h_nan) * HEAD + c_nan)
+                .collect()
+        };
         let s_hit: Vec<usize> = (0..HEAD)
             .map(|i| c * len + (h_nan * HEAD + c_nan) * HEAD + i)
             .collect();
-        for (layer, what, plant) in [
+        for (layer, what, plant, m) in [
             (
                 38usize,
                 "prompt stamp of lane 2 one past the call's position",
                 FaultSite::DeltaStamp,
+                m,
             ),
-            (39, "prompt NaN value", FaultSite::LinearDelta),
+            (39, "prompt NaN value", FaultSite::LinearDelta, m),
+            (
+                39,
+                "prompt NaN value in a chunk the call leaves incomplete",
+                FaultSite::LinearDelta,
+                40,
+            ),
         ] {
+            let (t, bad_v) = (t.slice(0, m), bad_v.slice(0, m));
+            let (clean, _) = cx.delta_lanes(unl, &t, (&lanes, &stamps), prompt(m), m)?;
             let sink = cx.gpu.layer_sink(layer)?;
             let before = cx.gpu.fault()?;
             let (input, stamp, hit) = if plant == FaultSite::DeltaStamp {
                 (&t, &stale, vec![vec![], vec![]])
             } else {
-                (&bad_v, &stamps, vec![o_hit.clone(), s_hit.clone()])
+                let whole = m >= (t_nan / 16 + 1) * 16;
+                let s_hit = if whole { s_hit.clone() } else { vec![] };
+                (&bad_v, &stamps, vec![o_hit(m), s_hit])
             };
             let (bad, _) = cx.delta_lanes(sink, input, (&lanes, stamp), prompt(m), m)?;
             let word = cx.gpu.take_fault()?;

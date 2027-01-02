@@ -1001,9 +1001,9 @@ prof-gpu-p8:
 bench-gpu-kernels *ARGS:
     ./tools/box.sh '{{precheck}} && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_p8 --bin gate_gemm && bash tools/ref/time-gate.sh gate_p8 --bench-kernels && bash tools/ref/time-gate.sh gate_gemm --bench-kernels {{ARGS}}'
 
-# The two walks of a Gated DeltaNet prompt (`gate_linear --bench-walks`): the BF16 parts' and the 8-bit digits' time a call over 4,096,
+# The two walks of a Gated DeltaNet prompt (`gate_linear --bench-walks`): the BF16 parts' and the staging warps' time a call over 4,096,
 # 2,048 and 60 rows at Qwen3.8-Flash-Next's shape, in turn, then each one's distance from an f64 scan, under the lease and the card
-# BLOOMERY_LEASE_CARD names (docs/cards/delta-digits.card). Lead-only on the box.
+# BLOOMERY_LEASE_CARD names (docs/cards/delta-staged.card). Lead-only on the box.
 bench-gpu-delta-walks:
     ./tools/box.sh '{{precheck}} && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_linear && bash tools/ref/time-gate.sh gate_linear --bench-walks'
 

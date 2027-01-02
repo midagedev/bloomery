@@ -117,9 +117,10 @@
 //! non-finite `v` reaches its column of `o` from its chunk's first row on
 //! (the tensor cores' `0·∞`) and that column of the state.
 //!
-//! The second launch has a twin, `gdn_delta_digits` ([`super::delta_digits`]):
-//! the same walk over the same records with the state's products in 8-bit
-//! digits. [`PROMPT_WALK`] picks one; both are held to the same clauses.
+//! The second launch has a twin, `gdn_delta_staged` ([`super::delta_staged`]):
+//! the same walk over the same records, half its warps staging the chunk
+//! ahead and the state's products in 8-bit digits. [`PROMPT_WALK`] picks one;
+//! both are held to the same clauses.
 //!
 //! Carry. A token's bits do not depend on the calls a prompt is cut into: a
 //! prompt's chunks start at the multiples of
@@ -144,7 +145,7 @@
 //! call after any other writer of the lane starts a chunk of its own. The
 //! carry moves with the lane wherever a state is copied.
 
-use super::delta_digits::digit_kernels;
+use super::delta_staged::{STAGED_BLOCK, staged_kernels};
 use super::delta_verify::{DeltaVerifyArgs, DeltaVerifyKernels};
 use super::{
     BLOCK, CARRY_HEAD, CARRY_ROWS, CHUNK_ROWS as CHUNK, DECAY_HEAD, DECAY_KEY, HEAD, KHeadMap,
@@ -572,7 +573,7 @@ impl CallRows {
 
     /// Key head `kh` of row `r`.
     #[inline(always)]
-    fn key(self, r: usize, kh: usize) -> u64 {
+    pub(super) fn key(self, r: usize, kh: usize) -> u64 {
         self.kv_row(r) + 4 * (kh * HEAD) as u64
     }
 
@@ -585,7 +586,7 @@ impl CallRows {
     /// Query head `kh` of row `r >= lead`: a carried row keeps no query, its
     /// output written by the call that carried it.
     #[inline(always)]
-    fn query(self, r: usize, kh: usize) -> u64 {
+    pub(super) fn query(self, r: usize, kh: usize) -> u64 {
         self.qkv + 4 * ((r - self.lead) * self.ch + kh * HEAD) as u64
     }
 }
@@ -636,7 +637,8 @@ pub(super) const PLANES: usize = 3;
 /// The products' terms `(A's part, B's part)` of three-part operands, the
 /// smallest first: the four of order `2⁻¹⁶`, the two cross terms, then the
 /// high parts. The three terms below `2⁻¹⁶` are left out.
-const SPLIT_TERMS: [(usize, usize); 6] = [(1, 1), (2, 0), (0, 2), (1, 0), (0, 1), (0, 0)];
+pub(super) const SPLIT_TERMS: [(usize, usize); 6] =
+    [(1, 1), (2, 0), (0, 2), (1, 0), (0, 1), (0, 0)];
 
 /// Part `plane` of two F32 operands as a BF16 pair: part 0 rounds them to
 /// BF16, each later part the remainder the parts before it leave (each
@@ -727,11 +729,7 @@ unsafe fn frag_mma(a: [u32; 4], b: *const u32, c: [f32; 4]) -> [f32; 4] {
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(super) unsafe fn split_mma(
-    a: [[u32; 4]; PLANES],
-    b: [*const u32; PLANES],
-    c: [f32; 4],
-) -> [f32; 4] {
+unsafe fn split_mma(a: [[u32; 4]; PLANES], b: [*const u32; PLANES], c: [f32; 4]) -> [f32; 4] {
     let mut low = [0.0; 4];
     for i in 0usize..SPLIT_TERMS.len() - 1 {
         cuda_device::thread::__unroll_config::<0>();
@@ -763,7 +761,7 @@ pub(super) unsafe fn split_mma(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(super) unsafe fn chunk_qk_regs(
+unsafe fn chunk_qk_regs(
     rows: CallRows,
     (start, count): (usize, usize),
     kh: usize,
@@ -2348,9 +2346,9 @@ pub(crate) struct DeltaSeqsArgs<'a, 's> {
 pub enum PromptWalk {
     /// `gdn_delta_prepared`: every product in BF16 parts.
     Parts,
-    /// `gdn_delta_digits` ([`super::delta_digits`]): the state's products in
-    /// 8-bit digits.
-    Digits,
+    /// `gdn_delta_staged` ([`super::delta_staged`]): half the warps stage the
+    /// chunk ahead, and the state's products run in 8-bit digits.
+    Staged,
 }
 
 /// The walk [`DeltaKernels::enqueue_delta_prompt`] takes. A lane and a carry
@@ -2360,7 +2358,7 @@ pub const PROMPT_WALK: PromptWalk = PromptWalk::Parts;
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.
 pub struct DeltaKernels {
     module: delta_kernels::LoadedModule,
-    digits: digit_kernels::LoadedModule,
+    staged: staged_kernels::LoadedModule,
     verify: DeltaVerifyKernels,
 }
 
@@ -2370,12 +2368,12 @@ impl DeltaKernels {
         // SAFETY: this package owns the embedded device bundle produced for
         // the module above; the launcher checks its launch contract.
         let module = unsafe { crate::shared_module!(delta_kernels, ctx)? };
-        // SAFETY: as above, for `delta_digits`' module.
-        let digits = unsafe { crate::shared_module!(digit_kernels, ctx)? };
+        // SAFETY: as above, for `delta_staged`'s module.
+        let staged = unsafe { crate::shared_module!(staged_kernels, ctx)? };
         let verify = DeltaVerifyKernels::load(ctx)?;
         Ok(DeltaKernels {
             module,
-            digits,
+            staged,
             verify,
         })
     }
@@ -3478,21 +3476,22 @@ impl DeltaKernels {
             stream, &prep, qkv, beta, decay, carry, pos, nk, nv, map, rows, count, fault, work,
         )?;
         let grid = launch_u32(WHAT, "walk grid", shape.n_v * (HEAD / PREPARED_COLUMNS))?;
-        let cfg = LaunchConfig1D::new(grid, BLOCK, 0);
         let lane_at = launch_u32(WHAT, "lane_at", lane_at)?;
         let lanes = launch_u32(WHAT, "lanes", lanes)?;
         let keep = u32::from(keep);
         match walk {
             PromptWalk::Parts => {
+                let cfg = LaunchConfig1D::new(grid, BLOCK, 0);
                 let prep = self.module.prepare_gdn_delta_prepared(cfg)?;
                 self.module.gdn_delta_prepared(
                     stream, &prep, qkv, carry, work, lane, lane_at, lanes, nk, nv, map, rows,
                     count, keep, pos, fault, o, state, stamp,
                 )?;
             }
-            PromptWalk::Digits => {
-                let prep = self.digits.prepare_gdn_delta_digits(cfg)?;
-                self.digits.gdn_delta_digits(
+            PromptWalk::Staged => {
+                let cfg = LaunchConfig1D::new(grid, STAGED_BLOCK, 0);
+                let prep = self.staged.prepare_gdn_delta_staged(cfg)?;
+                self.staged.gdn_delta_staged(
                     stream, &prep, qkv, carry, work, lane, lane_at, lanes, nk, nv, map, rows,
                     count, keep, pos, fault, o, state, stamp,
                 )?;

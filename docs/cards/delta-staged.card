@@ -1,0 +1,21 @@
+# A Gated DeltaNet prompt's state walks the chunks in order, one launch a call: gdn_delta_prepared, 471 ms of a 38,972-id prompt of Qwen3.8-Flash-Next
+# (RTX 5090, nsys; 1,371 us of the 1,458 a call of 4,096 rows takes, 257 chunks of 16). A walk of the same rows with the state's products in 8-bit digits, each warp staging its own
+#   share of the next chunk, read 1,636 us a call: 540 B of spill reloaded behind the next chunk's global loads, and byte stores by time that met on two banks.
+# The cause [ncu, cycles a chunk a warp]: 16,155 by parts, 17,907 by digits, where the tensor cores' own work is 9,984 and 4,096. A simulation of a chunk as its instructions' issue, latencies
+#   and shared units reads 16,142 and 16,976 for the two kernels' own code with one set of constants (two of them, the reload's and the global load's latency, read off the digits' waits).
+# [derived] this walk (gdn_delta_staged) by the same simulation: 4,093 to 5,532 cycles a chunk over schedules with 200 to 20 instructions to choose from, 5,810 with half again the issue. Its tensor
+#   work is 3,584: 96 k32 int8 products a chunk for Skt and Sqt, 80 for the update, 24 k16 BF16 ones for u and o. Four warps of a block stage the next chunk in about 1,600 cycles beside that.
+# The prompt [derived]: 300 to 350 ms less of 471 at 38,972 ids.
+# The values: an emulation of the kernel's body on a host, 256 threads a block, reads 7.0e-7 for o and 6.3e-7 for the state over 512 rows of keys near one direction. Band 2e-6.
+# The run: 3 row counts, 2 walks, 9 rounds of 8 calls: under 1 s of card time; the f64 scans and the uploads, under a minute.
+kind: profile
+question: does the walk with staging warps take under half of today's walk?
+term: `parts - staged` in `walk bench m=4096`, RTX 5090 (just bench-gpu-delta-walks): the two walks' difference, the call's other two launches being the same
+unit: us
+predict: 870..1070
+condition: time-gate.sh holds the lease for the whole run, the witness blocks show no other compute process, and both walks run in turn in every round on the same rows
+decide-in: with every `walk error` line in its band, gate-gpu-linear green for both walks and gate-ptx-spill's row at 0/0, PROMPT_WALK becomes Staged, and the families' gates that read a
+  delta layer's prompt run once on it
+decide-below: 490 or more (1.5 times) still goes in by the same rule; the spill row first, then ncu on the walk for the longest waits against the simulation's; under 490 the walk is
+  removed and docs/perf-tried.md gets its numbers
+decide-above: read the `walk error` lines and the fault word before the time: a walk that skips work is faster too; then as inside the band
