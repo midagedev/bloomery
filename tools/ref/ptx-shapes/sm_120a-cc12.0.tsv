@@ -43,8 +43,8 @@ generate_ds41 flash_latent_mma_win 0 0
 # PIN(2026-11-18): flash_latent_mma_win_stage, the staged form of flash_latent_mma_win above: the same measurement and values.
 generate_ds41 flash_latent_mma_win_stage 0 0
 # PIN(2027-01-02): gdn_delta_prepared removed; every prompt's walk is gdn_delta_staged.
-# PIN(2027-01-02): gdn_delta_staged (crates/gpu/src/linear/delta_staged.rs), the prompt form's walk with its staging warps: unmeasured on this arch/capability; strict 0/0 pins until a scan reads it, not a measured no-spill claim.
-generate_ds41 gdn_delta_staged 0 0
+# PIN(2027-01-02): gdn_delta_staged (crates/gpu/src/linear/delta_staged.rs), a new entry, 72 B spill and 40 B JIT local: its first scan (gate-ptx-spill on an RTX 5090, ptxas 13.3.73). Before the sums rounded to nearest it read 64 and 32, a 32 B frame whose reloads are about 12 of the chunk loop's 3,400 instructions. The call is timed with them: 740 us at 4,096 rows where the form without a spill took 1,454.
+generate_ds41 gdn_delta_staged 72 40
 generate_ds41 gemm_act_from_q3 0 0
 # PIN(2026-11-23): gemm_iq2s spill 24 -> 72 B, JIT local 8 -> 16 B: the llc `--nvptx-short-ptr` of the cuda-oxide pin move (#1661) alone moves it: the stage replay without it returns the old spill, the frontend and opt stages change nothing (pinspill round; ptxas 13.3.73 sm_120a, RTX 5090 driver 615.71.09, a plain jit_local provisional for 595.99.02). pp A/B: none (no whole-card model on the A/B runs this kernel's pass; the effect is not measured) (pinab round).
 generate_ds41 gemm_iq2s 72 16

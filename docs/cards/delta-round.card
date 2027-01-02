@@ -19,3 +19,5 @@ condition: time-gate.sh holds the lease for the whole run and the witness blocks
 decide-in: the arithmetic stays if lab-gpu-delta-scan reads o and the state under 2e-6 in all three layers and gate-gpu-linear is green
 decide-below: as inside the band; the walk was not bound by its instructions, so the two dropped products are worth pricing on the card
 decide-above: to 781 as inside the band; past it, ncu on gdn_delta_staged for a spill or the digits' chain first, then the walk without the shift-and-add against it
+# RESULT [RTX 5090, leased, 2027-01-02]: 740.3 us at 4,096 rows (739.3..741.2), 376.9 at 2,048: inside the band. lab-gpu-delta-scan, Qwen3.6-35B-A3B Q4_K_M, 4,096 prose rows,
+#   layers 0 / 20 / 38: o 2.5e-7 / 7.6e-7 / 1.74e-6, state 4.1e-7 / 4.3e-7 / 4.2e-7, under 2e-6 each (before the change 1.1e-6 / 2.3e-6 / 5.1e-6 and 1.4e-6 / 2.9e-6 / 3.7e-6).
