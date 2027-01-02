@@ -6533,9 +6533,12 @@ mod gate {
         Ok((run, units, writes))
     }
 
+    /// The ids of [`pass_planes`]' prompt: one unit, and no whole number of 128-row tiles.
+    const PLANE_IDS: u32 = 3_001;
+
     /// (pw) What the prompt's long units read of the file's low-bit dense matrices under each
     /// named `BLOOMERY_PASS_WEIGHTS`, on loads whose every layer keeps its host leg and so every row
-    /// of its units. `file` holds no planes. Under each of `named`, on D3K's prefill:
+    /// of its units. `file` holds no planes. Under each of `named`, on a prompt of [`PLANE_IDS`]:
     /// - the load holds the planes of the plan's list (`PlanInputs::prompt_twin_slots`);
     /// - a unit of 127 rows writes none and is `file`'s, bit for bit;
     /// - a walk of one unit writes each matrix once, and the same rows as two units
@@ -6606,8 +6609,10 @@ mod gate {
             .plan_reading(open_split()?, read)?;
             Ok(planned.open()?.model)
         };
-        let prefill = prefill_of(D3K)?;
-        let short = prefill.get(..127).ok_or("D3K's prefill of 127 ids")?;
+        // The clause holds the words against `file` on one prompt and reads no oracle, so its ids are
+        // made here: a variant needs no reference set of its own to run it.
+        let prefill: Vec<u32> = (0..PLANE_IDS).map(|i| (i * 7_919 + 13) % 200_003).collect();
+        let short = prefill.get(..127).ok_or("a prompt of 127 ids")?;
         let mut m = open(PassWeights::File)?;
         let held = m.body(WHAT)?.prompt_planes();
         let (file, ..) = planes_walk(&mut m, &prefill, SplitWalk::Off)?;
