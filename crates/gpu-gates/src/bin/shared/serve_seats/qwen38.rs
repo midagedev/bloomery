@@ -2015,12 +2015,12 @@ fn card_free(gpu: &Gpu, terms: ElasticTerms) -> Result<u64, GateError> {
 }
 
 /// One move of a settle as its record. A settle at a quiet boundary says nothing when the card
-/// is simply full enough ([`bloomery_gpu::HELD_NO_QUANTUM`]); every other hold, refusal and move
+/// is simply full enough ([`bloomery_gpu::HELD_NO_QUANTUM`], [`bloomery_gpu::HELD_NO_PAGES`]); every other hold, refusal and move
 /// is printed at any site.
 fn print_move(e: &bloomery_gpu::Elastic) {
     if let bloomery_gpu::Elastic::Held { site, why } = e
         && *site != "warm"
-        && why == bloomery_gpu::HELD_NO_QUANTUM
+        && (why == bloomery_gpu::HELD_NO_QUANTUM || why == bloomery_gpu::HELD_NO_PAGES)
     {
         return;
     }
