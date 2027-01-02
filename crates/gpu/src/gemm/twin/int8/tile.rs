@@ -1,7 +1,7 @@
 //! The product over int8 planes: tiles of 128 rows by 128 columns on 256 threads, 64 codes of every line a stage, three
 //! stages in shared memory, two ahead, as [`crate::gemm::f32tile`]'s MMA tile.
 
-use super::{BIAS, BIAS_BITS, RUN, SIDE, col_scale_at, row_scale_at, scales};
+use super::{BIAS, BIAS_BITS, Int8Walk, RUN, SIDE, col_scale_at, row_scale_at, scales};
 use crate::gemm::ProductOut;
 use crate::gemm::f32tile::ProductCell;
 use crate::gemm::gemm32::raster32;
@@ -70,6 +70,19 @@ unsafe fn eight(p: *const f32) -> [f32; 8] {
 /// `PARTS`: the grid runs the tiles `parts` times, pass `p` over the `p`-th of `parts` equal spans of the lines' runs into
 /// the `p`-th `n · rows` cells of `y`, so few rows of many values fill a card with short blocks.
 ///
+/// `HELD`: the walk [`Int8Walk::Held`], the same sums and the same multiply-adds a cell in the same order, so the same bits.
+/// One block a core means that what every warp does at once leaves the tensor cores idle, so each of a stage's other works
+/// stands between products:
+/// - the operands of a stage's last four products a warp (a row fragment, 12 registers a lane) are loaded before the next
+///   barrier and multiplied behind it, while the next stage's first loads are on their way;
+/// - the copies, and a run's scales at its second stage, stand between the two halves of a stage's first products;
+/// - a row fragment closes its run between the products of the next one. The last two close behind the barrier, in the next
+///   run's first stage, before that run's first product of the same fragment and before its scales replace theirs.
+///
+/// The first stage finds zeros held and zero scales: four products that add nothing and two closes that leave the sums'
+/// +0.0, so the walk tests no stage. About 230 registers a thread [derived: the staged walk's 222 and the 12 held, less what
+/// closing a fragment at a time frees].
+///
 /// # Safety
 /// The entry's launch contract; the scale planes hold [`scales`] of the rows and of the columns; `sh` holds
 /// `STAGES · STAGE` aligned words; with `PARTS`, `y` holds every part's cells and `parts` divides the lines' runs.
@@ -78,7 +91,7 @@ unsafe fn eight(p: *const f32) -> [f32; 8] {
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-unsafe fn body<C: ProductCell, const PARTS: bool>(
+unsafe fn body<C: ProductCell, const PARTS: bool, const HELD: bool>(
     o: Operands<'_>,
     y: &mut DisjointSlice<C>,
     sh: *mut u32,
@@ -159,7 +172,145 @@ unsafe fn body<C: ProductCell, const PARTS: bool>(
     let (mut r, mut x) = ([0.0f32; 8], [0.0f32; 8]);
     let a_lane = piece_at(lane % 16, lane / 16);
     let b_lane = piece_at(lane % 8 + 8 * (lane / 16), lane / 8 % 2);
-    for s in 0..stages {
+    // The scales of run `$b` of the part, for its close.
+    macro_rules! scales_of {
+        ($b:expr) => {{
+            let b = run0 + $b;
+            // SAFETY: rows `row0 + wr ..` and columns `col0 + wc ..` of whole tiles, which the planes hold; the index of
+            // the first of a lane's eight is a multiple of eight, from an aligned base, which the launcher checks.
+            unsafe {
+                r = eight(o.s.as_ptr().add(row_scale_at(row0 + wr + g, b, blocks)));
+                let d = o.d.as_ptr().cast::<f32>();
+                x = eight(d.add(col_scale_at(col0 + wc + 2 * t, b, blocks)));
+            }
+        }};
+    }
+    if HELD {
+        // Column fragments `2j` and `2j + 1`, and row fragment `m`, of half `h` of the stage at `at`.
+        macro_rules! columns {
+            ($at:expr, $h:literal, $j:literal) => {{
+                let word = COLS_AT + (wc + 16 * $j) * LINE + (b_lane ^ (8 * $h));
+                // SAFETY: the warp is converged; each lane's 16-byte row lies in this published stage.
+                unsafe { ldmatrix_x4_shared_u32($at + (4 * word) as u32) }
+            }};
+        }
+        macro_rules! rows {
+            ($at:expr, $h:literal, $m:literal) => {{
+                let word = (wr + 16 * $m) * LINE + (a_lane ^ (8 * $h));
+                // SAFETY: as the columns', in the stage's row lines.
+                unsafe { ldmatrix_x4_shared_u32($at + (4 * word) as u32) }
+            }};
+        }
+        // Row fragment `c`'s run into its cells of column fragment `j`, its sums started over.
+        macro_rules! close {
+            ($c:literal, $j:ident, $off:expr) => {
+                for i in 0..4 {
+                    thread::__unroll_config::<0>();
+                    let v = f32::from_bits(sum[$c][$j][i] as u32);
+                    let v = fma_rn_f32(v, r[2 * $c + i / 2], $off[i / 2]);
+                    acc[$c][$j][i] = fma_rn_f32(v, x[2 * $j + i % 2], acc[$c][$j][i]);
+                    sum[$c][$j][i] = BIAS_BITS;
+                }
+            };
+        }
+        // Row fragment `m`'s four products; `closes c` closes fragment `c`'s run between them.
+        macro_rules! products {
+            ($m:literal, $a:expr, $b:expr) => {
+                for j in 0..4 {
+                    thread::__unroll_config::<0>();
+                    products!(one $m, j, $a, $b);
+                }
+            };
+            ($m:literal, $a:expr, $b:expr, closes $c:literal) => {{
+                let off = [mul_rn_f32(-BIAS, r[2 * $c]), mul_rn_f32(-BIAS, r[2 * $c + 1])];
+                for j in 0..4 {
+                    thread::__unroll_config::<0>();
+                    products!(one $m, j, $a, $b);
+                    close!($c, j, off);
+                }
+            }};
+            (one $m:literal, $j:ident, $a:expr, $b:expr) => {
+                let b = [$b[$j / 2][2 * ($j % 2)], $b[$j / 2][2 * ($j % 2) + 1]];
+                // SAFETY: the whole warp is converged, both operands in the instruction's fragment layout.
+                sum[$m][$j] = unsafe { mma_m16n8k32_s32_s8(sum[$m][$j], $a, b) };
+            };
+        }
+        // The last row fragment of the stage before, and its columns.
+        let (mut held_a, mut held_b) = ([0u32; 4], [[0u32; 4]; 2]);
+        macro_rules! stage {
+            ($run:ident, $q:literal) => {{
+                const Q: usize = $q;
+                let s = RUN_STAGES * $run + Q;
+                let at = shared + (4 * (s % STAGES) * STAGE) as u32;
+                // SAFETY: two groups precede this wait; the oldest is stage `s`.
+                unsafe { cp_async_wait_group(1) };
+                thread::sync_threads();
+                let b0 = columns!(at, 0, 0);
+                let a0 = rows!(at, 0, 0);
+                let b = [b0, columns!(at, 0, 1)];
+                if Q == 0 {
+                    products!(3, held_a, held_b, closes 2);
+                } else {
+                    products!(3, held_a, held_b);
+                }
+                let a1 = rows!(at, 0, 1);
+                if Q == 0 {
+                    products!(0, a0, b, closes 3);
+                } else {
+                    products!(0, a0, b);
+                }
+                let a2 = rows!(at, 0, 2);
+                products!(1, a1, b);
+                let a3 = rows!(at, 0, 3);
+                // No warp reads the buffer of stage `s + 2` past this stage's barrier: what it held of stage `s - 1` is in
+                // registers. A run's first two stages always have one two ahead.
+                if Q < 2 || s + 2 < RUN_STAGES * runs {
+                    stage_in!(s + 2);
+                } else {
+                    // SAFETY: an empty group, so that the next wait's oldest of two is the last stage.
+                    unsafe { cp_async_commit_group() };
+                }
+                if Q == 1 {
+                    scales_of!($run);
+                }
+                products!(2, a2, b);
+                let b0 = columns!(at, 1, 0);
+                products!(3, a3, b);
+                let a0 = rows!(at, 1, 0);
+                let b = [b0, columns!(at, 1, 1)];
+                let a1 = rows!(at, 1, 1);
+                products!(0, a0, b);
+                let a2 = rows!(at, 1, 2);
+                if Q == 3 {
+                    products!(1, a1, b, closes 0);
+                } else {
+                    products!(1, a1, b);
+                }
+                held_a = rows!(at, 1, 3);
+                held_b = b;
+                if Q == 3 {
+                    products!(2, a2, b, closes 1);
+                } else {
+                    products!(2, a2, b);
+                }
+            }};
+        }
+        const { assert!(RUN_STAGES == 4) };
+        for run in 0..runs {
+            stage!(run, 0);
+            stage!(run, 1);
+            stage!(run, 2);
+            stage!(run, 3);
+        }
+        products!(3, held_a, held_b, closes 2);
+        let off = [mul_rn_f32(-BIAS, r[6]), mul_rn_f32(-BIAS, r[7])];
+        for j in 0..4 {
+            thread::__unroll_config::<0>();
+            close!(3, j, off);
+        }
+    }
+    let staged = if HELD { 0 } else { stages };
+    for s in 0..staged {
         // SAFETY: two groups precede this wait; the oldest is stage `s`.
         unsafe { cp_async_wait_group(1) };
         thread::sync_threads();
@@ -171,14 +322,7 @@ unsafe fn body<C: ProductCell, const PARTS: bool>(
         }
         // A run's scales are read at its first stage and used behind its last, so no product waits for them.
         if s % RUN_STAGES == 0 {
-            let b = run0 + s / RUN_STAGES;
-            // SAFETY: rows `row0 + wr ..` and columns `col0 + wc ..` of whole tiles, which the planes hold; the index of
-            // the first of a lane's eight is a multiple of eight, from an aligned base, which the launcher checks.
-            unsafe {
-                r = eight(o.s.as_ptr().add(row_scale_at(row0 + wr + g, b, blocks)));
-                let d = o.d.as_ptr().cast::<f32>();
-                x = eight(d.add(col_scale_at(col0 + wc + 2 * t, b, blocks)));
-            }
+            scales_of!(s / RUN_STAGES);
         }
         let stage = shared + (4 * (s % STAGES) * STAGE) as u32;
         for step in 0..2 {
@@ -245,7 +389,10 @@ unsafe fn body<C: ProductCell, const PARTS: bool>(
 }
 
 macro_rules! tile_entries {
-    ($($entry:ident: $C:ty;)*) => {
+    (
+        whole { $($entry:ident: $C:ty, $held:literal;)* }
+        parts { $($parts:ident: $parts_held:literal;)* }
+    ) => {
         #[allow(
             dead_code,
             reason = "#[cuda_module] derives an `_unchecked` launcher per entry that no caller uses"
@@ -304,68 +451,78 @@ macro_rules! tile_entries {
                     };
                     // SAFETY: the launch contract, and the scale planes' lengths, which the launcher checks; `SH` is the
                     // block's.
-                    unsafe { body::<$C, false>(o, &mut y, sh) }
+                    unsafe { body::<$C, false, $held>(o, &mut y, sh) }
                 }
             )*
 
-            /// The product in `parts` parts of the lines' runs ([`body`]), each part's cells behind the last's.
-            #[kernel]
-            #[launch_bounds(256, 1)]
-            #[launch_contract(
-                domain = 1,
-                block = (256, 1, 1),
-                requires = (
-                    rows >= 1,
-                    n >= 1,
-                    k >= 256,
-                    parts >= 1,
-                    4 * q.len() >= rows * k,
-                    4 * xq.len() >= n * k,
-                    y.len() >= parts * n * rows
-                )
-            )]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
-            )]
-            pub fn int8_twin_gemm_parts(
-                q: &[u32],
-                s: &[f32],
-                xq: &[u32],
-                d: &[u32],
-                rows: u32,
-                k: u32,
-                n: u32,
-                parts: u32,
-                mut y: DisjointSlice<f32>,
-            ) {
-                #[allow(
-                    static_mut_refs,
-                    reason = "shared-memory static accessed through its raw pointer"
+            $(
+                /// The product in `parts` parts of the lines' runs ([`body`]), each part's cells behind the last's.
+                #[kernel]
+                #[launch_bounds(256, 1)]
+                #[launch_contract(
+                    domain = 1,
+                    block = (256, 1, 1),
+                    requires = (
+                        rows >= 1,
+                        n >= 1,
+                        k >= 256,
+                        parts >= 1,
+                        4 * q.len() >= rows * k,
+                        4 * xq.len() >= n * k,
+                        y.len() >= parts * n * rows
+                    )
                 )]
-                static mut SH: SharedArray<u32, 12288, 16> = SharedArray::UNINIT;
-                let sh = (&raw mut SH).cast::<u32>();
-                let o = Operands {
-                    q,
-                    s,
-                    xq,
-                    d,
-                    rows: rows as usize,
-                    k: k as usize,
-                    n: n as usize,
-                    parts: parts as usize,
-                };
-                // SAFETY: the launch contract, and the scale planes' lengths and the parts, which the launcher checks;
-                // `SH` is the block's.
-                unsafe { body::<f32, true>(o, &mut y, sh) }
-            }
+                #[allow(
+                    clippy::too_many_arguments,
+                    reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+                )]
+                pub fn $parts(
+                    q: &[u32],
+                    s: &[f32],
+                    xq: &[u32],
+                    d: &[u32],
+                    rows: u32,
+                    k: u32,
+                    n: u32,
+                    parts: u32,
+                    mut y: DisjointSlice<f32>,
+                ) {
+                    #[allow(
+                        static_mut_refs,
+                        reason = "shared-memory static accessed through its raw pointer"
+                    )]
+                    static mut SH: SharedArray<u32, 12288, 16> = SharedArray::UNINIT;
+                    let sh = (&raw mut SH).cast::<u32>();
+                    let o = Operands {
+                        q,
+                        s,
+                        xq,
+                        d,
+                        rows: rows as usize,
+                        k: k as usize,
+                        n: n as usize,
+                        parts: parts as usize,
+                    };
+                    // SAFETY: the launch contract, and the scale planes' lengths and the parts, which the launcher checks;
+                    // `SH` is the block's.
+                    unsafe { body::<f32, true, $parts_held>(o, &mut y, sh) }
+                }
+            )*
         }
     };
 }
 
 tile_entries! {
-    int8_twin_gemm: f32;
-    int8_twin_gemm_bf16: u16;
+    whole {
+        int8_twin_gemm: f32, false;
+        int8_twin_gemm_bf16: u16, false;
+        int8_twin_gemm_held: f32, true;
+        int8_twin_gemm_held_bf16: u16, true;
+    }
+    parts {
+        int8_twin_gemm_parts: false;
+        int8_twin_gemm_held_parts: true;
+    }
 }
 
 pub(super) struct Kernels {
@@ -410,10 +567,10 @@ impl Kernels {
         Ok(rows.div_ceil(SIDE) * n.div_ceil(SIDE))
     }
 
-    /// The product of a matrix's planes (`q`, `s`) and the first `n` columns of (`xq`, `d`).
+    /// The product of a matrix's planes (`q`, `s`) and the first `n` columns of (`xq`, `d`), its blocks in `walk`.
     pub(super) fn enqueue(
         &self,
-        stream: &CudaStream,
+        (stream, walk): (&CudaStream, Int8Walk),
         (q, s): (&DeviceBuffer<u32>, &DeviceBuffer<f32>),
         (xq, d): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
         (rows, k, n): (usize, usize, usize),
@@ -428,16 +585,28 @@ impl Kernels {
             launch_u32(WHAT, "k", k)?,
             launch_u32(WHAT, "n", n)?,
         );
-        match y {
-            ProductOut::F32(y) => {
-                let prep = self.module.prepare_int8_twin_gemm(cfg)?;
-                self.module
-                    .int8_twin_gemm(stream, &prep, q, s, xq, d, rows, k, n, y)?;
+        macro_rules! launch {
+            ($prepare:ident, $entry:ident, $y:expr) => {{
+                let prep = self.module.$prepare(cfg)?;
+                (self.module).$entry(stream, &prep, q, s, xq, d, rows, k, n, $y)?;
+            }};
+        }
+        match (walk, y) {
+            (Int8Walk::Staged, ProductOut::F32(y)) => {
+                launch!(prepare_int8_twin_gemm, int8_twin_gemm, y);
             }
-            ProductOut::Bf16(y) => {
-                let prep = self.module.prepare_int8_twin_gemm_bf16(cfg)?;
-                self.module
-                    .int8_twin_gemm_bf16(stream, &prep, q, s, xq, d, rows, k, n, y)?;
+            (Int8Walk::Staged, ProductOut::Bf16(y)) => {
+                launch!(prepare_int8_twin_gemm_bf16, int8_twin_gemm_bf16, y);
+            }
+            (Int8Walk::Held, ProductOut::F32(y)) => {
+                launch!(prepare_int8_twin_gemm_held, int8_twin_gemm_held, y);
+            }
+            (Int8Walk::Held, ProductOut::Bf16(y)) => {
+                launch!(
+                    prepare_int8_twin_gemm_held_bf16,
+                    int8_twin_gemm_held_bf16,
+                    y
+                );
             }
         }
         Ok(())
@@ -446,7 +615,7 @@ impl Kernels {
     /// [`Kernels::enqueue`] in `parts` products, each over its part of the lines' runs into its `n · rows` cells of `y`.
     pub(super) fn enqueue_parts(
         &self,
-        stream: &CudaStream,
+        (stream, walk): (&CudaStream, Int8Walk),
         (q, s): (&DeviceBuffer<u32>, &DeviceBuffer<f32>),
         (xq, d): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
         (rows, k, n): (usize, usize, usize),
@@ -466,17 +635,25 @@ impl Kernels {
             ));
         }
         let grid = launch_u32(WHAT, "grid", parts * tiles)?;
-        let prep = self
-            .module
-            .prepare_int8_twin_gemm_parts(LaunchConfig1D::new(grid, THREADS as u32, 0))?;
+        let cfg = LaunchConfig1D::new(grid, THREADS as u32, 0);
         let (rows, k, n, parts) = (
             launch_u32(WHAT, "rows", rows)?,
             launch_u32(WHAT, "k", k)?,
             launch_u32(WHAT, "n", n)?,
             launch_u32(WHAT, "parts", parts)?,
         );
-        self.module
-            .int8_twin_gemm_parts(stream, &prep, q, s, xq, d, rows, k, n, parts, y)?;
+        match walk {
+            Int8Walk::Staged => {
+                let prep = self.module.prepare_int8_twin_gemm_parts(cfg)?;
+                self.module
+                    .int8_twin_gemm_parts(stream, &prep, q, s, xq, d, rows, k, n, parts, y)?;
+            }
+            Int8Walk::Held => {
+                let prep = self.module.prepare_int8_twin_gemm_held_parts(cfg)?;
+                self.module
+                    .int8_twin_gemm_held_parts(stream, &prep, q, s, xq, d, rows, k, n, parts, y)?;
+            }
+        }
         Ok(())
     }
 }

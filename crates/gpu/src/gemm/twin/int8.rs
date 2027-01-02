@@ -95,6 +95,17 @@ pub struct Outliers {
     pub rows: [u64; 2],
 }
 
+/// The order a tile's blocks walk their stages in ([`Int8Twin::set_walk`]). Every cell has the same bits in both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Int8Walk {
+    /// A stage's copies, then its products, then its run's close: what every load runs.
+    #[default]
+    Staged,
+    /// Every other work of a stage between products, the last four of them held over the next barrier: a bench's alone
+    /// until it is timed.
+    Held,
+}
+
 /// Slots of int8 planes, which matrices take turns in.
 pub(crate) struct Int8Twin {
     #[cfg(bloomery_nvfp4_mma)]
@@ -103,6 +114,8 @@ pub(crate) struct Int8Twin {
     columns: columns::Kernels,
     #[cfg(bloomery_nvfp4_mma)]
     tile: tile::Kernels,
+    #[cfg(bloomery_nvfp4_mma)]
+    walk: Int8Walk,
     slots: Vec<Slot>,
     counted: RefCell<Counted>,
 }
@@ -141,7 +154,7 @@ pub(crate) struct Int8Planes<'a> {
 }
 
 #[cfg(not(bloomery_nvfp4_mma))]
-const NATIVE: &str = "a build with the native tensor-core products";
+pub(super) const NATIVE: &str = "a build with the native tensor-core products";
 
 impl Int8Twin {
     /// A slot of each of `slots`, the values and the scales it has room for. Load-time only. Refused by name: a build
@@ -176,6 +189,7 @@ impl Int8Twin {
                 write: write::Kernels::load(gpu.context())?,
                 columns: columns::Kernels::load(gpu.context())?,
                 tile: tile::Kernels::load(gpu.context())?,
+                walk: Int8Walk::default(),
                 slots,
                 counted: RefCell::new(Counted {
                     words: DeviceBuffer::zeroed(stream, 2)?,
@@ -184,6 +198,12 @@ impl Int8Twin {
                 }),
             })
         }
+    }
+
+    /// The walk of every product from here on.
+    #[cfg(bloomery_nvfp4_mma)]
+    pub(crate) fn set_walk(&mut self, walk: Int8Walk) {
+        self.walk = walk;
     }
 
     /// Device bytes of the slots and of the counters beside them ([`TwinForm::once_bytes`]).
@@ -289,7 +309,7 @@ impl Int8Twin {
     ) -> Result<(), GpuError> {
         let (q, s) = (&w.slot.q, &w.slot.s);
         let of = (w.rows, w.k, n);
-        (self.tile).enqueue_parts(stream, (q, s), (xq, d), of, parts, y)
+        (self.tile).enqueue_parts((stream, self.walk), (q, s), (xq, d), of, parts, y)
     }
 
     /// Slot `at`'s planes as `rows` rows of `k` values, as the last [`Int8Twin::write`] left them.
@@ -356,7 +376,7 @@ impl Int8Twin {
         #[cfg(bloomery_nvfp4_mma)]
         {
             self.tile.enqueue(
-                stream,
+                (stream, self.walk),
                 (&w.slot.q, &w.slot.s),
                 (&form.words, &form.scales),
                 (w.rows, w.k, n),

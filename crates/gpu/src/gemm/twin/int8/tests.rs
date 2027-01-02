@@ -105,16 +105,17 @@ fn an_outliers_block_is_one_int8_rounds_worse_than_mxfp8() {
 
 /// The card's planes of every type hold the file's values to half a scale, the scale the least of its run; a product is
 /// [`super::Int8Host::cell`] bit for bit, and its BF16 store that cell's rounding, over one column and over widths at each
-/// side of a tile's, and writes no cell past its columns; a matrix written in another's place takes nothing of it. The
-/// outliers' blocks are counted, a matrix's and the columns'. A column with a value that is not finite raises
-/// `QuantColumn`, its outputs are NaN and the others keep their bits. Mutants: `col < o.n`
-/// dropped from the store, the last run's close skipped, the scales read at the run's last stage of the run before, the
-/// columns counted into word 0.
+/// side of a tile's, in both walks ([`super::Int8Walk`]), and writes no cell past its columns; a matrix written in
+/// another's place takes nothing of it. The outliers' blocks are counted, a matrix's and the columns'. A column with a
+/// value that is not finite raises `QuantColumn`, its outputs are NaN and the others keep their bits. Mutants: `col < o.n`
+/// dropped from the store, the last run's close skipped, the scales read at the run's last stage of the run before (the
+/// held walk's ahead of its run's first closes), the held products left out behind the last stage, the columns counted into
+/// word 0.
 #[cfg(bloomery_nvfp4_mma)]
 #[test]
 #[ignore = "needs a card with the native tensor-core products"]
 fn hw_an_int8_product_is_its_rule_at_every_width() -> Result<(), crate::GpuError> {
-    use super::{Int8Host, Int8Twin, scales};
+    use super::{Int8Host, Int8Twin, Int8Walk, scales};
     use crate::FaultSite;
     use crate::gemm::twin::tests::{TYPES8, stack};
     use crate::gemm::{GemmAct32, MmaForm};
@@ -187,7 +188,12 @@ fn hw_an_int8_product_is_its_rule_at_every_width() -> Result<(), crate::GpuError
         let bits = v.to_bits();
         ((bits + 0x7fff + (bits >> 16 & 1)) >> 16) as u16
     };
-    for n in [1usize, 127, 129, 256, COLS] {
+    let widths = [1usize, 127, 129, 256, COLS];
+    for (walk, n) in [Int8Walk::Held, Int8Walk::Staged]
+        .into_iter()
+        .flat_map(|walk| widths.map(|n| (walk, n)))
+    {
+        twin.set_walk(walk);
         let mut y = DeviceBuffer::from_host(stream, &vec![SPARE; COLS * ROWS + 64])?;
         let mut h = DeviceBuffer::from_host(stream, &vec![0x1234u16; COLS * ROWS + 64])?;
         twin.columns(stream, &good, n, &mut a, sink)?;
@@ -206,13 +212,21 @@ fn hw_an_int8_product_is_its_rule_at_every_width() -> Result<(), crate::GpuError
         let (got, got16) = (y.to_host_vec(stream)?, h.to_host_vec(stream)?);
         for (i, want) in rule.iter().take(n * ROWS).enumerate() {
             let at = (i % ROWS, i / ROWS);
-            assert_eq!(got[i].to_bits(), want.to_bits(), "{n} columns: cell {at:?}");
-            assert_eq!(got16[i], bf16(*want), "{n} columns as BF16: cell {at:?}");
+            assert_eq!(
+                got[i].to_bits(),
+                want.to_bits(),
+                "{walk:?}, {n} columns: cell {at:?}"
+            );
+            assert_eq!(
+                got16[i],
+                bf16(*want),
+                "{walk:?}, {n} columns as BF16: cell {at:?}"
+            );
         }
         let past = (&got[n * ROWS..], &got16[n * ROWS..]);
         assert!(
             past.0.iter().all(|v| *v == SPARE) && past.1.iter().all(|v| *v == 0x1234),
-            "{n} columns: a cell past the last"
+            "{walk:?}, {n} columns: a cell past the last"
         );
     }
     assert_eq!(gpu.take_fault()?, None);

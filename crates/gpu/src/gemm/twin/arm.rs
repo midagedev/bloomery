@@ -3,10 +3,14 @@
 //! reads through it.
 
 use super::fp8::Fp8Twin;
-use super::int8::{Int8Host, Int8Twin, Outliers, ValueRows, scales};
+#[cfg(not(bloomery_nvfp4_mma))]
+use super::int8::NATIVE;
+use super::int8::{Int8Host, Int8Twin, Int8Walk, Outliers, ValueRows, scales};
 use super::stack::StackTwin;
 use crate::fault::FaultSink;
-use crate::gemm::{Gemm32Args, Gemm32Kernels, GemmAct32, GemmInput, GemmRoute, ProductOut};
+use crate::gemm::{
+    Gemm32Args, Gemm32Kernels, GemmAct32, GemmInput, GemmRoute, MmaForm, ProductOut,
+};
 use crate::hc_gated::Int8Down;
 use crate::tensor::DeviceTensor;
 use crate::{Gpu, GpuError};
@@ -176,6 +180,49 @@ impl Int8Arm {
             "Int8Arm::gemm",
             "the int8 form of the columns",
         ))
+    }
+
+    /// The order the blocks of every product from here on walk their stages in, and a down's ([`Int8Arm::down`]). Refused
+    /// by name on a build without the native tensor-core products.
+    pub fn set_walk(&mut self, walk: Int8Walk) -> Result<(), GpuError> {
+        #[cfg(bloomery_nvfp4_mma)]
+        {
+            self.twin.set_walk(walk);
+            Ok(())
+        }
+        #[cfg(not(bloomery_nvfp4_mma))]
+        {
+            let _ = walk;
+            Err(GpuError::state("Int8Arm::set_walk", NATIVE))
+        }
+    }
+
+    /// [`Int8Arm::gemm`] in `parts` products, each over its part of the rows' runs into its `n · rows` cells of `y`, as a
+    /// hyper-connection's down runs it.
+    pub fn gemm_parts(
+        &self,
+        stream: &CudaStream,
+        at: usize,
+        (x, n, act): (&DeviceBuffer<f32>, usize, &GemmAct32),
+        parts: usize,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "Int8Arm::gemm_parts";
+        let planes = self.twin.planes(at, self.dims)?;
+        let form = (act
+            .form_of(MmaForm::Int8, x, n)
+            .filter(|_| act.k() == self.dims.1))
+        .ok_or_else(|| GpuError::state(WHAT, "the int8 form of the columns"))?;
+        #[cfg(bloomery_nvfp4_mma)]
+        {
+            let x = (&form.words, &form.scales, n);
+            self.twin.gemm_parts(stream, planes, x, parts, y)
+        }
+        #[cfg(not(bloomery_nvfp4_mma))]
+        {
+            let _ = (stream, planes, form, parts, y);
+            Err(GpuError::state(WHAT, NATIVE))
+        }
     }
 
     /// Place `at`'s planes and the columns' on the host. It waits for the card.

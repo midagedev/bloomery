@@ -1,0 +1,23 @@
+# The int8 tile's held walk (gemm/twin/int8/tile.rs `HELD`) against today's staged one, on the same planes, the outputs equal bit for bit or the run ends. Arm int8walk of
+#   gate_gemm --bench-kernels; a Flash-Next prompt's shapes at 4,096 and 2,048 rows: q 12288 x 2560, gate 6144 x 2560, qkv 10240 x 2560 stored BF16, out 2560 x 6144, down 324 x 10240 in 8 parts.
+# The tensor pipe's bound: an m16n8k32 product holds a sub-core's pipe 16 cycles, so 100 % is 1/16 of one a cycle a sub-core, 1,024 int8 products a cycle a core [derived; it gives the
+#   counter's 48.24 % at grid 768 to the digit]. 12288 x 2560 x 2048 on 170 cores is 161 us at 2.30 GHz where ncu read 319 [measured, RTX 5090]: the pipe works half the time.
+# Where the other half goes, cycles of a block of 40 stages (75,552 [measured, grid 768]; the split from the SASS samples): a stage 1,727, of them 1,024 products; about 480..530 behind each
+#   barrier, where all eight warps copy, load scales, make addresses and load operands together with the pipe empty; about 150 at its end (the close of every fourth stage, the barrier).
+#   Start and end 6,470 a block, and the last wave of blocks, are as today in both walks.
+# The held walk puts each of those works between products: a model of one core (in-order issue, one tensor pipe a sub-core, one load pipe) gives the staged walk 1,567..1,640 cycles a stage,
+#   5..10 % under the card's, and the held one 1,079..1,196, so 1,135..1,316 on the card [derived]. If ptxas lifts the held products back over the barrier, 1,310..1,480.
+# x_held by shape [derived]: q, gate and qkv 1.27..1.46, out 1.30..1.49, down 1.21..1.34. Held us at 4,096 rows: q 364..415 (staged about 530), gate 187..213 (272), qkv 307..349 (444),
+#   out 166..191 (248), down 56..62 (74.8). L2 is the next bound: 53 % of its tags [measured], 68..77 % at the held rate [derived].
+# A prompt of 130,000 ids spends 1.52 s of 12 in the two dense entries [measured]: 0.33..0.48 s less [derived].
+kind: profile
+question: does the held walk run the query's int8 product at least 1.27 times as fast as the staged walk, with the same bits?
+term: x_held in `bench op=int8walk_q rows=12288 k=2560 cols=4096`, RTX 5090 (just bench-gpu-kernels --bench-arm int8walk)
+unit: x
+predict: 1.27..1.46
+condition: time-gate.sh holds the lease for the whole run, the witness blocks show no other compute process, staged and staged_again agree within 2 %, and the arm reads every cell of both walks before
+  it times them (a differing cell ends the run); gate-ptx-spill has shown the three held entries at 255 registers or fewer with no spill
+decide-in: the held walk takes the three entries' names and the staged loop, its entries and Int8Walk go; gate-gpu-lib and the hyper-connections' gate run, then the prompt's own A/B
+decide-below: from 1.18 the walk lands as it is and the SASS is read for the four held products, which belong behind BAR.SYNC; from 1.05 to 1.18 that reading comes first and nothing lands; under 1.05
+  the held entries go and the row goes to docs/perf-tried.md
+decide-above: the staged arm is read against the 444 us qkv's shape took in docs/cards/twin-int8w.card's sitting before the number is used
