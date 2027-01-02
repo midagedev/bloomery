@@ -37,6 +37,7 @@ pub mod hc_gated;
 mod history;
 pub mod hostread;
 pub mod layer;
+pub mod loan;
 mod lookup;
 pub mod msa;
 pub mod mtp;
