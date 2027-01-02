@@ -519,7 +519,7 @@ mod cli {
     use gguf::Split;
     use model::arch::qwen35moe::head_list::head_rows_of;
     use model::arch::qwen35moe::place::{
-        Experts, MtpInputs, PlanInputs, machine_for_route, serve_ctx, tier_batch,
+        Experts, MtpInputs, PlanInputs, machine_for_route, prompt_twin_cost, serve_ctx, tier_batch,
     };
     use model::placement::accepts::{Program, program_of};
     use model::placement::workstation::{self, HostRead};
@@ -1292,6 +1292,9 @@ mod cli {
                 r.print();
             }
         }
+        if let Some(o) = m.body("prefill")?.take_prompt_outliers(m.gpu())? {
+            record::stat_int8(&o).print();
+        }
         Ok(())
     }
 
@@ -1689,8 +1692,8 @@ mod cli {
     /// residency `off` before the plan at `path`, [`residency38_off`]) reserves the lane's staging
     /// on the host (`workstation::reserve_stream_staging`) where its plan has host experts to
     /// stream (`workstation::plan_streams`, of [`PlanInputs::plan_target`]). The stage card sets
-    /// aside the room of the matrices long prompts read as MXFP8 where the load holds them
-    /// (`PlanInputs::settle_prompt_fp8`, of `levers`' `BLOOMERY_PASS_WEIGHTS`).
+    /// aside the room of the matrices long prompts read as 8-bit planes where the load holds them
+    /// (`PlanInputs::settle_prompt_twins`, of `levers`' `BLOOMERY_PASS_WEIGHTS`).
     fn machine38(
         (place, levers, path): (Place, &Levers, Prompt38),
         inputs: &PlanInputs,
@@ -1731,9 +1734,9 @@ mod cli {
         let plan_levers = PlanLevers::from_levers(levers)?;
         let integrated = place.card_specs()?[0].integrated;
         let on = (levers.pass_weights(), bloomery_gpu::NATIVE_FP4, integrated);
-        inputs.settle_prompt_fp8(&mut machine, ub, on, |m| {
+        inputs.settle_prompt_twins(&mut machine, ub, on, |m| {
             let plan = inputs.plan_target(m, (ctx, ub), &plan_levers, experts, mtp, slots);
-            plan.map(drop)
+            plan.map(|p| p.host.experts)
         })?;
         if plans_ring(
             levers.xstream(),
@@ -2214,7 +2217,8 @@ mod cli {
                 );
             }
         }
-        if family != Family::Qwen35 {
+        // The Qwen3.5 and Qwen3.8 planners take the word, or refuse it with their own reason.
+        if !matches!(family, Family::Qwen35 | Family::Qwen38) {
             q3place::refuse_pass_weights(&levers, family.name())?;
         }
         let (chosen, draft_off, lane) = match family {
@@ -2595,7 +2599,7 @@ mod cli {
                         arms_chunk(&arms),
                         timed,
                     )?;
-                    let (mut m, residency) = open_qwen38(
+                    let (mut m, residency, moved) = open_qwen38(
                         file,
                         &levers,
                         (ctx, mode, slots),
@@ -2605,7 +2609,7 @@ mod cli {
                         t,
                     )?;
                     log38(&mut m, residency, &arms, run.slots)?;
-                    stream38(&mut m, &levers, (place, residency))?;
+                    stream38(&mut m, &levers, (place, residency), moved)?;
                     if let Some(t) = trace {
                         m.body_parts("generate_qwen3moe")?
                             .2
@@ -2623,7 +2627,7 @@ mod cli {
                     if levers.route_trace().is_some() {
                         return Err(route_trace38::draft_refusal());
                     }
-                    let (mut m, cfg, residency) = open_qwen38_mtp(
+                    let (mut m, cfg, residency, moved) = open_qwen38_mtp(
                         file,
                         &levers,
                         (ctx, mode),
@@ -2633,7 +2637,7 @@ mod cli {
                         t,
                     )?;
                     log38(&mut m, residency, &arms, run.slots)?;
-                    stream38(&mut m, &levers, (place, residency))?;
+                    stream38(&mut m, &levers, (place, residency), moved)?;
                     m.set_prompt38_stats(run.stats)?;
                     drive38_mtp(m, cfg, &run, &arms, listed, sync)
                 }
@@ -2648,7 +2652,7 @@ mod cli {
                                 .into(),
                         );
                     }
-                    let (mut m, residency) = open_qwen38(
+                    let (mut m, residency, moved) = open_qwen38(
                         file,
                         &levers,
                         (ctx, mode, slots),
@@ -2658,7 +2662,7 @@ mod cli {
                         t,
                     )?;
                     log38(&mut m, residency, &arms, run.slots)?;
-                    stream38(&mut m, &levers, (place, residency))?;
+                    stream38(&mut m, &levers, (place, residency), moved)?;
                     m.set_prompt38_stats(run.stats)?;
                     drive38_lookup(m, &run, &arms, listed, sync)
                 }
@@ -3393,7 +3397,7 @@ mod cli {
         (lever, draft_off): (Lever38<'static>, Option<&Draft38Off>),
         lane: Lane,
         t: Instant,
-    ) -> Result<(Qwen38Model, Residency), GateError> {
+    ) -> Result<(Qwen38Model, Residency, u64), GateError> {
         let mut inputs = inputs38_at(&file, levers, place)?;
         inputs.room = room;
         let cap = serve_ctx(u64::try_from(ctx)?, &inputs.spec)?;
@@ -3406,13 +3410,13 @@ mod cli {
             (None, None),
         )?;
         // One slot is `plan_with` itself.
-        let plan = inputs.plan_with_slots(
-            &machine,
-            (u64::try_from(ctx)?, u64::try_from(ub)?),
-            &PlanLevers::from_levers(levers)?,
-            experts,
-            slots,
-        )?;
+        let at = (u64::try_from(ctx)?, u64::try_from(ub)?);
+        let plan_levers = PlanLevers::from_levers(levers)?;
+        let plan = inputs.plan_with_slots(&machine, at, &plan_levers, experts, slots)?;
+        let moved = prompt_twin_cost(&machine, |m| {
+            let plan = inputs.plan_with_slots(m, at, &plan_levers, experts, slots);
+            plan.map(|p| p.host.experts)
+        })?;
         // PIN(2026-10-23): the planner's slot-aware arena floor replaces the
         // one-column refusal; the paged pass serves the requested slots.
         println!("{}", plan38_line(place, experts, &plan, &inputs.room.1)?);
@@ -3473,7 +3477,7 @@ mod cli {
             Record::new(&record::LOAD_DRAFT_OFF38).w("why", why).print();
         }
         capture38_check(&mut m)?;
-        Ok((m, residency))
+        Ok((m, residency, moved))
     }
 
     /// The Qwen3.8-Flash-Next model of `file` with its MTP draft loaded
@@ -3493,7 +3497,7 @@ mod cli {
         lever: Lever38<'static>,
         lane: Lane,
         t: Instant,
-    ) -> Result<(Qwen38Model, Q38Cfg, Residency), GateError> {
+    ) -> Result<(Qwen38Model, Q38Cfg, Residency, u64), GateError> {
         let mut inputs = inputs38_at(&file, levers, place)?;
         inputs.room = room;
         let cap = serve_ctx(u64::try_from(ctx)?, &inputs.spec)?;
@@ -3516,13 +3520,13 @@ mod cli {
             experts,
             (reserve, Some(&mtp)),
         )?;
-        let plan = inputs.plan_mtp_with(
-            &machine,
-            (ctx_max, u64::try_from(ub)?),
-            &PlanLevers::from_levers(levers)?,
-            &mtp,
-            experts,
-        )?;
+        let at = (ctx_max, u64::try_from(ub)?);
+        let plan_levers = PlanLevers::from_levers(levers)?;
+        let plan = inputs.plan_mtp_with(&machine, at, &plan_levers, &mtp, experts)?;
+        let moved = prompt_twin_cost(&machine, |m| {
+            let plan = inputs.plan_target(m, at, &plan_levers, experts, Some(&mtp), 1);
+            plan.map(|p| p.host.experts)
+        })?;
         // The paged draft rule ([`paged38`], the module doc): an unset draft
         // this load still drafts was a plan the rule
         // read another way, and a set one runs on the paged plan it read.
@@ -3619,6 +3623,7 @@ mod cli {
                 draft: mode,
             },
             residency,
+            moved,
         ))
     }
 
@@ -3652,6 +3657,7 @@ mod cli {
         m: &mut Qwen38Model,
         levers: &Levers,
         (place, residency): (Place, Residency),
+        moved: u64,
     ) -> Result<(), GateError> {
         if levers.hoststream().is_some() {
             return Err(
@@ -3679,7 +3685,8 @@ mod cli {
             m.body("generate_qwen3moe")?.prompt_tiles(),
             bloomery_gpu_gates::qwen_seat::pass_words(
                 m.body("generate_qwen3moe")?.pass_weights(),
-                levers.pass_weights()
+                levers.pass_weights(),
+                moved
             )
         );
         Ok(())

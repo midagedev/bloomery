@@ -65,7 +65,7 @@ pub struct GemmAct32 {
     /// The column count of the last enqueued quantizer launch; 0 before one.
     filled: usize,
     /// Room for each [`MmaForm`], at its index.
-    forms: [Option<ColsForm>; 2],
+    forms: [Option<ColsForm>; MmaForm::ALL.len()],
 }
 
 /// A [`GemmAct32`]'s Q8 planes borrowed for writing in its documented layout.
@@ -86,12 +86,22 @@ pub enum MmaForm {
     /// scale a 32-value block, four a word (`nvfp4mma::Mxfp8Cols`): an MXFP8
     /// site's on the native W8A8 product.
     Mxfp8,
+    /// Int8 codes, four values a word in increasing order, with one f32 scale a run of 256
+    /// (`twin::int8`): what an int8 twin's product reads, and its own launch alone writes.
+    Int8,
+}
+
+impl MmaForm {
+    /// Every form, in the order of its index.
+    pub const ALL: [MmaForm; 3] = [MmaForm::Bf16, MmaForm::Mxfp8, MmaForm::Int8];
 }
 
 /// A [`MmaForm`] of a [`GemmAct32`]'s columns: `words`, `k / 2` (BF16) or
-/// `k / 4` (MXFP8) a column; `scales`, MXFP8's `k / 128` a column and empty
-/// for BF16; and a word a column that is nonzero when one of its f32 values
-/// falls outside the tensor cores' range.
+/// `k / 4` (MXFP8, int8) a column; `scales`, MXFP8's `k / 128` a column, int8's
+/// the bits of its f32 scales over whole tiles of columns (`twin::int8::scales`)
+/// and empty for BF16; and a word a column that is nonzero when one of its f32
+/// values falls outside the tensor cores' range, none for int8, whose launch
+/// raises such a column as a fault.
 pub(super) struct ColsForm {
     pub(super) words: DeviceBuffer<u32>,
     pub(super) scales: DeviceBuffer<u32>,
@@ -204,7 +214,7 @@ impl GemmAct32 {
             cols,
             k,
             filled: 0,
-            forms: [None, None],
+            forms: [None, None, None],
         }
     }
 
@@ -214,9 +224,18 @@ impl GemmAct32 {
     /// `Shape` error. Load-time only.
     pub fn with_form(mut self, stream: &CudaStream, form: MmaForm) -> Result<GemmAct32, GpuError> {
         let (cols, k) = (self.cols, self.k);
-        let (words, scales) = match form {
-            MmaForm::Bf16 => (cols * k / 2, 0),
-            MmaForm::Mxfp8 if k.is_multiple_of(128) => (cols * k / 4, cols * k / 128),
+        let (words, scales, refused) = match form {
+            MmaForm::Bf16 => (cols * k / 2, 0, cols),
+            MmaForm::Mxfp8 if k.is_multiple_of(128) => (cols * k / 4, cols * k / 128, cols),
+            MmaForm::Int8 if k.is_multiple_of(super::twin::int8::RUN) => {
+                (cols * k / 4, super::twin::int8::scales(cols, k), 0)
+            }
+            MmaForm::Int8 => {
+                return Err(GpuError::shape(
+                    "GemmAct32::with_form",
+                    format!("an int8 form takes k a multiple of 256, got {k}"),
+                ));
+            }
             MmaForm::Mxfp8 => {
                 return Err(GpuError::shape(
                     "GemmAct32::with_form",
@@ -227,7 +246,7 @@ impl GemmAct32 {
         self.forms[form as usize] = Some(ColsForm {
             words: DeviceBuffer::zeroed(stream, words)?,
             scales: DeviceBuffer::zeroed(stream, scales)?,
-            refused: DeviceBuffer::zeroed(stream, cols)?,
+            refused: DeviceBuffer::zeroed(stream, refused)?,
             of: None,
         });
         Ok(self)
@@ -292,15 +311,16 @@ impl GemmAct32 {
     }
 
     /// Marks `form` as an epilogue's of the first `n` columns of the f32 rows
-    /// at device address `at`, and the other form as another rows'.
+    /// at device address `at`, and every other form as another rows'.
     pub(crate) fn wrote(&mut self, form: MmaForm, at: u64, n: usize) {
         if let Some(f) = &mut self.forms[form as usize] {
             f.of = Some((at, n));
         }
-        self.forget(match form {
-            MmaForm::Bf16 => MmaForm::Mxfp8,
-            MmaForm::Mxfp8 => MmaForm::Bf16,
-        });
+        for other in MmaForm::ALL {
+            if other != form {
+                self.forget(other);
+            }
+        }
     }
 
     /// Whether a site can read `form` of the first `n` columns of `x`
@@ -328,8 +348,9 @@ impl GemmAct32 {
     /// form of other rows.
     pub(super) fn fill(&mut self, n_cols: usize) {
         self.filled = n_cols;
-        self.forget(MmaForm::Bf16);
-        self.forget(MmaForm::Mxfp8);
+        for form in MmaForm::ALL {
+            self.forget(form);
+        }
     }
 
     /// The q8 columns an NVFP4 product reads, and beside them the native FP4 ones when the
@@ -724,7 +745,7 @@ impl GemmAct32 {
 /// `act`'s `form` shares, as `what`'s: the columns, `x`'s length and
 /// 16-byte alignment, and room for the form; then the launch (a warp a
 /// column) and its `k` and `n_cols` as the kernel's u32.
-fn form_launch<'a>(
+pub(super) fn form_launch<'a>(
     what: &'static str,
     x: &DeviceBuffer<f32>,
     n_cols: usize,
@@ -801,7 +822,7 @@ impl Gemm32Kernels {
     }
 
     /// Enqueue `form` of the first `n_cols` columns of `x` into `act`:
-    /// [`Self::enqueue_bf16_cols`] or [`Self::enqueue_mxfp8_cols`].
+    /// [`Self::enqueue_bf16_cols`] or [`Self::enqueue_mxfp8_cols`]; the int8 form is refused by name.
     pub fn enqueue_form_cols(
         &self,
         stream: &CudaStream,
@@ -813,6 +834,10 @@ impl Gemm32Kernels {
         match form {
             MmaForm::Bf16 => self.enqueue_bf16_cols(stream, x, n_cols, act),
             MmaForm::Mxfp8 => self.enqueue_mxfp8_cols(stream, x, n_cols, act),
+            MmaForm::Int8 => Err(GpuError::state(
+                "Gemm32Kernels::enqueue_form_cols",
+                "a form these kernels write; an int8 twin's own launch writes its rows'",
+            )),
         }
     }
 

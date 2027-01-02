@@ -87,10 +87,11 @@
 
 use crate::cols4::Q8Cols;
 use crate::dense_join::{Bf16Site, DenseJoinKernels, Q8Site};
+use crate::gemm::twin::sites::Planes8;
 use crate::gemm::{
-    BlockOrder, Fp8Sites, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs,
-    GemmInput, GemmKernels, GemmRoute, GemmWeight, MmaForm, Nvfp4Twin, ProductOut, SwigluSlots,
-    TWIN_ROWS, TwinPlanes,
+    BlockOrder, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput,
+    GemmKernels, GemmRoute, GemmWeight, MmaForm, Nvfp4Twin, ProductOut, SwigluSlots, TWIN_ROWS,
+    Twin8Sites, TwinPlanes,
 };
 use crate::host::bulk::Rooms;
 use crate::kquant::Act;
@@ -2118,11 +2119,15 @@ pub enum SiteWeight<'a> {
     /// The NVFP4 planes of the resident weight `name` in `twin`, which the caller wrote there
     /// ([`Nvfp4Twin::write`]): a site of type [`SiteTy::Nvfp4`], whatever the resident weight's.
     Twin { name: &'a str, twin: &'a Nvfp4Twin },
-    /// The MXFP8 planes of the resident weight `name` in `twin`, which the caller wrote there
-    /// ([`Fp8Sites::stand`]): a site of type [`SiteTy::Mxfp8`], whatever the resident weight's, whose one product is the
-    /// W8A8 tile over the MXFP8 form of its rows.
-    Fp8 { name: &'a str, twin: &'a Fp8Sites },
+    /// The 8-bit planes of the resident weight `name` in `twin`, which the caller wrote there
+    /// ([`Twin8Sites::stand`]): a site of type [`TWIN8`], whatever the resident weight's, whose one product is the
+    /// tile of its planes over the same form of its rows ([`Twin8Sites::rows_form`]).
+    Twin8 { name: &'a str, twin: &'a Twin8Sites },
 }
+
+/// The type a site by 8-bit planes launches as, MXFP8 or int8 ones: like an MXFP8 weight's, its product reads a form made
+/// of the f32 rows and no q8 blocks.
+const TWIN8: SiteTy = SiteTy::Mxfp8;
 
 impl<'a> SiteWeight<'a> {
     /// The site's name.
@@ -2132,7 +2137,7 @@ impl<'a> SiteWeight<'a> {
             SiteWeight::Resident(name)
             | SiteWeight::Part { name, .. }
             | SiteWeight::Twin { name, .. }
-            | SiteWeight::Fp8 { name, .. } => name,
+            | SiteWeight::Twin8 { name, .. } => name,
         }
     }
 
@@ -2151,9 +2156,9 @@ impl<'a> SiteWeight<'a> {
                 what,
                 format!("{name} as {ty}: a twin's planes are an nvfp4 site's"),
             )),
-            SiteWeight::Fp8 { name, .. } if ty != SiteTy::Mxfp8 => Err(GpuError::shape(
+            SiteWeight::Twin8 { name, .. } if ty != TWIN8 => Err(GpuError::shape(
                 what,
-                format!("{name} as {ty}: an MXFP8 twin's planes are an mxfp8 site's"),
+                format!("{name} as {ty}: an 8-bit twin's planes are an mxfp8 site's"),
             )),
             _ => Ok(()),
         }
@@ -2165,7 +2170,7 @@ impl<'a> SiteWeight<'a> {
         match self {
             SiteWeight::Resident(name)
             | SiteWeight::Twin { name, .. }
-            | SiteWeight::Fp8 { name, .. } => (name, None),
+            | SiteWeight::Twin8 { name, .. } => (name, None),
             SiteWeight::Part { name, at, n } => (name, Some((at, n))),
         }
     }
@@ -2178,7 +2183,7 @@ impl<'a> SiteWeight<'a> {
             SiteWeight::Twin { name, twin }
         } else {
             match twin.late_fp8().filter(|t| t.holds(name)) {
-                Some(twin) => SiteWeight::Fp8 { name, twin },
+                Some(twin) => SiteWeight::Twin8 { name, twin },
                 None => SiteWeight::Resident(name),
             }
         }
@@ -2194,7 +2199,7 @@ impl<'a> SiteWeight<'a> {
                 }
                 _ => Err(GpuError::tensor(what, name, "an NVFP4 weight")),
             },
-            SiteWeight::Fp8 { name, .. } => Err(GpuError::tensor(what, name, "an NVFP4 weight")),
+            SiteWeight::Twin8 { name, .. } => Err(GpuError::tensor(what, name, "an NVFP4 weight")),
             SiteWeight::Twin { name, twin } => twin.planes(what, name).map(Nvfp4Planes::Twin),
             SiteWeight::Part { name, .. } => Err(GpuError::shape(
                 what,
@@ -2204,35 +2209,35 @@ impl<'a> SiteWeight<'a> {
     }
 }
 
-/// The resident weights as the dense sites of one unit read them: each in its resident form, or by the MXFP8 planes
-/// `fp8` makes of it. A unit whose rows are too few for planes made for it passes the weights alone.
+/// The resident weights as the dense sites of one unit read them: each in its resident form, or by the 8-bit planes
+/// `twins` makes of it. A unit whose rows are too few for planes made for it passes the weights alone.
 #[derive(Clone, Copy)]
 pub struct Reads<'a> {
     pub w: &'a Weights,
-    pub fp8: Option<&'a Fp8Sites>,
+    pub twins: Option<&'a Twin8Sites>,
 }
 
 impl<'a> From<&'a Weights> for Reads<'a> {
     fn from(w: &'a Weights) -> Reads<'a> {
-        Reads { w, fp8: None }
+        Reads { w, twins: None }
     }
 }
 
 impl<'a> Reads<'a> {
-    /// What a unit of `m` rows reads on a load that holds `fp8`: its planes from [`TWIN_ROWS`] rows on, the weights
+    /// What a unit of `m` rows reads on a load that holds `twins`: its planes from [`TWIN_ROWS`] rows on, the weights
     /// alone under them.
     #[must_use]
-    pub(crate) fn of_unit(w: &'a Weights, fp8: Option<&'a Fp8Sites>, m: usize) -> Reads<'a> {
+    pub(crate) fn of_unit(w: &'a Weights, twins: Option<&'a Twin8Sites>, m: usize) -> Reads<'a> {
         Reads {
             w,
-            fp8: fp8.filter(|_| m >= TWIN_ROWS),
+            twins: twins.filter(|_| m >= TWIN_ROWS),
         }
     }
 
     /// The weight of site `name`.
     fn src(self, name: &'a str) -> SiteWeight<'a> {
-        match self.fp8.filter(|t| t.holds(name)) {
-            Some(twin) => SiteWeight::Fp8 { name, twin },
+        match self.twins.filter(|t| t.holds(name)) {
+            Some(twin) => SiteWeight::Twin8 { name, twin },
             None => SiteWeight::Resident(name),
         }
     }
@@ -2245,7 +2250,7 @@ impl<'a> Reads<'a> {
     ) -> Result<(SiteTy, SiteWeight<'a>), GpuError> {
         let src = self.src(name);
         let ty = match src {
-            SiteWeight::Fp8 { .. } => SiteTy::Mxfp8,
+            SiteWeight::Twin8 { .. } => TWIN8,
             _ => resident_type(self.w, what, name)?,
         };
         Ok((ty, src))
@@ -2254,16 +2259,16 @@ impl<'a> Reads<'a> {
     /// The type site `name` reads, `None` for a weight that is not resident or that no site reads.
     fn ty(self, name: &str) -> Option<SiteTy> {
         let weight = self.w.get(name)?;
-        if self.fp8.is_some_and(|t| t.holds(name)) {
-            return Some(SiteTy::Mxfp8);
+        if self.twins.is_some_and(|t| t.holds(name)) {
+            return Some(TWIN8);
         }
         of_resident(weight)
     }
 
     /// Whether site `name` copies its input's `form` ([`copies_form`]).
     fn copies(self, gpu: &Gpu, name: &str, form: MmaForm) -> bool {
-        if self.fp8.is_some_and(|t| t.holds(name)) {
-            return form == MmaForm::Mxfp8;
+        if let Some(twins) = self.twins.filter(|t| t.holds(name)) {
+            return form == twins.rows_form();
         }
         self.w.get(name).is_some_and(|w| copies_form(gpu, w, form))
     }
@@ -2821,11 +2826,20 @@ fn gemm_into(
         }
     };
     src.check(WHAT, ty)?;
-    if let SiteWeight::Fp8 { twin, .. } = src {
+    if let SiteWeight::Twin8 { twin, .. } = src {
         dense()?;
-        let act = x.q32.ok_or_else(|| missing("the MXFP8 form of its rows"))?;
+        let act = x.q32.ok_or_else(|| missing("the 8-bit form of its rows"))?;
         let f32_rows = x.f32.ok_or_else(|| missing("f32 rows"))?;
-        let planes = twin.planes(WHAT, name)?;
+        let planes = match twin.planes(WHAT, name)? {
+            Planes8::Mxfp8(planes) => planes,
+            Planes8::Int8(twin, planes) => {
+                // As the MXFP8 planes', no other tile reads these.
+                return match twin.gemm(stream, planes, (f32_rows, m, act), cells!(y))? {
+                    true => Ok(true),
+                    false => Err(missing("the int8 form of its rows")),
+                };
+            }
+        };
         let w = planes.dense();
         // No other tile reads the planes: rows without their form are a caller that quantized for the file's values.
         if !crate::gemm::mxfp8_w8a8_reads(&w, act, f32_rows, m) {
@@ -3032,8 +3046,8 @@ fn gemm_into(
 /// form ([`of_resident`]) on the unit's one-expert table `route`,
 /// filled for the first `m` slots, token-major: a body whose plan picks each
 /// dense site's type per tensor. A site reads the form its type reads from
-/// `x` ([`resident_quantize`] writes the q8 blocks of 32). A site its [`Reads`] names an MXFP8 twin of is the W8A8
-/// product over the planes that stand in the twin ([`Fp8Sites::stand`]).
+/// `x` ([`resident_quantize`] writes the q8 blocks of 32). A site its [`Reads`] names an 8-bit twin of is the
+/// product over the planes that stand in the twin ([`Twin8Sites::stand`]).
 pub fn resident_gemm<'a>(
     gpu: &Gpu,
     k: &WideKernels<'_>,
@@ -3120,7 +3134,11 @@ pub(crate) fn resident_gemm_norm_gate<'a>(
     };
     let epilogue = gpu.q8f32().dense_mma;
     let twin = match w.src(name) {
-        SiteWeight::Fp8 { twin, .. } => Some(twin.planes(what, name)?),
+        SiteWeight::Twin8 { twin, .. } => match twin.planes(what, name)? {
+            Planes8::Mxfp8(planes) => Some(planes),
+            // The int8 tile has no norm epilogue: its projection and the norm are launches of their own.
+            Planes8::Int8(..) => None,
+        },
         _ => None,
     };
     let mxfp8 = match (&twin, weight) {
@@ -3177,9 +3195,7 @@ pub(crate) fn resident_gemm_norm_gate<'a>(
             // or native FP4 form, writes that form itself.
             let wants = resident_wants(w, readers);
             let mma = out.as_deref().is_some_and(|o| {
-                [MmaForm::Bf16, MmaForm::Mxfp8]
-                    .into_iter()
-                    .any(|f| o.has(f) && reads_form(gpu, w, readers, f))
+                (MmaForm::ALL.into_iter()).any(|f| o.has(f) && reads_form(gpu, w, readers, f))
             });
             let stream = gpu.stream();
             match (wants.q128, wants.q32, q128, out.as_deref_mut()) {
@@ -3197,7 +3213,7 @@ pub(crate) fn resident_gemm_norm_gate<'a>(
                 }
             }
             return match out {
-                Some(o) => write_forms(k, stream, (&*y, m), o, |_| false),
+                Some(o) => write_forms(k, stream, (&*y, m), o, (None, fault), |_| false),
                 None => Ok(()),
             };
         }
@@ -3235,7 +3251,7 @@ fn wide_by_name(
     y: ProductOut<'_>,
 ) -> Result<bool, GpuError> {
     let ty = match src {
-        SiteWeight::Fp8 { .. } => SiteTy::Mxfp8,
+        SiteWeight::Twin8 { .. } => TWIN8,
         _ => resident_type(w, "site::resident_gemm", src.name())?,
     };
     let table = (route, GemmInput::PerSlot);
@@ -3336,7 +3352,7 @@ fn quantize_readers(
     let q8 = resident_wants(w, names).without_native();
     out.quantize(gpu, k, sink, x, m, q8)?;
     match out.q32 {
-        Some(q32) => write_forms(k, gpu.stream(), (x, m), q32, |f| {
+        Some(q32) => write_forms(k, gpu.stream(), (x, m), q32, (w.twins, sink), |f| {
             reads_form(gpu, w, names, f)
         }),
         None => Ok(()),
@@ -3360,9 +3376,8 @@ pub(crate) fn only_form<'a>(
     if wants.q128 || wants.q32 {
         return None;
     }
-    let mut read = [MmaForm::Bf16, MmaForm::Mxfp8]
-        .into_iter()
-        .filter(|&f| act.has(f) && reads_form(gpu, w, readers, f));
+    let mut read =
+        (MmaForm::ALL.into_iter()).filter(|&f| act.has(f) && reads_form(gpu, w, readers, f));
     let form = read.next()?;
     read.next().is_none().then_some(form)
 }
@@ -3525,21 +3540,31 @@ impl DenseActs {
 }
 
 /// Each form `q32` holds room for of the first `m` columns of the f32 rows
-/// `x`: written (`enqueue_form_cols`) when a site reads it (`reads`), else
-/// marked as another rows'.
+/// `x`: written (`enqueue_form_cols`, or the launch of the int8 `twins` whose
+/// planes read it, which raises a column it refuses into `fault`) when a site
+/// reads it (`reads`), else marked as another rows'.
 fn write_forms(
     k: &WideKernels<'_>,
     stream: &cuda_core::CudaStream,
     (x, m): (&DeviceBuffer<f32>, usize),
     q32: &mut GemmAct32,
+    (twins, fault): (Option<&Twin8Sites>, FaultSink),
     reads: impl Fn(MmaForm) -> bool,
 ) -> Result<(), GpuError> {
-    for form in [MmaForm::Bf16, MmaForm::Mxfp8] {
+    for form in MmaForm::ALL {
         if !q32.has(form) {
             continue;
         }
         if !reads(form) {
             q32.forget(form);
+            continue;
+        }
+        if form == MmaForm::Int8 {
+            let twins = twins.ok_or(GpuError::state(
+                "site::write_forms",
+                "the int8 twins whose launch writes their rows' form",
+            ))?;
+            twins.int8_columns(stream, (x, m), q32, fault)?;
             continue;
         }
         k.g32(
@@ -3955,7 +3980,7 @@ fn swiglu(
             let y = rows.f32.as_deref_mut().ok_or_else(|| lacks("f32 rows"))?;
             gpu.elem().enqueue_swiglu(stream, g, u, cols * blk.ff, y)?;
             match rows.q32.as_deref_mut() {
-                Some(q32) => write_forms(k, stream, (&*y, cols), q32, |f| {
+                Some(q32) => write_forms(k, stream, (&*y, cols), q32, (None, fault), |f| {
                     reads_form(gpu, blk.w, &[name], f)
                 }),
                 None => Ok(()),

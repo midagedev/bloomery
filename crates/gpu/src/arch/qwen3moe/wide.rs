@@ -1126,7 +1126,7 @@ pub(super) fn delta_gate(
         && m >= TWIN_ROWS
     {
         twin.write(c.gpu, c.w, gate.1)?;
-        reads.fp8 = twin.late_fp8();
+        reads.twins = twin.late_fp8();
     } else if (gate_ty, out_ty) != (d.gate_ty, d.out_ty) {
         // The norm of a long unit on a twin load: its own launch between the
         // two products, its rows then rounded into the form the output reads.

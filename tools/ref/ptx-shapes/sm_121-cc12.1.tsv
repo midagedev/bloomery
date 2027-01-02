@@ -1192,6 +1192,25 @@ generate_ds41 gated_route_probe_fused_512 0 0
 generate_ds41 gated_route_probe_pairs 0 0
 generate_ds41 qsa_heads 0 0
 generate_ds41 qsa_score_live 0 0
+# PIN(2027-01-02): the int8 twins' writes, columns and products (gemm/twin/int8/): unmeasured on this arch/capability; strict 0/0 pins until the scan, not a measured no-spill claim.
+generate_ds41 int8_columns 0 0
+generate_ds41 int8_twin_gemm 0 0
+generate_ds41 int8_twin_gemm_bf16 0 0
+generate_ds41 int8_twin_iq1m 0 0
+generate_ds41 int8_twin_iq1s 0 0
+generate_ds41 int8_twin_iq2s 0 0
+generate_ds41 int8_twin_iq2xs 0 0
+generate_ds41 int8_twin_iq2xxs 0 0
+generate_ds41 int8_twin_iq3s 0 0
+generate_ds41 int8_twin_iq3xxs 0 0
+generate_ds41 int8_twin_iq4_nl 0 0
+generate_ds41 int8_twin_iq4xs 0 0
+generate_ds41 int8_twin_q2_0 0 0
+generate_ds41 int8_twin_q2k 0 0
+generate_ds41 int8_twin_q3k 0 0
+generate_ds41 int8_twin_q4k 0 0
+generate_ds41 int8_twin_q5k 0 0
+generate_ds41 int8_twin_q6k 0 0
 # PIN(2027-01-02): the long prompt's kernels: unmeasured on this arch/capability; strict 0/0 pins until the scan, not a measured no-spill claim.
 generate_ds41 fp8_twin_iq1m 0 0
 generate_ds41 fp8_twin_iq1s 0 0

@@ -1909,25 +1909,57 @@ before it were read with every matrix rounded, their cache stays as it is, and t
 can then differ from that of the same conversation sent at once to an empty slot. Set `BLOOMERY_PASS_WEIGHTS=file` where the two
 must agree.
 
-**Qwen3.8-Flash-Next reads 8-bit copies instead.** Its words are `file`, `fp8-shared` and `fp8`; the `fp4` words stop
-the start by name, because 4-bit copies move this model's answers too far. Both `fp8` words make an MXFP8 copy of a
-low-bit matrix on the card and run prompt units of 128 rows or more on it with 8-bit rows, at any prompt length:
-`fp8-shared` of the shared expert's gate and up alone, `fp8` of the mixers' projections too (the delta layers' three,
-the attention layers' four). Decode steps, shorter units, the routed experts and every other matrix read the file's
-values under every word. A prompt's pass writes each copy once, into room the layers take turns in. That room is the
-card's, so the plan puts fewer experts there: about 14 MB for `fp8-shared` and 107 MB for `fp8` at prompt units of 4,096
-rows. Unset, such a load runs `file`: both `fp8` words move the answers, so they are asked for by name. A named word
-stops the start by name where the load cannot run it (a build without the native FP8 product, `-ub` under 128, a file
-with no such matrix). Qwen4-35B-A3B runs the same layers and was not scored under either word. A cache file belongs to
-the word whose prompts wrote it: a server on another word refuses it, and a restart onto another word starts with an
-empty cache. A file from a release without these words is `file`'s. On the GSQ-RCO IQ3_XXS file the mean KL divergence
-from `file` is 0.0081 nat for `fp8-shared` and 0.0169 for `fp8`. Against a BF16 reference `file` itself stands at
-0.0075, `fp8-shared` at 0.0084 and `fp8` at 0.0171, with the same first choice at 97.3 % of the positions for `file` and
-95.8 % for `fp8`. What either word takes off a prompt's time is not measured on this version.
+**Qwen3.8-Flash-Next reads 8-bit copies instead.** Its words are `file`, `fp8-shared`, `fp8` and `int8`; the `fp4` words
+stop the start by name, because 4-bit copies move this model's answers too far. The other words make an 8-bit copy of a
+low-bit matrix on the card and run prompt units of 128 rows or more on it with rows rounded the same way, at any prompt
+length: `fp8-shared` an MXFP8 copy of the shared expert's gate and up alone, `fp8` of the mixers' projections too (the
+delta layers' three, the attention layers' four), and `int8` an int8 copy of the matrices `fp8` takes, one f32 scale for
+each 256 values of a row. `int8`'s product is off the exact one by a fifth of what `fp8`'s is (0.0068 against 0.0341 on a
+Q6_K matrix, the file's own product 0.0038) and takes 444 us where `fp8`'s takes 471 and the file's 1,360 (10,240 by 2,560
+values under 4,096 rows, RTX 5090, the products alone). It is weak where one value of the 256 stands far over the others:
+with `BLOOMERY_STEP_STATS` set, a prompt's `stat int8` line counts the blocks that `fp8` would have rounded better. Decode
+steps, shorter units, the routed experts and every other matrix read the file's values under every word.
+
+Unset, such a load runs `int8`. It runs `file` instead, with the reason in its load line (`pass_weights_why`), on a build
+without the native FP8 and int8 products (`no-fp8-product`), with `-ub` under 128 (`short-units`), on a file with no such
+matrix (`no-low-bit`), on an integrated card (GB10, `integrated-card`), on a model whose prompts were not scored under these
+words (`unscored-model`: Qwen4-35B-A3B, which runs the same layers), and on a card with no room for the copies (`no-room`).
+A named word runs on the last three, and stops the start by name on the others. `file` is the strict word.
+
+What the words cost in quality, on an RTX 5090 with the GSQ-RCO `IQ3_XXS` file: the distance of ten prompts' answers from the same
+prompts read in BF16. `file` is not at zero because the file's own products round their rows to 8 bits.
+
+| Word | mean KLD | 99th percentile | Same first choice | mean KLD at 8,192 ids | at 39,000 ids | 9,500-id prompt | 39,000-id prompt | 130,000-id prompt |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `file` | 0.00738 | 0.072 | 97.3 % | 0.0089 | 0.0064 | 1.44 s | 5.15 s | 17.10 s |
+| `int8` | 0.00871 | 0.104 | 97.0 % | 0.0100 | 0.0079 | 1.33 s | 4.31 s | 14.29 s |
+| `fp8` | 0.01588 | 0.197 | 95.5 % | 0.0180 | 0.0145 | — | — | — |
+
+The three time columns are the time to the first token at the serving defaults (`--ctx-size 147456`, one slot, the DFlash draft), the mean of two
+servers a word on one build; `fp8` was not timed on it. `fp8-shared` stood at 0.0084 in an earlier sitting where `file`
+stood at 0.0075.
+
+A prompt's pass writes each copy once, into room the layers take turns in. That room is the card's: about 14 MB for
+`fp8-shared`, 107 MB for `fp8` and, derived, 105 MB for `int8` at prompt units of 4,096 rows. A load that holds every routed
+expert on its cards gives the copies up before an expert (`no-room`), and before the context it was asked for. A load with experts on the
+host already keeps the copies and a few more experts there, which its load line counts (`pass_weights_moved=N`). A named
+word takes its room on either load, and the line says what that cost.
+
+**A prompt's answer depends on the word, and on where its calls are cut.** A unit of fewer than 128 rows reads the file's
+values, so the same prompt leaves a slightly different cache when it is cut so that such a unit appears or moves: at a message
+start, at a checkpoint, for another slot's turn, or behind a prefix the slot or the prompt cache kept. A turn of fewer than 128 new ids is read at the file's
+values, and the same conversation sent at once to an empty slot reads those ids from the copies. The prompt cache therefore
+keeps what the calls that wrote it read: an entry continues exactly as the slot it was copied from would, and can differ a little
+from its text sent at once. A server runs one word for its whole life, so its entries never mix two. Set
+`BLOOMERY_PASS_WEIGHTS=file` where two ways of sending one conversation must agree to the bit.
+
+A cache file belongs to the word whose prompts wrote it: a server on another word refuses it, and a restart onto another word
+starts with an empty cache. A file from a release without these words is `file`'s, so a Flash-Next server that now runs `int8`
+unset does not load it; `BLOOMERY_PASS_WEIGHTS=file` does.
 
 On a dense Qwen3.5 to Qwen3.8 file `fp8` is `fp4`, except that the matrices a prompt past position 16,384 leaves at the
-file's values are read as MXFP8 copies (not scored); no load runs it unset. Glimmer leaves no such matrix and refuses
-both words.
+file's values are read as MXFP8 copies (not scored); no load runs it unset. It refuses `fp8-shared` and `int8`. Glimmer leaves
+no such matrix and refuses the three words.
 
 Two more words measure the two roundings apart and
 are slower: `fp4-weights` reads the NVFP4 copies with 8-bit rows, `fp4-rows` the file's values with rows rounded to 4 bits. A

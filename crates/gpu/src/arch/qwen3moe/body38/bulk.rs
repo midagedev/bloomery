@@ -24,7 +24,8 @@
 //! empty. The run's buffers are lent with the rest. Where the card's experts cannot lend them, each unit routes its own rows as a ubatch
 //! does.
 //!
-//! A row's bits are its own inputs' whatever unit or run holds it, and those of a load that holds every expert on
+//! A row's bits are its own inputs' whatever unit or run holds it, but for the 8-bit planes a unit of 128 rows or more
+//! reads ([`Body38::resolve_call`]), and those of a load that holds every expert on
 //! the card, whose stores the walk's are ([`Card38::whole_down_store`](super::super::card38::Card38)); the
 //! ubatches' walk sums the host's experts with the host's kernels and keeps its experts' outputs as F32
 //! values, so its rows differ from these by rounding.

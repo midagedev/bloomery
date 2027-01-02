@@ -2332,6 +2332,7 @@ fn held_form<'a>(
         match form {
             MmaForm::Bf16 => "act's BF16 form of x's first n columns (enqueue_bf16_cols)",
             MmaForm::Mxfp8 => "act's MXFP8 form of x's first n columns (enqueue_mxfp8_cols)",
+            MmaForm::Int8 => "act's int8 form of x's first n columns (Int8Twin::columns)",
         },
     ))
 }
