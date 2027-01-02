@@ -2564,6 +2564,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             "fp4",
             "fp8",
             "fp8-shared",
+            "int8",
             "fp4-weights",
             "fp4-rows",
         ]),
@@ -2575,6 +2576,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             PassWeights::Fp8Shared => {
                 "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, `fp8-shared` \
                  where a Flash-Next load can run it, else `file`"
+            }
+            PassWeights::Int8 => {
+                "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, `int8` where a \
+                 Flash-Next load can run it, else `file`"
             }
             _ => {
                 "`fp4` where a Glimmer or a Qwen3.8-27B load can run it and no matrix is finer than Q4_K, else `file`"
@@ -2593,15 +2598,25 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               IQ2_S file stands at 0.0097 and 1.0062 +- 0.0029, its Q4_K file at 0.0143 and 1.0037 +- 0.0046 (at 65,536, \
               0.0131 and 1.0042 +- 0.0079). \
               `fp8` and `fp8-shared` round a matrix to MXFP8 instead, under 8-bit rows: slower than `fp4`'s product, faster \
-              than the file's, and closer to it. A Flash-Next load takes the two and refuses the `fp4` words, which move its \
+              than the file's, and closer to it. A Flash-Next load takes the two and `int8`, and refuses the `fp4` words, which move its \
               answers too far (a mean KL divergence of 0.052 over the mixers alone). `fp8-shared` reads the shared expert's gate \
               and up so, `fp8` the mixers' projections too, each in every unit of 128 rows or more at any prompt length; the \
               other sites read the file. Against `file`, over GSQ-RCO IQ3_XXS: `fp8-shared` 0.0081 nat, `fp8` 0.0169. At units of \
               4,096 rows the first takes about 14 MB of the card and the second 107 MB, which the plan takes from the card's \
-              experts. Unset, such a load runs `file`; Qwen4-35B-A3B, \
-              which runs the same layers, was not scored under either word. On a dense \
+              experts. `int8` reads the matrices `fp8` does, each value rounded to the nearest of 255 levels of one f32 \
+              scale a 256 values, as are the rows they multiply: the product takes `fp8`'s time or less and its codes are \
+              off by a fifth as much [measured on an RTX 5090: 444 us against `fp8`'s 471 and the file's 1,360 over 10,240 by \
+              2,560 Q6_K values and 4,096 rows, 0.0068 off the exact product against 0.0341 and 0.0038], but for a block one \
+              value stands far over, which a prompt call's `stat int8` line counts. From a BF16 reading of the same 10 prompts, \
+              `file` stands at a mean KL divergence of 0.00738 nat, `int8` at 0.00871 and `fp8` at 0.01588. At units of \
+              4,096 rows it takes about 105 MB of the card [derived]. Unset, a Flash-Next load that cannot run the word this row's \
+              default names runs `file`, and so does one whose every routed expert is on the card only without the copies \
+              (`no-room`); a load with experts on the host keeps the copies, and its load line counts the experts they keep \
+              there (`pass_weights_moved`), as it does for a named word, which always takes its room. Qwen4-35B-A3B, which \
+              runs the same layers, was not scored under these words and runs `file` unset. Under any word but `file` a \
+              prompt's answer depends on where its calls are cut too: a unit under 128 rows reads the file. On a dense \
               Qwen3.5 to Qwen3.8 load `fp8` is `fp4`, and the matrices a prompt past 16,384 ids leaves at the file's values are \
-              read as MXFP8, a form not scored. A Glimmer load leaves none and refuses both words. \
+              read as MXFP8, a form not scored; it refuses `fp8-shared` and `int8`. A Glimmer load leaves none and refuses the three. \
               Unset, a Glimmer load runs `fp4` where it can and `file` elsewhere: a build with no native FP4 \
               product, dense blocks that are NVFP4 as they are or of a type with no twin, a projection or a dense block of a \
               type finer than Q4_K (Q5_K, Q6_K; k and v at Q8_0 aside), an integrated card (GB10), a named \

@@ -120,6 +120,9 @@ use std::sync::Arc;
 pub mod ahead;
 mod enter;
 
+/// What a mix asked for an int8 form of its rows lacks.
+const NO_INT8: &str = "a form the mix has an epilogue for: BF16 or MXFP8";
+
 /// Streams of the instances these kernels are built for.
 pub const STREAMS: usize = 4;
 /// The bottleneck's width of Qwen3.8's instance, and Qwen4's.
@@ -3877,6 +3880,7 @@ impl HcWideKernels {
         // refusal words zeroed, before any launch.
         let mut out = a.out;
         let planes = match (&fused, &mut out) {
+            (Some(_), Some((MmaForm::Int8, _))) => return Err(GpuError::state(what, NO_INT8)),
             (Some(_), Some((form, act))) => {
                 Some((*form, act.out_planes(stream, what, *form, (geo.d(), m))?))
             }
@@ -4038,6 +4042,7 @@ impl HcWideKernels {
                         refused,
                     )?;
                 }
+                Some((MmaForm::Int8, _)) => return Err(GpuError::state(what, NO_INT8)),
                 Some((MmaForm::Mxfp8, planes)) => {
                     a.gemm.enqueue_hc_up_mix_mxfp8(
                         stream,

@@ -2284,6 +2284,7 @@ mod gate {
                 let other = match form {
                     MmaForm::Bf16 => MmaForm::Mxfp8,
                     MmaForm::Mxfp8 => MmaForm::Bf16,
+                    MmaForm::Int8 => return Err("no mix has an int8 epilogue".into()),
                 };
                 let mut act = GemmAct32::new(st, m, D)?.with_form(st, form)?;
                 if edge == "other" {
@@ -2327,6 +2328,7 @@ mod gate {
                             g32.enqueue_bf16_mma_cols(st, &next_bf16, x, act, m, &mut y)
                         }
                         MmaForm::Mxfp8 => g32.enqueue_mxfp8_w8a8(st, next_mx, x, act, m, &mut y),
+                        MmaForm::Int8 => return Err("no product of this gate reads int8".into()),
                     };
                     match r {
                         Ok(()) => Ok(Some(y.to_host_vec(st)?)),

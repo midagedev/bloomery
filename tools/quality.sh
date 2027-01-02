@@ -3,7 +3,7 @@
 # remote dir box.sh entered. One binary, one walk a arm, scored by tools/logits-kld.py --boot.
 #
 #   tools/quality.sh --out DIR --docs FILE --arm "NAME[:K=V ... --flag ...]" --arm ... [--path decode|prompt|both|warm|rows] [--skip 32]
-#       [--boot 2000] [--placement-differs] [--identical-ok] -- BIN ARGS...
+#       [--boot 2000] [--per-doc] [--placement-differs] [--identical-ok] -- BIN ARGS...
 #
 # A generate_* arm runs with BLOOMERY_RESIDENCY, BLOOMERY_XSTREAM and BLOOMERY_DRAFT off (an arm's own `K=V`
 # overrides, and its `K=` leaves K unset, for a family that refuses the lever), so the placement holds for the whole run; the V4.1 binaries (a name with ds41) refuse BLOOMERY_DRAFT=off
@@ -21,7 +21,7 @@
 # is 0, a move of ~1,000 of the 7,350 experts is ~0.0015, one damaged matrix is ~0.008. The rule is for that
 # model; another model measures its own floor and placement row before it reads a number.
 # The first --arm is the reference. An arm's `K=V` words are its environment and its `-` words are appended to BIN ARGS
-# (a damaged arm's probe flag); `bin=NAME` runs target/release/NAME instead of BIN (an A/B of two builds, the builds
+# (a damaged arm's probe flag); `--per-doc` adds a score line a document; `bin=NAME` runs target/release/NAME instead of BIN (an A/B of two builds, the builds
 # copied under two names). `--path warm` is the prompt by the prompt pass and then steps (tools/quality-docs.py --long).
 # `--path rows` feeds a qwen35 family file's documents in passes of four rows, as a verify runs them (generate_qwen3moe),
 # with BLOOMERY_XSTREAM unset.
@@ -44,7 +44,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: quality.sh --out DIR --docs FILE --arm NAME[:K=V ...] --arm ... [--path decode|prompt|both|warm|rows] [--skip N] [--boot N] [--placement-differs] [--identical-ok] -- BIN ARGS..." >&2
+  echo "usage: quality.sh --out DIR --docs FILE --arm NAME[:K=V ...] --arm ... [--path decode|prompt|both|warm|rows] [--skip N] [--boot N] [--per-doc] [--placement-differs] [--identical-ok] -- BIN ARGS..." >&2
   echo "reading rule (Mistral 5 Nano; another model measures its own): floor 0, placement ~0.0015 per ~1,000 of 7,350 experts, one damaged matrix ~0.008" >&2
   exit 64
 }
@@ -100,6 +100,10 @@ PY
     { echo "quality: self-test: the self arm does not read 0" >&2; rc=1; }
   grep 'variant=.*noisy.decode.dump label=all ' "$d/out/score.decode.txt" | grep -vq 'mean_kld=0.000000 ' ||
     { echo "quality: self-test: the noisy arm reads 0" >&2; rc=1; }
+  [ "$(grep -c 'label=doc' "$d/out/score.decode.txt")" -eq 0 ] || { echo "quality: self-test: a document's line unasked" >&2; rc=1; }
+  run_self --per-doc --arm ref --arm same --arm "noisy:FAKE_SHIFT=0.5" >"$d/perdoc.log" 2>&1 || { cat "$d/perdoc.log"; rc=1; }
+  [ "$(grep -c 'variant=.*noisy.decode.dump label=doc' "$d/out/score.decode.txt")" -eq "$(wc -l <"$d/docs.tsv")" ] ||
+    { echo "quality: self-test: --per-doc does not score each document" >&2; rc=1; }
   run_self --arm ref --arm same >"$d/again.log" 2>&1 || rc=1
   [ "$(grep -c 'done already' "$d/again.log")" = 2 ] || { echo "quality: self-test: a done arm ran again" >&2; rc=1; }
   local got=0
@@ -188,7 +192,7 @@ if [ "${1:-}" = "--self-test" ]; then
 fi
 
 out= docs= path=decode skip=32 boot=2000 placement_differs=0 identical_ok=0
-arms=()
+arms=() per_doc=()
 while [ $# -gt 0 ]; do
   case $1 in
     --out) out=${2:?}; shift 2 ;;
@@ -197,6 +201,7 @@ while [ $# -gt 0 ]; do
     --path) path=${2:?}; shift 2 ;;
     --skip) skip=${2:?}; shift 2 ;;
     --boot) boot=${2:?}; shift 2 ;;
+    --per-doc) per_doc=(--per-doc); shift ;;
     --placement-differs) placement_differs=1; shift ;;
     --identical-ok) identical_ok=1; shift ;;
     --) shift; break ;;
@@ -310,7 +315,7 @@ for p in "${paths[@]}"; do
   for name in "${names[@]:1}"; do variants+=("$out/$name.$p.dump"); done
   echo "quality: scoring $p against $ref"
   python3 tools/logits-kld.py --boot "$boot" --skip "$skip" --labels "$out/$ref.$p.dump.labels" \
-    "$out/$ref.$p.dump" "${variants[@]}" |
+    ${per_doc[@]+"${per_doc[@]}"} "$out/$ref.$p.dump" "${variants[@]}" |
     awk -v tags="$tags" 'BEGIN { while ((getline l < tags) > 0) { split(l, f, "\t"); t[f[1]] = f[2] } }
       /^quality / { for (v in t) if (index($0, "variant=" v " ")) { print $0 " " t[v]; next } } { print }' |
     tee "$out/score.$p.txt"

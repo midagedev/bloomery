@@ -203,8 +203,8 @@ use crate::fault::{FaultSink, LAYER_HEAD};
 use crate::flash_gqa::GqaListArgs;
 use crate::flash_gqa_prefill::QueryNorm;
 use crate::gemm::{
-    DownW, DownWin, Fp8Sites, GateUp, GemmAct, GemmAct32, GemmInput, GemmRoute, MmaForm, RouteSet,
-    TWIN_ROWS, enqueue_gemm_batch,
+    DownW, DownWin, GateUp, GemmAct, GemmAct32, GemmInput, GemmRoute, MmaForm, Outliers, RouteSet,
+    TWIN_ROWS, Twin8Sites, enqueue_gemm_batch,
 };
 use crate::hc_gated::{Before, HcMatrix, HcWideScratch, SiteWeights, Streams, WideMixArgs};
 use crate::head::Head;
@@ -217,7 +217,6 @@ use crate::host::xstream::{GROUP_WALK_ORDER, LandBatch, RingLayer};
 use crate::kquant::Act;
 use crate::linear::conv::{ConvArgs, ConvRows};
 use crate::linear::seqs::{GdnCall, GdnRun, enqueue_gdn};
-use crate::model::fit::mxfp8_col_bytes;
 use crate::model::lookup::{f32_gain, f32_tensor};
 use crate::ple::{PleConvArgs, PleGateArgs};
 use crate::prompt_timing::Mark;
@@ -230,6 +229,7 @@ use crate::tensor::{DeviceTensor, Window, WindowMut};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer};
 use gguf::quant::GgmlType;
 use model::arch::dflash2::FeatureTap;
+use model::placement::kernels::TwinForm;
 use runtime::hc_gated::Geometry;
 use runtime::sched::{self, At, BatchOrder, LayerProgram, Overlap, PortKind};
 use runtime::splitwalk::{self, LoadKind, SplitCosts};
@@ -2069,12 +2069,12 @@ pub(super) struct Wide38 {
     act_hid: DenseActs,
     act_attn: DenseActs,
     act_ff: DenseActs,
-    /// The MXFP8 planes the units of [`TWIN_ROWS`] rows or more read in place
+    /// The 8-bit planes the units of [`TWIN_ROWS`] rows or more read in place
     /// of a low-bit matrix's file values ([`reads`]): the slots hold a layer's
     /// matrices beside each other, and a walk's units run a layer one after
-    /// another, so a walk writes each matrix once ([`Fp8Sites::stand`]). `None`
+    /// another, so a walk writes each matrix once ([`Twin8Sites::stand`]). `None`
     /// on a load whose plan set no room aside for them.
-    fp8: Option<Fp8Sites>,
+    twins: Option<Twin8Sites>,
     hc: HcWideScratch,
     /// Every token's `N_USED + 1` slots: the routed ids and weights the
     /// download reads, the shared expert's weight the gated sum reads.
@@ -2112,14 +2112,14 @@ pub(super) struct Wide38 {
 /// so the wide mixes norm their streams into BF16 words alone
 /// ([`HcWideScratch::new`]).
 ///
-/// The MXFP8 planes of a long unit's matrices (`fp8`) read the MXFP8 form of
-/// their rows, held on every card: `made` counts the values a row holds in it
-/// for them alone.
+/// The 8-bit planes of a long unit's matrices (`twins`) read the same form of
+/// their rows, MXFP8 or int8, held on every card: `made` counts the values a row
+/// holds in it for them alone.
 pub(super) struct WideForms {
     hid: Vec<MmaForm>,
     attn: Vec<MmaForm>,
     ff: Vec<MmaForm>,
-    fp8: Option<Fp8Sites>,
+    twins: Option<Twin8Sites>,
     made: Vec<usize>,
     /// The quantized forms the sites of the model-width, attention-width and
     /// SwiGLU rows read ([`site::resident_wants`]).
@@ -2129,14 +2129,14 @@ pub(super) struct WideForms {
 
 impl WideForms {
     /// The forms the sites of `plans` read in `w`, none unless `reserved`
-    /// but the MXFP8 one of the rows a matrix of `fp8` multiplies,
+    /// but the one of the rows a matrix of `twins` multiplies,
     /// and whether the HC mixes norm into BF16 words alone on `gpu`'s card.
     pub(super) fn of(
         gpu: &crate::Gpu,
         w: &crate::weights::Weights,
         plans: &[Layer38],
         reserved: bool,
-        fp8: Option<Fp8Sites>,
+        twins: Option<Twin8Sites>,
     ) -> Result<WideForms, GpuError> {
         let read = |sites: &[&str], forms: &[MmaForm]| -> Vec<MmaForm> {
             let read = |f: &MmaForm| reserved && site::reads_form(gpu, w, sites, *f);
@@ -2150,11 +2150,11 @@ impl WideForms {
             let mut held = read(sites, forms);
             let site = sites
                 .iter()
-                .find(|s| fp8.as_ref().is_some_and(|t| t.holds(s)));
-            if let Some(name) = site
-                && !held.contains(&MmaForm::Mxfp8)
+                .find(|s| twins.as_ref().is_some_and(|t| t.holds(s)));
+            if let (Some(name), Some(form)) = (site, twins.as_ref().map(Twin8Sites::rows_form))
+                && !held.contains(&form)
             {
-                held.push(MmaForm::Mxfp8);
+                held.push(form);
                 made.push(w.resident(WHAT, name)?.k());
             }
             Ok(held)
@@ -2175,23 +2175,28 @@ impl WideForms {
             hid: hid_forms,
             attn: attn_forms,
             ff: read(&ff, &[MmaForm::Mxfp8]),
-            fp8,
+            twins,
             made,
             wants: [&hid, &attn, &ff].map(|sites| site::resident_wants(w, sites)),
             hc_bf16,
         })
     }
 
-    /// The card bytes the long units' MXFP8 planes and their rows' form take
+    /// The card bytes the long units' 8-bit planes and their rows' form take
     /// at units of up to `rows` rows, which the plan set aside
-    /// (`PlanInputs::prompt_fp8_bytes`).
-    pub(super) fn fp8_bytes(&self, rows: usize) -> usize {
-        let form: usize = self.made.iter().map(|&k| mxfp8_col_bytes(k)).sum();
-        self.fp8.as_ref().map_or(0, Fp8Sites::bytes) + rows * form
+    /// (`PlanInputs::prompt_twin_bytes`).
+    pub(super) fn twin_bytes(&self, rows: usize) -> usize {
+        self.twins.as_ref().map_or(0, |t| {
+            let acts = self
+                .made
+                .iter()
+                .map(|&k| t.form().act_bytes(rows as u64, k as u64));
+            t.bytes() + acts.sum::<u64>() as usize
+        })
     }
 
     /// The dense sites of `plans` by weight type and tile ([`site::tile_name`]), counted:
-    /// `mxfp8:w8a8=190,q8_0:own=1`; `iq4_xs:fp8=32` for the matrices a long unit reads as MXFP8
+    /// `mxfp8:w8a8=190,q8_0:own=1`; `iq4_xs:fp8=32` or `iq4_xs:int8=32` for the matrices a long unit reads as 8-bit
     /// planes, a shorter one on its type's own tile. A load prints it, so a slower tile is never taken unsaid.
     pub(super) fn tiles(
         &self,
@@ -2204,10 +2209,10 @@ impl WideForms {
             let Some(weight) = w.get(name) else { return };
             let ty = site::of_resident(weight)
                 .map_or("other".to_string(), |t| format!("{t:?}").to_lowercase());
-            let tile = if self.fp8.as_ref().is_some_and(|t| t.holds(name)) {
-                "fp8"
-            } else {
-                site::tile_name(gpu, weight, held)
+            let tile = match self.twins.as_ref().filter(|t| t.holds(name)) {
+                Some(t) if t.form() == TwinForm::Int8 => "int8",
+                Some(_) => "fp8",
+                None => site::tile_name(gpu, weight, held),
             };
             *count.entry(format!("{ty}:{tile}")).or_default() += 1;
         };
@@ -2279,7 +2284,7 @@ impl Wide38 {
             act_hid: DenseActs::new(stream, forms.wants[0], (rows, geo.hidden), &forms.hid)?,
             act_attn: DenseActs::new(stream, forms.wants[1], (rows, geo.attn()), &forms.attn)?,
             act_ff: DenseActs::new(stream, forms.wants[2], (rows, geo.ff), &forms.ff)?,
-            fp8: forms.fp8,
+            twins: forms.twins,
             hc,
             ids: DeviceBuffer::zeroed(stream, rows * slots)?,
             weights: DeviceBuffer::zeroed(stream, rows * slots)?,
@@ -2325,9 +2330,15 @@ impl Wide38 {
         self.units.clear();
     }
 
-    /// What the long units' MXFP8 planes count ([`Fp8Sites::counts`]).
-    pub(super) fn fp8_counts(&self) -> Option<(usize, u64)> {
-        self.fp8.as_ref().map(Fp8Sites::counts)
+    /// The int8 blocks the long units made since the last call of this, and the outliers' among them
+    /// ([`Twin8Sites::take_outliers`]).
+    pub(super) fn take_outliers(&self, stream: &CudaStream) -> Result<Option<Outliers>, GpuError> {
+        (self.twins.as_ref()).map_or(Ok(None), |t| t.take_outliers(stream))
+    }
+
+    /// What the long units' 8-bit planes count ([`Twin8Sites::counts`]).
+    pub(super) fn twin_counts(&self) -> Option<(usize, u64)> {
+        self.twins.as_ref().map(Twin8Sites::counts)
     }
 
     /// The rows the last walk's last layer ran past its mixer's store
@@ -2368,7 +2379,7 @@ impl Wide38 {
             + self.act_hid.bytes()
             + self.act_attn.bytes()
             + self.act_ff.bytes()
-            + self.fp8.as_ref().map_or(0, Fp8Sites::bytes)
+            + self.twins.as_ref().map_or(0, Twin8Sites::bytes)
             + self.hc.bytes()
             + self.ids.num_bytes()
             + self.weights.num_bytes()
@@ -2453,29 +2464,29 @@ fn dense_kernels<'a>(c: &Ctx38<'a>) -> WideKernels<'a> {
     }
 }
 
-/// What the dense sites of a unit of `m` rows read: `fp8`'s planes of the
+/// What the dense sites of a unit of `m` rows read: `twins`'s planes of the
 /// matrices it holds where the unit is long enough for them ([`TWIN_ROWS`]),
 /// else the file's values alone.
-fn reads<'a>(c: &Ctx38<'a>, fp8: Option<&'a Fp8Sites>, m: usize) -> Reads<'a> {
-    Reads::of_unit(c.w, fp8, m)
+fn reads<'a>(c: &Ctx38<'a>, twins: Option<&'a Twin8Sites>, m: usize) -> Reads<'a> {
+    Reads::of_unit(c.w, twins, m)
 }
 
 /// [`reads`] with the planes of those of `names` the unit reads so standing in
-/// their slots behind this call ([`Fp8Sites::stand`]).
+/// their slots behind this call ([`Twin8Sites::stand`]).
 fn stand<'a>(
     c: &Ctx38<'a>,
-    fp8: &'a mut Option<Fp8Sites>,
+    twins: &'a mut Option<Twin8Sites>,
     names: &[&str],
     m: usize,
 ) -> Result<Reads<'a>, GpuError> {
-    if let Some(fp8) = fp8.as_mut().filter(|_| m >= TWIN_ROWS) {
+    if let Some(twins) = twins.as_mut().filter(|_| m >= TWIN_ROWS) {
         for name in names {
-            if fp8.holds(name) {
-                fp8.stand(c.gpu, c.w, name)?;
+            if twins.holds(name) {
+                twins.stand(c.gpu, c.w, name)?;
             }
         }
     }
-    Ok(reads(c, fp8.as_ref(), m))
+    Ok(reads(c, twins.as_ref(), m))
 }
 
 /// The forms of the first `m` columns of the f32 rows `rows` that any of
@@ -2542,7 +2553,14 @@ fn mix(
     (scratch, wgt, dense): (&mut HcWideScratch, Span, &GemmRoute),
     (mixed, (r, readers), act): (&mut DeviceBuffer<f32>, (Reads<'_>, &[&str]), &mut GemmAct32),
 ) -> Result<(), GpuError> {
-    let form = site::only_form(c.gpu, r, readers, act);
+    // The mix has no epilogue for an int8 form: `mixed`'s rows leave it no rows', and its readers quantize them.
+    let form = match site::only_form(c.gpu, r, readers, act) {
+        Some(MmaForm::Int8) => {
+            act.forget(MmaForm::Int8);
+            None
+        }
+        form => form,
+    };
     let hc = UnitHc::on(scratch, wgt)?;
     let w = c.w;
     let inject = match &site.inject {
@@ -2724,7 +2742,7 @@ impl WideParts<'_> {
                 (&mut x.hc, u.wgt, &x.dense[u.route]),
                 (
                     &mut s.mixed,
-                    (reads(c, x.fp8.as_ref(), m), readers),
+                    (reads(c, x.twins.as_ref(), m), readers),
                     &mut x.act_hid.q32,
                 ),
             )?;
@@ -2805,7 +2823,7 @@ impl WideParts<'_> {
                 (&mut x.hc, u.wgt, dense),
                 (
                     &mut s.mixed,
-                    (reads(c, x.fp8.as_ref(), m), readers),
+                    (reads(c, x.twins.as_ref(), m), readers),
                     &mut x.act_hid.q32,
                 ),
             )?;
@@ -2820,7 +2838,7 @@ impl WideParts<'_> {
                 (&mut x.hc, u.wgt, &x.dense[u.route]),
                 (
                     &mut s.mixed,
-                    (reads(c, x.fp8.as_ref(), m), readers),
+                    (reads(c, x.twins.as_ref(), m), readers),
                     &mut x.act_hid.q32,
                 ),
             )?;
@@ -2878,7 +2896,7 @@ impl WideParts<'_> {
         let p = plan_of(self.plans, l)?;
         let sink = self.c.gpu.layer_sink(l)?;
         let x = &mut *self.x;
-        let r = reads(&self.c, x.fp8.as_ref(), u.m);
+        let r = reads(&self.c, x.twins.as_ref(), u.m);
         mix(
             &self.c,
             &p.ffn_hc,
@@ -2993,7 +3011,7 @@ impl WideParts<'_> {
 
     /// Layer `l`'s shared expert over unit `u`'s `ffn_x` into its `sh_y`:
     /// gate and up, the SwiGLU into the form the down reads, down, each at
-    /// its resident type, or the gate and the up by their MXFP8 planes in a
+    /// its resident type, or the gate and the up by their 8-bit planes in a
     /// long unit ([`site::gated`]).
     fn shared(&mut self, u: &mut UnitRows38, l: usize) -> Result<(), GpuError> {
         let p = plan_of(self.plans, l)?;
@@ -3002,7 +3020,7 @@ impl WideParts<'_> {
         let (s, x) = (&mut *self.s, &mut *self.x);
         let f = &p.ffn;
         let inputs = f.shared_inputs();
-        let r = stand(c, &mut x.fp8, &inputs, m)?;
+        let r = stand(c, &mut x.twins, &inputs, m)?;
         quantize_unheld(c, (r, &inputs), (&*u.ffn_x, m), &mut x.act_hid, sink)?;
         let site = |name| r.site("qwen38::wide shared", name);
         let block = Gated {
@@ -3235,7 +3253,7 @@ fn gdn(
     sink: FaultSink,
 ) -> Result<(), GpuError> {
     let (w, stream, m) = (c.w, c.gpu.stream(), u.m);
-    let r8 = stand(c, &mut x.fp8, &[&gp.qkv, &gp.z, &gp.ssm_out], m)?;
+    let r8 = stand(c, &mut x.twins, &[&gp.qkv, &gp.z, &gp.ssm_out], m)?;
     let Arena38 {
         mixed,
         gdn: g,
@@ -3370,7 +3388,7 @@ fn qsa(
         attn,
         ..
     } = s;
-    let r8 = stand(c, &mut x.fp8, &[&qp.q, &qp.k, &qp.v], m)?;
+    let r8 = stand(c, &mut x.twins, &[&qp.q, &qp.k, &qp.v], m)?;
     quantize_unheld(c, (r8, &qp.input_sites()), (mixed, m), &mut x.act_hid, sink)?;
     let table = &x.dense[u.route];
     let act = (&*mixed, &x.act_hid, m);
@@ -3547,7 +3565,7 @@ fn qsa(
         r += n;
     }
     // The cut unit's rows, which may be too few for the planes the whole unit's sites read.
-    let r8 = stand(c, &mut x.fp8, &[&qp.out], m)?;
+    let r8 = stand(c, &mut x.twins, &[&qp.out], m)?;
     quantize_for(c, (r8, &[&qp.out]), (attn, m), &mut x.act_attn, sink)?;
     let table = &x.dense[u.route];
     let act = (&*attn, &x.act_attn, m);

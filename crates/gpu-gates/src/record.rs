@@ -2066,6 +2066,29 @@ pub static STAT_RESEAT: Kind = Kind {
     ],
 };
 
+/// A prompt call's int8 blocks and the outliers' among them.
+pub static STAT_INT8: Kind = Kind {
+    name: "stat_int8",
+    head: "stat int8",
+    doc: "BLOOMERY_STEP_STATS, and generate_qwen3moe always: a prompt call whose long units read int8 planes (BLOOMERY_PASS_WEIGHTS=int8, the qwen38 seat): the blocks of 256 values it rounded under one scale, of the matrices and of the rows they multiply, and how many of each hold a value eleven times the block's root mean square or more, which int8 rounds worse than MXFP8 does.",
+    parts: &[
+        key("weights", U64, ""),
+        key("weights_over", U64, ""),
+        key("rows", U64, ""),
+        key("rows_over", U64, ""),
+    ],
+};
+
+/// The `stat int8` record of the blocks `o` a call made.
+#[cfg(feature = "gpu")]
+pub fn stat_int8(o: &bloomery_gpu::gemm::Outliers) -> Record {
+    Record::new(&STAT_INT8)
+        .u("weights", o.weights[1])
+        .u("weights_over", o.weights[0])
+        .u("rows", o.rows[1])
+        .u("rows_over", o.rows[0])
+}
+
 /// The `stat reseat` record of what a pick `did`.
 #[cfg(feature = "gpu")]
 pub fn reseat(did: &bloomery_gpu::host::reseat::Reseated) -> Record {
@@ -3953,7 +3976,7 @@ pub static BLOOMERY_SERVE_QWEN38: &[&Kind] = kinds![
     &[&DRAFT_YIELD],
     groups::host_tier::ARENA,
     groups::host_tier::CENSUS,
-    &[&STAT_BULK, &STAT_RESEAT, &KV_ROOM],
+    &[&STAT_BULK, &STAT_INT8, &STAT_RESEAT, &KV_ROOM],
     groups::elastic::GROUP,
     groups::card_bytes::WATCH,
 ];
@@ -4367,6 +4390,7 @@ pub static GENERATE_QWEN3MOE: &[&Kind] = &[
     &STAT_SUMMARY_HOST,
     &STAT_PROMPT_SPLIT,
     &STAT_PROMPT_LB,
+    &STAT_INT8,
     &RESIDENCY_LEVER,
     &PLACE_UNSET,
     &RESIDENCY_UNSET,
