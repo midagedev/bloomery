@@ -9,23 +9,55 @@
 //! counts before it.
 
 use super::fp8::{Fp8Planes, Fp8Twin};
-use super::int8::{Int8Planes, Int8Twin, Outliers};
+use super::int8::{Int8Planes, Int8Twin, Outliers, ValueRows};
 use crate::fault::FaultSink;
 use crate::gemm::{GemmAct32, MmaForm};
+use crate::hc_gated::Int8Down;
 use crate::weights::{DevWeight, Weights};
 use crate::{Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
+use model::arch::qwen35moe::place::PromptTwin;
 use model::placement::kernels::TwinForm;
+
+/// A matrix a slot takes: the resident weight `name`, and the rows of the F32 weight `below`, where it names one, under its
+/// own as one matrix (a hyper-connection's down and its inject).
+#[derive(Clone, Copy, Debug)]
+pub struct TwinOf<'a> {
+    pub name: &'a str,
+    pub below: Option<&'a str>,
+}
+
+impl<'a> From<&'a str> for TwinOf<'a> {
+    fn from(name: &'a str) -> TwinOf<'a> {
+        TwinOf { name, below: None }
+    }
+}
+
+impl<'a> TwinOf<'a> {
+    /// A matrix of a plan's list ([`PromptTwin`]).
+    pub(crate) fn planned(m: &'a PromptTwin) -> TwinOf<'a> {
+        TwinOf {
+            name: &m.name,
+            below: m.below.as_deref(),
+        }
+    }
+}
 
 /// One matrix that can stand in a slot.
 struct Site {
     name: String,
+    /// The F32 weight whose rows stand below its own ([`TwinOf`]), `rows` counting both.
+    below: Option<String>,
     rows: usize,
     k: usize,
     slot: usize,
 }
 
 /// The slots, in the load's form.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value a load, which its launches read through a reference"
+)]
 enum Slots {
     Mxfp8(Fp8Twin),
     Int8(Int8Twin),
@@ -50,27 +82,50 @@ impl Twin8Sites {
     /// Whether the resident weight `w` has a twin of `form` on this build.
     #[must_use]
     pub fn takes(form: TwinForm, w: &DevWeight) -> bool {
-        matches!(w, DevWeight::KQuant { ty, .. } if crate::NATIVE_FP4 && form.takes(*ty))
+        let takes = match w {
+            DevWeight::KQuant { ty, .. } => form.takes(*ty),
+            DevWeight::Bf16 { .. } => form.takes_values(),
+            _ => false,
+        };
+        crate::NATIVE_FP4 && takes
     }
 
     /// A slot a list of `slots` in `form`, the resident matrices that take turns in it, as large as the largest of them;
     /// an empty list makes none. Load-time only. Refused by name: no matrix at all, one whose type has no twin
-    /// ([`Twin8Sites::takes`]), a width of no whole super-blocks, one listed twice, and a build without the native
-    /// products.
+    /// ([`Twin8Sites::takes`]), a width of no whole super-blocks, one listed twice, rows below another matrix than one of
+    /// BF16 values or of another width, and a build without the native products.
     pub fn new(
         gpu: &Gpu,
         w: &Weights,
         form: TwinForm,
-        slots: &[Vec<&str>],
+        slots: &[Vec<TwinOf<'_>>],
     ) -> Result<Twin8Sites, GpuError> {
         const WHAT: &str = "Twin8Sites::new";
         let mut sites: Vec<Site> = Vec::new();
         let mut made: Vec<(usize, usize)> = Vec::new();
         for names in slots.iter().filter(|names| !names.is_empty()) {
             let (mut values, mut scales) = (0, 0);
-            for &name in names {
+            for &TwinOf { name, below } in names {
                 let weight = w.resident(WHAT, name)?;
-                let (rows, k) = (weight.rows(), weight.k());
+                let k = weight.k();
+                let under = match below {
+                    None => 0,
+                    Some(low) => match (weight, w.resident(WHAT, low)?) {
+                        (DevWeight::Bf16 { .. }, DevWeight::F32 { w, k: of }) if *of == k => {
+                            w.rows()
+                        }
+                        (DevWeight::Bf16 { .. }, _) => {
+                            let need = "F32 rows of the width of the BF16 matrix above them";
+                            return Err(GpuError::tensor(WHAT, low, need));
+                        }
+                        _ => {
+                            let need =
+                                "BF16 values on the card, above the rows that stand below it";
+                            return Err(GpuError::tensor(WHAT, name, need));
+                        }
+                    },
+                };
+                let rows = weight.rows() + under;
                 if !Twin8Sites::takes(form, weight) {
                     return Err(GpuError::tensor(WHAT, name, "a type with an 8-bit twin"));
                 }
@@ -87,6 +142,7 @@ impl Twin8Sites {
                 scales = scales.max(super::int8::scales(rows, k));
                 sites.push(Site {
                     name: name.to_string(),
+                    below: below.map(str::to_string),
                     rows,
                     k,
                     slot: made.len(),
@@ -164,23 +220,43 @@ impl Twin8Sites {
         }
     }
 
-    /// Site `name`'s planes stand in its slot for the products enqueued next: one launch on the engine stream, and none
-    /// where the slot was last written for it. No allocation, no wait.
+    /// Site `name`'s planes stand in its slot for the products enqueued next: a launch on the engine stream, one more for
+    /// the rows below its own ([`TwinOf`]), and none where the slot was last written for it. No allocation, no wait.
     pub fn stand(&mut self, gpu: &Gpu, w: &Weights, name: &str) -> Result<(), GpuError> {
         const WHAT: &str = "Twin8Sites::stand";
         let at =
             (self.at(name)).ok_or_else(|| GpuError::tensor(WHAT, name, "a site with a slot"))?;
-        let Site { rows, k, slot, .. } = self.sites[at];
+        let Site {
+            rows,
+            k,
+            slot,
+            ref below,
+            ..
+        } = self.sites[at];
         if self.held[slot] == Some(at) {
             return Ok(());
         }
-        let DevWeight::KQuant { ty, w, .. } = w.resident(WHAT, name)? else {
-            return Err(GpuError::tensor(WHAT, name, "the file's blocks"));
-        };
         self.held[slot] = None;
-        match &mut self.twin {
-            Slots::Mxfp8(t) => t.write(gpu, slot, (*ty, w), rows * k)?,
-            Slots::Int8(t) => t.write(gpu, slot, (*ty, w), (rows, k))?,
+        match (w.resident(WHAT, name)?, &mut self.twin) {
+            (DevWeight::KQuant { ty, w, .. }, Slots::Mxfp8(t)) => {
+                t.write(gpu, slot, (*ty, w), rows * k)?;
+            }
+            (DevWeight::KQuant { ty, w, .. }, Slots::Int8(t)) => {
+                t.write(gpu, slot, (*ty, w), (rows, k))?;
+            }
+            (DevWeight::Bf16 { w: own, .. }, Slots::Int8(t)) => {
+                let own = ValueRows::Bf16(own);
+                match below {
+                    None => t.write_values(gpu, slot, &[own])?,
+                    Some(low) => {
+                        let DevWeight::F32 { w: low, .. } = w.resident(WHAT, low)? else {
+                            return Err(GpuError::tensor(WHAT, low, "F32 rows"));
+                        };
+                        t.write_values(gpu, slot, &[own, ValueRows::F32(low)])?;
+                    }
+                }
+            }
+            _ => return Err(GpuError::tensor(WHAT, name, "the file's blocks")),
         }
         self.held[slot] = Some(at);
         self.writes += 1;
@@ -204,6 +280,20 @@ impl Twin8Sites {
         })
     }
 
+    /// Site `name`'s int8 planes as a hyper-connection's down, its inject's rows below it
+    /// ([`HcWideKernels::enqueue_mix`](crate::hc_gated::HcWideKernels::enqueue_mix)); refused by name where its slot was
+    /// last written for another, and on MXFP8 twins.
+    pub(crate) fn int8_down(
+        &self,
+        what: &'static str,
+        name: &str,
+    ) -> Result<Int8Down<'_>, GpuError> {
+        match self.planes(what, name)? {
+            Planes8::Int8(twin, planes) => Ok(Int8Down::new(twin, planes)),
+            Planes8::Mxfp8(_) => Err(GpuError::state(what, "int8 twins")),
+        }
+    }
+
     /// The int8 form of the first `m` columns of the f32 rows `x` into `act`, by the twin's own launch
     /// ([`Int8Twin::columns`]); refused by name on MXFP8 twins, whose rows the 32-value kernels write.
     pub(crate) fn int8_columns(
@@ -224,7 +314,7 @@ impl Twin8Sites {
 mod tests {
     use super::super::TWIN_ROWS;
     use super::super::tests::stack;
-    use super::{Planes8, Twin8Sites};
+    use super::{Planes8, Twin8Sites, TwinOf};
     use crate::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute, Int8Host, MmaForm};
     use crate::kquant::Act;
     use crate::mxfp8_sel::{block_scale, e4m3_int};
@@ -440,7 +530,7 @@ mod tests {
         for (form, (ty, bb, d_at)) in forms.into_iter().flat_map(|f| types.map(|t| (f, t))) {
             let w = block(gpu, ty, bb, d_at)?;
             let names = [GATE, UP];
-            let mut shared = Twin8Sites::new(gpu, &w, form, &[names.to_vec()])?;
+            let mut shared = Twin8Sites::new(gpu, &w, form, &[names.map(TwinOf::from).to_vec()])?;
             let planned = form.slot_bytes([(ROWS as u64, K as u64); 2]) + form.once_bytes();
             assert_eq!(shared.bytes() as u64, planned);
             let alone = Reads::from(&w);
@@ -489,7 +579,7 @@ mod tests {
             }
 
             // The gated block, its gate and up a slot each and its down the file's.
-            let mut own = Twin8Sites::new(gpu, &w, form, &[vec![GATE], vec![UP]])?;
+            let mut own = Twin8Sites::new(gpu, &w, form, &[vec![GATE.into()], vec![UP.into()]])?;
             for name in names {
                 own.stand(gpu, &w, name)?;
             }
@@ -539,11 +629,97 @@ mod tests {
         }
         assert!(gpu.take_fault()?.is_none());
         let w = block(gpu, GgmlType::Q4_K, 144, &[0, 2])?;
-        for slots in [vec![], vec![vec![]], vec![vec![GATE], vec![GATE]]] {
+        let gate = || vec![TwinOf::from(GATE)];
+        for slots in [vec![], vec![vec![]], vec![gate(), gate()]] {
             assert!(
                 Twin8Sites::new(gpu, &w, TwinForm::Int8, &slots).is_err(),
                 "{slots:?}"
             );
+        }
+        Ok(())
+    }
+
+    /// A connection's down stands with its inject's rows below its own, both by the int8 rule on the file's values, and two
+    /// downs take turns in a slot, each written as it stands and not again while it does. A unit of 127 rows reads the
+    /// weights alone. Refused, each by the name of the matrix that is not what it has to be: BF16 values as MXFP8, rows of
+    /// another width below a down, rows below a low-bit matrix; and a down whose slot was last written for the other.
+    ///
+    /// Mutants: the inject's rows written from row 0; its rows left out of the slot's size; a site's `held` left at the one
+    /// before it; the rows named where the matrix above them is the low-bit one.
+    #[test]
+    #[ignore = "needs a native FP4 card"]
+    fn hw_a_connections_down_stands_with_its_inject_below_it() -> Result<(), GpuError> {
+        const DOWNS: [&str; 2] = ["derived.hc_down.0", "derived.hc_down.1"];
+        const LOW: [&str; 2] = ["derived.hc_inject.0", "derived.hc_inject.1"];
+        const NARROW: &str = "derived.hc_narrow";
+        const DIMS: [usize; 2] = [6, 4];
+        let card = Card::new()?;
+        let gpu = &card.gpu;
+        let stream = gpu.stream();
+        // BF16 values as they are widened, so both tensors' are f32s a host holds.
+        let values = |rows: usize, seed: usize| -> Vec<f32> {
+            let bits = |i: usize| 0x3c00 + ((i * 2_971 + seed * 677) % 0x380) as u32;
+            (0..rows * K)
+                .map(|i| f32::from_bits((bits(i) | ((i as u32 & 1) << 15)) << 16))
+                .collect()
+        };
+        let mut w = block(gpu, GgmlType::Q4_K, 144, &[0, 2])?;
+        let mut want = Vec::new();
+        for (at, (down, low)) in DOWNS.into_iter().zip(LOW).enumerate() {
+            let (a, b) = (values(DIMS[0], at), values(DIMS[1], at + 5));
+            let words: Vec<u32> = (a.as_chunks::<2>().0.iter())
+                .map(|[lo, hi]| (lo.to_bits() >> 16) | (hi.to_bits() & 0xffff_0000))
+                .collect();
+            let words = DeviceTensor::upload(stream, &words, DIMS[0], K / 2)?;
+            w.insert_derived(down.to_string(), DevWeight::Bf16 { w: words, k: K })?;
+            let rows = DeviceTensor::upload(stream, &b, DIMS[1], K)?;
+            w.insert_derived(low.to_string(), DevWeight::F32 { w: rows, k: K })?;
+            want.push([a, b].concat());
+        }
+        let narrow = DeviceTensor::upload(stream, &vec![1.0f32; 4 * 256], 4, 256)?;
+        w.insert_derived(NARROW.to_string(), DevWeight::F32 { w: narrow, k: 256 })?;
+        let of = |name, below| TwinOf {
+            name,
+            below: Some(below),
+        };
+        let slots = [vec![of(DOWNS[0], LOW[0]), of(DOWNS[1], LOW[1])]];
+        for (form, slots, named) in [
+            (TwinForm::Mxfp8, slots.to_vec(), DOWNS[0]),
+            (TwinForm::Int8, vec![vec![of(DOWNS[0], NARROW)]], NARROW),
+            (TwinForm::Int8, vec![vec![of(GATE, LOW[0])]], GATE),
+        ] {
+            let got = Twin8Sites::new(gpu, &w, form, &slots).map(|_| ());
+            assert!(
+                matches!(&got, Err(GpuError::Tensor { name, .. }) if name == named),
+                "{form:?} {slots:?}: {got:?}, want {named} refused"
+            );
+        }
+        let mut sites = Twin8Sites::new(gpu, &w, TwinForm::Int8, &slots)?;
+        let dims = (DIMS[0] + DIMS[1], K);
+        let room = TwinForm::Int8.slot_bytes([(dims.0 as u64, K as u64)]);
+        let once = TwinForm::Int8.once_bytes();
+        assert_eq!(sites.bytes() as u64, room + once);
+        for (m, held) in [(TWIN_ROWS - 1, false), (TWIN_ROWS, true)] {
+            assert_eq!(Reads::of_unit(&w, Some(&sites), m).twins.is_some(), held);
+        }
+        for (turn, at) in [0, 0, 1, 1, 0].into_iter().enumerate() {
+            sites.stand(gpu, &w, DOWNS[at])?;
+            assert_eq!(sites.counts().1, [1, 1, 2, 2, 3][turn], "turn {turn}");
+            assert!(sites.int8_down("the test", DOWNS[1 - at]).is_err());
+            sites.int8_down("the test", DOWNS[at])?;
+            let Planes8::Int8(_, planes) = sites.planes("the test", DOWNS[at])? else {
+                panic!("int8 planes");
+            };
+            let host = Int8Host::over(stream, planes, (Vec::new(), Vec::new()))?;
+            for (r, row) in want[at].as_chunks::<K>().0.iter().enumerate() {
+                let (codes, scales) = Int8Host::rule(row)?;
+                let rule = (codes.iter().enumerate())
+                    .map(|(i, &q)| f64::from(q) * f64::from(scales[i / 256]));
+                assert!(
+                    host.row_values(r).into_iter().eq(rule),
+                    "turn {turn}, row {r}"
+                );
+            }
         }
         Ok(())
     }

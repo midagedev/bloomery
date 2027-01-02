@@ -48,6 +48,8 @@ struct Operands<'a> {
     rows: usize,
     k: usize,
     n: usize,
+    /// Parts of the lines' runs, a product each ([`body`]).
+    parts: usize,
 }
 
 /// Eight scales of a plane from `p`.
@@ -65,17 +67,33 @@ unsafe fn eight(p: *const f32) -> [f32; 8] {
 /// [`BIAS_BITS`], so the i32 sum read as an f32 is `BIAS + sum`; a fused multiply-add by the row's scale takes the
 /// constant off, exact before its one rounding, and a second applies the column's scale and adds.
 ///
+/// `PARTS`: the grid runs the tiles `parts` times, pass `p` over the `p`-th of `parts` equal spans of the lines' runs into
+/// the `p`-th `n · rows` cells of `y`, so few rows of many values fill a card with short blocks.
+///
 /// # Safety
 /// The entry's launch contract; the scale planes hold [`scales`] of the rows and of the columns; `sh` holds
-/// `STAGES · STAGE` aligned words.
+/// `STAGES · STAGE` aligned words; with `PARTS`, `y` holds every part's cells and `parts` divides the lines' runs.
 #[inline(always)]
 #[allow(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-unsafe fn body<C: ProductCell>(o: Operands<'_>, y: &mut DisjointSlice<C>, sh: *mut u32) {
-    let block = thread::blockIdx_x() as usize;
+unsafe fn body<C: ProductCell, const PARTS: bool>(
+    o: Operands<'_>,
+    y: &mut DisjointSlice<C>,
+    sh: *mut u32,
+) {
     let (row_tiles, col_tiles) = (o.rows.div_ceil(SIDE), o.n.div_ceil(SIDE));
+    let block = thread::blockIdx_x() as usize;
+    let (part, block) = if PARTS {
+        let tiles = row_tiles * col_tiles;
+        (block / tiles, block % tiles)
+    } else {
+        (0, block)
+    };
+    if PARTS && part >= o.parts {
+        return; // block-uniform, before the first barrier
+    }
     let Some((col_tile, row_tile)) = raster32(block, row_tiles, col_tiles, GROUP) else {
         return;
     };
@@ -85,8 +103,15 @@ unsafe fn body<C: ProductCell>(o: Operands<'_>, y: &mut DisjointSlice<C>, sh: *m
     let (g, t) = (lane / 4, lane % 4);
     let (wr, wc) = (tid / 128 * 64, tid / 32 % 4 * 32);
     let line_words = o.k / 4;
-    let stages = line_words / LINE;
     let blocks = o.k / RUN;
+    // The part's runs, and its first.
+    let runs = if PARTS { blocks / o.parts } else { blocks };
+    let run0 = part * runs;
+    let stages = if PARTS {
+        runs * RUN_STAGES
+    } else {
+        line_words / LINE
+    };
     // SAFETY: `sh` is this block's shared allocation.
     let shared = unsafe { cvta_generic_to_shared_u32(sh.cast_const().cast::<u8>()) };
 
@@ -97,8 +122,9 @@ unsafe fn body<C: ProductCell>(o: Operands<'_>, y: &mut DisjointSlice<C>, sh: *m
     let (mut w_at, mut x_at) = ([0usize; 2], [0usize; 2]);
     for i in 0..2 {
         thread::__unroll_config::<0>();
-        w_at[i] = (row0 + line + i * PASS).min(o.rows - 1) * line_words + 4 * slot;
-        x_at[i] = (col0 + line + i * PASS).min(o.n - 1) * line_words + 4 * slot;
+        let from = run0 * (RUN / 4) + 4 * slot;
+        w_at[i] = (row0 + line + i * PASS).min(o.rows - 1) * line_words + from;
+        x_at[i] = (col0 + line + i * PASS).min(o.n - 1) * line_words + from;
     }
     // Stage `s` into its buffer: this thread's copies and their group.
     macro_rules! stage_in {
@@ -145,7 +171,7 @@ unsafe fn body<C: ProductCell>(o: Operands<'_>, y: &mut DisjointSlice<C>, sh: *m
         }
         // A run's scales are read at its first stage and used behind its last, so no product waits for them.
         if s % RUN_STAGES == 0 {
-            let b = s / RUN_STAGES;
+            let b = run0 + s / RUN_STAGES;
             // SAFETY: rows `row0 + wr ..` and columns `col0 + wc ..` of whole tiles, which the planes hold; the index of
             // the first of a lane's eight is a multiple of eight, from an aligned base, which the launcher checks.
             unsafe {
@@ -209,8 +235,9 @@ unsafe fn body<C: ProductCell>(o: Operands<'_>, y: &mut DisjointSlice<C>, sh: *m
                 let row = row0 + wr + 16 * m + g + 8 * (i / 2);
                 let col = col0 + wc + 8 * j + 2 * t + i % 2;
                 if row < o.rows && col < o.n {
-                    // SAFETY: a live cell, inside `y`, and this lane alone holds it.
-                    unsafe { *y.get_unchecked_mut(col * o.rows + row) = C::of(acc[m][j][i]) };
+                    let at = part * (o.n * o.rows) + col * o.rows + row;
+                    // SAFETY: a live cell of this part, inside `y`, and this lane alone holds it.
+                    unsafe { *y.get_unchecked_mut(at) = C::of(acc[m][j][i]) };
                 }
             }
         }
@@ -273,12 +300,65 @@ macro_rules! tile_entries {
                         rows: rows as usize,
                         k: k as usize,
                         n: n as usize,
+                        parts: 1,
                     };
                     // SAFETY: the launch contract, and the scale planes' lengths, which the launcher checks; `SH` is the
                     // block's.
-                    unsafe { body::<$C>(o, &mut y, sh) }
+                    unsafe { body::<$C, false>(o, &mut y, sh) }
                 }
             )*
+
+            /// The product in `parts` parts of the lines' runs ([`body`]), each part's cells behind the last's.
+            #[kernel]
+            #[launch_bounds(256, 1)]
+            #[launch_contract(
+                domain = 1,
+                block = (256, 1, 1),
+                requires = (
+                    rows >= 1,
+                    n >= 1,
+                    k >= 256,
+                    parts >= 1,
+                    4 * q.len() >= rows * k,
+                    4 * xq.len() >= n * k,
+                    y.len() >= parts * n * rows
+                )
+            )]
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+            )]
+            pub fn int8_twin_gemm_parts(
+                q: &[u32],
+                s: &[f32],
+                xq: &[u32],
+                d: &[u32],
+                rows: u32,
+                k: u32,
+                n: u32,
+                parts: u32,
+                mut y: DisjointSlice<f32>,
+            ) {
+                #[allow(
+                    static_mut_refs,
+                    reason = "shared-memory static accessed through its raw pointer"
+                )]
+                static mut SH: SharedArray<u32, 12288, 16> = SharedArray::UNINIT;
+                let sh = (&raw mut SH).cast::<u32>();
+                let o = Operands {
+                    q,
+                    s,
+                    xq,
+                    d,
+                    rows: rows as usize,
+                    k: k as usize,
+                    n: n as usize,
+                    parts: parts as usize,
+                };
+                // SAFETY: the launch contract, and the scale planes' lengths and the parts, which the launcher checks;
+                // `SH` is the block's.
+                unsafe { body::<f32, true>(o, &mut y, sh) }
+            }
         }
     };
 }
@@ -301,16 +381,13 @@ impl Kernels {
         Ok(Kernels { module })
     }
 
-    /// The product of a matrix's planes (`q`, `s`) and the first `n` columns of (`xq`, `d`).
-    pub(super) fn enqueue(
-        &self,
-        stream: &CudaStream,
+    /// The grid of one pass over the product's tiles, its planes checked.
+    fn tiles(
+        what: &'static str,
         (q, s): (&DeviceBuffer<u32>, &DeviceBuffer<f32>),
         (xq, d): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
         (rows, k, n): (usize, usize, usize),
-        y: ProductOut<'_>,
-    ) -> Result<(), GpuError> {
-        const WHAT: &str = "Int8Twin::gemm";
+    ) -> Result<usize, GpuError> {
         let at = [
             q.cu_deviceptr(),
             s.cu_deviceptr(),
@@ -322,7 +399,7 @@ impl Kernels {
             || d.len() < scales(n, k)
         {
             return Err(GpuError::shape(
-                WHAT,
+                what,
                 format!(
                     "{} row scales and {} column scales for {rows} rows and {n} columns of {k}, at 16-byte addresses",
                     s.len(),
@@ -330,7 +407,21 @@ impl Kernels {
                 ),
             ));
         }
-        let grid = launch_u32(WHAT, "grid", rows.div_ceil(SIDE) * n.div_ceil(SIDE))?;
+        Ok(rows.div_ceil(SIDE) * n.div_ceil(SIDE))
+    }
+
+    /// The product of a matrix's planes (`q`, `s`) and the first `n` columns of (`xq`, `d`).
+    pub(super) fn enqueue(
+        &self,
+        stream: &CudaStream,
+        (q, s): (&DeviceBuffer<u32>, &DeviceBuffer<f32>),
+        (xq, d): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
+        (rows, k, n): (usize, usize, usize),
+        y: ProductOut<'_>,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "Int8Twin::gemm";
+        let tiles = Kernels::tiles(WHAT, (q, s), (xq, d), (rows, k, n))?;
+        let grid = launch_u32(WHAT, "grid", tiles)?;
         let cfg = LaunchConfig1D::new(grid, THREADS as u32, 0);
         let (rows, k, n) = (
             launch_u32(WHAT, "rows", rows)?,
@@ -349,6 +440,43 @@ impl Kernels {
                     .int8_twin_gemm_bf16(stream, &prep, q, s, xq, d, rows, k, n, y)?;
             }
         }
+        Ok(())
+    }
+
+    /// [`Kernels::enqueue`] in `parts` products, each over its part of the lines' runs into its `n · rows` cells of `y`.
+    pub(super) fn enqueue_parts(
+        &self,
+        stream: &CudaStream,
+        (q, s): (&DeviceBuffer<u32>, &DeviceBuffer<f32>),
+        (xq, d): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
+        (rows, k, n): (usize, usize, usize),
+        parts: usize,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "Int8Twin::gemm_parts";
+        let tiles = Kernels::tiles(WHAT, (q, s), (xq, d), (rows, k, n))?;
+        if parts == 0 || !(k / RUN).is_multiple_of(parts) || y.len() < parts * n * rows {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{parts} parts of lines of {} runs, {} cells for {rows} rows and {n} columns of each",
+                    k / RUN,
+                    y.len()
+                ),
+            ));
+        }
+        let grid = launch_u32(WHAT, "grid", parts * tiles)?;
+        let prep = self
+            .module
+            .prepare_int8_twin_gemm_parts(LaunchConfig1D::new(grid, THREADS as u32, 0))?;
+        let (rows, k, n, parts) = (
+            launch_u32(WHAT, "rows", rows)?,
+            launch_u32(WHAT, "k", k)?,
+            launch_u32(WHAT, "n", n)?,
+            launch_u32(WHAT, "parts", parts)?,
+        );
+        self.module
+            .int8_twin_gemm_parts(stream, &prep, q, s, xq, d, rows, k, n, parts, y)?;
         Ok(())
     }
 }

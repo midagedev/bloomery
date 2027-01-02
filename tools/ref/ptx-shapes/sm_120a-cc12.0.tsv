@@ -1324,6 +1324,13 @@ generate_ds41 int8_twin_q3k 0 0
 generate_ds41 int8_twin_q4k 0 0
 generate_ds41 int8_twin_q5k 0 0
 generate_ds41 int8_twin_q6k 0 0
+# PIN(2027-01-02): the wide hyper-connection mix over int8 copies (crates/gpu/src/hc_gated/int8.rs) and the copies' writes and product (gemm/twin/int8/): 0/0 by their first scan (gate-ptx-spill on an RTX 5090, ptxas 13.3.73), the scaled mix apart.
+generate_ds41 hc_gated_norm_4w16_int8 0 0
+# PIN(2027-01-02): hc_gated_up_mma_mix_4_scaled, a new entry, 160 B spill and 80 B JIT local: its first scan (gate-ptx-spill on an RTX 5090, ptxas 13.3.73). The mix is timed with them: 249 us at 4,096 columns in the nsys split, 243 for the BF16 stream's mix (docs/cards/hcint8.card).
+generate_ds41 hc_gated_up_mma_mix_4_scaled 160 80
+generate_ds41 int8_twin_bf16 0 0
+generate_ds41 int8_twin_f32 0 0
+generate_ds41 int8_twin_gemm_parts 0 0
 # PIN(2027-01-02): a long prompt's kernels, their first reading, by the gate-ptx-spill scan on this table's card (ptxas 13.3.73, driver 615.71.09): the MXFP8 copies of the dense matrices and of the routed stacks (gemm/twin), the route table made by blocks side by side (gemm_route_{count,scan,fill}), the selected flash's one-tile form and the tensor cores' block score. All 0/0.
 generate_ds41 fp8_twin_iq1m 0 0
 generate_ds41 fp8_twin_iq1s 0 0

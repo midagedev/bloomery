@@ -854,7 +854,7 @@ pub enum PassWeights {
     /// That rounding at the shared expert's gate and up alone.
     Fp8Shared,
     /// Its int8 rounding under int8 rows, an f32 scale a 256 values of each, at the sites [`PassWeights::Fp8`] reads as
-    /// MXFP8 on a Flash-Next load.
+    /// MXFP8 on a Flash-Next load, and at the BF16 downs of its hyper-connections.
     Int8,
     /// That rounding under 8-bit rows: what the weights' rounding alone moves.
     Fp4Weights,
@@ -865,8 +865,9 @@ pub enum PassWeights {
 impl PassWeights {
     /// What an unset `BLOOMERY_PASS_WEIGHTS` runs on a Flash-Next load that can run it and has room for it:
     /// [`PassWeights::File`], [`PassWeights::Int8`], [`PassWeights::Fp8Shared`] or [`PassWeights::Fp8`]. The row's default,
-    /// its tests, `docs/serving.md` and the plan read it. `int8` moves a prompt's answers about as far from a BF16 reading of
-    /// it as the file's own products do: a mean KLD of 0.00871 against 0.00738, and 0.01588 for `fp8` [RTX 5090, 10 documents].
+    /// its tests, `docs/serving.md` and the plan read it. `int8` moves a prompt's answers a third
+    /// further from a BF16 reading of it than the file's own products do: a mean KLD of 0.00982 against 0.00738, where `fp8`
+    /// stands at 0.01588 [RTX 5090, 10 documents].
     pub const UNSET_QWEN38: PassWeights = PassWeights::Int8;
 
     /// The word as the row spells it.

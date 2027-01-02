@@ -159,7 +159,7 @@ use crate::draft::{
 };
 use crate::draft_taps::{CardTapsSink, DraftTaps, TapRowsSink};
 use crate::folder::{Folder, Model};
-use crate::gemm::{Outliers, Twin8Sites};
+use crate::gemm::{Outliers, Twin8Sites, TwinOf};
 use crate::head::{Head, HeadNorm};
 use crate::host::costs::ExpertShape;
 use crate::host::nvtier::NvTier;
@@ -2618,8 +2618,8 @@ impl Body38 {
             .filter(|_| twin_room > 0)
             .map(|form| {
                 let slots = inputs.prompt_twin_slots(read);
-                let names: Vec<Vec<&str>> = (slots.iter())
-                    .map(|slot| slot.iter().map(|m| m.name.as_str()).collect())
+                let names: Vec<Vec<TwinOf<'_>>> = (slots.iter())
+                    .map(|slot| (slot.iter()).map(TwinOf::planned).collect())
                     .collect();
                 Twin8Sites::new(gpu, w, form, &names)
             })

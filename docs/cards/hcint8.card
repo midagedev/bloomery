@@ -1,0 +1,27 @@
+# A wide hyper-connection mix whose down multiplies an int8 copy: the norm writes its normed values as int8 columns with a scale a 256 values in place of their BF16
+#   words, the twin's tile runs the down and the inject in the BF16 down's eight parts, the glue adds them, and the up's mix makes a normed value again from the stream
+#   (`hc_gated/int8.rs`). bench-picks arm hcwide_: `parts`/`fine` (the BF16 mix), `int8`, and `int8_made`, the same with the copy's write in front.
+# [measured, RTX 5090] The int8 product at 384 rows by 10,240 values by 4,096 columns in eight parts 74.8 us; the BF16 down 181..185 a launch and its glue 20; the norm 215,
+#   the up 238 (nsys); the whole BF16 mix 650 at 4,096 columns and 370 at 2,107 (this bench).
+# [derived] Bytes a row: the norm 71.7 KB to 61.6 (its `xn` 20.5 to 10.4), the down's read 20.5 to 10.4, the up's the same 20.5 from the streams. 4,096 columns: down and glue
+#   201..205 to 95, the norm 215 to 185..218 (its bytes at 1.40 TB/s, or no gain and the rounding's own work), the up +2..6: the mix 520..557, 93..130 saved.
+#   2,107 columns: 408 blocks of the tile in three waves, 46 us and a glue of 11: the mix 294..314, 56..76 saved. The copy's write 11 us a site, once a walk.
+# A prompt of 130,000 ids is about 3,041 such launches of 4,096 columns: 283..395 ms less, 10 of them given back to the writes; 39,000 ids 86..120, less 3.5.
+# The bottlenecks are held to what the two roundings leave of the BF16 mix's (`int8_band`): past it the run ends by name.
+kind: profile
+question: does a mix over an int8 copy of its down run at least 93 us faster than the BF16 mix at 4,096 columns?
+term: int8_saved_us in `kcal hcwide model=fnext m=4096`, RTX 5090 (just bench-picks --arm hcwide_)
+unit: us
+predict: 93..130
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and the arms hold their bottlenecks within the bands
+  the bench prints (a mismatch ends the run)
+decide-in: gate-gpu-hc-gated and the pass-weights gate run, then the KLD of the word against a BF16 reading; the word keeps the connections if the mean stays under 0.0110
+decide-below: an nsys of the same run splits the four launches; between 46 and 93 the norm's rounding is read first (its launch over 218 us), under 46 the connections leave the word
+  and the row goes to docs/perf-tried.md
+decide-above: the BF16 arm is read against the 650 us of the last sitting before the number is used
+# RESULT [RTX 5090, leased, 2027-01-02]: the first form missed, -20 us at 4,096 columns (606 to 626) and +46 at 2,107 (349 to 303). nsys: the down 185 to 94, the up 243 to 249, the norm 176 to 275.
+#   Its norm took 128 registers a thread where the BF16 norm takes 75 (ptxas): two blocks of 256 threads on a core for three, which shows where the values come from DRAM and not from L2.
+# With the runs folded eight at a time and ten values a thread, 66 registers and the same bits: 614 to 547 at 4,096 (67 saved, inside 46..93), 351 to 278 at 2,107, 240 to 193 at 1,536,
+#   164 to 129 at 1,024, 89.5 to 71 at 512. nsys: the norm 192 at 4,096 and 61 at 2,107. What is left at 4,096 is its 252 MB at 1.3 TB/s.
+# KLD from a BF16 reading, ten documents of 8,192 and 39,000 ids, the same bits as the 66-register form: the mean 0.00738 for the file's words, 0.00871 for int8 without the connections, 0.00982 with them, under 0.0110.
+#   Top-1 agreement 97.3, 97.0 and 96.1 %; perplexity over the reference's 1.0015, 1.0063 and 1.0037.

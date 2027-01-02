@@ -2197,7 +2197,8 @@ impl WideForms {
 
     /// The dense sites of `plans` by weight type and tile ([`site::tile_name`]), counted:
     /// `mxfp8:w8a8=190,q8_0:own=1`; `iq4_xs:fp8=32` or `iq4_xs:int8=32` for the matrices a long unit reads as 8-bit
-    /// planes, a shorter one on its type's own tile. A load prints it, so a slower tile is never taken unsaid.
+    /// planes, a shorter one on its type's own tile; `hc:int8=96` for the connections whose
+    /// down it reads so. A load prints it, so a slower tile is never taken unsaid.
     pub(super) fn tiles(
         &self,
         gpu: &crate::Gpu,
@@ -2220,6 +2221,12 @@ impl WideForms {
             p.hidden_sites().iter().for_each(|s| add(s, &self.hid));
             add(p.attn_site(), &self.attn);
             add(&p.ffn.down_sh, &self.ff);
+        }
+        let held = |s: &&HcSite| self.twins.as_ref().is_some_and(|t| t.holds(&s.down));
+        let mixes = (plans.iter()).flat_map(|p| [&p.attn_hc, &p.ffn_hc]);
+        let mixes = mixes.filter(held).count();
+        if mixes > 0 {
+            count.insert("hc:int8".to_string(), mixes);
         }
         let cells: Vec<String> = count.iter().map(|(k, n)| format!("{k}={n}")).collect();
         cells.join(",")
@@ -2536,7 +2543,8 @@ fn dense_gemm(
 
 /// The wide mix of `site` over `m` columns of `res`, after `before`, into
 /// `mixed`, the scratch's combine weights on the unit's rows `wgt`
-/// ([`UnitHc`]). When the sites `readers`, each as `r` gives it its weight, read one form of `mixed` alone
+/// ([`UnitHc`]). Where `r` holds int8 planes of the site's down, which then stand in their slot ([`stand`]), the mix
+/// multiplies those. When the sites `readers`, each as `r` gives it its weight, read one form of `mixed` alone
 /// ([`site::only_form`]), the mix writes it into `act` or marks it no rows'
 /// ([`quantize_unheld`]).
 #[allow(
@@ -2587,6 +2595,9 @@ fn mix(
             dense,
             mixed,
             out: form.map(|f| (f, act)),
+            int8: (r.twins.filter(|t| t.holds(&site.down)))
+                .map(|t| t.int8_down(WHAT, &site.down))
+                .transpose()?,
         },
     )
 }
@@ -2742,7 +2753,7 @@ impl WideParts<'_> {
                 (&mut x.hc, u.wgt, &x.dense[u.route]),
                 (
                     &mut s.mixed,
-                    (reads(c, x.twins.as_ref(), m), readers),
+                    (stand(c, &mut x.twins, &[&p.attn_hc.down], m)?, readers),
                     &mut x.act_hid.q32,
                 ),
             )?;
@@ -2823,7 +2834,7 @@ impl WideParts<'_> {
                 (&mut x.hc, u.wgt, dense),
                 (
                     &mut s.mixed,
-                    (reads(c, x.twins.as_ref(), m), readers),
+                    (stand(c, &mut x.twins, &[&p.attn_hc.down], m)?, readers),
                     &mut x.act_hid.q32,
                 ),
             )?;
@@ -2838,7 +2849,7 @@ impl WideParts<'_> {
                 (&mut x.hc, u.wgt, &x.dense[u.route]),
                 (
                     &mut s.mixed,
-                    (reads(c, x.twins.as_ref(), m), readers),
+                    (stand(c, &mut x.twins, &[&p.attn_hc.down], m)?, readers),
                     &mut x.act_hid.q32,
                 ),
             )?;
@@ -2896,7 +2907,7 @@ impl WideParts<'_> {
         let p = plan_of(self.plans, l)?;
         let sink = self.c.gpu.layer_sink(l)?;
         let x = &mut *self.x;
-        let r = reads(&self.c, x.twins.as_ref(), u.m);
+        let r = stand(&self.c, &mut x.twins, &[&p.ffn_hc.down], u.m)?;
         mix(
             &self.c,
             &p.ffn_hc,

@@ -430,6 +430,12 @@ pub const fn mxfp8_slot_bytes(values: u64) -> u64 {
 /// Values one f32 scale of an int8 form covers (`gemm/twin/int8.rs`): a file super-block.
 pub const INT8_RUN: u64 = 256;
 
+/// Runs of [`INT8_RUN`] values a residual stream has at most where its mix reads int8 columns, which its norm writes: the
+/// norm (`hc_gated/int8.rs`) holds a value of each run a thread, and a plan leaves a wider stream's connections at the
+/// file's values. Flash-Next's 2,560 values are ten; the registers of the six more a chunk of the norm has room for leave
+/// two of its blocks on a core where three stand.
+pub const INT8_NORM_RUNS: u64 = 10;
+
 /// The lines, rows or columns, a tile of the int8 product reads the scales of: a form holds them for whole tiles.
 pub const INT8_TILE: u64 = 128;
 
@@ -449,6 +455,13 @@ impl TwinForm {
     #[must_use]
     pub const fn takes(self, ty: GgmlType) -> bool {
         mxfp8_twin(ty)
+    }
+
+    /// Whether such a build makes this form of a matrix of BF16 values: int8 alone, whose writer reads values as well
+    /// (`gemm/twin/int8/write.rs`).
+    #[must_use]
+    pub const fn takes_values(self) -> bool {
+        matches!(self, TwinForm::Int8)
     }
 
     /// The f32 scales of `lines` rows or columns of `k` values; 0 in a form whose scales are bytes beside its codes.

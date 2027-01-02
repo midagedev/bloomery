@@ -3385,7 +3385,7 @@ mod native {
         static mut STAGE: SharedArray<f32, { MMA_STAGES * STAGE_FLOATS }, 16> = SharedArray::UNINIT;
         // SAFETY: this block's aligned shared allocation, accessed without a reference.
         let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) };
-        let x = (lo, lo_words, lo_refused, xn);
+        let x = (lo, lo_words, lo_refused, crate::q8f32::Bf16Words(xn));
         let form = Mxfp8Out {
             qs: qs.as_mut_ptr(),
             e: e.as_mut_ptr(),

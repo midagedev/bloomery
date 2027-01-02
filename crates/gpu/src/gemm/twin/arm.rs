@@ -3,10 +3,11 @@
 //! reads through it.
 
 use super::fp8::Fp8Twin;
-use super::int8::{Int8Host, Int8Twin, Outliers, scales};
+use super::int8::{Int8Host, Int8Twin, Outliers, ValueRows, scales};
 use super::stack::StackTwin;
 use crate::fault::FaultSink;
 use crate::gemm::{Gemm32Args, Gemm32Kernels, GemmAct32, GemmInput, GemmRoute, ProductOut};
+use crate::hc_gated::Int8Down;
 use crate::tensor::DeviceTensor;
 use crate::{Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -120,6 +121,31 @@ impl Int8Arm {
         w: (GgmlType, &DeviceTensor<u32>),
     ) -> Result<(), GpuError> {
         self.twin.write(gpu, at, w, self.dims)
+    }
+
+    /// The values of `of`'s matrices written at place `at`, the rows of each below the last's: a launch each.
+    pub fn write_values(
+        &mut self,
+        gpu: &Gpu,
+        at: usize,
+        of: &[ValueRows<'_>],
+    ) -> Result<(), GpuError> {
+        self.twin.write_values(gpu, at, of)
+    }
+
+    /// Place `at`'s planes as a hyper-connection's down, its inject's rows below it.
+    pub fn down(&self, at: usize) -> Result<Int8Down<'_>, GpuError> {
+        Ok(Int8Down::new(&self.twin, self.twin.planes(at, self.dims)?))
+    }
+
+    /// Place `at`'s planes on the host, and the columns whose codes are `xq` and scales `d`. It waits for the card.
+    pub fn host_over(
+        &self,
+        stream: &CudaStream,
+        at: usize,
+        (xq, d): (Vec<u32>, Vec<f32>),
+    ) -> Result<Int8Host, GpuError> {
+        Int8Host::over(stream, self.twin.planes(at, self.dims)?, (xq, d))
     }
 
     /// The int8 form of the first `n` columns of `x` into `act`: one launch.

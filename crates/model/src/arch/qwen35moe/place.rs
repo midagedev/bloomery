@@ -860,6 +860,8 @@ impl PlanInputs {
     /// writes each once. A matrix of a type with no such planes
     /// ([`kernels::TwinForm::takes`]) is not listed: the file's values are read. A
     /// merged `[qkv | z]` matrix is listed as the two the load splits it into.
+    /// Behind them, in a form made of values too, the connections' downs, a slot a
+    /// sub-layer ([`PlanInputs::connection_twins`]).
     /// Empty for a word that reads none and for a file the Qwen3.8 body does not
     /// run. The load makes its slots of this list.
     #[must_use]
@@ -890,11 +892,76 @@ impl PlanInputs {
             let of = (0..self.model.layers).flat_map(|l| role.iter().map(move |name| (l, name(l))));
             of.filter_map(|(l, name)| {
                 let (ty, k, rows) = find(&name).or_else(|| merged(l, &name))?;
-                (form.takes(ty)).then_some(PromptTwin { name, rows, k })
+                (form.takes(ty)).then_some(PromptTwin {
+                    name,
+                    below: None,
+                    rows,
+                    k,
+                    mix: false,
+                })
             })
             .collect::<Vec<_>>()
         });
-        slots.filter(|slot| !slot.is_empty()).collect()
+        let matrix = |name: &str| tensors.get(name).copied();
+        let mixes = (form.takes_values()).then(|| self.connection_twins(matrix));
+        slots
+            .chain(mixes.into_iter().flatten())
+            .filter(|slot| !slot.is_empty())
+            .collect()
+    }
+
+    /// The hyper-connections' downs a long unit reads as int8 planes, each with the inject's rows below its own, the
+    /// attention connections' in one slot and the feed-forward ones' in another; none unless the card holds the down and
+    /// the up of every connection, the output's too, in BF16 words and every inject's rows in f32, with streams of whole
+    /// runs of 256 and no more of them than the int8 norm takes ([`kernels::INT8_NORM_RUNS`]), which is what the wide mix
+    /// over such planes reads (`hc_gated/int8.rs`). The card's form is asked and not the file's type, which a load can
+    /// hold otherwise ([`PlanInputs::bottlenecks_in_q8`]). `find` is a matrix of the file by its name.
+    fn connection_twins<'a>(
+        &self,
+        find: impl Fn(&str) -> Option<&'a ModelTensor>,
+    ) -> [Vec<PromptTwin>; 2] {
+        use names::Sub::{Attn, Ffn};
+        let held = |name: &str, forms: &[CardFormat]| {
+            let holds = |t: &&ModelTensor| {
+                (self.model.card_format(t)).is_some_and(|form| forms.contains(&form))
+            };
+            find(name).filter(holds).map(|t| (t.dims[0], t.dims[1]))
+        };
+        let values = |name: &str| held(name, &[CardFormat::Bf16Raw]);
+        let floats = |name: &str| held(name, &[CardFormat::F32, CardFormat::Bf16AsF32]);
+        // A down and its inject's rows are two tensors of a file, or one the load splits.
+        let down = |l, sub| {
+            let of = |(k, rows), below| PromptTwin {
+                name: names::hc_down(l, sub),
+                below: Some(names::hc_inject(l, sub)),
+                rows: rows + below,
+                k,
+                mix: true,
+            };
+            let apart = || {
+                let (down, low) = (
+                    values(&names::hc_down(l, sub))?,
+                    floats(&names::hc_inject(l, sub))?,
+                );
+                (down.0 == low.0).then(|| of(down, low.1))
+            };
+            (apart()).or_else(|| values(&names::hc_down_inject(l, sub)).map(|both| of(both, 0)))
+        };
+        let layers = 0..self.model.layers;
+        let run = streams(&self.spec) as u64 * kernels::INT8_RUN;
+        let whole = |k: u64| k.is_multiple_of(run) && k <= kernels::INT8_NORM_RUNS * run;
+        let every = values(&names::output_hc_down()).is_some_and(|d| whole(d.0))
+            && values(&names::output_hc_up()).is_some()
+            && (layers.clone()).all(|l| {
+                [Attn, Ffn].into_iter().all(|sub| {
+                    down(l, sub).is_some_and(|d| whole(d.k))
+                        && values(&names::hc_up(l, sub)).is_some()
+                })
+            });
+        [Attn, Ffn].map(|sub| {
+            let of = layers.clone().filter(|_| every);
+            of.filter_map(|l| down(l, sub)).collect()
+        })
     }
 
     /// The card bytes a load of ubatches of up to `u` positions holds on `card`
@@ -902,7 +969,8 @@ impl PlanInputs {
     /// [`PlanInputs::prompt_twin_slots`], each as large as its largest matrix, what the
     /// form holds once beside them ([`TwinForm::once_bytes`]), and
     /// the same form of the rows they multiply, one a row width, where `card` does not
-    /// reserve it already: [`ACT_FORMS_RESERVE`] is of the MXFP8 one. 0
+    /// reserve it already: [`ACT_FORMS_RESERVE`] is of the MXFP8 one. A connection's rows stand in
+    /// the mixes' scratch instead ([`PromptTwin::mix`]). 0
     /// where no unit is long enough to read one, and for a file with none.
     #[must_use]
     pub fn prompt_twin_bytes(&self, card: &Card, u: u64, word: PassWeights) -> u64 {
@@ -921,7 +989,8 @@ impl PlanInputs {
         if held {
             return planes;
         }
-        let mut widths: Vec<u64> = slots.iter().flatten().map(|m| m.k).collect();
+        let dense = slots.iter().flatten().filter(|m| !m.mix);
+        let mut widths: Vec<u64> = dense.map(|m| m.k).collect();
         widths.sort_unstable();
         widths.dedup();
         planes
@@ -963,9 +1032,10 @@ impl PlanInputs {
 
     /// Why an unset `BLOOMERY_PASS_WEIGHTS` does not run `word` on such a load, one
     /// word, `None` where nothing keeps it: what the load lacks
-    /// ([`PlanInputs::prompt_twin_lacks`]), a card that shares the host's memory
+    /// ([`PlanInputs::prompt_twin_lacks`]), a file whose connections alone it would read so,
+    /// with no low-bit matrix, a card that shares the host's memory
     /// (`integrated`), and a model whose prompts were not scored over the planes, one off
-    /// the list [`PROMPT_TWIN_SCORED`], the last two of which a named word runs on.
+    /// the list [`PROMPT_TWIN_SCORED`], the last three of which a named word runs on.
     fn prompt_twin_off(
         &self,
         card: &Card,
@@ -973,7 +1043,10 @@ impl PlanInputs {
         (word, native, integrated): (PassWeights, bool, bool),
     ) -> Option<&'static str> {
         let scored = PROMPT_TWIN_SCORED.contains(&(self.model.layers, hidden(&self.spec)));
+        let slots = self.prompt_twin_slots(word);
+        let low_bit = slots.iter().flatten().any(|m| !m.mix);
         (self.prompt_twin_lacks(card, u, (word, native)).map(|l| l.0))
+            .or((!low_bit).then_some("no-low-bit"))
             .or(integrated.then_some("integrated-card"))
             .or((!scored).then_some("unscored-model"))
     }
@@ -2913,7 +2986,7 @@ pub const fn prompt_twin_form(word: PassWeights) -> Option<TwinForm> {
 /// unset `BLOOMERY_PASS_WEIGHTS` leaves another model of their architecture, Qwen4-35B-A3B
 /// (40 layers of 2,048) among them, at the file's values ([`PlanInputs::settle_prompt_twins`]).
 const PROMPT_TWIN_SCORED: &[(usize, usize)] = &[
-    // Qwen3.8-Flash-Next (GSQ-RCO `IQ3_XXS`, 10 documents): `file` 0.00738, `int8` 0.00871, `fp8` 0.01588.
+    // Qwen3.8-Flash-Next (GSQ-RCO `IQ3_XXS`, 10 documents): `file` 0.00738, `int8` 0.00982, `fp8` 0.01588.
     (48, 2560),
 ];
 
@@ -2993,12 +3066,16 @@ const fn prompt_twin_roles(word: PassWeights) -> &'static [&'static [NameOf]] {
 }
 
 /// A matrix a long prompt reads as 8-bit planes ([`PlanInputs::prompt_twin_slots`]):
-/// `rows` rows of `k` values.
+/// `rows` rows of `k` values, those of `below`, where it names one, the last of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptTwin {
     pub name: String,
+    pub below: Option<String>,
     pub rows: u64,
     pub k: u64,
+    /// A hyper-connection's down, whose mix writes its columns where its normed rows
+    /// stand, in the mix's own scratch: the form of no dense site's rows.
+    pub mix: bool,
 }
 
 /// The bytes `card`, the stage card of a load's plan, sets aside for the
@@ -8280,6 +8357,168 @@ mod tests {
                 assert_eq!(refused(&[want - 1], 4096), want);
                 assert_eq!(refused(&[want; 2], 4096), want);
                 assert_eq!(refused(&[want], 127), 0);
+            }
+        }
+
+        /// `inputs` with the hyper-connections of every layer and of the output at the sizes the file gives them, the
+        /// downs, the ups and the injects BF16, a layer's down and inject one tensor when `merged`.
+        fn connected(inputs: PlanInputs, merged: bool) -> PlanInputs {
+            connected_over(inputs, merged, 2560)
+        }
+
+        /// [`connected`] over streams of `d` values; the card keeps the downs' and the ups' words, as
+        /// `roles::classify` has it of a file's.
+        fn connected_over(mut inputs: PlanInputs, merged: bool, d: u64) -> PlanInputs {
+            use crate::arch::qwen35moe::names::{self, Sub};
+            inputs.model.bf16_words = |t| {
+                let ends = ["_down.weight", "_down_inject.weight", "_up.weight"];
+                t.role == Role::HyperConnection && ends.iter().any(|end| t.name.ends_with(end))
+            };
+            let wide = 4 * d;
+            let mut add = |layer: Option<usize>, name: String, k: u64, rows: u64| {
+                inputs.model.tensors.push(ModelTensor {
+                    name,
+                    shard: 0,
+                    layer,
+                    role: Role::HyperConnection,
+                    ty: GgmlType::BF16,
+                    dims: vec![k, rows],
+                    file_bytes: 2 * k * rows,
+                    gathered_rows: None,
+                });
+            };
+            for l in 0..inputs.model.layers {
+                for sub in [Sub::Attn, Sub::Ffn] {
+                    if merged {
+                        add(Some(l), names::hc_down_inject(l, sub), wide, 324);
+                    } else {
+                        add(Some(l), names::hc_down(l, sub), wide, 320);
+                        add(Some(l), names::hc_inject(l, sub), wide, 4);
+                    }
+                    add(Some(l), names::hc_up(l, sub), 320, wide);
+                }
+            }
+            add(None, names::output_hc_down(), wide, 320);
+            add(None, names::output_hc_up(), 320, wide);
+            inputs
+        }
+
+        /// A long unit's connections under `int8`: two slots behind the dense matrices', a layer's two downs in two of
+        /// them, each with its inject's rows, whether the file holds the two apart or as one; 324 rows of 10,240 at a
+        /// byte a value and a scale a 256 in whole tiles of 128 rows, and no form of a unit's rows. Under the MXFP8
+        /// words, and on a file where a connection's up or the output's down holds another type, none. A file of BF16
+        /// matrices alone runs the word where it is named and the file's values where it is not.
+        ///
+        /// FAIL-first: the inject's rows left out take 320 rows of scales and values; the connections' width counted
+        /// among the row widths adds 10,400 B a position; the up's type unasked lists the downs of a file with a Q8_0 up; the unset
+        /// word asked only what the load lacks runs `int8` on the BF16 file.
+        #[test]
+        fn a_long_units_connections_take_two_slots_of_int8_planes() {
+            use super::super::{PromptTwin, prompt_twin_reserve};
+            use crate::arch::qwen35moe::names::{self, Sub};
+            use bloomery_levers::PassWeights::{File, Fp8, Fp8Shared, Int8};
+            const SLOT: u64 = 324 * 10_240 + 4 * 384 * 40;
+            let card = machine().cards[0].clone();
+            for merged in [false, true] {
+                let (bare, with) = (dense(merged), connected(dense(merged), merged));
+                for word in [Fp8, Fp8Shared, File] {
+                    assert_eq!(with.prompt_twin_slots(word), bare.prompt_twin_slots(word));
+                }
+                let (without, slots) = (bare.prompt_twin_slots(Int8), with.prompt_twin_slots(Int8));
+                let (listed, mixes) = slots.split_at(without.len());
+                assert_eq!(listed, without);
+                let want = [Sub::Attn, Sub::Ffn].map(|sub| {
+                    let of = |l| PromptTwin {
+                        name: names::hc_down(l, sub),
+                        below: Some(names::hc_inject(l, sub)),
+                        rows: 324,
+                        k: 10_240,
+                        mix: true,
+                    };
+                    (0..with.model.layers).map(of).collect::<Vec<_>>()
+                });
+                assert_eq!(mixes, want, "merged {merged}");
+                for u in [128, 4096] {
+                    let of = |inputs: &PlanInputs| inputs.prompt_twin_bytes(&card, u, Int8);
+                    assert_eq!(of(&with) - of(&bare), 2 * SLOT, "ubatches of {u}");
+                }
+                assert_eq!(with.prompt_twin_bytes(&card, 127, Int8), 0);
+                for name in [names::hc_up(3, Sub::Ffn), names::output_hc_down()] {
+                    let mut other = connected(dense(merged), merged);
+                    let at = other.model.tensors.iter_mut().find(|t| t.name == name);
+                    at.expect("the tensor").ty = GgmlType::Q8_0;
+                    assert_eq!(other.prompt_twin_slots(Int8), without, "{name}");
+                }
+            }
+            let mut values = inputs();
+            values.model.layers = 48;
+            let values = connected(values, true);
+            assert_eq!(values.prompt_twin_bytes(&card, 4096, Int8), 2 * SLOT + 8);
+            for (named, want) in [(None, File), (Some(Int8), Int8)] {
+                let mut machine = machine();
+                let on = ((named, Int8), true, false);
+                let word = values.settle_prompt_word(&mut machine, 4096, on, |_| Ok(0));
+                assert_eq!(word.expect("a word the load runs"), want);
+                let rows: Vec<_> = machine.cards[0].reserves.iter().collect();
+                let held = (prompt_twin_reserve(want)).map(|name| (name.to_string(), 2 * SLOT + 8));
+                assert_eq!(rows, held.iter().collect::<Vec<_>>());
+            }
+        }
+
+        /// A connection is listed by what the card holds of it, not by its type in the file: a load that asked for its
+        /// bottlenecks in Q8_0 planes ([`PlanInputs::bottlenecks_in_q8`]) lists none, whether it asked of the downs and
+        /// the ups or, where a file holds a down and its inject as one, of the ups alone, and neither does a file with an
+        /// inject that is no f32 on the card. The dense matrices beside them stay listed, so the load runs the word.
+        ///
+        /// FAIL-first: the types of the file asked in place of the card's forms list the downs of both files
+        /// that asked, whose load then refuses a down with no BF16 words.
+        #[test]
+        fn a_connection_the_card_holds_otherwise_is_not_listed() {
+            use crate::arch::qwen35moe::names::{self, Sub};
+            use bloomery_levers::PassWeights::Int8;
+            for (merged, asked) in [(false, 4), (true, 2)] {
+                let dense_alone = dense(merged).prompt_twin_slots(Int8);
+                let mut q8 = connected(dense(merged), merged);
+                assert!(q8.prompt_twin_slots(Int8).len() > dense_alone.len());
+                assert_eq!(q8.bottlenecks_in_q8(), asked * q8.model.layers);
+                assert_eq!(
+                    q8.prompt_twin_slots(Int8),
+                    dense_alone,
+                    "BLOOMERY_QWEN38_HC=q8_0, merged {merged}"
+                );
+            }
+            let mut other = connected(dense(false), false);
+            let inject = names::hc_inject(1, Sub::Attn);
+            let at = other.model.tensors.iter_mut().find(|t| t.name == inject);
+            at.expect("the tensor").ty = GgmlType::Q8_0;
+            let dense_alone = dense(false).prompt_twin_slots(Int8);
+            assert_eq!(other.prompt_twin_slots(Int8), dense_alone, "{inject}");
+        }
+
+        /// The streams the int8 norm takes are the ones the plan lists: whole runs of 256 values, and
+        /// [`kernels::INT8_NORM_RUNS`] of them at most. A wider stream's connections, and one of no whole runs, keep the file's
+        /// values from the plan on, and the dense matrices beside them stay listed.
+        ///
+        /// FAIL-first: the most runs left out of the rule lists the connections of 11 runs, which the first long
+        /// unit's mix refuses.
+        #[test]
+        fn a_stream_past_the_int8_norms_most_keeps_the_files_values() {
+            use crate::placement::kernels::{INT8_NORM_RUNS, INT8_RUN};
+            use bloomery_levers::PassWeights::Int8;
+            let most = INT8_NORM_RUNS * INT8_RUN;
+            assert!(most >= 2560, "Flash-Next's streams");
+            for merged in [false, true] {
+                let alone = dense(merged).prompt_twin_slots(Int8).len();
+                for (d, mixes) in [
+                    (INT8_RUN, 2),
+                    (most, 2),
+                    (most + INT8_RUN, 0),
+                    (most - 128, 0),
+                ] {
+                    let with = connected_over(dense(merged), merged, d);
+                    let listed = with.prompt_twin_slots(Int8).len() - alone;
+                    assert_eq!(listed, mixes, "streams of {d} values, merged {merged}");
+                }
             }
         }
 
