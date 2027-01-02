@@ -427,6 +427,71 @@ pub const fn mxfp8_slot_bytes(values: u64) -> u64 {
     values + values / 32
 }
 
+/// Values one f32 scale of an int8 form covers (`gemm/twin/int8.rs`): a file super-block.
+pub const INT8_RUN: u64 = 256;
+
+/// The lines, rows or columns, a tile of the int8 product reads the scales of: a form holds them for whole tiles.
+pub const INT8_TILE: u64 = 128;
+
+/// The 8-bit form a long prompt unit reads a low-bit matrix in, made on the card from the file's bytes, and the rows it
+/// multiplies with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwinForm {
+    /// E4M3 codes under a power-of-two scale a 32 values.
+    Mxfp8,
+    /// Int8 codes under an f32 scale a [`INT8_RUN`] values.
+    Int8,
+}
+
+impl TwinForm {
+    /// Whether a build with the native FP8 and int8 products makes this form of a matrix of type `ty` ([`mxfp8_twin`]:
+    /// both writers decode the same types).
+    #[must_use]
+    pub const fn takes(self, ty: GgmlType) -> bool {
+        mxfp8_twin(ty)
+    }
+
+    /// The f32 scales of `lines` rows or columns of `k` values; 0 in a form whose scales are bytes beside its codes.
+    #[must_use]
+    pub const fn scales(self, lines: u64, k: u64) -> u64 {
+        match self {
+            TwinForm::Mxfp8 => 0,
+            TwinForm::Int8 => lines.next_multiple_of(INT8_TILE) * (k / INT8_RUN),
+        }
+    }
+
+    /// Card bytes of a slot with room for each of `of`, matrices of rows by values a row, in turn; 0 for none.
+    #[must_use]
+    pub fn slot_bytes(self, of: impl IntoIterator<Item = (u64, u64)> + Clone) -> u64 {
+        let values = of.clone().into_iter().map(|(rows, k)| rows * k).max();
+        let scales = of.into_iter().map(|(rows, k)| self.scales(rows, k)).max();
+        let (values, scales) = (values.unwrap_or(0), scales.unwrap_or(0));
+        match self {
+            TwinForm::Mxfp8 => mxfp8_slot_bytes(values),
+            TwinForm::Int8 => values + 4 * scales,
+        }
+    }
+
+    /// Card bytes a load's slots of this form hold once beside them: the int8 form's two u32 counts of the blocks off
+    /// by more than their MXFP8 form (`gemm/twin/int8.rs`).
+    #[must_use]
+    pub const fn once_bytes(self) -> u64 {
+        match self {
+            TwinForm::Mxfp8 => 0,
+            TwinForm::Int8 => 2 * 4,
+        }
+    }
+
+    /// Card bytes of `cols` rows of `k` values in this form, those a matrix in it multiplies.
+    #[must_use]
+    pub const fn act_bytes(self, cols: u64, k: u64) -> u64 {
+        match self {
+            TwinForm::Mxfp8 => cols * native_mxfp8_col_bytes(k),
+            TwinForm::Int8 => cols * k + 4 * self.scales(cols, k),
+        }
+    }
+}
+
 /// The card bytes `cols` columns of `k` values hold in the quantized forms
 /// the wide dense sites of file types `tys` read ([`SiteEntry::reads_wide`]):
 /// the q8_1 blocks of 128 ([`q8_act_bytes`]) when one reads them, the q8
@@ -1959,6 +2024,37 @@ mod tests {
         assert!(
             check_q8_act_width(&site(Role::RoutedExperts, GgmlType::Q6_K, widest + 256)).is_ok()
         );
+    }
+
+    /// An int8 form holds a byte a value and an f32 scale a 256 values, of whole tiles of 128 lines; a slot, the most
+    /// values and the most scales of the matrices that take turns in it, which are not always one matrix's.
+    ///
+    /// Mutants: the scales of the live lines alone; the slot sized by the matrix of most values.
+    #[test]
+    fn an_int8_form_holds_the_scales_of_whole_tiles() {
+        let int8 = TwinForm::Int8;
+        assert_eq!(int8.act_bytes(256, 2560), 256 * 2560 + 4 * 256 * 10);
+        assert_eq!(int8.act_bytes(200, 2560), 200 * 2560 + 4 * 256 * 10);
+        assert_eq!(int8.slot_bytes([(640, 2560)]), 640 * 2560 + 4 * 640 * 10);
+        // 1,025 rows of 256 take the scales of 1,152; 257 rows of 1,024, of fewer values, those of 384.
+        let slot = [(1025, 256), (257, 1024)];
+        assert_eq!(int8.slot_bytes(slot), 257 * 1024 + 4 * 384 * 4);
+        assert_eq!(
+            int8.slot_bytes([(1025, 256), (256, 1024)]),
+            1025 * 256 + 4 * 1152
+        );
+        assert_eq!(int8.slot_bytes([]), 0);
+        let mxfp8 = TwinForm::Mxfp8;
+        assert_eq!(
+            mxfp8.slot_bytes([(640, 2560)]),
+            mxfp8_slot_bytes(640 * 2560)
+        );
+        assert_eq!(
+            mxfp8.act_bytes(200, 2560),
+            200 * native_mxfp8_col_bytes(2560)
+        );
+        // The two counters of an int8 load's blocks, and none of the other form's.
+        assert_eq!((int8.once_bytes(), mxfp8.once_bytes()), (8, 0));
     }
 
     /// A type id the enum does not name has no row in any operation.

@@ -7,7 +7,9 @@
     python3 tools/ref/cache-file-real.py --self-test        (a stub server; runs anywhere)
 
 The server is `bloomery-serve --model <seat, default qwen38> -m <model file> --ctx-size N --parallel 1 --slot-save-path <out>/save --no-keep-cache`, every
-lever unset (the serving defaults) and the one flag the routes need, --slot-save-path. --no-keep-cache turns the restart keep off
+lever unset (the serving defaults) but the qwen38 seat's BLOOMERY_PASS_WEIGHTS, and the one flag the routes need, --slot-save-path.
+That one is `file` unless set: under `int8` the question's few rows read the file's values where the full prefill reads them in a
+long unit's planes, and the two answers need not be equal. --no-keep-cache turns the restart keep off
 (a stop with --slot-save-path writes the model's restart file and the next start reads it back by default): this script saves and loads its own
 file by name, and a kept cache of server A's stop would sit in server B's cache before its /cache/load. What the script does:
 
@@ -196,6 +198,8 @@ def run(out, model, ctx, prompt_ids, n_predict, seat="qwen38"):
     os.makedirs(save)
     env = dict(os.environ)
     env.setdefault("BLOOMERY_GATE_BOUND", "3000")
+    if seat == "qwen38":
+        env.setdefault("BLOOMERY_PASS_WEIGHTS", "file")
     args = ["--model", seat, "-m", model, "--ctx-size", str(ctx), "--parallel", "1", "--slot-save-path", save, "--no-keep-cache"]
     facts, verdicts = {}, {}
 
