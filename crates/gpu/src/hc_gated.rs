@@ -119,6 +119,8 @@ use std::sync::Arc;
 
 pub mod ahead;
 mod enter;
+mod int8;
+pub use int8::Int8Down;
 
 /// What a mix asked for an int8 form of its rows lacks.
 const NO_INT8: &str = "a form the mix has an epilogue for: BF16 or MXFP8";
@@ -847,13 +849,42 @@ impl Slots for DisjointSlice<'_, u16> {
     }
 }
 
+/// Where a norm thread leaves its normed values, a chunk of [`NORM_CHUNK`] at
+/// a time: value by value ([`Slots`]), or as the int8 form of the chunk's runs
+/// (`int8::Runs`).
+pub(crate) trait NormOut {
+    /// Takes `v`, value `i` of `m · 4 · hidden`, the `j`-th of the chunk.
+    ///
+    /// # Safety
+    /// Value `i` is live and this thread's alone.
+    unsafe fn put(&mut self, j: usize, i: usize, v: f32);
+
+    /// Ends the chunk whose first values are `at ..` of stream `s` of column
+    /// `c`, `hid` values a stream.
+    ///
+    /// # Safety
+    /// Every thread `tid` of the block calls it for the same chunk, behind its
+    /// [`NormOut::put`]s of the chunk's live values.
+    #[inline(always)]
+    unsafe fn close(&mut self, _of: (usize, usize, usize), _at: usize, _tid: usize) {}
+}
+
+impl<X: Slots> NormOut for X {
+    #[inline(always)]
+    unsafe fn put(&mut self, _: usize, i: usize, v: f32) {
+        // SAFETY: this fn's contract.
+        unsafe { self.store(i, v) };
+    }
+}
+
 /// One block of `hc_gated_norm_4` and the `hc_gated_norm_4w` family, which
 /// say what it computes and how `res` and `xn` hold their values: stream `s`
 /// of column `c`, this thread `tid` of its
 /// [`NORM_THREADS`]. A thread walks its values `tid`, `tid + NORM_THREADS`
 /// and on in chunks of [`NORM_CHUNK`]: a pass loads a chunk's values, then
 /// uses them in that order. A value the combine or the init writes into
-/// `res` enters the norm as `res` holds it.
+/// `res` enters the norm as `res` holds it. Returns `r`, the stream's scale: a
+/// normed value is `(x·r)·γ`.
 ///
 /// # Safety
 /// The entry's launch contract holds: `res` and `xn` hold `m * 4 * hidden`
@@ -872,7 +903,7 @@ impl Slots for DisjointSlice<'_, u16> {
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(crate) unsafe fn norm_stream<R: Slots, X: Slots>(
+pub(crate) unsafe fn norm_stream<R: Slots, X: NormOut>(
     y: &[f32],
     wgt: &[f32],
     gamma: &[f32],
@@ -882,7 +913,7 @@ pub(crate) unsafe fn norm_stream<R: Slots, X: Slots>(
     (res, xn): (&mut R, &mut X),
     (s, c, tid): (usize, usize, usize),
     ws: *mut f32,
-) {
+) -> f32 {
     let hid = hidden as usize;
     let base = (c * STREAMS + s) * hid;
     let w = if combine == 1 {
@@ -982,32 +1013,37 @@ pub(crate) unsafe fn norm_stream<R: Slots, X: Slots>(
             if i < hid {
                 // SAFETY: base + i < m * 4 * hidden values of xn, this
                 // thread's own value (# Safety).
-                unsafe { xn.store(base + i, (xv[j] * r) * yv[j]) };
+                unsafe { xn.put(j, base + i, (xv[j] * r) * yv[j]) };
             }
         }
+        // SAFETY: `hidden` is a multiple of NORM_THREADS, so every thread of
+        // the block ends the same chunk here.
+        unsafe { xn.close((c, s, hid), i0 - tid, tid) };
         i0 += NORM_CHUNK * NORM_THREADS;
     }
+    r
 }
 
 /// Block `b` of a `hc_gated_norm_4w` family launch: stream `b % 4` of column
-/// `b / 4` ([`norm_stream`]); a block past the `m` columns returns.
+/// `b / 4` ([`norm_stream`], whose scale it returns); a block past the `m`
+/// columns returns.
 ///
 /// # Safety
 /// [`norm_stream`]'s, but for `c`, `s` and `tid`, which this fn derives
 /// from the block's 256 threads.
 #[inline(always)]
-unsafe fn norm_wide<R: Slots, X: Slots>(
+unsafe fn norm_wide<R: Slots, X: NormOut>(
     (y, wgt, gamma): (&[f32], &[f32], &[f32]),
     (hidden, eps): (u32, f32),
     (m, combine, init): (u32, u32, u32),
     fault: FaultSink,
     (res, xn): (&mut R, &mut X),
     ws: *mut f32,
-) {
+) -> f32 {
     let b = thread::blockIdx_x() as usize;
     let (s, c) = (b % STREAMS, b / STREAMS);
     if c >= m as usize {
-        return; // block-uniform
+        return 0.0; // block-uniform
     }
     let tid = thread::threadIdx_x() as usize;
     let at = (s, c, tid);
@@ -1025,7 +1061,7 @@ unsafe fn norm_wide<R: Slots, X: Slots>(
             at,
             ws,
         )
-    };
+    }
 }
 
 // ---------------------------------------------------------------- kernels
@@ -2661,6 +2697,33 @@ fn mix_slot(row: usize, col: usize) -> usize {
     line * 32 + (((row % 2) * MIX_COLS + col) ^ swap)
 }
 
+/// The normed streams as the fused mix reads them: kept as BF16 words, or made
+/// again from the streams (`int8::Scaled`).
+pub(crate) trait Normed: Copy {
+    /// Normed value `h` of stream `s` of column `col`, `hid` values a stream.
+    ///
+    /// # Safety
+    /// The value is live in the spans this stands on.
+    unsafe fn normed(self, col: usize, s: usize, h: usize, hid: usize) -> f32;
+
+    /// The words the values are read from, two values a word, as the norm lays
+    /// them: what the up's launch asks L2 for ahead of its mix.
+    fn words(&self) -> &[u32];
+}
+
+impl Normed for Bf16Words<'_> {
+    #[inline(always)]
+    unsafe fn normed(self, col: usize, s: usize, h: usize, hid: usize) -> f32 {
+        // SAFETY: this fn's contract.
+        unsafe { self.at(col * (STREAMS * hid) + s * hid + h) }
+    }
+
+    #[inline(always)]
+    fn words(&self) -> &[u32] {
+        self.0
+    }
+}
+
 /// Mixes the tile's gates: each pass stores [`MIX_COLS`] of the warp's
 /// columns of up values in its scratch ([`mix_slot`]), and each lane then
 /// mixes the streams of one hidden index of the warp's rows for every
@@ -2672,7 +2735,7 @@ fn mix_slot(row: usize, col: usize) -> usize {
 ///
 /// # Safety
 /// All 256 threads call converged. The tile and spans come from the checked
-/// HC launch, `xn` the normed streams' BF16 words, and `scratch` is the
+/// HC launch, `xn` the normed streams, and `scratch` is the
 /// warp's [`MmaTile::warp_scratch`] after `needs_replay`. If FROM_G, the
 /// tile's store and replay completed before a barrier ahead of this call and
 /// `g` holds its values; otherwise the completed MMA values are used.
@@ -2681,9 +2744,9 @@ fn mix_slot(row: usize, col: usize) -> usize {
     clippy::too_many_arguments,
     reason = "the fused epilogue's spans, sizes and scratch, as its kernel passes them"
 )]
-unsafe fn mma_mix<const FROM_G: bool>(
+unsafe fn mma_mix<const FROM_G: bool, X: Normed>(
     tile: &MmaTile,
-    xn: &[u32],
+    xn: X,
     g: *const f32,
     hid: usize,
     m: u32,
@@ -2735,7 +2798,7 @@ unsafe fn mma_mix<const FROM_G: bool>(
                         unsafe { *scratch.add(mix_slot(STREAMS * q + s, pc)) }
                     };
                     // SAFETY: this live column/hidden pair addresses its stream in xn.
-                    let x = unsafe { Bf16Words(xn).at(col * wide + s * hid + h) };
+                    let x = unsafe { xn.normed(col, s, h, hid) };
                     acc = mix_step(acc, x, gate_value(value), s);
                 }
                 // SAFETY: only this lane stores this hidden value and column.
@@ -2749,7 +2812,7 @@ unsafe fn mma_mix<const FROM_G: bool>(
 
 /// The wide arm's up product of the BF16 up rows `w` over the bottleneck
 /// (`lo` and its BF16 words and refusal words), its gates mixed with `xn`
-/// (the normed streams' BF16 words) in the MMA epilogue ([`mma_mix`]) into
+/// (the normed streams, [`Normed`]) in the MMA epilogue ([`mma_mix`]) into
 /// `mixed`, and `form` of `mixed`: once
 /// the block's stores are published, warp `w` reads back the tile's 32
 /// hidden values of its columns `w, w + 8, ...` and writes their form.
@@ -2765,9 +2828,9 @@ unsafe fn mma_mix<const FROM_G: bool>(
     clippy::too_many_arguments,
     reason = "the kernel's operands, sizes, outputs and form, as its entries pass them"
 )]
-pub(crate) unsafe fn up_mma_mix_body<F: OutForm>(
+pub(crate) unsafe fn up_mma_mix_body<F: OutForm, X: Normed>(
     w: &[u32],
-    (lo, lo_words, lo_refused, xn): (&[f32], &[u32], &[u32], &[u32]),
+    (lo, lo_words, lo_refused, xn): (&[f32], &[u32], &[u32], X),
     (hidden, rank, m): (u32, u32, u32),
     fault: FaultSink,
     g: &mut DisjointSlice<f32>,
@@ -2797,7 +2860,7 @@ pub(crate) unsafe fn up_mma_mix_body<F: OutForm>(
             if col < m as usize {
                 // Hidden indices h0 .. h0 + bytes / 2 of stream s of a live
                 // column: inside xn.
-                l2_prefetch(xn, 2 * (col * wide + s * hid + h0), bytes, 0);
+                l2_prefetch(xn.words(), 2 * (col * wide + s * hid + h0), bytes, 0);
             }
         }
     }
@@ -2821,12 +2884,12 @@ pub(crate) unsafe fn up_mma_mix_body<F: OutForm>(
         unsafe { tile.replay(rows, F32Rows(lo), (wide, r, m as usize), g, sh) };
         let g = g.as_mut_ptr().cast_const();
         // SAFETY: replay ended in a barrier; g, xn and mixed cover this tile.
-        unsafe { mma_mix::<true>(&tile, xn, g, hid, m, fault, mixed, scratch) };
+        unsafe { mma_mix::<true, X>(&tile, xn, g, hid, m, fault, mixed, scratch) };
     } else {
         let g = core::ptr::null();
         // SAFETY: no replay is needed; the checked live cells remain in
         // registers, and g is not read.
-        unsafe { mma_mix::<false>(&tile, xn, g, hid, m, fault, mixed, scratch) };
+        unsafe { mma_mix::<false, X>(&tile, xn, g, hid, m, fault, mixed, scratch) };
     }
     if F::WRITES
         && let Some((row0, col0)) = origin
@@ -2891,7 +2954,7 @@ mod hc_wide_kernels {
         static mut STAGE: SharedArray<f32, { STAGES * STAGE_FLOATS }, 16> = SharedArray::UNINIT;
         // SAFETY: this block's aligned shared allocation, without a reference.
         let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) };
-        let x = (lo, lo_words, lo_refused, xn);
+        let x = (lo, lo_words, lo_refused, Bf16Words(xn));
         // SAFETY: the checked launch gives 256 converged threads, the MMA grid
         // and the spans above; sh is this block's allocation.
         unsafe { up_mma_mix_body(w, x, (hidden, rank, m), fault, &mut g, &mut mixed, (), sh) };
@@ -2939,7 +3002,7 @@ mod hc_wide_kernels {
         static mut STAGE: SharedArray<f32, { STAGES * STAGE_FLOATS }, 16> = SharedArray::UNINIT;
         // SAFETY: this block's aligned shared allocation, without a reference.
         let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) };
-        let x = (lo, lo_words, lo_refused, xn);
+        let x = (lo, lo_words, lo_refused, Bf16Words(xn));
         let form = Bf16Out {
             words: words.as_mut_ptr(),
             refused: refused.as_mut_ptr(),
@@ -3762,15 +3825,19 @@ pub struct WideMixArgs<'a> {
     pub dense: &'a GemmRoute,
     pub mixed: &'a mut DeviceBuffer<f32>,
     /// A form of `mixed` for the scratch beside it: written by the up/mix
-    /// launch when the up and the mix run as one MMA product, else marked as
-    /// no rows' ([`GemmAct32::holds`] tells which).
+    /// launch when the up and the mix run as one MMA product over BF16 words,
+    /// else marked as no rows' ([`GemmAct32::holds`] tells which).
     pub out: Option<(MmaForm, &'a mut GemmAct32)>,
+    /// The int8 copy of `w`'s BF16 down and its inject, which the down then
+    /// multiplies in their place ([`Int8Down`]).
+    pub int8: Option<Int8Down<'a>>,
 }
 
 /// The wide arm's loaded module. Owns no stream: each enqueue takes the
 /// engine stream.
 pub struct HcWideKernels {
     module: hc_wide_kernels::LoadedModule,
+    int8: int8::Kernels,
 }
 
 impl HcWideKernels {
@@ -3779,7 +3846,10 @@ impl HcWideKernels {
         // SAFETY: this package owns the embedded device bundle produced for
         // the module above; the launchers check its launch contracts.
         let module = unsafe { crate::shared_module!(hc_wide_kernels, ctx)? };
-        Ok(HcWideKernels { module })
+        Ok(HcWideKernels {
+            module,
+            int8: int8::Kernels::load(ctx)?,
+        })
     }
 
     /// Enqueue one site's mix over `m` columns (module doc's wide arm): the
@@ -3876,9 +3946,21 @@ impl HcWideKernels {
         } else {
             None
         };
+        let mut out = a.out;
+        let int8 = match a.int8 {
+            None => None,
+            Some(copy) => {
+                copy.fits(what, geo, m, (&a.res, fused.is_some(), &a.w), a.scratch)?;
+                // The mix over the streams has no epilogue for a form of
+                // `mixed`: its readers make theirs.
+                if let Some((form, act)) = out.take() {
+                    act.forget(form);
+                }
+                Some(copy)
+            }
+        };
         // The fused up/mix writes `mixed`'s form: its room is checked, and its
         // refusal words zeroed, before any launch.
-        let mut out = a.out;
         let planes = match (&fused, &mut out) {
             (Some(_), Some((MmaForm::Int8, _))) => return Err(GpuError::state(what, NO_INT8)),
             (Some(_), Some((form, act))) => {
@@ -3896,7 +3978,17 @@ impl HcWideKernels {
         // `γ` stands in.
         let y = y.unwrap_or(a.w.gamma);
         let (wgt, gamma, eps, fault) = (&s.wgt, a.w.gamma, a.eps, a.fault);
+        // An int8 mix reads its streams again behind the norm.
+        let mut streams = None;
         match (a.res, words.is_some()) {
+            (Streams::Bf16(res), true) if int8.is_some() => {
+                let copy = int8.ok_or(GpuError::state(what, "an int8 copy of the down"))?;
+                let planes = (&mut s.xn, &mut s.down);
+                let rule = (hidden, eps, mu, combine, init, fault);
+                self.int8
+                    .norm(stream, norm, &copy, (y, wgt, gamma), rule, res, planes)?;
+                streams = Some(res);
+            }
             (Streams::F32(res), false) => {
                 let prep = self.module.prepare_hc_gated_norm_4w(norm)?;
                 self.module.hc_gated_norm_4w(
@@ -3928,7 +4020,10 @@ impl HcWideKernels {
                 )?;
             }
         }
-        let (packed, dots_in_g, parts) = if let Some((d, grid)) = words {
+        let (packed, dots_in_g, parts) = if let Some(copy) = &int8 {
+            copy.launch(stream, geo, m, (&s.xn, &s.down), &mut s.g)?;
+            (STREAMS as u32 * inject, true, int8::parts(geo))
+        } else if let Some((d, grid)) = words {
             self.launch_down(stream, geo, d, grid, s)?;
             (
                 if inject != 0 { STREAMS as u32 } else { 0 },
@@ -4002,6 +4097,13 @@ impl HcWideKernels {
         )?;
         if let (Some((w, t)), Some(xw)) = (fused, &xw) {
             let cfg = LaunchConfig1D::new(t.grid, MMA_THREADS, 0);
+            if let Some(res) = streams {
+                let lo = (&s.lo, &s.lo_words, &s.lo_refused);
+                let of = (hidden, rank, mu);
+                let scaled = (&*res, &s.down, gamma);
+                let out = (&mut s.g, a.mixed);
+                return (self.int8).up_mix(stream, cfg, (w.buf(), lo), scaled, of, fault, out);
+            }
             let at = a.mixed.cu_deviceptr();
             match planes {
                 None => {

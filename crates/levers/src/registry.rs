@@ -2603,13 +2603,15 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               and up so, `fp8` the mixers' projections too, each in every unit of 128 rows or more at any prompt length; the \
               other sites read the file. Against `file`, over GSQ-RCO IQ3_XXS: `fp8-shared` 0.0081 nat, `fp8` 0.0169. At units of \
               4,096 rows the first takes about 14 MB of the card and the second 107 MB, which the plan takes from the card's \
-              experts. `int8` reads the matrices `fp8` does, each value rounded to the nearest of 255 levels of one f32 \
-              scale a 256 values, as are the rows they multiply: the product takes `fp8`'s time or less and its codes are \
-              off by a fifth as much [measured on an RTX 5090: 444 us against `fp8`'s 471 and the file's 1,360 over 10,240 by \
-              2,560 Q6_K values and 4,096 rows, 0.0068 off the exact product against 0.0341 and 0.0038], but for a block one \
-              value stands far over, which a prompt call's `stat int8` line counts. From a BF16 reading of the same 10 prompts, \
-              `file` stands at a mean KL divergence of 0.00738 nat, `int8` at 0.00871 and `fp8` at 0.01588. At units of \
-              4,096 rows it takes about 105 MB of the card [derived]. Unset, a Flash-Next load that cannot run the word this row's \
+              experts. `int8` reads the matrices `fp8` does and the BF16 downs of a layer's two hyper-connections, \
+              each value rounded to the nearest of 255 levels of one f32 scale a 256 values, as are the rows they \
+              multiply: the product takes `fp8`'s time or less and its codes are off by a fifth as much [measured on \
+              an RTX 5090: 444 us against `fp8`'s 471 and the file's 1,360 over 10,240 by 2,560 Q6_K values and 4,096 \
+              rows, 0.0068 off the exact product against 0.0341 and 0.0038], but for a block one value stands far \
+              over, which a prompt call's `stat int8` line counts. From a BF16 reading of the same 10 prompts, `file` \
+              stands at a mean KL divergence of 0.00738 nat, `int8` at 0.00871 (before the connections' downs joined \
+              it) and `fp8` at 0.01588. At units of 4,096 rows it takes about 112 MB of the card [derived]. Unset, a \
+              Flash-Next load that cannot run the word this row's \
               default names runs `file`, and so does one whose every routed expert is on the card only without the copies \
               (`no-room`); a load with experts on the host keeps the copies, and its load line counts the experts they keep \
               there (`pass_weights_moved`), as it does for a named word, which always takes its room. Qwen4-35B-A3B, which \

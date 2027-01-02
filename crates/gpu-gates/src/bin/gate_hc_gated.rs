@@ -95,6 +95,26 @@
 //!     arm's own pick is that form from two columns on, where the device and
 //!     `BLOOMERY_HC_AHEAD` allow it. A Q8_0 site of rank 320 in that form is
 //!     refused by name.
+//! 13. int8: the wide mix over an int8 copy of a BF16 site's down and inject
+//!     (`Int8Down`), on a build with the native products (another refuses the
+//!     copy by name), at rank 320 over streams of 2560 and at rank 256 over
+//!     streams of 2048. The copy is the writers' rule on the two matrices'
+//!     values (`Int8Host::rule`), the inject's rows below the down's. Over
+//!     127, 128 and 130 columns, plain, combined and initialized: the streams
+//!     the BF16 mix's bits; the columns the rule on the F32 norm's values
+//!     (`card::norm`), which the streams times the scales the norm left and
+//!     the gains make again; `lo` and the weights the glue's rule on the dots
+//!     of a host model of the product, its parts summed in order; `mixed` the
+//!     card rule on the up's product over `lo` and the F32 normed values, bit
+//!     for bit. Against the f64 rule at 130 columns: a column's dots within
+//!     1.5 times the spread the two roundings give them (`rounding::int8_sigma`) in RMS,
+//!     `lo`, `mixed` and the weights within what that leaves of them. A value
+//!     30 times the rest of its 256: its block off by the rounding of its
+//!     scale, under 3.6 % of the block, and counted, and no other. A NaN in a
+//!     stream raises the site, leaves its column's `mixed` all NaN and the
+//!     others' bits. A BF16 mix on the same scratch behind it is the mix it
+//!     was. F32 streams and a copy without the inject's rows are refused by
+//!     name before any launch.
 //!
 //! A BF16 site (down and up in their words, `HcMatrix::Bf16`, values on
 //! the Q8_0 site's ranges) runs clauses 1, 2, 3 and 8 again: its down and
@@ -128,10 +148,13 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(feature = "gpu")]
 mod gate {
-    use bloomery_gpu::gemm::{Gemm32Kernels, GemmAct32, GemmKernels, GemmRoute, MmaForm};
+    use bloomery_gpu::gemm::{
+        Gemm32Kernels, GemmAct32, GemmKernels, GemmRoute, Int8Arm, Int8Host, MmaForm, ValueRows,
+    };
     use bloomery_gpu::hc_gated::{
         Before, DownArgs, DownForm, DownTile, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels,
-        HcWideScratch, MixArgs, SITE, SiteWeights, Streams, WideMixArgs, check_types, down_parts,
+        HcWideScratch, Int8Down, MixArgs, SITE, SiteWeights, Streams, WideMixArgs, check_types,
+        down_parts,
     };
     use bloomery_gpu::hc_narrow::{HcNarrowKernels, HcPairs};
     use bloomery_gpu::linear::{sigmoid, silu};
@@ -139,13 +162,15 @@ mod gate {
     use bloomery_gpu::weights::q8_0_planes;
     use bloomery_gpu::{DeviceTensor, Fault, FaultSite, Gpu, GpuError, LAYER_NONE};
     use bloomery_gpu_gates::rounding::{
-        U_BF16, bf16_dot_rel, bf16_round, check_mma, check_mma_sums, q8_32_rel,
+        U_BF16, bf16_dot_rel, bf16_round, check_mma, check_mma_sums, int8_runs, int8_sigma,
+        q8_32_rel,
     };
     use bloomery_gpu_gates::{
         GateError, activations, bits_equal, max_rel_err, max_ulps, no_local_depot, verdict,
     };
     use cuda_core::{CudaStream, DeviceBuffer};
     use gguf::quant::{GgmlType, Q8Block, bf16_bits_to_f32, fp32_to_bf16_bits, half_to_f32};
+    use model::placement::kernels::TwinForm;
     use runtime::hc_gated::card::{self, Act};
     use runtime::hc_gated::{
         Geometry, HcRefused, LO_BAND, MAX_COLS, MIXED_BAND, MixForm, MixWeights, XN_BAND, combine,
@@ -608,6 +633,16 @@ mod gate {
         ok &= check_wide_forms(&mut c, &bf16)?;
         ok &= check_overflow(&mut c)?;
         ok &= check_ahead(&mut c, &site, &bf16)?;
+        ok &= check_int8(&c)?;
+        if bloomery_gpu::NATIVE_FP4 {
+            ok &= no_local_depot(&[
+                "hc_gated_norm_4w16_int8",
+                "hc_gated_up_mma_mix_4_scaled",
+                "int8_twin_gemm_parts",
+                "int8_twin_bf16",
+                "int8_twin_f32",
+            ])?;
+        }
         ok &= no_local_depot(&[
             "hc_gated_norm_4",
             "hc_gated_down_4x320",
@@ -653,7 +688,9 @@ mod gate {
              both arms; the narrow tensor-core arm's streams and weights the f32 arm's bits, its \
              mix within the BF16 operands' band, each column its own; a BF16 site the same over \
              its widened values; the launches ahead of their waits the same bits at 1 to 8 columns, \
-             alone and captured in a row; no local depot"
+             alone and captured in a row; over an int8 copy of the down the BF16 mix's streams, \
+             every other output its host model's bits and within the two roundings' spread of the \
+             f64 rule; no local depot"
         );
         Ok(())
     }
@@ -1808,12 +1845,17 @@ mod gate {
 
     impl Wide {
         fn new(c: &Ctx) -> Result<Self, GateError> {
+            Wide::over(c, (c.geo, WIDE_COLS), false)
+        }
+
+        /// Room for `cols` columns of `geo`, its normed streams BF16 words alone when `bf16_xn`.
+        fn over(c: &Ctx, (geo, cols): (Geometry, usize), bf16_xn: bool) -> Result<Self, GateError> {
             Ok(Self {
                 hcw: HcWideKernels::load(c.gpu.context())?,
                 g32: Gemm32Kernels::load(c.gpu.context())?,
                 gemm: GemmKernels::load(c.gpu.context())?,
-                route: GemmRoute::new(c.gpu.stream(), WIDE_COLS, 1)?,
-                scratch: HcWideScratch::new(c.gpu.stream(), c.geo, WIDE_COLS, false)?,
+                route: GemmRoute::new(c.gpu.stream(), cols, 1)?,
+                scratch: HcWideScratch::new(c.gpu.stream(), geo, cols, bf16_xn)?,
             })
         }
     }
@@ -1869,6 +1911,7 @@ mod gate {
                     dense: route,
                     mixed,
                     out: None,
+                    int8: None,
                 },
             )
         };
@@ -1950,6 +1993,7 @@ mod gate {
                 dense: &w.route,
                 mixed: &mut mixed_d,
                 out: None,
+                int8: None,
             },
         )?;
         let fault = c.gpu.take_fault()?;
@@ -2182,6 +2226,7 @@ mod gate {
                 dense: &w.route,
                 mixed: &mut mixed_d,
                 out,
+                int8: None,
             },
         );
         let kept = bits_equal(&res_d.to_host_vec(st)?, &res);
@@ -2201,6 +2246,422 @@ mod gate {
         }
         let r = (num / den.max(f64::MIN_POSITIVE)).sqrt();
         if r.is_nan() { f64::INFINITY } else { r }
+    }
+
+    /// What a mix of clause 13 leaves, read back: the streams, `mixed`, the
+    /// bottleneck and the weights, and the scratch's `xn` and `down`, where an
+    /// int8 mix keeps its columns' codes, their scales and the streams'.
+    struct Int8Run {
+        res: Vec<u16>,
+        mixed: Vec<f32>,
+        lo: Vec<f32>,
+        wgt: Vec<f32>,
+        codes: Vec<u32>,
+        kept: Vec<f32>,
+        fault: Option<Fault>,
+    }
+
+    /// One wide mix of `m` columns of the BF16 streams `res` over `w`'s scratch, its combine weights `wgt`, with the
+    /// int8 copy `int8` of the down where one is given.
+    fn int8_mix(
+        c: &Ctx,
+        w: &mut Wide,
+        (weights, int8): (SiteWeights<'_>, Option<Int8Down<'_>>),
+        (res, wgt): (&[u16], &[f32]),
+        pre: Pre<'_>,
+        (geo, m): (Geometry, usize),
+    ) -> Result<Int8Run, GateError> {
+        let st = c.gpu.stream();
+        let z = geo.sizes(m);
+        let mut res_d = DeviceBuffer::from_host(st, res)?;
+        let mut mixed_d = DeviceBuffer::from_host(st, &vec![f32::NAN; z.mixed])?;
+        let y_d = pre.y_on(st)?;
+        let room = w.scratch.wgt.len();
+        w.scratch.wgt.copy_from_host(st, &padded(wgt, room))?;
+        w.gemm
+            .enqueue_route_dense(st, m, &mut w.route, c.gpu.unlabelled_sink())?;
+        w.hcw.enqueue_mix(
+            st,
+            WideMixArgs {
+                res: Streams::Bf16(&mut res_d),
+                before: pre.before(y_d.as_ref()),
+                w: weights,
+                eps: EPS,
+                m,
+                fault: c.gpu.unlabelled_sink(),
+                scratch: &mut w.scratch,
+                gemm: &w.g32,
+                q8f32: &c.q8,
+                dense: &w.route,
+                mixed: &mut mixed_d,
+                out: None,
+                int8,
+            },
+        )?;
+        let fault = c.gpu.take_fault()?;
+        let s = &w.scratch;
+        let codes = s.xn.to_host_vec(st)?;
+        Ok(Int8Run {
+            res: res_d.to_host_vec(st)?,
+            mixed: mixed_d.to_host_vec(st)?,
+            lo: s.lo.to_host_vec(st)?[..z.lo].to_vec(),
+            wgt: s.wgt.to_host_vec(st)?[..z.wgt].to_vec(),
+            codes: codes.iter().map(|v| v.to_bits()).collect(),
+            kept: s.down.to_host_vec(st)?,
+            fault,
+        })
+    }
+
+    /// `v`'s lines of `k` values.
+    fn lines(v: &[f32], k: usize) -> Vec<&[f32]> {
+        v.chunks_exact(k).collect()
+    }
+
+    /// Clause 13 (module doc).
+    fn check_int8(c: &Ctx) -> Result<bool, GateError> {
+        let mut ok = true;
+        for (r, d) in [(R, D), (256, 2048)] {
+            ok &= int8_lines(c, (r, d))?;
+        }
+        Ok(ok)
+    }
+
+    fn int8_lines(c: &Ctx, (r, d): (usize, usize)) -> Result<bool, GateError> {
+        let st = c.gpu.stream();
+        let (wide, m_most) = (S * d, PAST_TILE);
+        let made = Int8Arm::new(&c.gpu, (r + S, wide));
+        if !bloomery_gpu::NATIVE_FP4 {
+            let p = made.is_err();
+            println!(
+                "wide[int8] a build without the native products refuses the copy={p} {}",
+                verdict(p)
+            );
+            return Ok(p);
+        }
+        let mut copy = made?;
+        let geo = Geometry::new(S as u32, r as u32, d as u32).map_err(|e| e.to_string())?;
+        let site = Site::ranked_bf16(&c.gpu, 0x38c0_0003, (r, d))?;
+        let weights = || site.weights(true);
+        let (HcMatrix::Bf16(down), HcMatrix::Bf16(up)) = (weights().down, weights().up) else {
+            return Err("clause 13 runs over a BF16 site".into());
+        };
+        let of = [ValueRows::Bf16(down), ValueRows::F32(&site.inject_d)];
+        copy.write_values(&c.gpu, 0, &of)?;
+        let mut ok = true;
+        let mut say = |name: &str, m: usize, p: bool, more: &str| {
+            ok &= p;
+            println!(
+                "wide[int8:{name}] rank={r} hidden={d} m={m}{more} {}",
+                verdict(p)
+            );
+        };
+
+        // The copy: the rule on the down's values, then the inject's.
+        let rows = [lines(&site.down, wide), lines(&site.inject, wide)].concat();
+        let ruled = |v: &[f32]| -> Result<Vec<f64>, GateError> {
+            let (codes, scales) = Int8Host::rule(v)?;
+            let of = |(i, &q): (usize, &i8)| f64::from(q) * f64::from(scales[i / 256]);
+            Ok(codes.iter().enumerate().map(of).collect())
+        };
+        let planes = copy.host_over(st, 0, (Vec::new(), Vec::new()))?;
+        let mut same = true;
+        for (i, row) in rows.iter().enumerate() {
+            same &= planes.row_values(i) == ruled(row)?;
+        }
+        say(
+            "copy",
+            0,
+            same,
+            &format!(" {} rows, the rule={same}", rows.len()),
+        );
+
+        let parts = down_parts(geo);
+        let mut w = Wide::over(c, (geo, m_most), true)?;
+        let wgt_in = activations(S, m_most, 0x3b01);
+        for m in [127, 128, m_most] {
+            let res = bf16_bits(&activations(wide, m, 0x3b02));
+            let y = activations(d, m, 0x3b03);
+            for (name, pre) in [
+                ("plain", Pre::Plain),
+                ("combine", Pre::Combine(&y)),
+                ("init", Pre::Init(&y)),
+            ] {
+                let input = (&res[..], &wgt_in[..]);
+                let of = (geo, m);
+                let was = int8_mix(c, &mut w, (weights(), None), input, pre, of)?;
+                let got = int8_mix(c, &mut w, (weights(), Some(copy.down(0)?)), input, pre, of)?;
+                // The up's product over the card's `lo`, which the fused mix takes inside its launch.
+                c.q8.enqueue_bf16_prompt(st, up, &w.scratch.lo, m, &mut w.scratch.g)?;
+                let g = w.scratch.g.to_host_vec(st)?;
+                let after = int8_mix(c, &mut w, (weights(), None), input, pre, of)?;
+                let at = TwinForm::Int8.scales(m as u64, wide as u64) as usize;
+                let held = (got.codes[..m * wide / 4].to_vec(), got.kept[..at].to_vec());
+                let host = copy.host_over(st, 0, held)?;
+                let streams = widened(&got.res);
+                let (mut columns, mut again) = (true, true);
+                let mut xn = Vec::with_capacity(m * wide);
+                for (k, x) in lines(&streams, wide).into_iter().enumerate() {
+                    let of = card::norm(geo, x, &site.gamma, EPS);
+                    columns &= host.column_values(k) == ruled(&of)?;
+                    let scales = &got.kept[at + k * S..][..S];
+                    let made = (x.iter().zip(&site.gamma).enumerate())
+                        .map(|(i, (x, g))| (x * scales[i / d]) * g);
+                    again &= made.zip(&of).all(|(a, b)| a.to_bits() == b.to_bits());
+                    xn.extend(of);
+                }
+                let inv = 1.0 / S as f32;
+                let dot = |row: usize, k: usize| {
+                    let of = |p| host.part(row, k, (p, parts));
+                    (1..parts).fold(of(0), |sum, p| sum + of(p))
+                };
+                let lo: Vec<f32> = (0..m * r).map(|i| silu(dot(i % r, i / r) * inv)).collect();
+                let wgt: Vec<f32> = (0..m * S)
+                    .map(|i| 2.0 * sigmoid(dot(r + i % S, i / S) * inv))
+                    .collect();
+                let mixed: Vec<f32> = (0..m * d)
+                    .map(|i| {
+                        let at = |s| (i / d * S + s) * d + i % d;
+                        let first = xn[at(0)] * sigmoid(g[at(0)]);
+                        let sum =
+                            (1..S).fold(first, |acc, s| xn[at(s)].mul_add(sigmoid(g[at(s)]), acc));
+                        sum * inv
+                    })
+                    .collect();
+                let clean = got.fault.is_none() && was.fault.is_none() && after.fault.is_none();
+                for (what, p) in [
+                    ("streams", got.res == was.res),
+                    ("columns", columns),
+                    ("scales", again),
+                    ("lo", bits_equal(&got.lo, &lo)),
+                    ("wgt", bits_equal(&got.wgt, &wgt)),
+                    ("mixed", bits_equal(&got.mixed, &mixed)),
+                    (
+                        "bf16_behind",
+                        after.res == was.res
+                            && bits_equal(&after.lo, &was.lo)
+                            && bits_equal(&after.wgt, &was.wgt)
+                            && bits_equal(&after.mixed, &was.mixed),
+                    ),
+                    ("fault", clean),
+                ] {
+                    say(what, m, p, &format!(" {name}: bit_equal={p}"));
+                }
+            }
+        }
+
+        // The f64 rule, and a stream with an outlier.
+        let m = m_most;
+        let mut x = activations(wide, m, 0x3b04);
+        // Run 3 of stream 1 of column 2: one value 30 times the rest's root mean square.
+        let run = 2 * wide + d + 3 * 256;
+        let rest = x[run..run + 256].iter().map(|v| v * v).sum::<f32>() / 256.0;
+        x[run + 100] = 30.0 * rest.sqrt();
+        let res = bf16_bits(&x);
+        copy.take_outliers(st)?;
+        let int8 = Some(copy.down(0)?);
+        let plain = (Pre::Plain, (geo, m));
+        let got = int8_mix(
+            c,
+            &mut w,
+            (weights(), int8),
+            (&res, &wgt_in),
+            plain.0,
+            plain.1,
+        )?;
+        let counted = copy.take_outliers(st)?.unwrap_or_default();
+        let at = TwinForm::Int8.scales(m as u64, wide as u64) as usize;
+        let held = (got.codes[..m * wide / 4].to_vec(), got.kept[..at].to_vec());
+        let host = copy.host_over(st, 0, held)?;
+        let streams = widened(&got.res);
+        let row_runs: Vec<_> = rows.iter().map(|row| int8_runs(row)).collect();
+        let (mut worst, mut past) = ([0.0f64; 4], Vec::new());
+        let (mut over, mut block) = (0u64, (0.0f64, 0.0f64));
+        for (k, x) in lines(&streams, wide).into_iter().enumerate() {
+            let xn = card::norm(geo, x, &site.gamma, EPS);
+            let runs = int8_runs(&xn);
+            let peaks = xn.as_chunks::<256>().0.iter();
+            let peaks = peaks.map(|b| b.iter().fold(0.0f64, |a, &v| a.max(f64::from(v).abs())));
+            over += (peaks.zip(&runs))
+                .filter(|(peak, (_, squares))| peak * peak * 256.0 > 121.0 * squares)
+                .count() as u64;
+            if k == 2 {
+                let b = d / 256 + 3;
+                let held = host.column_values(k);
+                let off: f64 = (b * 256..(b + 1) * 256)
+                    .map(|i| (held[i] - f64::from(xn[i])).powi(2))
+                    .sum();
+                let (step, squares) = runs[b];
+                block = (
+                    (off / squares).sqrt(),
+                    (step / 12.0 * 256.0 / squares).sqrt(),
+                );
+            }
+            let want = mix_ref(geo, site.host(true), x, EPS);
+            let dots: Vec<(f64, f64)> = (rows.iter().zip(&row_runs).enumerate())
+                .map(|(i, (row, of))| {
+                    let exact: f64 = (row.iter().zip(&xn))
+                        .map(|(&w, &x)| f64::from(w) * f64::from(x))
+                        .sum();
+                    let parts = (0..parts).map(|p| f64::from(host.part(i, k, (p, parts))));
+                    (parts.sum::<f64>() - exact, int8_sigma(of, &runs))
+                })
+                .collect();
+            let rms = |v: &mut dyn Iterator<Item = f64>| {
+                let (n, sum) = v.fold((0usize, 0.0), |(n, a), v| (n + 1, a + v * v));
+                (sum / n.max(1) as f64).sqrt()
+            };
+            let as32 = |v: &[f64]| v.iter().map(|&x| x as f32).collect::<Vec<_>>();
+            let spread = rms(&mut dots[..r].iter().map(|d| d.1));
+            // `silu(·/4)` passes a dot's error at a slope of at most 1.1 / 4; the up's product then reads `lo` with its
+            // own rounding beside it (`wide_g_rel`), and `mixed` passes `g`'s error whole.
+            let lo = 1.5 * 1.1 / 4.0 * spread / rms(&mut want.lo.iter().copied());
+            let g = rms(&mut want.g.iter().copied());
+            // `2·σ(·/4)` passes a dot's at a slope of at most 1/8; six spreads, one dot in 10^9.
+            let wgt = dots[r..]
+                .iter()
+                .map(|d| 6.0 * d.1 / 8.0)
+                .fold(0.0, f64::max);
+            let off = (got.wgt[k * S..].iter())
+                .zip(want.wgt.as_deref().unwrap_or(&[]))
+                .map(|(&a, &b)| (f64::from(a) - b).abs())
+                .fold(0.0, f64::max);
+            for (i, (name, err, band)) in [
+                ("dots", rms(&mut dots[..r].iter().map(|d| d.0 / d.1)), 1.5),
+                (
+                    "lo",
+                    rms_rel(col(&got.lo, r, k), &as32(&want.lo)),
+                    lo + f64::from(LO_BAND),
+                ),
+                (
+                    "mixed",
+                    rms_rel(col(&got.mixed, d, k), &as32(&want.mixed)),
+                    lo.hypot(wide_lo_band()) * g,
+                ),
+                ("wgt", off, wgt + 2.0 * f64::from(LO_BAND)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                worst[i] = worst[i].max(err / band);
+                if err.is_nan() || err > band {
+                    past.push((k, name, err, band));
+                }
+            }
+        }
+        say(
+            "band",
+            m,
+            past.is_empty() && got.fault.is_none(),
+            &format!(
+                " worst err/band dots {:.3} lo {:.3} mixed {:.3} wgt {:.3}; past the band {:?}",
+                worst[0],
+                worst[1],
+                worst[2],
+                worst[3],
+                &past[..past.len().min(4)]
+            ),
+        );
+        let (off, derived) = block;
+        let blocks = (m * wide / 256) as u64;
+        say(
+            "outlier",
+            m,
+            off > 0.5 * derived
+                && off < 1.1 * derived
+                && off < 0.036
+                && over >= 1
+                && counted.rows == [over, blocks],
+            &format!(
+                " its block off by {off:.4}, a uniform rounding {derived:.4}; counted {:?} of \
+                 [{over}, {blocks}]",
+                counted.rows
+            ),
+        );
+
+        // A NaN in one stream of column 1.
+        let mut odd = res.clone();
+        odd[wide + d + 5] = 0x7fc0;
+        let int8 = Some(copy.down(0)?);
+        let bad = int8_mix(
+            c,
+            &mut w,
+            (weights(), int8),
+            (&odd, &wgt_in),
+            plain.0,
+            plain.1,
+        )?;
+        let others = (0..m)
+            .filter(|&k| k != 1)
+            .all(|k| bits_equal(col(&bad.mixed, d, k), col(&got.mixed, d, k)));
+        let gone = col(&bad.mixed, d, 1).iter().all(|v| v.is_nan());
+        let raised = bad.fault.is_some_and(|f| f.site() == Some(SITE));
+        say(
+            "nan",
+            m,
+            others && gone && raised,
+            &format!(
+                " the site raised={raised} its column all NaN={gone} the others' bits={others} \
+                 fault=\"{}\"",
+                shown(bad.fault)
+            ),
+        );
+
+        // Refused before any launch, the streams as they went in.
+        let mut short = Int8Arm::new(&c.gpu, (r, wide))?;
+        short.write_values(&c.gpu, 0, &of[..1])?;
+        let held = widened(&res);
+        let mut f32s = DeviceBuffer::from_host(st, &held)?;
+        let mut bf16s = DeviceBuffer::from_host(st, &res)?;
+        let mut mixed = DeviceBuffer::from_host(st, &vec![f32::NAN; m * d])?;
+        let y = DeviceBuffer::from_host(st, &vec![1.0f32; m * d])?;
+        for (name, res, int8, said) in [
+            (
+                "f32_streams",
+                Streams::F32(&mut f32s),
+                copy.down(0)?,
+                "BF16 streams",
+            ),
+            (
+                "no_inject_rows",
+                Streams::Bf16(&mut bf16s),
+                short.down(0)?,
+                "int8 planes of",
+            ),
+        ] {
+            let got = w.hcw.enqueue_mix(
+                st,
+                WideMixArgs {
+                    res,
+                    before: Before::Init { y: &y },
+                    w: weights(),
+                    eps: EPS,
+                    m,
+                    fault: c.gpu.unlabelled_sink(),
+                    scratch: &mut w.scratch,
+                    gemm: &w.g32,
+                    q8f32: &c.q8,
+                    dense: &w.route,
+                    mixed: &mut mixed,
+                    out: None,
+                    int8: Some(int8),
+                },
+            );
+            let got = got.err().map(|e| e.to_string()).unwrap_or_default();
+            say(
+                name,
+                m,
+                got.contains(said),
+                &format!(" refused by name: \"{got}\""),
+            );
+        }
+        let kept = bits_equal(&f32s.to_host_vec(st)?, &held) && bf16s.to_host_vec(st)? == res;
+        say(
+            "refused",
+            m,
+            kept,
+            &format!(" the streams as they went in={kept}"),
+        );
+        Ok(ok)
     }
 
     /// Clause 9 (module doc).
@@ -2312,6 +2773,7 @@ mod gate {
                                 dense: route,
                                 mixed,
                                 out,
+                                int8: None,
                             },
                         )
                     };

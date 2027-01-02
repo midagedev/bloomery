@@ -412,6 +412,11 @@ pub mod warp {
     }
 
     #[must_use]
+    pub fn shuffle_xor(v: u32, by: u32) -> u32 {
+        meet(Op::Shuffle, u64::from(v))[lane() ^ by as usize] as u32
+    }
+
+    #[must_use]
     pub fn shuffle_xor_f32(v: f32, by: u32) -> f32 {
         f32::from_bits(meet(Op::Shuffle, u64::from(v.to_bits()))[lane() ^ by as usize] as u32)
     }

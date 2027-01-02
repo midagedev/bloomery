@@ -451,6 +451,13 @@ impl TwinForm {
         mxfp8_twin(ty)
     }
 
+    /// Whether such a build makes this form of a matrix of BF16 values: int8 alone, whose writer reads values as well
+    /// (`gemm/twin/int8/write.rs`).
+    #[must_use]
+    pub const fn takes_values(self) -> bool {
+        matches!(self, TwinForm::Int8)
+    }
+
     /// The f32 scales of `lines` rows or columns of `k` values; 0 in a form whose scales are bytes beside its codes.
     #[must_use]
     pub const fn scales(self, lines: u64, k: u64) -> u64 {

@@ -308,6 +308,32 @@ pub fn check_mma_sums(
     pass
 }
 
+/// Values an int8 code line shares a scale of.
+const INT8_RUN: usize = 256;
+
+/// What an int8 rounding of a line of values leaves of it, a run of 256: the square of the run's step, a 127th of its
+/// largest value, and the sum of its values' squares.
+#[must_use]
+pub fn int8_runs(v: &[f32]) -> Vec<(f64, f64)> {
+    let of = |run: &[f32; INT8_RUN]| {
+        let (peak, squares) = run.iter().fold((0.0f64, 0.0f64), |(peak, sum), &v| {
+            (peak.max(f64::from(v).abs()), sum + f64::from(v).powi(2))
+        });
+        ((peak / 127.0).powi(2), squares)
+    };
+    v.as_chunks::<INT8_RUN>().0.iter().map(of).collect()
+}
+
+/// The spread of the dot of a row and a column of int8 codes about the values' own, [`int8_runs`] of either: a code is
+/// off by a rounding to nearest, uniform over its step `s`, so by `s² / 12` in variance, which the other line's values
+/// weigh. Derived, never measured.
+#[must_use]
+pub fn int8_sigma(row: &[(f64, f64)], col: &[(f64, f64)]) -> f64 {
+    let runs = row.iter().zip(col);
+    let v: f64 = runs.map(|((sw, w), (sx, x))| sw * x + sx * w).sum();
+    (v / 12.0).sqrt()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +436,62 @@ mod tests {
     fn the_q8_32_error_model() {
         assert!((CREST_MAX_32 * CREST_MAX_32 - 32.0).abs() < 1e-12);
         assert!((q8_32_rel() - 1.2858e-2).abs() < 1e-6, "{}", q8_32_rel());
+    }
+
+    /// A host's int8 dots of 64 rows and 8 columns of 2,560 values lie about the exact ones as [`int8_sigma`] says, in RMS
+    /// within a tenth, and so do those over a column with a value 30 times the rest in each run, whose codes are off by
+    /// 3.2 % of the run. Mutants: the columns' term left out; the step a 255th of the largest value.
+    #[test]
+    fn int8_dots_lie_as_far_off_as_their_steps_say() {
+        const K: usize = 2560;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut line = |spike: bool| -> Vec<f32> {
+            (0..K)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let v = (seed >> 40) as f32 / 8_388_608.0 - 1.0;
+                    if spike && i % INT8_RUN == 100 {
+                        30.0 / 3f32.sqrt()
+                    } else {
+                        v
+                    }
+                })
+                .collect()
+        };
+        let coded = |v: &[f32]| -> Vec<f64> {
+            let steps = int8_runs(v).into_iter().map(|(s, _)| s.sqrt());
+            let runs = v.as_chunks::<INT8_RUN>().0.iter().zip(steps);
+            runs.flat_map(|(run, s)| run.iter().map(move |&v| (f64::from(v) / s).round() * s))
+                .collect()
+        };
+        let rows: Vec<Vec<f32>> = (0..64).map(|_| line(false)).collect();
+        for spike in [false, true] {
+            let (mut z2, mut off2, mut all2) = (0.0f64, 0.0f64, 0.0f64);
+            for _ in 0..8 {
+                let x = line(spike);
+                let (xq, runs) = (coded(&x), int8_runs(&x));
+                for (v, q) in x.iter().zip(&xq) {
+                    off2 += (f64::from(*v) - q).powi(2);
+                    all2 += f64::from(*v).powi(2);
+                }
+                for w in &rows {
+                    let dot = |w: &mut dyn Iterator<Item = f64>,
+                               x: &mut dyn Iterator<Item = f64>| {
+                        w.zip(x).map(|(w, x)| w * x).sum::<f64>()
+                    };
+                    let wide = |v: &[f32]| v.iter().map(|&v| f64::from(v)).collect::<Vec<_>>();
+                    let exact = dot(&mut wide(w).into_iter(), &mut wide(&x).into_iter());
+                    let got = dot(&mut coded(w).into_iter(), &mut xq.iter().copied());
+                    z2 += ((got - exact) / int8_sigma(&int8_runs(w), &runs)).powi(2);
+                }
+            }
+            let z = (z2 / (64.0 * 8.0)).sqrt();
+            assert!((z - 1.0).abs() < 0.1, "spike {spike}: {z}");
+            let off = (off2 / all2).sqrt();
+            let want = if spike { 0.032 } else { 0.0039 };
+            assert!((off / want - 1.0).abs() < 0.03, "spike {spike}: {off}");
+        }
     }
 }

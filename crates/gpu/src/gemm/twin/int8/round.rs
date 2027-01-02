@@ -27,7 +27,7 @@ pub(super) fn scale(amax: f32) -> (f32, f32) {
     clippy::manual_clamp,
     reason = "a NaN takes the bound here, where `clamp` keeps it and its bits would be the code"
 )]
-fn code(v: f32, inv: f32) -> u32 {
+pub(super) fn code(v: f32, inv: f32) -> u32 {
     ((v * inv).max(-127.0).min(127.0) + BIAS).to_bits() & 0xff
 }
 

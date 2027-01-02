@@ -6539,7 +6539,8 @@ mod gate {
     /// (pw) What the prompt's long units read of the file's low-bit dense matrices under each
     /// named `BLOOMERY_PASS_WEIGHTS`, on loads whose every layer keeps its host leg and so every row
     /// of its units. `file` holds no planes. Under each of `named`, on a prompt of [`PLANE_IDS`]:
-    /// - the load holds the planes of the plan's list (`PlanInputs::prompt_twin_slots`);
+    /// - the load holds the planes of the plan's list (`PlanInputs::prompt_twin_slots`), under `int8`
+    ///   the connections' downs among them where the file's are BF16;
     /// - a unit of 127 rows writes none and is `file`'s, bit for bit;
     /// - a walk of one unit writes each matrix once, and the same rows as two units
     ///   ([`SplitWalk::Every`]) write again only the matrices that take turns in a slot, each once,
@@ -6549,7 +6550,7 @@ mod gate {
     ///   those its matrices read ([`row_blocks`]), no more outliers than blocks;
     /// - the stores that differ from `file`'s are those of every layer from the first a matrix of
     ///   the word reaches: its own for one that feeds its layer's store (the recurrent qkv, an
-    ///   attention layer's k and v), the next layer's for any other.
+    ///   attention layer's k and v, the attention connection's down), the next layer's for any other.
     ///
     /// `named` is every word the file holds a matrix of, no more and no fewer: one that would run on
     /// nothing is red, and so is one left out. A build without the native FP8 and int8 products is a
@@ -6560,7 +6561,8 @@ mod gate {
     /// `Twin8Sites::stand` writing whatever the slot holds writes each matrix twice in
     /// two units; `Reads::of_unit` without its row count gives the 127 rows the planes, refused as
     /// not written; `wide38::mix` keeping the int8 form of the rows its buffer held before makes too
-    /// few row blocks; `place::prompt_twin_roles` listing every role for `fp8-shared` moves its first
+    /// few row blocks, and so does `hc_gated::int8`'s norm enqueued past `Int8Twin::counting`;
+    /// `place::prompt_twin_roles` listing every role for `fp8-shared` moves its first
     /// layer to 0.
     fn pass_planes(named: &[PassWeights]) -> Result<bool, GateError> {
         const WHAT: &str = "pass weights";
@@ -6679,6 +6681,21 @@ mod gate {
                 values / 256,
                 verdict(counted)
             );
+            // A file of BF16 connections gives `int8` their downs, two a layer, and no other word any.
+            let mixes = slots.iter().flatten().filter(|m| m.mix).count();
+            let bf16 = (inputs.model.tensors.iter())
+                .filter(|t| t.name.contains(".hc_") && t.name.contains("_down"))
+                .all(|t| t.ty == GgmlType::BF16);
+            let want = if word == PassWeights::Int8 && bf16 {
+                2 * n_layer()
+            } else {
+                0
+            };
+            println!(
+                "{WHAT} {name}: {mixes} connections' downs among the planes (want {want}) {}",
+                verdict(mixes == want)
+            );
+            ok &= mixes == want;
             let (layers, ring) = store_diff(&one, &file);
             let reach = layers.iter().copied().eq(first..n_layer()) && !same_last(&one, &file);
             println!(
@@ -6708,7 +6725,7 @@ mod gate {
             let (Some(layer), Some(site)) = (parts.next(), parts.next()) else {
                 return Err(format!("{}: not a layer's matrix", m.name).into());
             };
-            let stored = matches!(site, "attn_qkv" | "attn_k" | "attn_v");
+            let stored = matches!(site, "attn_qkv" | "attn_k" | "attn_v" | "hc_attn_down");
             let at = layer.parse::<usize>()? + usize::from(!stored);
             first = Some(first.map_or(at, |f: usize| f.min(at)));
         }
@@ -6717,7 +6734,7 @@ mod gate {
 
     /// The int8 blocks one unit of `m` rows makes of the rows the matrices of `slots` multiply, of every
     /// layer but the last, whose rows a walk may cut: a layer's shared expert reads one input, its
-    /// mixer's projections one and its output projection one.
+    /// mixer's projections one and its output projection one, and each of its connections its own.
     fn row_blocks(slots: &[Vec<PromptTwin>], m: u64) -> Result<u64, GateError> {
         let mut inputs = std::collections::BTreeMap::new();
         for w in slots.iter().flatten() {
@@ -6728,6 +6745,8 @@ mod gate {
             let input = match site {
                 "ffn_gate_shexp" | "ffn_up_shexp" => 0,
                 "ssm_out" | "attn_output" => 2,
+                "hc_attn_down" => 3,
+                "hc_ffn_down" => 4,
                 _ => 1,
             };
             if layer.parse::<usize>()? + 1 < n_layer() {

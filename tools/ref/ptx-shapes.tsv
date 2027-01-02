@@ -1227,6 +1227,12 @@ generate_ds41 int8_twin_q3k 0 0
 generate_ds41 int8_twin_q4k 0 0
 generate_ds41 int8_twin_q5k 0 0
 generate_ds41 int8_twin_q6k 0 0
+# PIN(2027-01-02): the wide hyper-connection mix over int8 copies (crates/gpu/src/hc_gated/int8.rs) and the copies' writes and product (gemm/twin/int8/): unmeasured on this arch/capability; strict 0/0 pins until the scan, not a measured no-spill claim.
+generate_ds41 hc_gated_norm_4w16_int8 0 0
+generate_ds41 hc_gated_up_mma_mix_4_scaled 0 0
+generate_ds41 int8_twin_bf16 0 0
+generate_ds41 int8_twin_f32 0 0
+generate_ds41 int8_twin_gemm_parts 0 0
 # PIN(2027-01-02): the long prompt's kernels: unmeasured on this arch/capability; strict 0/0 pins until the scan, not a measured no-spill claim.
 generate_ds41 fp8_twin_iq1m 0 0
 generate_ds41 fp8_twin_iq1s 0 0

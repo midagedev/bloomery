@@ -59,6 +59,10 @@
 //!   and the up's 320 terms cancel, so its mix may lie a thousandth apart while the sums agree: the arms are compared where
 //!   the order acts, before the bottleneck is rounded to BF16. Each form's dots are held one by one to the tensor cores'
 //!   own bound (`mma_sums` rows, [`hcwide_sums`]), and `uncut`'s F32 bottleneck to what the two bounds leave of the first's.
+//!   On a build with the native products, from the columns a unit reads int8 copies at ([`INT8_FROM`]), the same mix over an
+//!   int8 copy of its down and inject (`int8`: the norm writes the int8 columns, the down reads them, the up's mix reads the
+//!   streams) and with the copy's write before it, as a prompt of one unit runs it (`int8_made`): their bottlenecks within
+//!   what the two roundings leave of the first's ([`int8_band`]).
 //!
 //! - `qsascore_n<n>`: the selection of a prompt run of 168 rows behind `n` cache rows over a cache of 131,072, four heads
 //!   and 512 pools kept (Qwen3.8-Flash-Next's): the score pass over every pool of the cache (`grid`,
@@ -121,7 +125,7 @@ mod picks {
     use bloomery_gpu::fused::readback_q8act;
     use bloomery_gpu::gemm::{
         GEMM_BN, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmKernels,
-        GemmRoute, Q8_0pEntry, RouteForm,
+        GemmRoute, Int8Arm, Q8_0pEntry, RouteForm, TWIN_SLOTS, ValueRows,
     };
     use bloomery_gpu::hc_gated::{
         Before, DownArgs, DownForm, DownTile, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels,
@@ -139,7 +143,9 @@ mod picks {
     use bloomery_gpu::quant_sel::QuantSelKernels;
     use bloomery_gpu::raw_a16::{A16Order, RawA16Kernels};
     use bloomery_gpu::{DeviceTensor, Gpu, GpuError, MappedHost, Q8Act, Window, WindowMut, window};
-    use bloomery_gpu_gates::rounding::{bf16_round, check_mma_sums, mma_dot_parts};
+    use bloomery_gpu_gates::rounding::{
+        bf16_round, check_mma_sums, int8_runs, int8_sigma, mma_dot_parts,
+    };
     use bloomery_gpu_gates::{GateError, GateRng};
     use cuda_core::{CudaStream, DeviceBuffer};
     use gguf::quant::GgmlType;
@@ -2179,6 +2185,17 @@ mod picks {
         inject: DeviceTensor<f32>,
     }
 
+    impl MixSite {
+        /// The int8 copy of the down and the inject, at place `at` of `arm`: two launches.
+        fn write_int8(&self, gpu: &Gpu, arm: &mut Int8Arm, at: usize) -> Result<(), GpuError> {
+            let MixMatrix::Bf16(down) = &self.down else {
+                return Err(GpuError::state("MixSite::write_int8", "a BF16 down"));
+            };
+            let of = [ValueRows::Bf16(down), ValueRows::F32(&self.inject)];
+            arm.write_values(gpu, at, &of)
+        }
+    }
+
     /// What an arm's mixes write, its own: a combine adds to the streams in place.
     struct MixState {
         res: DeviceBuffer<f32>,
@@ -2390,6 +2407,9 @@ mod picks {
         .map(|(parts, tile)| DownForm { parts, tile })
     }
 
+    /// The columns a prompt unit reads int8 copies from (`gemm::TWIN_ROWS`).
+    const INT8_FROM: usize = 128;
+
     /// The largest slope of `silu`.
     const SILU_SLOPE: f64 = 1.1;
 
@@ -2397,7 +2417,7 @@ mod picks {
     /// parts (`rounding::check_mma_sums`) on the first and the last nine of `m` columns, `rows` the host's BF16 values of
     /// the down and the inject. Returns how far the F32 bottlenecks of a cut and an uncut row may then lie apart, the rms of
     /// the distance over
-    /// the rms of the values: `lo = silu(dot / 4)`, so a distance of two dots, at most the sum of their bounds, passes on
+    /// the rms of the values, and behind it how far one of int8 dots may ([`int8_band`]): `lo = silu(dot / 4)`, so a distance of two dots, at most the sum of their bounds, passes on
     /// [`SILU_SLOPE`]` / 4` of itself, beside which the silu's own f32 rounding is nothing.
     fn hcwide_sums(
         stream: &CudaStream,
@@ -2406,7 +2426,7 @@ mod picks {
         site: &MixSite,
         rows: &[Vec<f32>],
         (geo, label, m): (Geometry, &str, usize),
-    ) -> Result<f64, GateError> {
+    ) -> Result<[f64; 2], GateError> {
         let (wide, n_rows) = (geo.wide(), rows.len());
         let cols: Vec<usize> = (0..m).filter(|&c| c < 9 || c + 9 >= m).collect();
         let words = Window::<u32>::of(&scratch.xn, 0, m * wide / 2)?.to_host_vec(stream)?;
@@ -2449,7 +2469,22 @@ mod picks {
                 lo2 += f64::from(silu(dot as f32 / STREAMS as f32)).powi(2);
             }
         }
-        Ok(SILU_SLOPE / STREAMS as f64 * (off2 / lo2).sqrt())
+        let cut = SILU_SLOPE / STREAMS as f64 * (off2 / lo2).sqrt();
+        Ok([cut, cut + int8_band(rows, &xn, (geo, lo2))])
+    }
+
+    /// How far the bottleneck of int8 dots may lie from the exact ones' over the columns `xn`, as [`hcwide_sums`] measures
+    /// it, `lo2` the sum of the exact bottlenecks' squares: one and a half times the spread the two roundings give the dots
+    /// ([`int8_sigma`]), which [`SILU_SLOPE`]` / 4` of passes.
+    fn int8_band(rows: &[Vec<f32>], xn: &[f32], (geo, lo2): (Geometry, f64)) -> f64 {
+        let rows: Vec<_> = rows[..geo.r()].iter().map(|w| int8_runs(w)).collect();
+        let off2: f64 = (xn.chunks_exact(geo.wide()))
+            .map(|x| {
+                let x = int8_runs(x);
+                rows.iter().map(|w| int8_sigma(w, &x).powi(2)).sum::<f64>()
+            })
+            .sum();
+        1.5 * SILU_SLOPE / STREAMS as f64 * (off2 / lo2).sqrt()
     }
 
     fn hcwide(gpu: &Gpu, o: &Opts, g32: &Gemm32Kernels) -> Result<(), GateError> {
@@ -2507,6 +2542,16 @@ mod picks {
                 (inject.chunks_exact(wide)).map(|row| row.iter().map(|&v| bf16_round(v)).collect()),
             )
             .collect();
+        // The int8 copies of the first sites' downs and injects, written once for `int8` and every launch for `int8_made`.
+        let int8 = if bloomery_gpu::NATIVE_FP4 && most >= INT8_FROM {
+            let mut arm = Int8Arm::new(gpu, (rank + STREAMS, wide))?;
+            for at in 0..TWIN_SLOTS {
+                sites[at % sites.len()].write_int8(gpu, &mut arm, at)?;
+            }
+            Some(RefCell::new(arm))
+        } else {
+            None
+        };
         // One scratch for every arm: a mix writes every word it reads there.
         let scratch = RefCell::new(HcWideScratch::new(stream, geo, most, true)?);
         let starts: Vec<u16> = (mix_noise(most * wide, 23).iter())
@@ -2521,10 +2566,17 @@ mod picks {
             gemm.enqueue_route_dense(stream, m, &mut route, sink)?;
             let res = RefCell::new(DeviceBuffer::from_host(stream, &starts[..m * wide])?);
             let (hcw, q8f32, route, res) = (&hcw, &q8f32, &route, &res);
-            let (sites, gamma, scratch) = (&sites, &gamma, &scratch);
-            let arm = |name: &'static str, form: DownForm| {
+            let (sites, gamma, scratch, int8) = (&sites, &gamma, &scratch, &int8);
+            // `copy`: the mix over the site's int8 copy, and whether the launch writes the copy first.
+            let arm = |name: &'static str, form: DownForm, copy: Option<bool>| {
                 let enq: Enq<'_> = Box::new(move |s, n, y| {
-                    let site = &sites[n % sites.len()];
+                    let at = copy.map_or(n, |_| n % TWIN_SLOTS);
+                    let site = &sites[at % sites.len()];
+                    let held = int8.as_ref().filter(|_| copy.is_some());
+                    if let (Some(held), Some(true)) = (held, copy) {
+                        site.write_int8(gpu, &mut held.borrow_mut(), at)?;
+                    }
+                    let held = held.map(|h| h.borrow());
                     hcw.enqueue_mix_down(
                         s,
                         form,
@@ -2546,6 +2598,7 @@ mod picks {
                             dense: route,
                             mixed: y,
                             out: None,
+                            int8: held.as_ref().map(|h| h.down(at)).transpose()?,
                         },
                     )
                 });
@@ -2558,16 +2611,25 @@ mod picks {
                 cand
             };
             let [cut, fine, uncut] = down_forms(geo);
-            let mut cands = [
-                arm(DOWN_ARMS[0], cut),
-                arm(DOWN_ARMS[1], fine),
-                arm(DOWN_ARMS[2], uncut),
+            let mut cands = vec![
+                arm(DOWN_ARMS[0], cut, None),
+                arm(DOWN_ARMS[1], fine, None),
+                arm(DOWN_ARMS[2], uncut, None),
             ];
+            if int8.is_some() && m >= INT8_FROM {
+                let form = DownForm::of(geo, m);
+                cands.push(arm("int8", form, Some(false)));
+                cands.push(arm("int8_made", form, Some(true)));
+            }
             let mut mixed = DeviceBuffer::<f32>::zeroed(stream, m * hidden)?;
             (cands[0].enq)(stream, 0, &mut mixed)?;
             let at = (geo, label.as_str(), m);
-            let band = hcwide_sums(stream, hcw, &mut scratch.borrow_mut(), &sites[0], &rows, at)?;
-            cands[2].within = Some(band);
+            let [uncut, int8_off] =
+                hcwide_sums(stream, hcw, &mut scratch.borrow_mut(), &sites[0], &rows, at)?;
+            cands[2].within = Some(uncut);
+            for cand in &mut cands[DOWN_ARMS.len()..] {
+                cand.within = Some(int8_off);
+            }
             let engine = DownForm::of(geo, m);
             let rule = (DOWN_ARMS.into_iter().zip(down_forms(geo)))
                 .find_map(|(name, form)| (form == engine).then_some(name))
@@ -2585,7 +2647,7 @@ mod picks {
                 rule,
             };
             let us = run_cfg_with(gpu, o, &cfg, &cands, None)?;
-            let [parts, fine, uncut] = us[..] else {
+            let [parts, fine, uncut, ref copies @ ..] = us[..] else {
                 continue;
             };
             println!(
@@ -2594,6 +2656,19 @@ mod picks {
                 parts - fine,
                 uncut - parts.min(fine)
             );
+            if let [int8, made] = copies[..] {
+                let bf16 = if engine.tile == DownTile::Fine {
+                    fine
+                } else {
+                    parts
+                };
+                println!(
+                    "kcal hcwide model=fnext m={m} bf16_us={bf16:.2} int8_us={int8:.2} int8_made_us={made:.2} \
+                     int8_saved_us={:.2} write_us={:.2}",
+                    bf16 - int8,
+                    made - int8
+                );
+            }
         }
         Ok(())
     }

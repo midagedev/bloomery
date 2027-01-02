@@ -854,7 +854,7 @@ pub enum PassWeights {
     /// That rounding at the shared expert's gate and up alone.
     Fp8Shared,
     /// Its int8 rounding under int8 rows, an f32 scale a 256 values of each, at the sites [`PassWeights::Fp8`] reads as
-    /// MXFP8 on a Flash-Next load.
+    /// MXFP8 on a Flash-Next load, and at the BF16 downs of its hyper-connections.
     Int8,
     /// That rounding under 8-bit rows: what the weights' rounding alone moves.
     Fp4Weights,

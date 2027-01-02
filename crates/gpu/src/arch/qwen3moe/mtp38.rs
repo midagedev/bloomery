@@ -4159,6 +4159,7 @@ impl Mtp38 {
                 dense: &s.rows,
                 mixed: &mut s.mixed,
                 out: None,
+                int8: None,
             },
         )?;
         site::resident_quantize(

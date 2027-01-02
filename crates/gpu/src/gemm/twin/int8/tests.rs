@@ -1,4 +1,4 @@
-use super::{BIAS, RUN, col_scale_at, round, row_scale_at};
+use super::{BIAS, Int8Host, RUN, col_scale_at, round, row_scale_at, scales};
 
 /// A scale has 22 significant bits and is a 127th of the magnitude or the next such value over it, so no code
 /// passes 127 and a value is off by at most half a scale; a block of zeros has a finite scale; a magnitude that is not
@@ -253,4 +253,42 @@ fn hw_an_int8_product_is_its_rule_at_every_width() -> Result<(), crate::GpuError
         "no whole super-block"
     );
     Ok(())
+}
+
+/// A cell's part is the cell of the lines cut to that part's runs, and one part is the whole cell. Mutants: the part's
+/// first run left at 0; a part's runs counted from the lines' whole.
+#[test]
+fn a_part_of_a_cell_is_the_cell_of_its_runs() {
+    const RUNS: usize = 8;
+    // One row and one column of `runs`, each code and scale its run's and its place's own.
+    let host = |runs: std::ops::Range<usize>| {
+        let (k, n) = (runs.len() * RUN, scales(1, runs.len() * RUN));
+        let (mut q, mut xq) = (Vec::new(), Vec::new());
+        let (mut s, mut d) = (vec![f32::NAN; n], vec![f32::NAN; n]);
+        for (b, run) in runs.enumerate() {
+            let code = |i: usize| ((i * 31 + run * 17) % 255) as u8;
+            for i in (0..RUN).step_by(4) {
+                q.push(u32::from_le_bytes([0, 1, 2, 3].map(|j| code(i + j))));
+                xq.push(u32::from_le_bytes(
+                    [0, 1, 2, 3].map(|j| code(3 * (i + j) + 7)),
+                ));
+            }
+            s[row_scale_at(0, b, k / RUN)] = round::scale(1.0 + run as f32).0;
+            d[col_scale_at(0, b, k / RUN)] = round::scale(0.3 + 0.1 * run as f32).0;
+        }
+        Int8Host { q, s, xq, d, k }
+    };
+    let whole = host(0..RUNS);
+    assert_eq!(
+        whole.part(0, 0, (0, 1)).to_bits(),
+        whole.cell(0, 0).to_bits()
+    );
+    for parts in [2, 4, 8] {
+        let n = RUNS / parts;
+        for p in 0..parts {
+            let want = host(p * n..(p + 1) * n).cell(0, 0);
+            let got = whole.part(0, 0, (p, parts));
+            assert_eq!(got.to_bits(), want.to_bits(), "part {p} of {parts}");
+        }
+    }
 }

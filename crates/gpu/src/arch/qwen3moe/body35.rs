@@ -656,7 +656,7 @@ fn chain_twin(
     }
     let late = late_fp8_sites(weights, plans, d);
     if !late.is_empty() {
-        let slot = late.into_iter().map(|(name, _)| name).collect();
+        let slot = late.into_iter().map(|(name, _)| name.into()).collect();
         twin.late_as_fp8(Twin8Sites::new(gpu, w, TwinForm::Mxfp8, &[slot])?)?;
     }
     let need = twin_need(weights, plans, d);

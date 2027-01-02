@@ -1,0 +1,21 @@
+# A wide hyper-connection mix whose down multiplies an int8 copy: the norm writes its normed values as int8 columns with a scale a 256 values in place of their BF16
+#   words, the twin's tile runs the down and the inject in the BF16 down's eight parts, the glue adds them, and the up's mix makes a normed value again from the stream
+#   (`hc_gated/int8.rs`). bench-picks arm hcwide_: `parts`/`fine` (the BF16 mix), `int8`, and `int8_made`, the same with the copy's write in front.
+# [measured, RTX 5090] The int8 product at 384 rows by 10,240 values by 4,096 columns in eight parts 74.8 us; the BF16 down 181..185 a launch and its glue 20; the norm 215,
+#   the up 238 (nsys); the whole BF16 mix 650 at 4,096 columns and 370 at 2,107 (this bench).
+# [derived] Bytes a row: the norm 71.7 KB to 61.6 (its `xn` 20.5 to 10.4), the down's read 20.5 to 10.4, the up's the same 20.5 from the streams. 4,096 columns: down and glue
+#   201..205 to 95, the norm 215 to 185..218 (its bytes at 1.40 TB/s, or no gain and the rounding's own work), the up +2..6: the mix 520..557, 93..130 saved.
+#   2,107 columns: 408 blocks of the tile in three waves, 46 us and a glue of 11: the mix 294..314, 56..76 saved. The copy's write 11 us a site, once a walk.
+# A prompt of 130,000 ids is about 3,041 such launches of 4,096 columns: 283..395 ms less, 10 of them given back to the writes; 39,000 ids 86..120, less 3.5.
+# The bottlenecks are held to what the two roundings leave of the BF16 mix's (`int8_band`): past it the run ends by name.
+kind: profile
+question: does a mix over an int8 copy of its down run at least 93 us faster than the BF16 mix at 4,096 columns?
+term: int8_saved_us in `kcal hcwide model=fnext m=4096`, RTX 5090 (just bench-picks --arm hcwide_)
+unit: us
+predict: 93..130
+condition: bench-picks.sh holds the lease for the whole run, the witness blocks show no other compute process, and the arms hold their bottlenecks within the bands
+  the bench prints (a mismatch ends the run)
+decide-in: gate-gpu-hc-gated and the pass-weights gate run, then the KLD of the word against a BF16 reading; the word keeps the connections if the mean stays under 0.0110
+decide-below: an nsys of the same run splits the four launches; between 46 and 93 the norm's rounding is read first (its launch over 218 us), under 46 the connections leave the word
+  and the row goes to docs/perf-tried.md
+decide-above: the BF16 arm is read against the 650 us of the last sitting before the number is used
