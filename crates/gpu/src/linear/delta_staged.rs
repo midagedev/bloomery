@@ -1,7 +1,7 @@
 //! The prompt form's walk (`gdn_delta_staged`; [`super::delta`], module
 //! doc), its staging beside it: the chunks' rows and records in, the outputs
 //! and the state out, with the state's three products — `Sᵀk`, `Sᵀq` and
-//! the update — on the tensor cores' int8 form, whose sums are exact.
+//! the update — on the tensor cores' int8 form.
 //!
 //! Two roles. A block is eight warps over 64 value columns. Warps 0–3 walk:
 //! each holds sixteen columns of the state in registers and takes the chunks
@@ -31,8 +31,20 @@
 //! the top one 64 too large; that adds `2²²` times the row's integer sum to a
 //! projection, and the stagers store that sum's negative ([`TILT`]). Each
 //! sum is scaled to fit one i32 ([`projected`], [`updated`]) and becomes an
-//! f32 in one rounding; the update's joins `D·S` in one fused step, so a sum
-//! the one-token rule keeps finite stays finite.
+//! f32 in one rounding; the update's joins `D·S` in one fused step, so
+//! products that cancel against it do not overflow on the way.
+//!
+//! Error. What the integers lose is the operands' rounding and the digit
+//! products left out, both as large for a column's or a row's small values
+//! as for its largest. A projection of a column `s` by a row `x`
+//! is off by up to `1.3·10⁻⁶·max|s|·max|x|` rms [derived: the two products of
+//! weight `2⁸` left out, over 128 keys], and a row of the update puts
+//! `3.5·10⁻⁸·|u|·max|k|` rms into every cell [derived: the key's rounding].
+//! So the error relative to `o` follows the largest value of the column, not
+//! the column's own size: a key channel that stands far above the others, and
+//! that the query does not hold, costs the others' digits. `gate_linear`'s
+//! `prompt` clause holds even and uneven channels against an f64 scan, the
+//! uneven ones within a band it derives from the scan's own largest values.
 //!
 //! The update's K is sixteen rows, half an MMA's depth: one MMA takes two
 //! digit products of one weight, each in its own half.
@@ -570,9 +582,10 @@ unsafe fn parts_mma(a: [[u32; 4]; PLANES], b: [[u32; 2]; PLANES], c: [f32; 4]) -
 /// The block is [`STAGED_BLOCK`] threads and every one executes the call.
 /// `shared` addresses `2·`[`TILES`] words of its shared memory, 8-byte
 /// aligned. `walk`'s rows and records lie inside their buffers, the rows
-/// 16-byte aligned, and no thread writes them while the kernel runs. `state`
-/// addresses `HEAD·HEAD` f32 and `o` the call's `(all − lead)·nv·HEAD`, and
-/// no other block touches the block's columns of either.
+/// 16-byte aligned and the records 8-byte aligned, and no thread writes them
+/// while the kernel runs. `state` addresses `HEAD·HEAD` f32 and `o` the
+/// call's `(all − lead)·nv·HEAD`, and no other block touches the block's
+/// columns of either.
 #[inline(always)]
 #[allow(
     clippy::needless_range_loop,
@@ -909,7 +922,7 @@ pub(super) mod staged_kernels {
         // SAFETY: TWO_CHUNKS is this block's own shared allocation, 8-byte aligned; the launch
         // contract holds the lengths, slot < lanes and h < n_v the state's head, the
         // grid two blocks a value head of 64 columns each, and the launcher refuses
-        // rows that are not 16-byte aligned.
+        // rows that are not 16-byte aligned and records that are not 8-byte aligned.
         unsafe {
             staged_body(
                 SharedArray::as_raw_mut_ptr(&raw mut TWO_CHUNKS).cast::<u32>(),

@@ -88,9 +88,10 @@
 //!
 //! The prompt form ([`DeltaKernels::enqueue_delta_prompt`]) runs an
 //! in-place call as the chunked delta rule over chunks of
-//! [`CHUNK_ROWS`](super::CHUNK_ROWS) tokens, its products on BF16 tensor
-//! cores with f32 accumulation. In a chunk that starts from the state `S`,
-//! with `Dₜ` the product of the chunk's decays up to row `t` and `A[t][j] =
+//! [`CHUNK_ROWS`](super::CHUNK_ROWS) tokens: the chunk's own products on
+//! BF16 tensor cores with f32 accumulation, the three with the state on int8
+//! ones with integer sums. In a chunk that starts from the state `S`, with
+//! `Dₜ` the product of the chunk's decays up to row `t` and `A[t][j] =
 //! βₜ·(Dₜ/Dⱼ)·kₜ·kⱼ` for `j < t`:
 //! - the solved rows `u = (I + A)⁻¹·r`, `rₜ = βₜ·(vₜ − Dₜ·Sᵀkₜ)`;
 //! - `oₜ = Dₜ·Sᵀqₜ + Σ_{j ≤ t} (Dₜ/Dⱼ)·(qₜ·kⱼ)·uⱼ`;
@@ -104,18 +105,23 @@
 //! walks the chunks in order with its columns' state in f32 registers, read
 //! once and written once, under `gdn_delta_lanes`'s lane and stamp rules,
 //! while the other half of its warps stage the chunk ahead. The products
-//! with the state are exact sums of 8-bit digits. The records' products take
-//! each F32 operand as three BF16 parts, its high part and the BF16 of each
-//! remainder in turn ([`chunk_plane`]), so the parts hold all of its 24
-//! bits, and the six terms down to `2⁻¹⁶` of the product
+//! with the state take each operand as three 8-bit digits and leave out the
+//! digit products of least weight; the rest are summed in integers. What the
+//! digits lose follows the largest value of a state column and of a row, not
+//! each value's own size ([`super::delta_staged`], "Error"). The records'
+//! products take each F32 operand as three BF16 parts, its high part and the
+//! BF16 of each remainder in turn ([`chunk_plane`]), so the parts hold all
+//! of its 24 bits, and the six terms down to `2⁻¹⁶` of the product
 //! ([`SPLIT_TERMS`]), the smallest first. The chunk's `Dₜ·Sᵀqₜ` and `D·S`
-//! each join their product in one f32 rounding, so a sum the one-token rule
-//! keeps finite stays finite while the terms cancel against them. The sum
-//! order differs from `gdn_delta_lanes`: `gate_linear`'s `prompt` clause
-//! holds `o` and the state within a band of [`delta_host`]. A non-finite `o`
-//! or state value raises [`FaultSite::LinearDelta`] once per thread; a
-//! non-finite `v` reaches its column of `o` from its chunk's first row on
-//! (the tensor cores' `0·∞`) and that column of the state.
+//! each join their product in one f32 rounding, so terms that cancel against
+//! them do not overflow on the way. A column of the state or of the chunk's
+//! update with a value past `1.96·2¹²⁷` has no scale: its products are NaN
+//! and the call raises the fault, where the one-token rule still holds such a
+//! value. The sum order differs from `gdn_delta_lanes`: `gate_linear`'s
+//! `prompt` clause holds `o` and the state within a band of [`delta_host`].
+//! A non-finite `o` or state value raises [`FaultSite::LinearDelta`] once
+//! per thread; a non-finite `v` reaches its column of `o` from its chunk's
+//! first row on (the tensor cores' `0·∞`) and that column of the state.
 //!
 //! Carry. A token's bits do not depend on the calls a prompt is cut into: a
 //! prompt's chunks start at the multiples of
@@ -2916,8 +2922,9 @@ impl DeltaKernels {
     /// last chunk when `keep` (module doc, "Carry"). The three are on one
     /// stream, each reading what the one before it wrote. Refused by name,
     /// before the first launch: what `enqueue_delta_lanes` refuses, row
-    /// mode, a carry shorter than the shape's and a `work` shorter than
-    /// [`prompt_work_len`]. Asynchronous, allocation-free.
+    /// mode, a carry shorter than the shape's, a `work` shorter than
+    /// [`prompt_work_len`] and one that is not 8-byte aligned (the walk reads
+    /// its records two words at a time). Asynchronous, allocation-free.
     pub fn enqueue_delta_prompt(
         &self,
         stream: &CudaStream,
@@ -2960,6 +2967,7 @@ impl DeltaKernels {
                 format!("work.len() {} < {need}", work.len()),
             ));
         }
+        check_alignment::<u64, _>(WHAT, "work", work)?;
         let chunks = (m + CARRY_ROWS).div_ceil(CHUNK);
         let nk = launch_u32(WHAT, "n_k", shape.n_k)?;
         let nv = launch_u32(WHAT, "n_v", shape.n_v)?;

@@ -2438,6 +2438,15 @@ gate-gpu-gemm *ARGS:
 gate-gpu-linear *ARGS:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_linear && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_linear {{ARGS}}'
 
+# The delta prompt walk's digits on a real model's rows: 4,096 tokens of prose through the first, the middle and the last
+# delta layer of Qwen3.6-35B-A3B, the staged scan against an f64 scan, one line a layer with the one-lane rule's error, the
+# error the digits are derived to leave and the key channels' spread. Real tier only: the fixture's weights are random.
+# Opens the profile's file (Q4_K_M, 21.2 GB; BLOOMERY_REF_MODEL names another qwen35moe file) and the corpus-prose ids of
+# ref_qwen4exp. About 2 min after the build [derived: the load, 19,968 eager calls of eight rows, seconds of scans]. It is
+# lab-, not gate-: its reading decides whether a key channel needs a scale of its own, and no landing waits on it.
+lab-gpu-delta-scan:
+    BLOOMERY_MODEL=qwen35moe ./tools/box.sh 'bash tools/ref/real-only.sh lab-gpu-delta-scan && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_linear && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_linear --case model_scan'
+
 # Mistral 5's Gated DeltaProduct kernels (bloomery_gpu_mistral5::gdp: conv and prep, then the three-step delta rule with its
 # gated group norm) at Nano's M-layer shape on one synthetic BF16 layer, no model file, against the host reference
 # model::arch::mistral5::gdp: passes of 1, 4, 64 and 300 tokens and 300 as 7+100+1+192 chained calls (every tap and both

@@ -99,6 +99,11 @@
 //!     other lane untouched, lane 2's stamp moved to the position after the
 //!     call and the others kept, no fault, and a second launch the same bits;
 //!     the two calls of 4,096 within the same band of an f64 scan of their rows;
+//!     1,000 tokens at Qwen3.6's 32 value heads by the one-lane rule's clause;
+//!     1,024 tokens of each of three key sets whose channels are uneven (sparse,
+//!     lognormal, one channel 100 times the others and absent from the query)
+//!     within a band the f64 scan itself gives ([`Scan::digits`]: the digits'
+//!     error follows a column's largest value, so no one number holds them all);
 //!     a prompt cut into calls, each on the lanes, stamps and carry the one
 //!     before left, the same bits as one call (`o`, every lane, the stamps and
 //!     the carry): 16 tokens cut in two halves with every key and query head
@@ -113,11 +118,14 @@
 //!     with what it reaches non-finite (its column of `o` from its chunk's
 //!     first row on and of lane 2's state, `o` alone where the call leaves that
 //!     chunk incomplete) and every other value the clean launch's, judged as
-//!     clause 7; the launcher's refusals of a short record buffer, a carry one
+//!     clause 7; a state value that leaves f32 in the update of the call's last
+//!     chunk, with every `o` finite, raising `linear_delta` the same way; the
+//!     launcher's refusals of a short record buffer, a carry one
 //!     short and q·k·v rows one short of the call; and the four delta
 //!     launchers' refusals, before launch, of a q·k·v, state or carry window
 //!     (the recovery launcher's of a record window too) 4, 8 or 12 bytes past a
-//!     16-byte boundary.
+//!     16-byte boundary, and the prompt launcher's of a record buffer 4 or 12
+//!     past one.
 //!
 //! 17. `recovery`: a four-row verify records into a buffer of its own and
 //!     leaves every state lane untouched, and its replay leaves the chosen
@@ -126,6 +134,13 @@
 //!     a prompt carry, both eager and captured. Invalid row counts, no lane,
 //!     a short record and overflowing sizes are refused before launch. `--case recovery` runs this clause alone
 //!     with a development kernel bench over 32 stores.
+//!
+//! The `--case model_scan` case runs alone (`just lab-gpu-delta-scan`): the
+//! staged scan against the f64 scan on a real model's own rows, 4,096 tokens
+//! of prose through Qwen3.6-35B-A3B's first, middle and last delta layers
+//! (`shared/delta_model_rows.rs`), with the one-lane rule's error on the same
+//! rows, the error the digits are derived to leave, and how uneven the key
+//! channels are.
 //!
 //! The `--case kda_ik` case runs alone: per KDA layer of
 //! the `ref_glm5next` set, the KDA conv and prep on ik's own inputs against
@@ -141,7 +156,12 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(feature = "gpu")]
+#[path = "shared/delta_model_rows.rs"]
+mod delta_model_rows;
+
+#[cfg(feature = "gpu")]
 mod gate {
+    use super::delta_model_rows::{DeltaRows, delta_rows};
     use bloomery_gpu::DeviceBufferRaw;
     use bloomery_gpu::linear::conv::{
         ConvArgs, ConvOut, ConvRows, KdaBetaScale, KdaConvArgs, KdaGateRule, conv_prep_host,
@@ -303,6 +323,16 @@ mod gate {
                 ch: shape.channels(),
                 nv: shape.n_v,
                 dn: c.decay.len() / m.max(1),
+            }
+        }
+
+        /// The Gated DeltaNet shape of these rows, its key heads tiled: every
+        /// `gdn` lanes launch here runs at it.
+        fn tiled(&self) -> LinearShape {
+            LinearShape {
+                n_k: (self.ch / HEAD - self.nv) / 2,
+                n_v: self.nv,
+                map: KHeadMap::Tiled,
             }
         }
 
@@ -538,10 +568,10 @@ mod gate {
             })
         }
 
-        /// One `gdn_delta_lanes` launch of `m` tokens at K1's shape on a
-        /// [`ROW_LANES`]-lane state holding `state` with `stamp`, or with
-        /// `work` words an `enqueue_delta_prompt` call from a zero carry;
-        /// `o`, the state and the stamps after it.
+        /// One `gdn_delta_lanes` launch of `m` tokens at the rows' shape
+        /// ([`Step::tiled`]) on a [`ROW_LANES`]-lane state holding `state`
+        /// with `stamp`, or with `work` words an `enqueue_delta_prompt` call
+        /// from a zero carry; `o`, the state and the stamps after it.
         fn delta_lanes(
             &self,
             fault: FaultSink,
@@ -571,13 +601,13 @@ mod gate {
             (call, work, form): (LaneCall, Option<usize>, Form),
             m: usize,
         ) -> Result<(DeltaOut, Vec<u32>, Vec<f32>), GateError> {
-            let s = self.stream();
+            let (s, shape) = (self.stream(), st.tiled());
             let qkv = DeviceBuffer::from_host(s, &st.qkv)?;
             let beta = DeviceBuffer::from_host(s, &st.beta)?;
             let decay = DeviceBuffer::from_host(s, &st.decay)?;
             let lw = DeviceBuffer::from_host(s, &[0xdead_beef, call.lane])?;
             let pd = DeviceBuffer::from_host(s, &[call.p0])?;
-            let mut o = DeviceBuffer::from_host(s, &vec![0.0f32; m * K1_SHAPE.n_v * HEAD])?;
+            let mut o = DeviceBuffer::from_host(s, &vec![0.0f32; m * shape.n_v * HEAD])?;
             let mut sd = DeviceBuffer::from_host(s, state)?;
             let mut sp = DeviceBuffer::from_host(s, stamp)?;
             let args = DeltaLanesArgs {
@@ -588,7 +618,7 @@ mod gate {
                     lane: &lw,
                     lane_at: 1,
                     lanes: ROW_LANES,
-                    shape: K1_SHAPE,
+                    shape,
                     m,
                     fault,
                     o: &mut o,
@@ -598,7 +628,7 @@ mod gate {
                 pos: &pd,
                 stamp: &mut sp,
             };
-            let zero = vec![0.0f32; K1_SHAPE.carry_len()];
+            let zero = vec![0.0f32; shape.carry_len()];
             let mut cd = match (carry, work) {
                 (Some(c), _) => Some(DeviceBuffer::from_host(s, c)?),
                 (None, Some(_)) => Some(DeviceBuffer::from_host(s, &zero)?),
@@ -606,7 +636,7 @@ mod gate {
             };
             match (form, work, cd.as_mut()) {
                 (Form::Recovery, _, cd) => {
-                    let mut record = DeviceBuffer::zeroed(s, recovery_record_len(K1_SHAPE, m))?;
+                    let mut record = DeviceBuffer::zeroed(s, recovery_record_len(shape, m))?;
                     self.k
                         .delta
                         .enqueue_delta_recovery(s, args, cd.map(|c| &*c), &mut record)?;
@@ -748,12 +778,15 @@ mod gate {
 
     pub fn run() -> Result<(), GateError> {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        if args == ["--case", "model_scan"] {
+            return model_scan();
+        }
         let recovery_only = args == ["--case", "recovery"];
         let ik_only = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             [] => false,
             ["--case", "kda_ik"] => true,
             ["--case", "recovery"] => false,
-            _ => return Err("usage: gate_linear [--case kda_ik|recovery]".into()),
+            _ => return Err("usage: gate_linear [--case kda_ik|model_scan|recovery]".into()),
         };
         let gpu = Gpu::new()?;
         let k = LinearKernels::load(gpu.context())?;
@@ -3579,12 +3612,131 @@ mod gate {
     // least digit product reads 1.2e-2 for `o` over 100 rows.
     const PROMPT_BAND: f64 = 2e-6;
 
+    /// What the recurrence in f64 gives for a call ([`f64_scan`]).
+    struct Scan {
+        o: Vec<f64>,
+        state: Vec<f64>,
+        /// The error [`DigitError`] derives for the walk's digits, of `o` and
+        /// of the state, each relative to its norm.
+        digits: (f64, f64),
+    }
+
+    /// The error the walk's digits leave in one value head [derived], followed
+    /// beside the f64 recurrence and from its values alone: no launch is read.
+    ///
+    /// Each operand of a product with the state is an integer times a unit: a
+    /// state column's unit is its largest value at the chunk's start over 2²¹
+    /// (`δS`), a key or query row's its largest value over 8,323,072 (`δx`), a
+    /// column of the chunk's update its largest over 2²² (`δu`). What is lost,
+    /// each part taken as uniform and independent of the others:
+    /// - a projection `s·x` leaves out two digit products of weight 2⁸ for
+    ///   each of 128 keys, a digit uniform over 256 values: variance
+    ///   `(DROPPED·δS·δx)²`; and it rounds both operands, `δS²·|x|²/12 +
+    ///   δx²·|s|²/12`. All of it enters `o` or `u` times `Dₜ`.
+    /// - `u` takes β times the key projection's error, and the state `u`'s
+    ///   times the key: `|k|²` of it over the column. The update rounds its
+    ///   own operands, `u²·128·δk²/12 + δu²·|k|²/12` a row, and its result to
+    ///   f32.
+    /// - `o` takes the error its chunk started with, spread evenly over the
+    ///   column: `|q|²/128` of it.
+    ///
+    /// Both simplifications err upward: a unit is taken at the largest its
+    /// power of two allows, and the later projections, which shrink an error
+    /// the state holds, are not followed. A model of the walk over eight kinds
+    /// of rows reads 0.45 to 0.88 of this. The f32 sums of the chunk's own
+    /// products are not in it: some 2e-7 of `o` and of the state, which shows
+    /// only over even channels, where [`PROMPT_BAND`] is the band.
+    struct DigitError {
+        /// `δS²` and `|s|²` of each column at the chunk's start.
+        start: Vec<[f64; 2]>,
+        /// The state's error energy at the chunk's start, a column.
+        held: Vec<f64>,
+        /// The same with the chunk's rows so far, decayed to the last of them,
+        /// and the column's largest `|u|`, decayed alike.
+        next: Vec<[f64; 2]>,
+        /// `Dₜ` and `Σ|kₜ|²` over the chunk's rows so far.
+        decay: f64,
+        keys: f64,
+        /// `o`'s error energy over every row.
+        o: f64,
+    }
+
+    impl DigitError {
+        /// `√(2·128)·2⁸·(256²/12)`.
+        const DROPPED: f64 = 16.0 * 256.0 * 65536.0 / 12.0;
+
+        fn new() -> DigitError {
+            DigitError {
+                start: vec![[0.0; 2]; HEAD],
+                held: vec![0.0; HEAD],
+                next: vec![[0.0; 2]; HEAD],
+                decay: 1.0,
+                keys: 0.0,
+                o: 0.0,
+            }
+        }
+
+        /// A chunk opens on the columns of `s`.
+        fn open(&mut self, s: &[f64]) {
+            for (at, col) in self.start.iter_mut().zip(s.chunks(HEAD)) {
+                let top = col.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+                *at = [
+                    (top / f64::from(1u32 << 21)).powi(2),
+                    col.iter().map(|x| x * x).sum(),
+                ];
+            }
+            for (next, &held) in self.next.iter_mut().zip(&self.held) {
+                *next = [held, 0.0];
+            }
+            (self.decay, self.keys) = (1.0, 0.0);
+        }
+
+        /// A row of a call: its decay and β, its query and its key as `(δx²,
+        /// |x|²)` ([`DigitError::row`]), and each column's `u`.
+        fn take(&mut self, (dc, bt): (f64, f64), q: [f64; 2], k: [f64; 2], u: &[f64]) {
+            self.decay *= dc;
+            self.keys += k[1];
+            let d2 = self.decay * self.decay;
+            let lost = |[ds, ss]: [f64; 2], [dx, xx]: [f64; 2]| {
+                d2 * (Self::DROPPED.powi(2) * ds * dx + ds * xx / 12.0 + dx * ss / 12.0)
+            };
+            for (((&at, &held), next), &u) in
+                self.start.iter().zip(&self.held).zip(&mut self.next).zip(u)
+            {
+                self.o += lost(at, q) + held * d2 * q[1] / HEAD as f64;
+                next[0] = next[0] * dc * dc
+                    + bt * bt * lost(at, k) * k[1]
+                    + u * u * HEAD as f64 * k[0] / 12.0;
+                next[1] = (next[1] * dc).max(u.abs());
+            }
+        }
+
+        /// The chunk closes on the columns of `s`.
+        fn close(&mut self, s: &[f64]) {
+            for ((held, next), col) in self.held.iter_mut().zip(&self.next).zip(s.chunks(HEAD)) {
+                let du = next[1] / f64::from(1u32 << 22);
+                let f32s = col.iter().map(|x| x * x).sum::<f64>() * 2f64.powi(-48) / 3.0;
+                *held = next[0] + du * du * self.keys / 12.0 + f32s;
+            }
+        }
+
+        /// A key or query row's `(δx², |x|²)`.
+        fn row(x: &[f32]) -> [f64; 2] {
+            let top = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            [
+                (f64::from(top) / 8_323_072.0).powi(2),
+                x.iter().map(|&v| f64::from(v).powi(2)).sum(),
+            ]
+        }
+    }
+
     /// The recurrence in f64 over every row of `st` from `state`, one thread
-    /// a value head: `o` and the state after it.
-    fn f64_scan(st: &Step, state: &[f32], shape: LinearShape) -> (Vec<f64>, Vec<f64>) {
+    /// a value head: `o`, the state after it and what the digits of a call of
+    /// whole chunks are derived to lose on them.
+    fn f64_scan(st: &Step, state: &[f32], shape: LinearShape) -> Scan {
         let (n_k, n_v, ch) = (shape.n_k, shape.n_v, shape.channels());
         let m = st.beta.len() / n_v;
-        let heads: Vec<(Vec<f64>, Vec<f64>)> = std::thread::scope(|sc| {
+        let heads: Vec<(Vec<f64>, Vec<f64>, DigitError)> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..n_v)
                 .map(|h| {
                     sc.spawn(move || {
@@ -3594,13 +3746,18 @@ mod gate {
                             .map(|&x| f64::from(x))
                             .collect();
                         let mut o = Vec::with_capacity(m * HEAD);
+                        let mut us = vec![0.0f64; HEAD];
+                        let mut digits = DigitError::new();
                         for t in 0..m {
                             let row = &st.qkv[t * ch..(t + 1) * ch];
                             let head = |at: usize| &row[at * HEAD..(at + 1) * HEAD];
                             let (qr, k, v) = (head(kh), head(n_k + kh), head(2 * n_k + h));
                             let dc = f64::from(st.decay[t * n_v + h]);
                             let bt = f64::from(st.beta[t * n_v + h]);
-                            for (col, &v) in s.chunks_mut(HEAD).zip(v) {
+                            if t % CHUNK_ROWS == 0 {
+                                digits.open(&s);
+                            }
+                            for ((col, &v), us) in s.chunks_mut(HEAD).zip(v).zip(&mut us) {
                                 let dot = |a: &[f64], b: &[f32]| -> f64 {
                                     a.iter().zip(b).map(|(x, &y)| x * f64::from(y)).sum()
                                 };
@@ -3612,9 +3769,14 @@ mod gate {
                                     *x += f64::from(y) * u;
                                 }
                                 o.push(dot(col, qr));
+                                *us = u;
+                            }
+                            digits.take((dc, bt), DigitError::row(qr), DigitError::row(k), &us);
+                            if t % CHUNK_ROWS == CHUNK_ROWS - 1 {
+                                digits.close(&s);
                             }
                         }
-                        (o, s)
+                        (o, s, digits)
                     })
                 })
                 .collect();
@@ -3622,16 +3784,22 @@ mod gate {
                 .map(|h| h.join().expect("an f64 head thread panicked"))
                 .collect()
         });
-        let o = (0..m)
+        let o: Vec<f64> = (0..m)
             .flat_map(|t| {
                 heads
                     .iter()
-                    .flat_map(move |(o, _)| &o[t * HEAD..(t + 1) * HEAD])
+                    .flat_map(move |(o, _, _)| &o[t * HEAD..(t + 1) * HEAD])
             })
             .copied()
             .collect();
-        let state = heads.iter().flat_map(|(_, s)| s).copied().collect();
-        (o, state)
+        let state: Vec<f64> = heads.iter().flat_map(|(_, s, _)| s).copied().collect();
+        let relative =
+            |lost: f64, of: &[f64]| (lost / of.iter().map(|x| x * x).sum::<f64>()).sqrt();
+        let digits = (
+            relative(heads.iter().map(|(_, _, d)| d.o).sum(), &o),
+            relative(heads.iter().flat_map(|(_, _, d)| &d.held).sum(), &state),
+        );
+        Scan { o, state, digits }
     }
 
     /// `‖ours − want‖ / ‖want‖`.
@@ -3664,12 +3832,12 @@ mod gate {
         let mut out = Vec::new();
         for &(what, rows) in calls {
             let m = rows.beta.len() / K1_SHAPE.n_v;
-            let (o, state) = f64_scan(rows, first, K1_SHAPE);
+            let scan = f64_scan(rows, first, K1_SHAPE);
             let work = Some(prompt_work_len(K1_SHAPE, m));
             let (d, _) = cx.delta_lanes(unl, rows, (&lanes, &[7, 9, p0, 11]), (call, work), m)?;
             let (ro, rs) = (
-                rel_f64(&d.o, &o),
-                rel_f64(&d.state[c * len..(c + 1) * len], &state),
+                rel_f64(&d.o, &scan.o),
+                rel_f64(&d.state[c * len..(c + 1) * len], &scan.state),
             );
             let pass = ro <= PROMPT_BAND && rs <= PROMPT_BAND;
             println!(
@@ -3680,6 +3848,321 @@ mod gate {
             out.push(pass);
         }
         Ok(out)
+    }
+
+    /// Rows of `st` with every key head's channels uneven, the kinds
+    /// [`uneven_clauses`] runs: `q` and `k` replaced, β in [0.5, 1) and the
+    /// decays in [0.99, 1).
+    fn uneven_rows(st: &Step, kind: &str, r: &mut Lcg) -> Result<Step, GateError> {
+        let n_k = st.tiled().n_k;
+        let mut out = st.slice(0, st.beta.len() / st.nv);
+        // Box and Muller's normal pair, one of it.
+        fn normal(r: &mut Lcg) -> f32 {
+            let radius = (-2.0 * (1.0 - r.unit()).ln()).sqrt();
+            radius * (std::f32::consts::TAU * r.unit()).cos()
+        }
+        for row in out.qkv.chunks_mut(st.ch) {
+            for (at, head) in row[..2 * n_k * HEAD].chunks_mut(HEAD).enumerate() {
+                let query = at < n_k;
+                for (i, x) in head.iter_mut().enumerate() {
+                    *x = match kind {
+                        "sparse" => {
+                            let g = 3.0 * normal(r) - 3.0;
+                            g * sigmoid(g)
+                        }
+                        "lognormal" => normal(r) * (2.0 * normal(r)).exp(),
+                        "one channel" if i > 0 => normal(r),
+                        "one channel" if query => 0.0,
+                        "one channel" => 100.0 * (1.0 + 0.1 * normal(r)),
+                        _ => return Err(format!("no kind of rows named {kind:?}").into()),
+                    };
+                }
+                let norm = head.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let to = if query { Q_SCALE } else { 1.0 };
+                for x in head.iter_mut() {
+                    *x *= to / norm;
+                }
+            }
+        }
+        out.beta = r.fill(out.beta.len(), 0.5, 1.0);
+        out.decay = r.fill(out.decay.len(), 0.99, 1.0);
+        Ok(out)
+    }
+
+    /// Clause 16's uneven keys: 1,024 rows of each kind on lane 2, from
+    /// `first` in every lane, against the recurrence in f64. The kinds are a
+    /// SiLU's outputs (`silu(3g − 3)`: a few channels of a row hold most of
+    /// it), a lognormal spread of sizes (`g·e^{2g'}`), and keys whose channel
+    /// 0 is a hundred times the others and which the queries do not hold: a
+    /// state column's largest value is then one `o` never reads.
+    ///
+    /// The digits' error follows a column's and a row's largest value, so
+    /// these rows lose more than [`PROMPT_BAND`]'s even ones, each kind by its
+    /// own amount. The band is [`Scan::digits`], the error [`DigitError`]
+    /// derives from the scan's values, never a launch's. In an emulation of
+    /// the kernel's body on a host, over these rows at four value heads, `o`
+    /// reads 1.5e-6, 1.9e-6 and 3.9e-6 against bands of 2.3e-6, 3.2e-6 and
+    /// 7.5e-6, and the state 7.8e-7, 9.9e-7 and 3.1e-6 against 1.4e-6, 1.9e-6
+    /// and 6.3e-6. There a state column scaled one bit short reads 3.0e-6 and
+    /// 3.7e-6 for `o` on the first two kinds, over their bands, and 7.1e-7 on
+    /// even rows, where [`PROMPT_BAND`] does not see it.
+    fn uneven_clauses(cx: &Ctx<'_>, st: &Step, first: &[f32]) -> Result<Vec<bool>, GateError> {
+        const M: usize = 1024;
+        let (len, unl) = (first.len(), cx.gpu.unlabelled_sink());
+        let lanes = first.repeat(ROW_LANES);
+        let (c, p0) = (2usize, 40u32);
+        let call = LaneCall {
+            lane: c as u32,
+            p0,
+            each: false,
+        };
+        let st = st.slice(0, M);
+        let mut r = Lcg(0x756e_6576);
+        let mut out = Vec::new();
+        for kind in ["sparse", "lognormal", "one channel"] {
+            let rows = uneven_rows(&st, kind, &mut r)?;
+            let scan = f64_scan(&rows, first, K1_SHAPE);
+            let work = Some(prompt_work_len(K1_SHAPE, M));
+            let (d, _) = cx.delta_lanes(unl, &rows, (&lanes, &[7, 9, p0, 11]), (call, work), M)?;
+            let word = cx.gpu.take_fault()?;
+            let (ro, rs) = (
+                rel_f64(&d.o, &scan.o),
+                rel_f64(&d.state[c * len..(c + 1) * len], &scan.state),
+            );
+            let (bo, bs) = scan.digits;
+            let pass = ro <= bo && rs <= bs && word.is_none();
+            println!(
+                "prompt m={M}, {kind} keys from the f64 scan: o rel_l2 {ro:.3e} (the digits' \
+                 derived {bo:.3e}), state rel_l2 {rs:.3e} (derived {bs:.3e}), no fault {} {}",
+                word.is_none(),
+                verdict(pass)
+            );
+            out.push(pass);
+        }
+        Ok(out)
+    }
+
+    /// Clause 16's calls against the one-lane rule: `t` on lane `call` names,
+    /// `o` within [`PROMPT_BAND`] of [`delta_host`]'s and the lane, which
+    /// stands at the call's last whole chunk while the carry holds the rows
+    /// past it, within it of the rule there; the other lanes, the stamps, the
+    /// fault word and a second launch's bits.
+    fn rule_clause(
+        cx: &Ctx<'_>,
+        (what, t): (&str, &Step),
+        (lanes, stamps): (&[f32], [u32; ROW_LANES]),
+        call: LaneCall,
+    ) -> Result<bool, GateError> {
+        let (shape, unl) = (t.tiled(), cx.gpu.unlabelled_sink());
+        let (len, c) = (shape.state_len(), call.lane as usize);
+        let lane_of = |v: &[f32], i: usize| v[i * len..(i + 1) * len].to_vec();
+        let m = t.beta.len() / t.nv;
+        let form = (call, Some(prompt_work_len(shape, m)));
+        let (d, sp) = cx.delta_lanes(unl, t, (lanes, &stamps), form, m)?;
+        let (again, _) = cx.delta_lanes(unl, t, (lanes, &stamps), form, m)?;
+        let word = cx.gpu.fault()?;
+        let rule = |m: usize| {
+            delta_host(
+                &t.qkv,
+                &t.beta,
+                &t.decay,
+                &lane_of(lanes, c),
+                LANES,
+                0,
+                shape,
+                m,
+            )
+        };
+        let (h, whole) = (rule(m), rule(m / CHUNK_ROWS * CHUNK_ROWS));
+        let lane_c = lane_of(&d.state, c);
+        let (ro, rs) = (rel_l2(&d.o, &h.o), rel_l2(&lane_c, &whole.state));
+        let others = (0..ROW_LANES)
+            .filter(|&i| i != c)
+            .all(|i| bits_equal(&lane_of(&d.state, i), &lane_of(lanes, i)));
+        let mut want = stamps;
+        want[c] = call.p0 + u32::try_from(m)?;
+        let same = bits_equal(&d.o, &again.o) && bits_equal(&d.state, &again.state);
+        let pass = ro <= PROMPT_BAND
+            && rs <= PROMPT_BAND
+            && others
+            && sp == want
+            && word.is_none()
+            && same;
+        println!(
+            "prompt m={m}{what} on lane {c} of {ROW_LANES}: o rel_l2 {ro:.3e}, lane {c} at its \
+             last whole chunk rel_l2 {rs:.3e} (band {PROMPT_BAND:.0e}), other lanes untouched \
+             {others}, stamps {sp:?} (want {want:?}), no fault {}, a second launch the same \
+             bits {same} {}",
+            word.is_none(),
+            verdict(pass)
+        );
+        Ok(pass)
+    }
+
+    /// Clause 16's state alone past f32: two chunks whose last update takes
+    /// one column of value head 5 to 3.75e38 in key channel 0, which no query
+    /// of that chunk holds. Every key head's row 16 is `e₀` and row 17
+    /// `0.5·e₀`, β 1 on both and 0 on the rows after, the decays 1, and the
+    /// column's value 3e38 on both: `u` is 3e38 then 1.5e38, `o` the clean
+    /// launch's. Only the state's own fold into the fault word sees it.
+    fn state_overflow_clause(
+        cx: &Ctx<'_>,
+        st: &Step,
+        (lanes, stamps): (&[f32], [u32; ROW_LANES]),
+        call: LaneCall,
+    ) -> Result<bool, GateError> {
+        const M: usize = 2 * CHUNK_ROWS;
+        const LAYER: usize = 43;
+        let (h, col) = (5usize, 70usize);
+        let (nk, nv, ch) = (K1_SHAPE.n_k, K1_SHAPE.n_v, K1_SHAPE.channels());
+        let (len, c) = (K1_SHAPE.state_len(), call.lane as usize);
+        let mut t = st.slice(0, M);
+        for (at, row) in t.qkv.chunks_mut(ch).enumerate().skip(CHUNK_ROWS) {
+            for kh in 0..nk {
+                row[kh * HEAD] = 0.0;
+                if let Some(&x) = [1.0f32, 0.5].get(at - CHUNK_ROWS) {
+                    let key = &mut row[(nk + kh) * HEAD..(nk + kh + 1) * HEAD];
+                    key.fill(0.0);
+                    key[0] = x;
+                }
+            }
+        }
+        t.decay[CHUNK_ROWS * nv..].fill(1.0);
+        t.beta[CHUNK_ROWS * nv..(CHUNK_ROWS + 2) * nv].fill(1.0);
+        t.beta[(CHUNK_ROWS + 2) * nv..].fill(0.0);
+        let mut over = t.slice(0, M);
+        for at in [CHUNK_ROWS, CHUNK_ROWS + 1] {
+            over.qkv[at * ch + (2 * nk + h) * HEAD + col] = 3e38;
+        }
+        let form = (call, Some(prompt_work_len(K1_SHAPE, M)));
+        let sink = cx.gpu.layer_sink(LAYER)?;
+        let (clean, _) = cx.delta_lanes(sink, &t, (lanes, &stamps), form, M)?;
+        let before = cx.gpu.fault()?;
+        let (bad, _) = cx.delta_lanes(sink, &over, (lanes, &stamps), form, M)?;
+        let word = cx.gpu.take_fault()?;
+        cx.delta_lanes(sink, &t, (lanes, &stamps), form, M)?;
+        let after = cx.gpu.fault()?;
+        Ok(Planted {
+            what: "prompt update taking the state alone past f32 in the call's last chunk",
+            want: Fault::at(u32::try_from(LAYER)?, FaultSite::LinearDelta),
+            before,
+            word,
+            after,
+            hit: vec![vec![], vec![c * len + (h * HEAD + col) * HEAD]],
+            clean: vec![clean.o, clean.state],
+            bad: vec![bad.o, bad.state],
+        }
+        .judge())
+    }
+
+    /// `--case model_scan`: the staged scan against the recurrence in f64 on
+    /// a real model's own rows, from a zero state, the first, the middle and
+    /// the last delta layer of `BLOOMERY_REF_MODEL` over 4,096 tokens of
+    /// prose. Beside it the one-lane rule's error on the same rows, what the
+    /// digits are derived to lose ([`DigitError`]), and each key head's
+    /// spread: its largest channel maximum over its median one.
+    ///
+    /// Red on a fault, and on an error over both [`PROMPT_BAND`] and the
+    /// derived one. An error over [`PROMPT_BAND`] alone is this case's
+    /// reading, not a defect of the kernel: it is what the digits cost there.
+    fn model_scan() -> Result<(), GateError> {
+        const M: usize = 4096;
+        let (layers, of) = delta_rows(M)?;
+        let gpu = Gpu::new()?;
+        let k = LinearKernels::load(gpu.context())?;
+        let cx = Ctx { gpu: &gpu, k: &k };
+        println!(
+            "gate_linear --case model_scan: device {}, {} of {of} delta layers, {M} rows each",
+            gpu.device_name()?,
+            layers.len()
+        );
+        let unl = gpu.unlabelled_sink();
+        let (len, nk, ch) = (SHAPE.state_len(), SHAPE.n_k, SHAPE.channels());
+        let call = LaneCall {
+            lane: 0,
+            p0: 0,
+            each: false,
+        };
+        let lanes = vec![0.0f32; ROW_LANES * len];
+        let mut pass = true;
+        for DeltaRows {
+            layer,
+            qkv,
+            beta,
+            decay,
+        } in layers
+        {
+            let want = [M * ch, M * SHAPE.n_v, M * SHAPE.n_v];
+            if [qkv.len(), beta.len(), decay.len()] != want {
+                return Err(format!(
+                    "layer {layer}: {} channels, {} β and {} decays, want {want:?}",
+                    qkv.len(),
+                    beta.len(),
+                    decay.len()
+                )
+                .into());
+            }
+            let st = Step {
+                qkv,
+                beta,
+                decay,
+                ch,
+                nv: SHAPE.n_v,
+                dn: SHAPE.n_v,
+            };
+            let mut spread: Vec<f32> = (0..nk)
+                .map(|kh| {
+                    let mut top = [0.0f32; HEAD];
+                    for row in st.qkv.chunks(ch) {
+                        for (t, x) in top.iter_mut().zip(&row[(nk + kh) * HEAD..]) {
+                            *t = t.max(x.abs());
+                        }
+                    }
+                    top.sort_by(f32::total_cmp);
+                    top[HEAD - 1] / top[HEAD / 2]
+                })
+                .collect();
+            spread.sort_by(f32::total_cmp);
+            let scan = f64_scan(&st, &lanes[..len], SHAPE);
+            let run = |work: Option<usize>| -> Result<(f64, f64), GateError> {
+                let (d, _) =
+                    cx.delta_lanes(unl, &st, (&lanes, &[0; ROW_LANES]), (call, work), M)?;
+                Ok((
+                    rel_f64(&d.o, &scan.o),
+                    rel_f64(&d.state[..len], &scan.state),
+                ))
+            };
+            let staged = run(Some(prompt_work_len(SHAPE, M)))?;
+            let word = gpu.take_fault()?;
+            let rule = run(None)?;
+            let other = gpu.take_fault()?;
+            let ok = |got: f64, derived: f64| got <= PROMPT_BAND.max(derived);
+            let held = ok(staged.0, scan.digits.0)
+                && ok(staged.1, scan.digits.1)
+                && word.is_none()
+                && other.is_none();
+            println!(
+                "model scan layer {layer}: staged o rel_l2 {:.3e} state {:.3e}; one-lane rule o \
+                 {:.3e} state {:.3e}; the digits' derived o {:.3e} state {:.3e}; key channels' \
+                 largest over median maximum: worst head {:.1}, median head {:.1}; within \
+                 {PROMPT_BAND:.0e}: o {} state {}; no fault {} {}",
+                staged.0,
+                staged.1,
+                rule.0,
+                rule.1,
+                scan.digits.0,
+                scan.digits.1,
+                spread[nk - 1],
+                spread[nk / 2],
+                staged.0 <= PROMPT_BAND,
+                staged.1 <= PROMPT_BAND,
+                word.is_none() && other.is_none(),
+                verdict(held)
+            );
+            pass &= held;
+        }
+        println!("gate_linear --case model_scan: {}", verdict(pass));
+        if pass { Ok(()) } else { Err(checks_failed()) }
     }
 
     /// Clause 16: `enqueue_delta_prompt` against the one-lane rule and an f64
@@ -3733,6 +4216,7 @@ mod gate {
             &[("", &st), (", keys near one direction", &near)],
             &lane_of(&lanes, 0),
         )?;
+        out.extend(uneven_clauses(cx, &st, &lane_of(&lanes, 0))?);
 
         for (what, t) in [
             ("", st.slice(0, CHUNK_ROWS)),
@@ -3740,49 +4224,29 @@ mod gate {
             ("", st.slice(0, MOST)),
             (", keys near one direction", near),
         ] {
-            let m = t.beta.len() / nv;
-            let (d, sp) = cx.delta_lanes(unl, &t, (&lanes, &stamps), prompt(m), m)?;
-            let (again, _) = cx.delta_lanes(unl, &t, (&lanes, &stamps), prompt(m), m)?;
-            let word = cx.gpu.fault()?;
-            let rule = |m: usize| {
-                delta_host(
-                    &t.qkv,
-                    &t.beta,
-                    &t.decay,
-                    &lane_of(&lanes, c),
-                    LANES,
-                    0,
-                    K1_SHAPE,
-                    m,
-                )
-            };
-            // The lane stands at the last whole chunk; the carry holds the
-            // rows past it.
-            let (h, whole) = (rule(m), rule(m / CHUNK_ROWS * CHUNK_ROWS));
-            let lane_c = lane_of(&d.state, c);
-            let (ro, rs) = (rel_l2(&d.o, &h.o), rel_l2(&lane_c, &whole.state));
-            let others = (0..ROW_LANES)
-                .filter(|&i| i != c)
-                .all(|i| bits_equal(&lane_of(&d.state, i), &lane_of(&lanes, i)));
-            let mut want = stamps;
-            want[c] = p0 + m as u32;
-            let same = bits_equal(&d.o, &again.o) && bits_equal(&d.state, &again.state);
-            let pass = ro <= PROMPT_BAND
-                && rs <= PROMPT_BAND
-                && others
-                && sp == want
-                && word.is_none()
-                && same;
-            println!(
-                "prompt m={m}{what} on lane {c} of {ROW_LANES}: o rel_l2 {ro:.3e}, lane {c} at its \
-                 last whole chunk rel_l2 {rs:.3e} (band {PROMPT_BAND:.0e}), other lanes untouched \
-                 {others}, stamps {sp:?} (want {want:?}), no fault {}, a second launch the same \
-                 bits {same} {}",
-                word.is_none(),
-                verdict(pass)
-            );
-            out.push(pass);
+            out.push(rule_clause(cx, (what, &t), (&lanes, stamps), call)?);
         }
+        // Qwen3.6's 32 value heads: another grid, another head-to-key map and
+        // another row width for the same walk.
+        let narrow = Step::of(
+            &conv_host(
+                &Layer::with(0x7072_6f70, SHAPE),
+                &Tokens::with(1000, 0x7072_6f71, SHAPE),
+                &vec![0.0f32; SHAPE.ring_len()],
+                &positions(0, 1000),
+                1000,
+            ),
+            SHAPE,
+        );
+        out.push(rule_clause(
+            cx,
+            (", 32 value heads", &narrow),
+            (
+                &Lcg(0x7072_6f72).fill(ROW_LANES * SHAPE.state_len(), -0.1, 0.1),
+                stamps,
+            ),
+            call,
+        )?);
 
         // A fixed point of the delta rule must retain the state between BF16 values.
         let mut fixed = st.slice(0, CHUNK_ROWS);
@@ -3871,6 +4335,7 @@ mod gate {
         out.push(pass);
 
         out.extend(cut_clauses(cx, &st, (&lanes, stamps), call)?);
+        out.push(state_overflow_clause(cx, &st, (&lanes, stamps), call)?);
 
         // Lane 2's stamp one past the call's position, then a NaN value of
         // head 5, column 70, token 37 (chunk 2, rows 32 on): what the word
@@ -4029,7 +4494,9 @@ mod gate {
     /// q·k·v, state or carry window (and the recovery launcher a record
     /// window) 4, 8 or 12 bytes past a 16-byte boundary, each other buffer
     /// aligned, before launch: the kernels read the three
-    /// as 128-bit vectors, and the state and `o` are left as they were.
+    /// as 128-bit vectors. The prompt launcher refuses a `work` window 4 or 12
+    /// past one too: the walk reads the chunks' records two words at a time.
+    /// The state and `o` are left as they were.
     fn misaligned_refused(
         cx: &Ctx<'_>,
         st: &Step,
@@ -4059,14 +4526,20 @@ mod gate {
         let pd = DeviceBuffer::from_host(s, &[call.p0])?;
         let mut o = DeviceBuffer::from_host(s, &o_host)?;
         let mut sp = DeviceBuffer::from_host(s, stamp)?;
-        let mut work = DeviceBuffer::from_host(s, &vec![0u32; prompt_work_len(K1_SHAPE, M)])?;
+        let work_len = prompt_work_len(K1_SHAPE, M);
+        let mut wd = DeviceBuffer::from_host(s, &vec![0u32; work_len + 3])?;
         let mut pass = true;
         for off in [4usize, 8, 12] {
-            for name in ["qkv", "state", "carry", "record"] {
+            for name in ["qkv", "state", "carry", "record", "work"] {
+                let align = if name == "work" { 8 } else { 16 };
+                if off % align == 0 {
+                    continue;
+                }
                 let at = |n: &str| if n == name { off } else { 0 };
                 for launcher in ["delta", "lanes", "recovery", "prompt"] {
                     if (launcher == "delta" && name == "carry")
                         || (launcher != "recovery" && name == "record")
+                        || (launcher != "prompt" && name == "work")
                     {
                         continue;
                     }
@@ -4074,6 +4547,7 @@ mod gate {
                     let mut sw = WindowMut::<f32>::of_mut(&mut sd, at("state"), state.len())?;
                     let mut c = WindowMut::<f32>::of_mut(&mut cd, at("carry"), carry_len)?;
                     let mut r = WindowMut::<f32>::of_mut(&mut rd, at("record"), record_len)?;
+                    let mut w = WindowMut::<u32>::of_mut(&mut wd, at("work"), work_len)?;
                     let delta = DeltaArgs {
                         qkv: &q,
                         beta: &beta,
@@ -4104,12 +4578,12 @@ mod gate {
                             }
                             _ => {
                                 cx.k.delta
-                                    .enqueue_delta_prompt(s, args, &mut c, &mut work, false)
+                                    .enqueue_delta_prompt(s, args, &mut c, &mut w, false)
                             }
                         }
                     };
                     let named = matches!(&got, Err(e) if e.to_string().contains(&format!("{name} at "))
-                        && e.to_string().contains("is not 16-byte aligned"));
+                        && e.to_string().contains(&format!("is not {align}-byte aligned")));
                     println!(
                         "{launcher} launcher refuses {name} {off} bytes past 16: \"{}\" {}",
                         match &got {
