@@ -157,7 +157,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use vision::mrope::MropeSeq;
 
-const WHAT: &str = "qwen35moe::Body35::load";
+const WHAT: &str = "qwen35moe::Body35::build";
 
 // The family's no-probe floor ([`Body35::STREAM_FLOOR`]) is past every
 // unit the gemv arm walks — a pass's [`MAX_PASS_ROWS`] and the step's one
@@ -1572,7 +1572,7 @@ fn draft_layer(
     };
     let prefix = blk(l, "");
     let mut w = Weights::load_where(gpu.stream(), file, |name| name.starts_with(&prefix))?;
-    join_ffn(gpu.stream(), &mut w, &plan.ffn, l)?;
+    w.derived(gpu.stream(), |stream, w| join_ffn(stream, w, &plan.ffn, l))?;
     check_resident(&w, d, (l, &plan), true)?;
     Ok((w, plan))
 }
@@ -1688,7 +1688,11 @@ impl GpuModel<Body35> {
             o.ctx,
             0..n_layers,
             true,
-            |gpu, w| {
+            |stream, w| {
+                Body35::derive(stream, w, &pre.plans)?;
+                Ok(pre)
+            },
+            |gpu, w, pre| {
                 // Before the body, so its ubatch arena is sized from what the
                 // draft leaves free.
                 let d = pre.d;
@@ -1698,7 +1702,7 @@ impl GpuModel<Body35> {
                         Mtp35::open(gpu, w, &draft, layer, (d, o.kv))
                     })
                     .transpose()?;
-                let mut body = Body35::load(gpu, w, pre, o, verifies)?;
+                let mut body = Body35::build(gpu, w, pre, (o, o.ubatch, verifies), None)?;
                 body.mtp = mtp;
                 Ok(body)
             },
@@ -1897,25 +1901,18 @@ impl GpuModel<Body35> {
 }
 
 impl Body35 {
-    /// The whole-card load: each routed layer's router joined with its
+    /// The whole-card load's joins: each routed layer's router joined with its
     /// shared gate, and its stacks with its shared expert where the plan
     /// folds it in ([`join_ffn`]), each delta layer's β and α joined where its
-    /// plan launches them as one ([`join_delta`]), then the body
-    /// ([`Body35::build`]).
-    fn load(
-        gpu: &Gpu,
-        w: &mut Weights,
-        pre: Pre35,
-        o: Open35,
-        verifies: bool,
-    ) -> Result<Body35, GpuError> {
-        for (l, plan) in pre.plans.iter().enumerate() {
-            join_ffn(gpu.stream(), w, &plan.ffn, l)?;
+    /// plan launches them as one ([`join_delta`]).
+    fn derive(stream: &CudaStream, w: &mut Weights, plans: &[LayerPlan]) -> Result<(), GpuError> {
+        for (l, plan) in plans.iter().enumerate() {
+            join_ffn(stream, w, &plan.ffn, l)?;
             if let MixerPlan::Delta(d) = &plan.mixer {
-                join_delta(gpu.stream(), w, d, l)?;
+                join_delta(stream, w, d, l)?;
             }
         }
-        Body35::build(gpu, w, pre, (o, o.ubatch, verifies), None)
+        Ok(())
     }
 
     /// The body over the resident weights `w` of `pre`'s description: the

@@ -201,7 +201,7 @@ pub use replay_scratch::{POISON, ReplayLeft, ReplayScratch, ReplaySpan, ReplaySt
 pub use room::elastic::{
     CARD_ROOM_ASK, Elastic, ElasticBody, ElasticStats, FilledBytes, GiveBackState, GivePhases,
     HELD_NO_QUANTUM, KvGiveback, LENT_SITE, LentRoom, free_for_card, give_back, give_back_at_reset,
-    is_card_oom, settle_to_margin, with_room,
+    is_card_oom, settle_to_margin,
 };
 pub use room::host::host_backed;
 pub use room::host_grow::{
@@ -359,8 +359,11 @@ pub enum GpuError {
     /// is one a process and runs the cleanups ahead of the marker first, each a `cuMemFree` that
     /// waits for every stream of the device, or runs nothing while a frees hold stands
     /// ([`capsync::Frees`]): `held_polls` of the `polls` the wait made saw a hold up and
-    /// `held_now` are up at the end, so one line says which of the two it was.
+    /// `held_now` are up at the end, so one line says which of the two it was. `name` is the
+    /// replaced weight a load waited to see freed, the last of them ([`GpuError::for_buffer`]);
+    /// `None` for a wait of no load.
     Retirement {
+        name: Option<String>,
         marker: usize,
         waited: std::time::Duration,
         bound: std::time::Duration,
@@ -503,9 +506,9 @@ impl GpuError {
         }
     }
 
-    /// This refusal of card memory with the tensor `name` it was for: a [`GpuError::NoBuffer`]
-    /// that has no name yet, or a [`GpuError::NoRoom`], whose own name is its store's. Any other
-    /// error is returned as it is.
+    /// This error of a tensor's memory with the tensor `name` it was for: a [`GpuError::NoBuffer`]
+    /// or a [`GpuError::Retirement`] that has no name yet, or a [`GpuError::NoRoom`], whose own name
+    /// is its store's. Any other error is returned as it is.
     #[must_use]
     pub(crate) fn for_buffer(self, name: &str) -> GpuError {
         match self {
@@ -523,6 +526,23 @@ impl GpuError {
                 bytes,
                 free,
                 source,
+            },
+            GpuError::Retirement {
+                name: None,
+                marker,
+                waited,
+                bound,
+                polls,
+                held_polls,
+                held_now,
+            } => GpuError::Retirement {
+                name: Some(name.to_owned()),
+                marker,
+                waited,
+                bound,
+                polls,
+                held_polls,
+                held_now,
             },
             e @ GpuError::NoRoom { .. } => e.noting_room(format_args!("for {name}")),
             other => other,
@@ -825,23 +845,34 @@ impl std::fmt::Display for GpuError {
             ),
             GpuError::Link { what, detail } => write!(f, "{what}: {detail}"),
             GpuError::Retirement {
+                name,
                 marker,
                 waited,
                 bound,
                 polls,
                 held_polls,
                 held_now,
-            } => write!(
-                f,
-                "settle_retirements: cuda-core's retirement thread had not run marker {marker} \
-                 of 2 after {waited:?}, past its bound {bound:?}; a frees hold was up in \
-                 {held_polls} of {polls} polls, {held_now} up now ({})",
-                if *held_polls > 0 || *held_now > 0 {
-                    "the thread runs nothing while a hold stands"
-                } else {
-                    "no hold: the thread is behind the cleanups ahead of the marker"
+            } => {
+                f.write_str("settle_retirements: ")?;
+                if let Some(name) = name {
+                    write!(
+                        f,
+                        "the load waited for the card memory of the weights it replaced, the last \
+                         {name}: "
+                    )?;
                 }
-            ),
+                write!(
+                    f,
+                    "cuda-core's retirement thread had not run marker {marker} \
+                     of 2 after {waited:?}, past its bound {bound:?}; a frees hold was up in \
+                     {held_polls} of {polls} polls, {held_now} up now ({})",
+                    if *held_polls > 0 || *held_now > 0 {
+                        "the thread runs nothing while a hold stands"
+                    } else {
+                        "no hold: the thread is behind the cleanups ahead of the marker"
+                    }
+                )
+            }
             GpuError::NoBuffer {
                 what,
                 name,
@@ -3789,7 +3820,8 @@ impl Gpu {
     /// thread's [`capsync::Frees`]. No serving call makes it (a reset's give-back reads the same
     /// free bytes without it); the gates that read the card after a model's drop do, and a wedged
     /// thread is their named error. A load waits for the same thread between the weights it
-    /// rewrites ([`weights::OWED`]). A thread that holds frees itself is refused by name.
+    /// rewrites ([`weights::OWED`]) and after the last ([`weights::Weights::derived`]). A thread that
+    /// holds frees itself is refused by name.
     pub fn settle_frees(&self) -> Result<(), GpuError> {
         self.ctx.bind_to_thread()?;
         tensor::try_settle_retirements(self.stream())

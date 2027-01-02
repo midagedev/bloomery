@@ -41,7 +41,7 @@ use bloomery_gpu::host::served::prompt_pass;
 use bloomery_gpu::host::step::Chain;
 use bloomery_gpu::host::stream_side::StreamSide;
 use bloomery_gpu::joined::Joins;
-use bloomery_gpu::model::{CardBytes, ChainBody, HostServed, Resident, Rollback, RowHeads, Rows};
+use bloomery_gpu::model::{CardBytes, ChainBody, HostServed, Rollback, RowHeads, Rows};
 use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace;
 use bloomery_gpu::weights::Weights;
@@ -364,23 +364,22 @@ impl Body {
                 ),
             ));
         }
-        let stream = gpu.stream();
-        let mut w = match origin.bytes() {
-            CardBytes::Parts(parts) => parts.load_whole(stream, &card_of)?,
-            CardBytes::File => Weights::load_where_as(stream, &file, |_| true, &card_of)?,
+        let w = match origin.bytes() {
+            CardBytes::Parts(parts) => parts.load_whole(gpu.stream(), &card_of)?,
+            CardBytes::File => Weights::load_where_as(gpu.stream(), &file, |_| true, &card_of)?,
         };
-        let joins = join_parts(stream, &mut w, &hp)?;
         let n_card = vec![N_EXPERT; hp.layout.blocks().len()];
-        let mut body = Body::load(&gpu, (&w, joins), &hp, (ctx, rows), &n_card)?;
-        body.who = Identity::of_load(model::arch::mistral5::ARCH, &file, &gpu, ctx).ok();
-        let head = Head::of(&gpu, &w, body.eps, HeadNorm::Mixed)?;
-        Ok(GpuModel::new(Resident {
-            gpu,
-            weights: w,
-            body,
-            head: Some(head),
-            ctx_max: ctx,
-        }))
+        GpuModel::load_over(
+            (gpu, w),
+            ctx,
+            true,
+            |stream, w| join_parts(stream, w, &hp),
+            |gpu, w, joins| {
+                let mut body = Body::load(gpu, (w, joins), &hp, (ctx, rows), &n_card)?;
+                body.who = Identity::of_load(model::arch::mistral5::ARCH, &file, gpu, ctx).ok();
+                Ok(body)
+            },
+        )
     }
 
     /// The body over the loaded and joined weights `w`, `joins` ([`join_parts`]): the small vectors read
