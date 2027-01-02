@@ -1,7 +1,8 @@
 //! The product over int8 planes: tiles of 128 rows by 128 columns on 256 threads, 64 codes of every line a stage, three
 //! stages in shared memory, two ahead, as [`crate::gemm::f32tile`]'s MMA tile. A core's registers hold one block, so no
 //! other block uses the tensor cores while this one's warps copy, load or round: that work stands between products
-//! ([`body`]), and the last products of a stage run behind the next stage's barrier.
+//! ([`body`]), and the last products of a stage are written behind the next stage's barrier. They read registers alone, so
+//! the compiler may set them on either side of it; it sets those held into a run's first stage before it.
 
 use super::{BIAS, BIAS_BITS, RUN, SIDE, col_scale_at, row_scale_at, scales};
 use crate::gemm::ProductOut;
@@ -74,7 +75,7 @@ unsafe fn eight(p: *const f32) -> [f32; 8] {
 ///
 /// A stage's other works stand between its products:
 /// - the operands of a stage's last four products a warp (a row fragment, 12 registers a lane) are loaded before the next
-///   barrier and multiplied behind it, while the next stage's first loads are on their way;
+///   barrier and multiplied after them, behind that barrier in the source, beside the next stage's first loads;
 /// - the copies, and a run's scales at its second stage, stand between the two halves of a stage's first products;
 /// - a row fragment closes its run between the products of the next one. The last two close behind the barrier, in the next
 ///   run's first stage, before that run's first product of the same fragment and before its scales replace theirs.

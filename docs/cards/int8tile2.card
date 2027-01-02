@@ -21,7 +21,9 @@ decide-in: the held walk takes the three entries' names and the staged loop, its
 decide-below: from 1.18 the walk lands as it is and the SASS is read for the four held products, which belong behind BAR.SYNC; from 1.05 to 1.18 that reading comes first and nothing lands; under 1.05
   the held entries go and the row goes to docs/perf-tried.md
 decide-above: the staged arm is read against the 444 us qkv's shape took in docs/cards/twin-int8w.card's sitting before the number is used
-# RESULT [RTX 5090, 2027-01-02, the same bits in every cell of both walks]: under the band. The bench alone, at the card's 600 W power cap, 1.03..1.08 times as fast; beside a light kernel 1.19..1.25.
-#   ncu: 1,393k cycles to 1,117k, 1.25 [derived], the tensor pipe 53 % busy to 66. So the walk does what it was written for in cycles, a little under the band, and at the cap the clock takes most of it back.
+# RESULT [RTX 5090, 2027-01-02, the same bits in every cell the arm reads of both walks]: under the band, and two conditions missed: staged and staged_again were 4.0 % apart (521.2 and 541.9 us), and the
+#   walk spills (176 bytes, 88 a lane, once a run and not inside a stage; its pin is in tools/ref/ptx-shapes). The bench alone, at the card's 600 W power cap, 1.003 (down, 4,096 columns) to 1.121 (out, 2,048
+#   columns) times as fast; beside a light kernel 1.19..1.25. ncu: 1,414k elapsed cycles to 1,139k, 1.24 [derived], the tensor pipe 53 % busy to 66. So the walk does what it was written for in cycles, and at
+#   the cap the clock takes most of it back.
 # Flash-Next GSQ-RCO IQ3_XXS, K and V on the card, two passes each, first token: 129,756 ids 11.79 and 11.81 s staged, 11.57 and 11.60 held; 33,497 ids 3.55..3.57 in both; 7,741 ids 1.20 and 1.19.
 # Taken on the long prompt's 0.2 s and not on this card's term: the held walk is the tile's only one and has the three entries' names. The arm is int8tile now, one reading a shape.

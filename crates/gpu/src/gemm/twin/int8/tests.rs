@@ -295,6 +295,59 @@ fn hw_an_int8_product_is_its_rule_at_every_width() -> Result<(), crate::GpuError
     Ok(())
 }
 
+/// On a card whose every core holds a block, a column's cells keep the bits they have in a product of its tile alone: the
+/// walk holds products over a barrier, so its blocks must not lean on a quiet card. Every cell, of 4,096 columns.
+/// Mutants: a stage's held rows read behind the barrier, out of the next stage's buffer.
+#[cfg(bloomery_nvfp4_mma)]
+#[test]
+#[ignore = "needs a card with the native tensor-core products"]
+fn hw_an_int8_cell_keeps_its_bits_on_a_full_card() -> Result<(), crate::GpuError> {
+    use super::{Int8Twin, scales};
+    use crate::gemm::twin::tests::{TYPES8, stack};
+    use crate::gemm::{GemmAct32, MmaForm};
+    use cuda_core::DeviceBuffer;
+    const ROWS: usize = 1536;
+    const K: usize = 6 * RUN;
+    const COLS: usize = 4096;
+    const TILE: usize = 128;
+    let gpu = crate::Gpu::new()?;
+    let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let x: Vec<f32> = (0..COLS * K)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / 8_388_608.0 - 1.0
+        })
+        .collect();
+    let mut twin = Int8Twin::new(&gpu, &[(ROWS * K, scales(ROWS, K))])?;
+    let (ty, bb, d_at) = TYPES8[0];
+    let (words, _) = stack(ty, bb, ROWS * K / RUN, d_at);
+    let w = crate::DeviceTensor::upload(stream, &words, 1, words.len())?;
+    twin.write(&gpu, 0, (ty, &w), (ROWS, K))?;
+    let cells = |x: &[f32]| -> Result<Vec<f32>, crate::GpuError> {
+        let n = x.len() / K;
+        let x = DeviceBuffer::from_host(stream, x)?;
+        let mut a =
+            GemmAct32::with_planes(stream, n, K, false)?.with_form(stream, MmaForm::Int8)?;
+        twin.columns(stream, &x, n, &mut a, sink)?;
+        let mut y = DeviceBuffer::from_host(stream, &vec![f32::NAN; n * ROWS])?;
+        let w = twin.planes(0, (ROWS, K))?;
+        assert!(twin.gemm(stream, w, (&x, n, &a), (&mut y).into())?);
+        Ok(y.to_host_vec(stream)?)
+    };
+    let full = cells(&x)?;
+    for (t, (x, got)) in (x.chunks(TILE * K).zip(full.chunks(TILE * ROWS))).enumerate() {
+        for (i, (got, want)) in got.iter().zip(cells(x)?).enumerate() {
+            let at = (i % ROWS, t * TILE + i / ROWS);
+            assert_eq!(got.to_bits(), want.to_bits(), "row and column {at:?}");
+        }
+    }
+    assert_eq!(gpu.take_fault()?, None);
+    Ok(())
+}
+
 /// A cell's part is the cell of the lines cut to that part's runs, and one part is the whole cell. Mutants: the part's
 /// first run left at 0; a part's runs counted from the lines' whole.
 #[test]
