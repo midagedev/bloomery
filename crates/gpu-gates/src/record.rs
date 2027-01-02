@@ -1995,7 +1995,7 @@ pub static STAT_SUMMARY: Kind = Kind {
 pub static STAT_BULK: Kind = Kind {
     name: "stat_bulk",
     head: "stat bulk",
-    doc: "BLOOMERY_STEP_STATS: a prompt call whose long walks streamed whole layers of experts (BLOOMERY_BULK_PROMPT; the hybrid seat of bloomery-serve on GLM-5.4, Ling 3.3 and Hy4-flash, and the qwen38 seat): the ids those walks took, 0 where every walk was under the least length, the experts and bytes the copy lane moved, its threads' time staging them summed over the threads and how much of it they slept for the file's pages, and the host's walls until the first copy was asked for, over the walks, and until the lent slots' way back was asked for. Of the walks short enough that the host shares each layer (BLOOMERY_BULK_SHARE), all 0 where none was: the layers split, the host experts no row reached, the ones the host summed and their slots, and the calling thread's time waiting for the layers' picks, splitting, and in the host's sums.",
+    doc: "BLOOMERY_STEP_STATS: a prompt call whose long walks streamed whole layers of experts (BLOOMERY_BULK_PROMPT; the hybrid seat of bloomery-serve on GLM-5.4, Ling 3.3 and Hy4-flash, and the qwen38 seat): the ids those walks took, 0 where every walk was under the least length, the experts and bytes the copy lane moved, its threads' time staging them summed over the threads and how much of it they slept for the file's pages, and the host's walls until the first copy was asked for, over the walks, and until the lent slots' way back was asked for. Then the span of lent slots: the times it was fitted to other slots or mapped a page, the pages mapped, the pages a K/V's growth took out of it, and the host's wall in the fits, spent before open_us begins. Of the walks short enough that the host shares each layer (BLOOMERY_BULK_SHARE), all 0 where none was: the layers split, the host experts no row reached, the ones the host summed and their slots, and the calling thread's time waiting for the layers' picks, splitting, and in the host's sums.",
     parts: &[
         key("ids", U64, ""),
         key("experts", U64, ""),
@@ -2005,6 +2005,10 @@ pub static STAT_BULK: Kind = Kind {
         key("open_us", U64, "us"),
         key("walk_us", U64, "us"),
         key("back_us", U64, "us"),
+        key("map_fits", U64, ""),
+        key("map_pages", U64, ""),
+        key("map_gone", U64, ""),
+        key("map_us", U64, "us"),
         key("split_layers", U64, ""),
         key("idle", U64, ""),
         key("hosted", U64, ""),
@@ -2028,7 +2032,11 @@ pub fn stat_bulk(took: &bloomery_gpu::host::bulk_prompt::BulkTook) -> Record {
         .u("asleep_us", took.lane.asleep_us)
         .u("open_us", us(took.open))
         .u("walk_us", us(took.walk))
-        .u("back_us", us(took.back));
+        .u("back_us", us(took.back))
+        .u("map_fits", took.lane.maps.fits)
+        .u("map_pages", took.lane.maps.pages)
+        .u("map_gone", took.lane.maps.gone)
+        .u("map_us", took.lane.maps.us);
     [
         "split_layers",
         "idle",

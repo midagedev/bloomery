@@ -32,10 +32,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, sys};
+use runtime::span::tail_room;
 
 use super::bulk::{
-    BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, LoanStep, Ring, Rooms,
-    Segment, tail_room,
+    BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, LoanMaps, LoanStep, Ring,
+    Rooms, Segment,
 };
 use super::bulk_share::{BulkShare, Copier};
 use super::place_rows::PlaceRows;
@@ -518,7 +519,7 @@ impl BulkLayers {
             )));
         }
         h.settle()?;
-        Ok(match h.fit(machine, stream) {
+        Ok(match h.fit_for(machine, stream, need) {
             Ok(_) => None,
             Err(e) => Some(format!(
                 "the card's expert slots map into no span to lend: {e}"
@@ -571,9 +572,16 @@ impl BulkLayers {
         }
     }
 
-    /// What the lane did since the last reading.
+    /// What the lane did since the last reading, and what fitting the lent span cost.
     pub fn take_stats(&mut self) -> BulkStats {
-        self.room.lane_mut().take_stats()
+        let maps = match &mut self.room {
+            Room::Lent(h) => h.loan.take_maps(),
+            Room::Own { .. } => LoanMaps::default(),
+        };
+        BulkStats {
+            maps,
+            ..self.room.lane_mut().take_stats()
+        }
     }
 
     /// Borrow the segments and queue the first copies of a call that visits the stored layers

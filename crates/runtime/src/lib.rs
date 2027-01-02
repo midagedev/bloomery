@@ -52,6 +52,7 @@ pub mod sched;
 pub mod selector;
 pub mod seqbytes;
 pub mod seqstate;
+pub mod span;
 mod speculative;
 pub mod splitwalk;
 pub mod state;

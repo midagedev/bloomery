@@ -96,7 +96,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use bloomery_gpu::host::bulk::{
-    BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, Ring, Rooms, Segment,
+    BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, LoanMaps, Ring, Rooms,
+    Segment,
 };
 use bloomery_gpu::host::bulk_share::{BulkShare, ShareShape, ShareStats, copy_of};
 use bloomery_gpu::host::reseat::{Reseating, tally};
@@ -2255,9 +2256,9 @@ impl Body {
             let maps = match &mut b.room {
                 Room::Waiting(loan) => loan.take_maps(),
                 Room::Made(Span::Lent(h)) => h.loan.take_maps(),
-                Room::Made(Span::Own { .. }) | Room::Gone => (0, 0),
+                Room::Made(Span::Own { .. }) | Room::Gone => LoanMaps::default(),
             };
-            (out.loans.maps, out.loans.map_us) = maps;
+            (out.loans.maps, out.loans.map_us) = (maps.fits, maps.us);
             if let Room::Made(span) = &mut b.room {
                 out.lane = span.lane().take_stats();
             }
@@ -2311,9 +2312,9 @@ pub struct LoanStats {
     pub media: u64,
     pub tapped: u64,
     pub crowded: u64,
-    /// Times the slots were mapped for a call's room, and how long they took:
-    /// the first call's, and the first behind a K/V that took slots or gave them
-    /// back.
+    /// Times a call's room was fitted to the slots and how long the fits took
+    /// ([`LoanMaps::fits`]): the first call's, and the first behind a K/V that
+    /// took slots or gave them back.
     pub maps: u64,
     pub map_us: u64,
     /// The pinned memory's making: nearly nothing but for a load's own lever, or
