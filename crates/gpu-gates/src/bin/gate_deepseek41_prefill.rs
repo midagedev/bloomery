@@ -3838,7 +3838,7 @@ mod gate {
         }
         // The step behind slot 1's call wrote position `p`, the first of new pages
         // (1,024 B a position of the ratio-1 stream, 512 of a ratio-2 one), and took
-        // the mapping down with the slots it took; slot 0's pages are there since its
+        // its slots' pages out of the span; slot 0's pages are there since its
         // first call.
         s.select_slot(0)?;
         for (what, maps) in [

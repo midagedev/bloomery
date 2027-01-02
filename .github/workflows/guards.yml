@@ -18,7 +18,7 @@ on:
       # What proof/*/lib.rt.in takes its bodies from.
       - "crates/placement/src/slots.rs"
       - "crates/placement/src/placement/elastic.rs"
-      - "crates/gpu/src/host/bulk.rs"
+      - "crates/runtime/src/span.rs"
       - "crates/gpu/src/arch/qwen3moe/body35.rs"
       - "crates/gpu/src/arch/qwen3moe/plan38.rs"
       - "crates/gpu/src/arch/qwen3moe/wide38.rs"
@@ -65,6 +65,7 @@ jobs:
         run: |
           cargo test -p bloomery-runtime --lib loan::
           cargo test -p bloomery-runtime --lib bulk::
+          cargo test -p bloomery-runtime --lib span::
 
   proofs:
     name: proofs

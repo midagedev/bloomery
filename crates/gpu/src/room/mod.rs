@@ -972,6 +972,13 @@ impl Room {
         (pages * self.page) as u64
     }
 
+    /// The memory [`Room::release_from`]`(byte)` would give back, a handle a page.
+    fn tail_handles(&self, byte: usize) -> Vec<cuda_core::sys::CUmemGenericAllocationHandle> {
+        (byte.div_ceil(self.page)..self.pages.len())
+            .filter_map(|i| self.own(i).map(Owned::handle))
+            .collect()
+    }
+
     /// Every page wholly at or past byte `byte` of the range given back to
     /// the spare, its memory freed: the device bytes freed (the card-backed
     /// pages among them counted; a host-backed page frees host bytes, not
@@ -1629,7 +1636,7 @@ pub struct StackRoom {
     room: Mutex<Roomed<()>>,
     /// Device bytes of the pages given back and not backed again.
     released: AtomicU64,
-    /// The second mapping over pages of the stack, taken down before one is freed.
+    /// The second mapping over pages of the stack, which a page leaves before it is freed.
     lease: Mutex<Weak<alias::Lease>>,
 }
 
@@ -1745,15 +1752,17 @@ impl StackRoom {
 
     /// Every page wholly at or past byte `byte` given back to the spare, its
     /// memory freed: the device bytes freed ([`Room::release_from`], whose
-    /// contract on the device's work the caller keeps). A second mapping of
-    /// the stack's pages ([`StackRoom::lend`]) is taken down first, whichever
-    /// pages it covers: it would keep their memory. Refused by name, nothing
-    /// freed, while a prompt call uses that mapping.
+    /// contract on the device's work the caller keeps). They leave a second
+    /// mapping of the stack's pages ([`StackRoom::lend`]) first, which would
+    /// keep their memory; its other pages stay mapped. Refused by name,
+    /// nothing freed, while a prompt call uses that mapping, whichever pages
+    /// it covers, and where the driver does not take a page out of it.
     pub fn release_from(&self, byte: usize) -> Result<u64, GpuError> {
-        if self.tail_bytes(byte)? > 0 {
+        let going = self.with(|r| Ok(r.tail_handles(byte)))?;
+        if !going.is_empty() {
             let lease = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(lease) = lease.upgrade() {
-                lease.dissolve()?;
+                lease.give_up(&going)?;
             }
         }
         self.with(|r| {
@@ -1811,8 +1820,8 @@ impl StackRoom {
         })
     }
 
-    /// `lease` maps pages of this stack a second time: [`StackRoom::release_from`] takes it down.
-    /// One at a time; the one before it is the caller's to have dropped.
+    /// `lease` maps pages of this stack a second time: [`StackRoom::release_from`] takes the ones it
+    /// frees out of it. One at a time; the one before it is the caller's to have dropped.
     pub(crate) fn lend(&self, lease: &Arc<alias::Lease>) {
         *self.lease.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(lease);
     }

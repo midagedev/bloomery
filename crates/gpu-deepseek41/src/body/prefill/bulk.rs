@@ -96,7 +96,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use bloomery_gpu::host::bulk::{
-    BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, Ring, Rooms, Segment,
+    BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, LoanMaps, Ring, Rooms,
+    Segment,
 };
 use bloomery_gpu::host::bulk_share::{BulkShare, ShareShape, ShareStats, copy_of};
 use bloomery_gpu::host::reseat::{Reseating, tally};
@@ -1030,17 +1031,17 @@ impl Bulk {
         n: usize,
     ) -> Result<Option<(usize, bool)>, GpuError> {
         let size = self.size_now(hybrid, n)?;
-        if size.is_none() {
+        let Some((at, _)) = size else {
             return Ok(None);
-        }
-        let stream = gpu.stream();
+        };
+        let (stream, need) = (gpu.stream(), self.sizes[at].need);
         match &mut self.room {
             Room::Made(Span::Lent(h)) => {
-                h.fit(hybrid.swap().ok_or(NO_MACHINE)?, stream)?;
+                h.fit(hybrid.swap().ok_or(NO_MACHINE)?, stream, need)?;
             }
             Room::Waiting(loan) => {
                 let machine = hybrid.swap().ok_or(NO_MACHINE)?;
-                loan.fit(stream, |l| machine.standing_slots(l))?;
+                loan.fit(stream, |l| machine.standing_slots(l), need)?;
             }
             Room::Made(Span::Own { .. }) | Room::Gone => {}
         }
@@ -1048,19 +1049,11 @@ impl Bulk {
     }
 
     /// The part of the host's half of a pass of size `at` beside the union's
-    /// ([`Body::bulk_host`]): the shares' rows, the engram rows' room, and the
-    /// lane where no call made it.
+    /// ([`Body::bulk_host`]): the lane where no call made it, the shares' rows,
+    /// and the engram rows' room. The lane knows the streams of the host's half,
+    /// which copy between the pass's room and the host ([`BulkLane::beside`]).
     fn ready(&mut self, gpu: &Gpu, at: usize) -> Result<(), GpuError> {
         let t0 = Instant::now();
-        let (rows, chunks) = bulk_chunks(self.sizes[at].rows);
-        BulkShare::fit(&mut self.shares, gpu, rows, chunks)?;
-        let tokens = self.sizes[at].lens.sets * T_MAX;
-        if let Some(rows) = &self.site_rows
-            && self.row_stage.as_ref().is_none_or(|s| s.tokens() < tokens)
-        {
-            self.row_stage = None;
-            self.row_stage = Some(RowStage::new(gpu, rows, tokens)?);
-        }
         self.room = match std::mem::replace(&mut self.room, Room::Gone) {
             Room::Waiting(loan) => {
                 let lane = lane_over(gpu, &self.source, self.first + self.tails.len())?;
@@ -1068,6 +1061,17 @@ impl Bulk {
             }
             r => r,
         };
+        let lane = self.room.span()?.lane();
+        lane.beside(&self.host.up)?;
+        let (rows, chunks) = bulk_chunks(self.sizes[at].rows);
+        BulkShare::fit(&mut self.shares, (gpu, lane), rows, chunks)?;
+        let tokens = self.sizes[at].lens.sets * T_MAX;
+        if let Some(rows) = &self.site_rows
+            && self.row_stage.as_ref().is_none_or(|s| s.tokens() < tokens)
+        {
+            self.row_stage = None;
+            self.row_stage = Some(RowStage::new(gpu, rows, tokens)?);
+        }
         self.host_made.pin(self.sizes[at].host);
         self.loans.ready_us += micros(t0);
         Ok(())
@@ -2255,9 +2259,9 @@ impl Body {
             let maps = match &mut b.room {
                 Room::Waiting(loan) => loan.take_maps(),
                 Room::Made(Span::Lent(h)) => h.loan.take_maps(),
-                Room::Made(Span::Own { .. }) | Room::Gone => (0, 0),
+                Room::Made(Span::Own { .. }) | Room::Gone => LoanMaps::default(),
             };
-            (out.loans.maps, out.loans.map_us) = maps;
+            (out.loans.maps, out.loans.map_us) = (maps.fits, maps.us);
             if let Room::Made(span) = &mut b.room {
                 out.lane = span.lane().take_stats();
             }
@@ -2311,9 +2315,9 @@ pub struct LoanStats {
     pub media: u64,
     pub tapped: u64,
     pub crowded: u64,
-    /// Times the slots were mapped for a call's room, and how long they took:
-    /// the first call's, and the first behind a K/V that took slots or gave them
-    /// back.
+    /// Times a call's room was fitted to the slots and how long the fits took
+    /// ([`LoanMaps::fits`]): the first call's, the first of a larger size, and
+    /// the first behind a K/V that took slots or gave them back.
     pub maps: u64,
     pub map_us: u64,
     /// The pinned memory's making: nearly nothing but for a load's own lever, or

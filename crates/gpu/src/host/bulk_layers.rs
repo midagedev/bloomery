@@ -32,12 +32,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, sys};
+use runtime::span::tail_room;
+use runtime::xsplit::Constants;
 
 use super::bulk::{
     BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, LoanStep, Ring, Rooms,
-    Segment, tail_room,
+    Segment,
 };
-use super::bulk_share::{BulkShare, Copier};
+use super::bulk_share::{BulkShare, Copier, ShareShape};
 use super::place_rows::PlaceRows;
 use super::slots::{HOST, Slot, SlotMap};
 use super::swap::{SwapMachine, SwapSource};
@@ -451,6 +453,19 @@ impl BulkLayers {
         }))
     }
 
+    /// A share of these layers with the host ([`BulkLayers::split`]): [`BulkShare::new`] over their lane.
+    /// Load-time only.
+    pub fn share(
+        &mut self,
+        gpu: &Gpu,
+        shape: ShareShape,
+        prices: Constants,
+        (rows, chunks): (usize, usize),
+    ) -> Result<BulkShare, GpuError> {
+        let lane = self.room.lane_mut();
+        BulkShare::new(gpu, lane, shape, prices, (rows, chunks))
+    }
+
     /// Bytes a call's segments borrow of the card's experts.
     #[must_use]
     pub fn need(&self) -> usize {
@@ -518,7 +533,7 @@ impl BulkLayers {
             )));
         }
         h.settle()?;
-        Ok(match h.fit(machine, stream) {
+        Ok(match h.fit(machine, stream, need) {
             Ok(_) => None,
             Err(e) => Some(format!(
                 "the card's expert slots map into no span to lend: {e}"
@@ -571,9 +586,12 @@ impl BulkLayers {
         }
     }
 
-    /// What the lane did since the last reading.
+    /// What the lane did since the last reading, and what fitting the lent span cost.
     pub fn take_stats(&mut self) -> BulkStats {
-        self.room.lane_mut().take_stats()
+        match &mut self.room {
+            Room::Lent(h) => h.take_stats(),
+            Room::Own { .. } => self.room.lane_mut().take_stats(),
+        }
     }
 
     /// Borrow the segments and queue the first copies of a call that visits the stored layers
@@ -816,8 +834,9 @@ impl BulkLayers {
         (l, turn): (usize, Turn),
     ) -> Result<RingLayer, GpuError> {
         let seg = call.ring.front()?;
-        // No layer is launched behind a copy known to have failed. Of the copies on their way nothing is
-        // known: the card waits for them, not this thread ([`BulkLayers::ran`]).
+        // Nothing that reads the layer's experts is launched behind a copy known to have failed; what reads
+        // none of them may run already. Of the copies on their way nothing is known: the card waits for them,
+        // not this thread ([`BulkLayers::ran`]).
         self.room.lane().check()?;
         self.room.lane().wait(seg, stream)?;
         let n = call.ahead_of(call.read, l)?.len() + call.sent;

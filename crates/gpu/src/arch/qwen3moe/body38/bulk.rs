@@ -898,8 +898,15 @@ impl Body38 {
         let (k, last) = (i - at.start, self.plans.len() - 1);
         if k == 0 {
             self.start_walk(stream, bulk, open, (&units[at.clone()], pos))?;
+            // A walk that routes all its rows at once reads a layer's segment behind the layer's last unit, so
+            // the card waits for the copies there and runs the units while they land. The first layer's copies
+            // start with the call: ahead of its units, that wait would leave the card idle.
+            let whole = bulk.asked.is_some_and(|a| a.route.is_some());
             for l in 0..last {
-                let ring = bulk.layers.land(&open.call, stream, l)?;
+                let each = match whole {
+                    true => None,
+                    false => Some(bulk.layers.land(&open.call, stream, l)?),
+                };
                 let mut next = pos;
                 for (k, &u) in units[at.clone()].iter().enumerate() {
                     let here = At {
@@ -910,9 +917,13 @@ impl Body38 {
                         pos: next,
                         alone: false,
                     };
-                    self.whole_layer((gpu, w), bulk, open, &here, &ring, None)?;
+                    self.whole_layer((gpu, w), bulk, open, &here, each.as_ref(), None)?;
                     next += launch_u32(WHAT, "positions", u.m)?;
                 }
+                let ring = match each {
+                    Some(ring) => ring,
+                    None => bulk.layers.land(&open.call, stream, l)?,
+                };
                 let rows = (next - pos) as usize;
                 self.route_walk((gpu, w), bulk, open, (l, pos, rows), &ring)?;
                 bulk.layers.read(&mut open.call, stream)?;
@@ -939,7 +950,7 @@ impl Body38 {
             // The last layer runs of each unit the rows something reads.
             alone: true,
         };
-        self.whole_layer((gpu, w), bulk, open, &here, &ring, Some(head))?;
+        self.whole_layer((gpu, w), bulk, open, &here, Some(&ring), Some(head))?;
         planted(&mut self.plant, Plant::AfterLaunch)?;
         let walk = open.walk.as_mut().ok_or(NONE)?;
         self.end_mark = walk.marks.get_mut(k).and_then(Option::take);
@@ -999,14 +1010,15 @@ impl Body38 {
 
     /// Layer `at.l` of a unit, its carried buffers in the arena's place meanwhile, and behind it the copies
     /// its checkpoint takes of the layer's stores. `head` on the unit's last layer alone: its final rows and,
-    /// when given one, the head.
+    /// when given one, the head. `ring`: the layer's landed segment, which a unit that routes its own rows
+    /// reads; `None` where the walk routes them behind its last.
     fn whole_layer(
         &mut self,
         (gpu, w): (&Gpu, &Weights),
         bulk: &mut Bulk38,
         open: &mut Open38,
         at: &At<'_>,
-        ring: &RingLayer,
+        ring: Option<&RingLayer>,
         head: Option<Option<&mut Head>>,
     ) -> Result<(), GpuError> {
         let stream = gpu.stream();
@@ -1052,7 +1064,15 @@ impl Body38 {
             let (mut prog, side) = self.walk_parts(gpu, w, rows);
             let by = match carried.routed(k).filter(|_| !alone) {
                 Some((rows, at)) => RouteBy::Walk(rows, at),
-                None => RouteBy::Unit(ring, keeps.then_some(&mut keep as &mut KeepIds<'_>)),
+                None => {
+                    let ring = ring.ok_or_else(|| {
+                        GpuError::state(
+                            WHAT,
+                            "the landed experts of a unit that routes its own rows",
+                        )
+                    })?;
+                    RouteBy::Unit(ring, keeps.then_some(&mut keep as &mut KeepIds<'_>))
+                }
             };
             prog.whole_layer(l, side.hsum, by, &mut walk.filled)
                 .and_then(|()| {

@@ -11,11 +11,11 @@ fn tail_bytes(slots: u32, per: usize, page: usize) -> (usize, usize)
     ensures pages { result.0 % page ≡ 0 }
     ensures first { result.0 < (slots + 1) / 2 * per + page }
     ensures end { result.1 ≡ slots * per }
-// body gpu/src/host/bulk.rs
+// body runtime/src/span.rs
 
 pub fn tail_room(slots: u32, per: usize, page: usize) -> usize
     requires { 0 < page }
     requires { slots * per + page < 2 ^ 64 }
     ensures pages { result % page ≡ 0 }
     ensures upper { 2 * result ≤ slots * per + 2 * page }
-// body gpu/src/host/bulk.rs
+// body runtime/src/span.rs
