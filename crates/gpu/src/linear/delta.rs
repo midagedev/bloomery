@@ -100,25 +100,25 @@
 //! `gdn_chunk_prepare`, one block a (chunk, value head), all chunks at once,
 //! writes a record of `work` from the chunk's own rows: the inverse (by
 //! forward substitution in f32), the causal product
-//! `(Dₜ/Dⱼ)·qₜ·kⱼ` (`j ≤ t`) and the decays. `gdn_delta_staged`
+//! `(Dₜ/Dⱼ)·qₜ·kⱼ` (`j ≤ t`) and the decays' products, each with the
+//! rounding its factors leave carried beside it. `gdn_delta_staged`
 //! ([`super::delta_staged`]), two blocks a value head of 64 columns each,
 //! walks the chunks in order with its columns' state in f32 registers, read
 //! once and written once, under `gdn_delta_lanes`'s lane and stamp rules,
 //! while the other half of its warps stage the chunk ahead. The products
 //! with the state take each operand as three 8-bit digits and leave out the
-//! digit products of least weight; the rest are summed in integers. What the
-//! digits lose follows the largest value of a state column and of a row, not
-//! each value's own size ([`super::delta_staged`], "Error"). The records'
+//! digit products of least weight; the rest are summed in integers, each sum
+//! rounded once to an f32. What the digits lose follows the largest value of
+//! a state column and of a row, not each value's own size
+//! ([`super::delta_staged`], "Error"). The records'
 //! products take each F32 operand as three BF16 parts, its high part and the
 //! BF16 of each remainder in turn ([`chunk_plane`]), so the parts hold all
 //! of its 24 bits, and the six terms down to `2⁻¹⁶` of the product
 //! ([`SPLIT_TERMS`]), the smallest first. The chunk's `Dₜ·Sᵀqₜ` and `D·S`
 //! each join their product in one f32 rounding, so terms that cancel against
-//! them do not overflow on the way. A column of the state or of the chunk's
-//! update with a value past `1.96·2¹²⁷` has no scale: its products are NaN
-//! and the call raises the fault, where the one-token rule still holds such a
-//! value. The sum order differs from `gdn_delta_lanes`: `gate_linear`'s
-//! `prompt` clause holds `o` and the state within a band of [`delta_host`].
+//! them do not overflow on the way. The sum order differs from
+//! `gdn_delta_lanes`: `gate_linear`'s `prompt` clause holds `o` and the state
+//! within a band of [`delta_host`].
 //! A non-finite `o` or state value raises [`FaultSite::LinearDelta`] once
 //! per thread; a non-finite `v` reaches its column of `o` from its chunk's
 //! first row on (the tensor cores' `0·∞`) and that column of the state.
@@ -494,6 +494,18 @@ unsafe fn delta_body<const DECAY: u32>(
 /// `Dₜ`, the β values and the factors `D/Dₜ` (`D` the chunk's last row's),
 /// sixteen f32 bits each.
 pub(super) const CHUNK_WORDS: usize = 4 * CHUNK * CHUNK / 2 + 3 * CHUNK;
+
+/// One decay more on a running product `(p, e)`, `e` what rounding has taken
+/// from `p` so far: `p + e` rounded is the product of the decays to within a
+/// unit in the last place, where sixteen roundings in a row would drift by
+/// several. The walk puts one such product on every cell of the state a chunk,
+/// so its error does not average out over them. Every step names its rounding:
+/// a product the compiler fused into the last sum would count `e` twice.
+#[inline(always)]
+fn decayed((p, e): (f32, f32), d: f32) -> (f32, f32) {
+    let next = mul_rn_f32(p, d);
+    (next, fma_rn_f32(e, d, fma_rn_f32(p, d, -next)))
+}
 
 /// Row stride, in BF16 pairs, of a packed tile of [`HEAD`]-wide rows; the
 /// four spare words keep a warp's fragment loads off one bank.
@@ -1475,21 +1487,21 @@ mod delta_kernels {
         }
         thread::sync_threads();
         if tid < CHUNK {
-            let mut product = 1.0;
-            let mut between = 1.0;
+            let mut product = (1.0, 0.0);
+            let mut between = (1.0, 0.0);
             for t in 0..CHUNK {
                 // SAFETY: row t of the decays, complete past the barrier.
                 let d = unsafe { *sm.add(DR + t) };
-                product *= d;
+                product = decayed(product, d);
                 if tid == 0 {
                     // SAFETY: thread 0 alone writes D.
-                    unsafe { *sm.add(D + t) = product };
+                    unsafe { *sm.add(D + t) = product.0 + product.1 };
                 }
                 if t > tid {
-                    between *= d;
+                    between = decayed(between, d);
                 }
                 // SAFETY: thread tid alone writes column tid of G.
-                unsafe { *sm.add(G + t * CHUNK + tid) = between };
+                unsafe { *sm.add(G + t * CHUNK + tid) = between.0 + between.1 };
             }
         }
         thread::sync_threads();

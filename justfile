@@ -1001,6 +1001,12 @@ prof-gpu-p8:
 bench-gpu-kernels *ARGS:
     ./tools/box.sh '{{precheck}} && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_p8 --bin gate_gemm && bash tools/ref/time-gate.sh gate_p8 --bench-kernels && bash tools/ref/time-gate.sh gate_gemm --bench-kernels {{ARGS}}'
 
+# A Gated DeltaNet prompt's scan (`gate_linear --bench-prompt`): one call's time, its three launches, over 4,096, 2,048 and 60 rows
+# at Qwen3.8-Flash-Next's shape, under the lease and the card BLOOMERY_LEASE_CARD names (docs/cards/delta-round.card). Lead-only on
+# the box.
+bench-gpu-delta-prompt:
+    ./tools/box.sh '{{precheck}} && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_linear && bash tools/ref/time-gate.sh gate_linear --bench-prompt'
+
 # The Glimmer-sized dense NVFP4 arms (`gate_nvfp4 --bench-kernels --bench-arm nvfp4_glim`, shared/bench_glimmer.rs): an MLP unit, the
 # attention projections and the single gate, down and head products at one, eight and sixteen columns through the gemv, the native
 # FP4 MMA and the dp4a wide path, under the lease and the card BLOOMERY_LEASE_CARD names (docs/cards/glimmer-nvfp4-m16.card).
@@ -2442,8 +2448,8 @@ gate-gpu-linear *ARGS:
 # delta layer of Qwen3.6-35B-A3B, the staged scan against an f64 scan, one line a layer with the one-lane rule's error, the
 # error the digits are derived to leave and the key channels' spread. Real tier only: the fixture's weights are random.
 # Opens the profile's file (Q4_K_M, 21.2 GB; BLOOMERY_REF_MODEL names another qwen35moe file) and the corpus-prose ids of
-# ref_qwen4exp. About 2 min after the build [derived: the load, 19,968 eager calls of eight rows, seconds of scans]. It is
-# lab-, not gate-: its reading decides whether a key channel needs a scale of its own, and no landing waits on it.
+# ref_qwen4exp. About 2 min after the build (119 s measured on the RTX 5090). It is lab-, not gate-: red when a layer's `o` or
+# state is over 2e-6, and no landing waits on it.
 lab-gpu-delta-scan:
     BLOOMERY_MODEL=qwen35moe ./tools/box.sh 'bash tools/ref/real-only.sh lab-gpu-delta-scan && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_linear && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_linear --case model_scan'
 

@@ -19,25 +19,23 @@
 //! shared: a walker reads its cells before the walk and writes them after it.
 //!
 //! A product `A·B` takes each operand as an integer of three 8-bit digits,
-//! `x·s = d₂·2¹⁶ + d₁·2⁸ + d₀` rounded to nearest:
-//! - a stored row (a key row, a query row) at the scale that takes its
-//!   largest value to [`TOP`] ([`row_scale`]);
-//! - a column of the state, or of the update's solved rows, at a power of two
-//!   ([`column_scale`]).
+//! `x·s = d₂·2¹⁶ + d₁·2⁸ + d₀`, at the scale that takes the largest value of
+//! its vector to [`TOP`] ([`scales`]): a stored row (a key row, a query row),
+//! a column of the state, a column of the update's solved rows. All are
+//! rounded to nearest, the state's to an even integer: its digits come from
+//! one fused add and a shift ([`state_digits`]), and an f32 add holds 23 bits.
 //!
 //! The projections take the six digit products of weight `2¹⁶` and up
-//! ([`KEY_TERMS`]), the update the eight of `2⁸` and up ([`TIME_TERMS`]). The
-//! state's digits come from one fused add ([`state_digits`]), which leaves
-//! the top one 64 too large; that adds `2²²` times the row's integer sum to a
-//! projection, and the stagers store that sum's negative ([`TILT`]). Each
-//! sum is scaled to fit one i32 ([`projected`], [`updated`]) and becomes an
-//! f32 in one rounding; the update's joins `D·S` in one fused step, so
-//! products that cancel against it do not overflow on the way.
+//! ([`KEY_TERMS`]), the update the eight of `2⁸` and up ([`TIME_TERMS`]). Each
+//! sum is scaled to fit one i32 ([`projected`], [`updated`]), rounded to
+//! nearest there, and becomes an f32 in one rounding; the update's joins
+//! `D·S` in one fused step, so products that cancel against it do not
+//! overflow on the way.
 //!
 //! Error. What the integers lose is the operands' rounding and the digit
 //! products left out, both as large for a column's or a row's small values
 //! as for its largest. A projection of a column `s` by a row `x`
-//! is off by up to `1.3·10⁻⁶·max|s|·max|x|` rms [derived: the two products of
+//! is off by `3.2·10⁻⁷·max|s|·max|x|` rms [derived: the two products of
 //! weight `2⁸` left out, over 128 keys], and a row of the update puts
 //! `3.5·10⁻⁸·|u|·max|k|` rms into every cell [derived: the key's rounding].
 //! So the error relative to `o` follows the largest value of the column, not
@@ -45,6 +43,13 @@
 //! that the query does not hold, costs the others' digits. `gate_linear`'s
 //! `prompt` clause holds even and uneven channels against an f64 scan, the
 //! uneven ones within a band it derives from the scan's own largest values.
+//!
+//! An error with one sign in every chunk adds up over a prompt's chunks where
+//! a random one grows with their root, and the state remembers hundreds of
+//! them. So no step here may lean: a sum cut to its word toward `−∞` is half
+//! a unit low in each cell of each chunk, which over 256 chunks can cost `o`
+//! more than the digits do (an emulation of this body, on rows fitted to a
+//! model's last delta layer).
 //!
 //! The update's K is sixteen rows, half an MMA's depth: one MMA takes two
 //! digit products of one weight, each in its own half.
@@ -58,9 +63,9 @@
 //! so its scales are the same however a prompt is cut (module doc of
 //! [`super::delta`], "Carry").
 //!
-//! No silent failure: a row or column with a value that is not finite, or a
-//! column with one past `1.96·2¹²⁷`, takes a scale back that is not finite, so
-//! every product of it is not finite either. A walker folds every output and
+//! No silent failure: a row or column with a value that is not finite takes a
+//! scale back that is not finite, so every product of it is not finite
+//! either. A walker folds every output and
 //! every column's largest value into one word that turns to a NaN and stays
 //! one, and raises [`FaultSite::LinearDelta`] on it after the walk.
 
@@ -86,9 +91,10 @@ const ROLE: usize = STAGED_BLOCK as usize / 2;
 /// Digits of an operand.
 const DIGITS: usize = 3;
 
-/// The magnitude a stored row's largest value takes: three signed digits
-/// reach `±8,355,711` both ways, and this leaves the scale's and the product's
-/// rounding room.
+/// The magnitude the largest value of a row or column takes: three signed
+/// digits reach `±8,355,711` both ways, and this leaves the scale's and the
+/// product's rounding room. A state value's integer is twice one of at most
+/// half of this.
 const TOP: f32 = 8_323_072.0;
 
 /// A scale's least magnitude, `2⁻¹⁰⁰`'s bits: a row or column under it takes
@@ -111,17 +117,16 @@ const T_ROW: usize = HEAD + 8;
 /// causal product's: pair `q + 4·f` of a row at its word `2·q + f`.
 const PAIRS: usize = T_IMG + 4 * DIGITS * T_ROW;
 /// Sixteen f32 a chunk: a key row's and a query row's scale back times its
-/// decay `Dₜ`, and a key row's times the final factor `D/Dₜ`, all times `2²²`.
+/// decay `Dₜ` and `2²²` ([`projected`]), and a key row's times the final factor
+/// `D/Dₜ` and `2¹⁹` ([`updated`]).
 const DK: usize = PAIRS + PLANES * 256;
 const DQ: usize = DK + CHUNK;
 const EK: usize = DQ + CHUNK;
 /// β and the decays `Dₜ`.
 const B: usize = EK + CHUNK;
 const D: usize = B + CHUNK;
-/// Minus the sum of a key row's integers, then of a query row's.
-const TILT: usize = D + CHUNK;
 /// Words of a chunk's tiles.
-const TILES: usize = TILT + 2 * CHUNK;
+const TILES: usize = D + CHUNK;
 
 /// Shared pairs of words of `gdn_delta_staged`: two chunks' tiles.
 const TWO_SETS: usize = TILES;
@@ -193,19 +198,28 @@ fn by_plane(v: [u32; 4]) -> [u32; DIGITS] {
     ]
 }
 
-/// What [`state_digits`] adds: `2²³`, and `0x408080` to make each byte of the
-/// low 23 bits a digit plus 128, the top one plus 64.
-const DIGIT_BIAS: f32 = 12_615_808.0;
+/// What [`state_digits`] adds: `1.5·2²³`, which leaves the integer nearest a
+/// value up to `2²²` either way in the sum's low 23 bits.
+const DIGIT_BIAS: f32 = 12_582_912.0;
 
-/// Four values of a column as digit words, for `|x·s| <= 4,161,407`: signed
-/// digits in the first two, the top digit plus 64 in the third.
+/// Twice the integer `v` as digit bytes, from the bits of `v + `[`DIGIT_BIAS`]:
+/// the low two plus 128, the top one as it is, for `v` up to 4,177,855 either
+/// way. One shift-and-add: what it adds is `0x8080` for the two bytes and
+/// `−2²³`, twice the bias's half, in the 24 bits read.
+#[inline(always)]
+const fn doubled(biased: u32) -> u32 {
+    (biased << 1).wrapping_add(0x0080_8080)
+}
+
+/// Four values of a column as signed digit words of the even integers nearest
+/// `2·x·s`, for `|x·s| <= 4,177,855`.
 #[inline(always)]
 fn state_digits(x: [f32; 4], s: f32) -> [u32; DIGITS] {
     let [d0, d1, d2] = by_plane([
-        fma_rn_f32(x[0], s, DIGIT_BIAS).to_bits(),
-        fma_rn_f32(x[1], s, DIGIT_BIAS).to_bits(),
-        fma_rn_f32(x[2], s, DIGIT_BIAS).to_bits(),
-        fma_rn_f32(x[3], s, DIGIT_BIAS).to_bits(),
+        doubled(fma_rn_f32(x[0], s, DIGIT_BIAS).to_bits()),
+        doubled(fma_rn_f32(x[1], s, DIGIT_BIAS).to_bits()),
+        doubled(fma_rn_f32(x[2], s, DIGIT_BIAS).to_bits()),
+        doubled(fma_rn_f32(x[3], s, DIGIT_BIAS).to_bits()),
     ]);
     [d0 ^ 0x8080_8080, d1 ^ 0x8080_8080, d2]
 }
@@ -262,60 +276,53 @@ fn fold_tops(top: [f32; 2], v: [f32; 4]) -> [f32; 2] {
     ]
 }
 
-/// A stored row's scale and its scale back, from the bits of its largest
-/// magnitude: that value takes [`TOP`]. The scale back of a row with a value
-/// that is not finite is not finite.
+/// The scale back of a row or column, from the bits of its largest magnitude:
+/// what one unit of its integers is worth. Not finite when that value is not.
 #[inline(always)]
-fn row_scale(top: u32) -> (f32, f32) {
-    let back = f32::from_bits(larger(top, LEAST)) * (1.0 / TOP);
+fn scale_back(top: u32) -> f32 {
+    f32::from_bits(larger(top, LEAST)) * (1.0 / TOP)
+}
+
+/// A row's or column's scale, which takes its largest magnitude to [`TOP`],
+/// and its scale back, from that magnitude's bits.
+#[inline(always)]
+fn scales(top: u32) -> (f32, f32) {
+    let back = scale_back(top);
     (rcp_approx_ftz_f32(back), back)
 }
 
-/// A column's scale, a power of two, and `2^(BITS − BACK)` times its scale
-/// back, from the bits of its largest magnitude `m`: `m·s` lies in `[2^BITS,
-/// 1.97·2^BITS)`, or just under it where `m`'s mantissa is past 1.96. The
-/// scale back is a NaN when `m` is not finite, or past `1.96·2¹²⁷`.
+/// Both rows' [`scales`], `(scales, scales back)`, from each lane's own
+/// largest magnitudes: the four lanes of a thread group hold a row.
 #[inline(always)]
-fn column_scale<const BITS: u32, const BACK: u32>(top: u32) -> (f32, f32) {
-    let e = (larger(top, LEAST) + 0x0004_0000) >> 23;
-    let back = if e >= 255 {
-        f32::NAN
-    } else {
-        f32::from_bits((e - BACK) << 23)
-    };
-    (f32::from_bits((254 + BITS - e) << 23), back)
-}
-
-/// Both rows' [`column_scale`]s, `(scales, scales back)`, from each lane's
-/// own largest magnitudes: the four lanes of a thread group hold a row.
-#[inline(always)]
-fn group_scales<const BITS: u32, const BACK: u32>(top: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+fn group_scales(top: [f32; 2]) -> ([f32; 2], [f32; 2]) {
     let of_group = |m: f32| {
         let m = larger(m.to_bits(), warp::shuffle_xor(m.to_bits(), 1));
         larger(m, warp::shuffle_xor(m, 2))
     };
-    let (s0, b0) = column_scale::<BITS, BACK>(of_group(top[0]));
-    let (s1, b1) = column_scale::<BITS, BACK>(of_group(top[1]));
+    let (s0, b0) = scales(of_group(top[0]));
+    let (s1, b1) = scales(of_group(top[1]));
     ([s0, s1], [b0, b1])
 }
 
-/// A projection's sum times `2⁻²²`, from its three accumulators and the row's
-/// [`TILT`]: under `2³¹` once the tilt is off, so the wraps cancel.
+/// A projection's sum times `2⁻²²` to the nearest integer, from its three
+/// accumulators: 128 products of two integers up to [`TOP`] are under `2³¹`
+/// of it.
 #[inline(always)]
-const fn projected(c: [i32; 3], tilt: u32) -> i32 {
+const fn projected(c: [i32; 3]) -> i32 {
     (c[2] << 10)
         .wrapping_add(c[1] << 2)
-        .wrapping_add(c[0] >> 6)
-        .wrapping_add(tilt as i32)
+        .wrapping_add((c[0] + 32) >> 6)
 }
 
-/// An update's sum times `2⁻¹⁹`, from its four accumulators: sixteen products
-/// of two integers up to [`TOP`] are under `2³¹` of it.
+/// An update's sum times `2⁻¹⁹` to the nearest integer, from its four
+/// accumulators: sixteen products of two integers up to [`TOP`] are under
+/// `2³¹` of it. Two cuts in a row are one, so the half is added once, between
+/// them, where it costs no instruction.
 #[inline(always)]
 const fn updated(c: [i32; 4]) -> i32 {
     (c[3] << 13)
         .wrapping_add(c[2] << 5)
-        .wrapping_add((c[1] + (c[0] >> 8)) >> 3)
+        .wrapping_add((c[1] + (c[0] >> 8) + 4) >> 3)
 }
 
 /// Two f32 at global address `g` in one load, through the read-only path.
@@ -441,23 +448,15 @@ unsafe fn stage(tiles: *mut u32, walk: StagedWalk, chunk: usize, tid: usize) {
                 larger(magnitude(x[0]), magnitude(x[1])),
                 larger(magnitude(x[2]), magnitude(x[3])),
             );
-            let (up, down) = row_scale(warp::redux_sync_max_u32(u32::MAX, top));
+            let (up, down) = scales(warp::redux_sync_max_u32(u32::MAX, top));
             let v = [
                 nearest(x[0] * up),
                 nearest(x[1] * up),
                 nearest(x[2] * up),
                 nearest(x[3] * up),
             ];
-            let sum = warp::redux_sync_add(
-                u32::MAX,
-                v[0].wrapping_add(v[1])
-                    .wrapping_add(v[2])
-                    .wrapping_add(v[3]) as u32,
-            );
             if l == j {
-                // SAFETY: row t < CHUNK of this side's tilts; this lane alone writes it.
-                unsafe { *tiles.add(TILT + CHUNK * (1 - side) + t) = sum.wrapping_neg() };
-                back[side] = down * 4_194_304.0;
+                back[side] = down * 524_288.0;
             }
             let digits = by_plane([
                 split_digits(v[0]),
@@ -498,8 +497,8 @@ unsafe fn stage(tiles: *mut u32, walk: StagedWalk, chunk: usize, tid: usize) {
     }
     if own {
         let scalars = [
-            (DK, decay * back[1]),
-            (DQ, decay * back[0]),
+            (DK, decay * (8.0 * back[1])),
+            (DQ, decay * (8.0 * back[0])),
             (EK, end * back[1]),
             (B, beta),
             (D, decay),
@@ -653,14 +652,14 @@ unsafe fn staged_body(
         };
         let scale = |c: [[u32; 2]; 2], tt: usize, i: usize| f32::from_bits(c[tt][i % 2]);
         // Sᵀk, then Sᵀq, tile `tt` of each rows `8·tt ..`.
-        let (s_up, s_back) = group_scales::<21, 21>(top);
+        let (s_up, s_back) = group_scales(top);
         let mut sums = [[[0i32; 4]; 3]; 4];
         for s in 0usize..4 {
             thread::__unroll_config::<0>();
             let (lo, hi) = ([st[4 * s], st[4 * s + 1]], [st[4 * s + 2], st[4 * s + 3]]);
             let row = |x: [[f32; 4]; 2], r: usize| {
                 let four = [x[0][2 * r], x[0][2 * r + 1], x[1][2 * r], x[1][2 * r + 1]];
-                state_digits(four, s_up[r])
+                state_digits(four, 0.5 * s_up[r])
             };
             let a = [row(lo, 0), row(lo, 1), row(hi, 0), row(hi, 1)];
             let mut b = [[[0u32; 2]; DIGITS]; 4];
@@ -686,12 +685,9 @@ unsafe fn staged_body(
                 }
             }
         }
-        let sum = |n: usize, tilt: [[u32; 2]; 2], i: usize| {
-            let c = [sums[n][0][i], sums[n][1][i], sums[n][2][i]];
-            projected(c, tilt[n % 2][i % 2]) as f32
-        };
+        let sum =
+            |n: usize, i: usize| projected([sums[n][0][i], sums[n][1][i], sums[n][2][i]]) as f32;
         let (dk, dq, beta) = (column(DK), column(DQ), column(B));
-        let (k_tilt, q_tilt) = (column(TILT), column(TILT + CHUNK));
         let v = next;
         // SAFETY: the call's rows, by the contract (past its last chunk they read as zero).
         next = unsafe { values(walk, chunk + 1, col, q) };
@@ -702,9 +698,9 @@ unsafe fn staged_body(
             thread::__unroll_config::<0>();
             for i in 0usize..4 {
                 thread::__unroll_config::<0>();
-                let y = sum(tt, k_tilt, i) * (s_back[i / 2] * scale(dk, tt, i));
+                let y = sum(tt, i) * (s_back[i / 2] * scale(dk, tt, i));
                 rt[tt][i] = scale(beta, tt, i) * (v[tt][i] - y);
-                qt[tt][i] = sum(2 + tt, q_tilt, i) * (s_back[i / 2] * scale(dq, tt, i));
+                qt[tt][i] = sum(2 + tt, i) * (s_back[i / 2] * scale(dq, tt, i));
             }
         }
         // Row 8·tt + g of each part's pairs at `at` (the inverse at 0, the
@@ -762,7 +758,7 @@ unsafe fn staged_body(
                 et[tt][i] = ut[tt][i] * scale(ek, tt, i);
             }
         }
-        let (e_up, e_back) = group_scales::<22, 25>(fold_tops(fold_tops([0.0; 2], et[0]), et[1]));
+        let (e_up, e_back) = group_scales(fold_tops(fold_tops([0.0; 2], et[0]), et[1]));
         let row = |r: usize| {
             by_plane([
                 split_digits(nearest(et[0][2 * r] * e_up[r])),
@@ -938,8 +934,8 @@ pub(super) mod staged_kernels {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHUNK, DIGIT_BIAS, DIGITS, KEY_TERMS, LEAST, NONE, TIME_TERMS, TOP, column_scale,
-        projected, row_word, split_digits, staged_row, updated,
+        CHUNK, DIGIT_BIAS, DIGITS, HEAD, KEY_TERMS, LEAST, NONE, TIME_TERMS, TOP, doubled,
+        projected, row_word, scale_back, split_digits, staged_row, updated,
     };
 
     /// Digit `i` of a split value.
@@ -947,18 +943,20 @@ mod tests {
         i32::from((w >> (8 * i)) as u8 as i8)
     }
 
-    /// The digits [`super::state_digits`] gives `v`, the top one plus 64.
-    fn tilted(v: f32) -> [i32; 3] {
-        let y = v.mul_add(1.0, DIGIT_BIAS).to_bits();
-        let w = y ^ 0x0000_8080;
-        [digit(w, 0), digit(w, 1), digit(w, 2)]
+    /// The integer three digit words hold.
+    fn back(w: u32) -> i32 {
+        (digit(w, 2) << 16) + (digit(w, 1) << 8) + digit(w, 0)
+    }
+
+    /// The digits [`super::state_digits`] gives `v`: those of `2·v`.
+    fn state_digits(v: f32) -> u32 {
+        doubled(v.mul_add(1.0, DIGIT_BIAS).to_bits()) ^ 0x8080
     }
 
     /// Three digits hold every value a scale lets through, and the first
     /// value past them does not fit.
     #[test]
     fn three_digits_hold_every_scaled_value() {
-        let back = |w: u32| (digit(w, 2) << 16) + (digit(w, 1) << 8) + digit(w, 0);
         for v in (-8_355_711..=8_355_711)
             .step_by(997)
             .chain([8_355_711, 0, -1, 127, 128])
@@ -969,43 +967,39 @@ mod tests {
         assert_ne!(back(split_digits(8_355_712)), 8_355_712);
     }
 
-    /// One add gives a state value's digits, the top one 64 too large, over
-    /// the whole range its scale lets through, and not past it.
+    /// One add and a shift give twice a state value as three signed digits,
+    /// over the whole range they hold, and not past it.
     #[test]
-    fn one_add_gives_the_state_digits() {
-        let back = |d: [i32; 3]| ((d[2] - 64) << 16) + (d[1] << 8) + d[0];
-        for v in (-4_161_407..=4_161_407)
+    fn one_add_gives_twice_a_state_value() {
+        for v in (-4_177_855..=4_177_855)
             .step_by(499)
-            .chain([4_161_407, 0, -1])
+            .chain([4_177_855, TOP as i32 / 2, 0, -1])
         {
-            let d = tilted(v as f32);
-            assert_eq!(back(d), v);
-            assert!((0..128).contains(&d[2]), "{v}: top digit {}", d[2]);
+            assert_eq!(back(state_digits(v as f32)), 2 * v);
         }
-        assert_ne!(back(tilted(4_161_409.0)), 4_161_409);
+        assert_ne!(back(state_digits(4_177_857.0)), 2 * 4_177_857);
     }
 
-    /// A column's largest value fills its digits to the last bit but one and
-    /// never passes them; its scale back is exact, and a NaN where no scale
-    /// is.
+    /// A scale takes the largest value of a row or column to [`TOP`] within a
+    /// rounding or two, half of it inside what one add holds, for every finite
+    /// value from the least up. A value that is not finite has no scale back.
     #[test]
-    fn a_column_scale_keeps_the_largest_value_inside_the_digits() {
-        for e in (28u32..254).step_by(5) {
+    fn a_scale_keeps_the_largest_value_inside_the_digits() {
+        let slack = f64::from(TOP) * 2f64.powi(-22);
+        for e in (27u32..254).step_by(5).chain([254]) {
             for frac in [0u32, 1, 0x40_0000, 0x7b_ffff, 0x7c_0000, 0x7f_ffff] {
                 let top = e << 23 | frac;
-                let m = f32::from_bits(top);
-                let (s, back) = column_scale::<21, 21>(top);
-                assert!((2_064_384.0..=4_161_407.0).contains(&(m * s)), "{top:#x}");
-                assert_eq!(s * back, 1.0);
-                let (s, back) = column_scale::<22, 25>(top);
-                assert!((4_128_768.0..=8_355_711.0).contains(&(m * s)), "{top:#x}");
-                assert_eq!(s * back, 0.125);
+                let back = scale_back(top);
+                assert!(back.is_normal(), "{top:#x}");
+                // The reciprocal is a unit off at most.
+                let at = f64::from(f32::from_bits(top)) / f64::from(back);
+                assert!((at - f64::from(TOP)).abs() < slack, "{top:#x}: {at}");
             }
         }
-        assert_eq!(column_scale::<21, 21>(0), column_scale::<21, 21>(LEAST));
-        for top in [0x7f80_0000, 0x7fc0_0000, 0x7fff_ffff, 0x7f7f_ffff] {
-            assert!(column_scale::<21, 21>(top).1.is_nan(), "{top:#x}");
-            assert!(column_scale::<22, 25>(top).1.is_nan(), "{top:#x}");
+        assert!(f64::from(TOP) + 2.0 * slack < 2.0 * 4_177_855.0);
+        assert_eq!(scale_back(0), scale_back(LEAST));
+        for top in [0x7f80_0000, 0x7fc0_0000, 0x7fff_ffff] {
+            assert!(!scale_back(top).is_finite(), "{top:#x}");
         }
     }
 
@@ -1034,38 +1028,82 @@ mod tests {
         assert_eq!(time, want(1));
     }
 
-    /// A projection and an update at their operands' largest, all of one
-    /// sign, do not wrap, and the tilt comes off.
-    #[test]
-    fn the_largest_sums_fit() {
-        for (x, k) in [
-            (4_161_407i32, TOP as i32),
-            (-4_161_407, TOP as i32),
-            (4_161_407, -(TOP as i32)),
-            (77, -1),
-        ] {
-            let (a, b) = (tilted(x as f32), split_digits(k));
-            let mut c = [0i32; 3];
+    /// The accumulators of a projection of 128 keys, and its exact sum less
+    /// the digit products it leaves out.
+    fn projection(pairs: &[(i32, i32)]) -> ([i32; 3], i64) {
+        let (mut c, mut want) = ([0i32; 3], 0i64);
+        for &(x, k) in pairs {
+            let (a, b) = (state_digits(x as f32), split_digits(k));
             for (acc, pa, pb) in KEY_TERMS {
-                c[acc] += 128 * a[pa] * digit(b, pb);
+                let part = digit(a, pa) * digit(b, pb);
+                c[acc] += part;
+                want += i64::from(part) << (8 * (acc + 2));
             }
-            let got = projected(c, (k.wrapping_mul(128) as u32).wrapping_neg());
-            let want = 128.0 * f64::from(x) * f64::from(k) / f64::from(1 << 22);
-            assert!(
-                (f64::from(got) - want).abs() < 600.0,
-                "{x}·{k}: {got} {want}"
-            );
         }
-        for (x, k) in [(TOP as i32, TOP as i32), (-(TOP as i32), TOP as i32)] {
+        (c, want)
+    }
+
+    /// The accumulators of an update of sixteen rows, and its exact sum less
+    /// the digit product it leaves out.
+    fn update(pairs: &[(i32, i32)]) -> ([i32; 4], i64) {
+        let (mut c, mut want) = ([0i32; 4], 0i64);
+        for &(x, k) in pairs {
             let (a, b) = (split_digits(x), split_digits(k));
-            let mut c = [0i32; 4];
             for (acc, a0, b0, a1, b1) in TIME_TERMS {
                 let second = if b1 == NONE { 0 } else { digit(b, b1) };
-                c[acc] += 16 * (digit(a, a0) * digit(b, b0) + digit(a, a1) * second);
+                let part = digit(a, a0) * digit(b, b0) + digit(a, a1) * second;
+                c[acc] += part;
+                want += i64::from(part) << (8 * (acc + 1));
             }
-            let want = 16.0 * f64::from(x) * f64::from(k) / f64::from(1 << 19);
-            assert!((f64::from(updated(c)) - want).abs() < 3.0, "{x}·{k}");
         }
+        (c, want)
+    }
+
+    /// A projection and an update at the largest their scales let through,
+    /// all of one sign, do not wrap: they are their sums to the nearest unit.
+    #[test]
+    fn the_largest_sums_fit() {
+        let top = TOP as i32 + 4;
+        for (x, k) in [(top, top), (-top, top), (top, -top), (154, -1)] {
+            let (c, want) = projection(&[(x / 2, k); 128]);
+            let whole = 128.0 * f64::from(x) * f64::from(k);
+            let left = 128.0 * 256.0 * 2.0 * 16384.0;
+            assert!((want as f64 - whole).abs() <= left * 1.01, "{x}·{k}");
+            let off = f64::from(projected(c)) - want as f64 / f64::from(1 << 22);
+            assert!(off.abs() <= 0.5, "{x}·{k}: {off}");
+            let (c, want) = update(&[(x, k); CHUNK]);
+            let whole = 16.0 * f64::from(x) * f64::from(k);
+            assert!((want as f64 - whole).abs() <= 16.0 * 16384.0, "{x}·{k}");
+            let off = f64::from(updated(c)) - want as f64 / f64::from(1 << 19);
+            assert!(off.abs() <= 0.5, "{x}·{k}: {off}");
+        }
+    }
+
+    /// Neither sum leans: over many operands the mean of what its rounding
+    /// moves is nothing, where a cut toward `−∞` moves every sum by half a
+    /// unit the same way.
+    #[test]
+    fn the_sums_do_not_lean() {
+        const N: usize = 20_000;
+        let mut at = 7u64;
+        let mut next = |top: i32| {
+            at = at
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (at >> 33) as i32 % (2 * top + 1) - top
+        };
+        let (mut key, mut time) = (0.0, 0.0);
+        for _ in 0..N {
+            let rows: [_; HEAD] = std::array::from_fn(|_| (next(TOP as i32 / 2), next(TOP as i32)));
+            let (c, want) = projection(&rows);
+            key += f64::from(projected(c)) - want as f64 / f64::from(1 << 22);
+            let rows: [_; CHUNK] = std::array::from_fn(|_| (next(TOP as i32), next(TOP as i32)));
+            let (c, want) = update(&rows);
+            time += f64::from(updated(c)) - want as f64 / f64::from(1 << 19);
+        }
+        // A uniform rounding's mean over N is off by 0.29/√N = 0.002 rms.
+        let (key, time) = (key / N as f64, time / N as f64);
+        assert!(key.abs() < 0.02 && time.abs() < 0.02, "{key} {time}");
     }
 
     /// The stagers' rows are the chunk's, each once, and eight rows' words of

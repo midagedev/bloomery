@@ -1,0 +1,21 @@
+# The staged delta scan keeps a real layer's `o` and state within 2e-6 of an f64 scan: what that costs a call.
+# Measured before [RTX 5090, lab-gpu-delta-scan, Qwen3.6-35B-A3B Q4_K_M, 4,096 rows of prose], `o` / state from the f64 scan: 1.08e-6 / 1.43e-6 in layer 0, 2.33e-6 / 2.87e-6 in
+#   layer 20, 5.09e-6 / 3.67e-6 in layer 38. A call of 4,096 rows at 48 value heads took 744.5 us (docs/cards/delta-staged.card), the walk about 657 of them.
+# The cause [an emulation of the kernel's body on a host, over rows fitted to those readings]: in layer 38 about half of `o`'s squared error was no digit's. The sums were cut toward minus
+#   infinity, half a unit low in every cell of every chunk (2.9e-6 alone), and D was a product rounded sixteen times that every cell of a chunk shares (2.6e-6 of the state alone);
+#   both add up over the 256 chunks a real layer's decays remember. The rest is the digits: the two products of weight 2^8 left out, at a state column one to two bits short of
+#   the digits' range (2.5e-6 alone).
+# What changed, by who pays. The walking warps: one shift-and-add a state value (64 a chunk a warp) for the digits' last bit, a reciprocal a column instead of a power of two, a half in
+#   the sums' additions (no instruction in the update, the one the tilt took in the projections), four paired loads fewer. The preparing warps: eight sums over a warp fewer, no tilt.
+#   gdn_chunk_prepare: two fused adds and a sum a decay, on sixteen threads a block.
+# [derived] the cycle simulation of delta-staged.card over schedules with 20 to 100 instructions to choose from: -1 to +3 % of the walk; the decays +2 us a call. So 740 to 768 us.
+#   The two products put back instead: 32 tensor core steps a chunk, +7 to +15 % of the walk, over the 5 % this may cost.
+kind: profile
+question: does the finer and level arithmetic keep a 4,096-row call within 5 % of the 744.5 us it took?
+term: `prompt bench m=4096` us a call, mean, RTX 5090 (just bench-gpu-delta-prompt), the prompt form's three launches at 48 value heads
+unit: us
+predict: 738..770
+condition: time-gate.sh holds the lease for the whole run and the witness blocks show no other compute process
+decide-in: the arithmetic stays if lab-gpu-delta-scan reads o and the state under 2e-6 in all three layers and gate-gpu-linear is green
+decide-below: as inside the band; the walk was not bound by its instructions, so the two dropped products are worth pricing on the card
+decide-above: to 781 as inside the band; past it, ncu on gdn_delta_staged for a spill or the digits' chain first, then the walk without the shift-and-add against it

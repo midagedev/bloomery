@@ -785,12 +785,20 @@ mod gate {
         let ik_only = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             [] => false,
             ["--case", "kda_ik"] => true,
-            ["--case", "recovery"] => false,
-            _ => return Err("usage: gate_linear [--case kda_ik|model_scan|recovery]".into()),
+            ["--case", "recovery"] | ["--bench-prompt"] => false,
+            _ => {
+                return Err(
+                    "usage: gate_linear [--case kda_ik|model_scan|recovery] [--bench-prompt]"
+                        .into(),
+                );
+            }
         };
         let gpu = Gpu::new()?;
         let k = LinearKernels::load(gpu.context())?;
         let cx = Ctx { gpu: &gpu, k: &k };
+        if args == ["--bench-prompt"] {
+            return prompt_bench(&cx);
+        }
         if recovery_only {
             let pass = recovery_clauses(&cx, true)?
                 .into_iter()
@@ -3609,7 +3617,10 @@ mod gate {
     // (4,096) and 1.2e-6 (keys near one direction), the lane 2.1e-7 to 8.1e-7;
     // against the f64 scan `o` 6.8e-7 and 1.1e-6, the lane 2.7e-7 and 6.5e-7.
     // In an emulation of the kernel's body on a host, a projection without its
-    // least digit product reads 1.2e-2 for `o` over 100 rows.
+    // least digit product reads 1.2e-2 for `o` over 100 rows. Those card
+    // readings are of state columns two bits coarser at most and of sums and
+    // decay products that leaned; the emulation reads 2.4e-7 and 5.7e-7 for `o`
+    // now where it read 3.9e-7 and 7.5e-7 for that form (1,024 rows).
     const PROMPT_BAND: f64 = 2e-6;
 
     /// What the recurrence in f64 gives for a call ([`f64_scan`]).
@@ -3624,28 +3635,34 @@ mod gate {
     /// The error the walk's digits leave in one value head [derived], followed
     /// beside the f64 recurrence and from its values alone: no launch is read.
     ///
-    /// Each operand of a product with the state is an integer times a unit: a
-    /// state column's unit is its largest value at the chunk's start over 2²¹
-    /// (`δS`), a key or query row's its largest value over 8,323,072 (`δx`), a
-    /// column of the chunk's update its largest over 2²² (`δu`). What is lost,
-    /// each part taken as uniform and independent of the others:
+    /// Each operand of a product with the state is an integer times a unit,
+    /// the largest value of its vector over 8,323,072: a state column at the
+    /// chunk's start (`δS`), a key or query row (`δx`), a column of the
+    /// chunk's update (`δu`). What is lost, each part taken as uniform and
+    /// independent of the others:
     /// - a projection `s·x` leaves out two digit products of weight 2⁸ for
     ///   each of 128 keys, a digit uniform over 256 values: variance
-    ///   `(DROPPED·δS·δx)²`; and it rounds both operands, `δS²·|x|²/12 +
-    ///   δx²·|s|²/12`. All of it enters `o` or `u` times `Dₜ`.
+    ///   `(DROPPED·δS·δx)²`; and it rounds both operands, the state's to even
+    ///   integers, `(2·δS)²·|x|²/12 + δx²·|s|²/12`. All of it enters `o` or
+    ///   `u` times `Dₜ`.
     /// - `u` takes β times the key projection's error, and the state `u`'s
     ///   times the key: `|k|²` of it over the column. The update rounds its
-    ///   own operands, `u²·128·δk²/12 + δu²·|k|²/12` a row, and its result to
-    ///   f32.
+    ///   own operands, `u²·128·δk²/12 + δu²·|k|²/12` a row.
     /// - `o` takes the error its chunk started with, spread evenly over the
     ///   column: `|q|²/128` of it.
+    /// - In f32, a chunk leaves each state value the roundings of `D·S` and of
+    ///   the sum and the one of `D` they share ([`DigitError::HELD`]), and `o`
+    ///   and `u` those of their own products ([`DigitError::OWN`]).
     ///
-    /// Both simplifications err upward: a unit is taken at the largest its
-    /// power of two allows, and the later projections, which shrink an error
-    /// the state holds, are not followed. A model of the walk over eight kinds
-    /// of rows reads 0.45 to 0.88 of this. The f32 sums of the chunk's own
-    /// products are not in it: some 2e-7 of `o` and of the state, which shows
-    /// only over even channels, where [`PROMPT_BAND`] is the band.
+    /// The sums' own units, 2²²·δS·δx and 2¹⁹·δu·δk, are rounded to nearest and
+    /// stay under 1 % of the other parts; a sum that leaned by half a unit
+    /// would add up over the chunks and is no part of this.
+    ///
+    /// The later projections, which shrink an error the state holds, are not
+    /// followed, which errs upward; the parts' independence is taken, not
+    /// shown. An emulation of the kernel's body on a host reads 0.81 to 0.94
+    /// of this for `o` and 0.68 to 0.87 for the state over the four kinds of
+    /// rows of [`uneven_clauses`], whose band is [`DigitError::ROOM`] times it.
     struct DigitError {
         /// `δS²` and `|s|²` of each column at the chunk's start.
         start: Vec<[f64; 2]>,
@@ -3664,6 +3681,22 @@ mod gate {
     impl DigitError {
         /// `√(2·128)·2⁸·(256²/12)`.
         const DROPPED: f64 = 16.0 * 256.0 * 65536.0 / 12.0;
+        /// `(ulp/x)²` of an f32 `x`, its mean over mantissas of even logarithm:
+        /// `2⁻⁴⁶·3/(8·ln 2)`.
+        const ULP: f64 = 0.541 / (1u64 << 46) as f64;
+        /// The variance a chunk's f32 steps leave of a state value, relative to
+        /// it: a rounding of `D·S` and one of the sum, an ulp²/12 each, and the
+        /// one of `D`, which is just under 1, where an ulp is 2⁻²⁴.
+        const HELD: f64 = Self::ULP / 6.0 + 1.0 / 12.0 / (1u64 << 48) as f64;
+        /// The same of `o` and of `u`: the two sums of full size a product of
+        /// BF16 parts ends in, which the tensor cores cut by up to an ulp, and
+        /// two scales (a row's, a column's) whose product with the scale back
+        /// is one to within an ulp, an ulp²/3 each.
+        const OWN: f64 = Self::ULP * 4.0 / 3.0;
+        /// What a band leaves over the derived error, an rms.
+        const ROOM: f64 = 1.25;
+        /// The integer a vector's largest value takes.
+        const TOP: f64 = 8_323_072.0;
 
         fn new() -> DigitError {
             DigitError {
@@ -3680,10 +3713,7 @@ mod gate {
         fn open(&mut self, s: &[f64]) {
             for (at, col) in self.start.iter_mut().zip(s.chunks(HEAD)) {
                 let top = col.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-                *at = [
-                    (top / f64::from(1u32 << 21)).powi(2),
-                    col.iter().map(|x| x * x).sum(),
-                ];
+                *at = [(top / Self::TOP).powi(2), col.iter().map(|x| x * x).sum()];
             }
             for (next, &held) in self.next.iter_mut().zip(&self.held) {
                 *next = [held, 0.0];
@@ -3692,21 +3722,31 @@ mod gate {
         }
 
         /// A row of a call: its decay and β, its query and its key as `(δx²,
-        /// |x|²)` ([`DigitError::row`]), and each column's `u`.
-        fn take(&mut self, (dc, bt): (f64, f64), q: [f64; 2], k: [f64; 2], u: &[f64]) {
+        /// |x|²)` ([`DigitError::row`]), and each column's `u` and `o`.
+        fn take(
+            &mut self,
+            (dc, bt): (f64, f64),
+            q: [f64; 2],
+            k: [f64; 2],
+            (u, o): (&[f64], &[f64]),
+        ) {
             self.decay *= dc;
             self.keys += k[1];
             let d2 = self.decay * self.decay;
             let lost = |[ds, ss]: [f64; 2], [dx, xx]: [f64; 2]| {
-                d2 * (Self::DROPPED.powi(2) * ds * dx + ds * xx / 12.0 + dx * ss / 12.0)
+                d2 * (Self::DROPPED.powi(2) * ds * dx + ds * xx / 3.0 + dx * ss / 12.0)
             };
-            for (((&at, &held), next), &u) in
-                self.start.iter().zip(&self.held).zip(&mut self.next).zip(u)
+            for (((&at, &held), next), (&u, &o)) in self
+                .start
+                .iter()
+                .zip(&self.held)
+                .zip(&mut self.next)
+                .zip(u.iter().zip(o))
             {
-                self.o += lost(at, q) + held * d2 * q[1] / HEAD as f64;
+                self.o += lost(at, q) + held * d2 * q[1] / HEAD as f64 + Self::OWN * o * o;
                 next[0] = next[0] * dc * dc
                     + bt * bt * lost(at, k) * k[1]
-                    + u * u * HEAD as f64 * k[0] / 12.0;
+                    + u * u * (HEAD as f64 * k[0] / 12.0 + Self::OWN * k[1]);
                 next[1] = (next[1] * dc).max(u.abs());
             }
         }
@@ -3714,8 +3754,8 @@ mod gate {
         /// The chunk closes on the columns of `s`.
         fn close(&mut self, s: &[f64]) {
             for ((held, next), col) in self.held.iter_mut().zip(&self.next).zip(s.chunks(HEAD)) {
-                let du = next[1] / f64::from(1u32 << 22);
-                let f32s = col.iter().map(|x| x * x).sum::<f64>() * 2f64.powi(-48) / 3.0;
+                let du = next[1] / Self::TOP;
+                let f32s = col.iter().map(|x| x * x).sum::<f64>() * Self::HELD;
                 *held = next[0] + du * du * self.keys / 12.0 + f32s;
             }
         }
@@ -3724,7 +3764,7 @@ mod gate {
         fn row(x: &[f32]) -> [f64; 2] {
             let top = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             [
-                (f64::from(top) / 8_323_072.0).powi(2),
+                (f64::from(top) / Self::TOP).powi(2),
                 x.iter().map(|&v| f64::from(v).powi(2)).sum(),
             ]
         }
@@ -3771,7 +3811,12 @@ mod gate {
                                 o.push(dot(col, qr));
                                 *us = u;
                             }
-                            digits.take((dc, bt), DigitError::row(qr), DigitError::row(k), &us);
+                            digits.take(
+                                (dc, bt),
+                                DigitError::row(qr),
+                                DigitError::row(k),
+                                (&us, &o[t * HEAD..]),
+                            );
                             if t % CHUNK_ROWS == CHUNK_ROWS - 1 {
                                 digits.close(&s);
                             }
@@ -3850,9 +3895,13 @@ mod gate {
         Ok(out)
     }
 
+    /// The kind of [`uneven_rows`] that remembers the whole call.
+    const HELD_KEYS: &str = "uneven and long held";
+
     /// Rows of `st` with every key head's channels uneven, the kinds
     /// [`uneven_clauses`] runs: `q` and `k` replaced, β in [0.5, 1) and the
-    /// decays in [0.99, 1).
+    /// decays in [0.99, 1), or for the kind that remembers the whole call β in
+    /// [0, 0.3) and the decays in [0.9998, 1).
     fn uneven_rows(st: &Step, kind: &str, r: &mut Lcg) -> Result<Step, GateError> {
         let n_k = st.tiled().n_k;
         let mut out = st.slice(0, st.beta.len() / st.nv);
@@ -3861,11 +3910,21 @@ mod gate {
             let radius = (-2.0 * (1.0 - r.unit()).ln()).sqrt();
             radius * (std::f32::consts::TAU * r.unit()).cos()
         }
+        // A size a channel that every row shares, the keys' spread wider than
+        // the queries'.
+        let held = kind == HELD_KEYS;
+        let sizes: Vec<f32> = (0..if held { 2 * n_k * HEAD } else { 0 })
+            .map(|at| (if at < n_k * HEAD { 0.9 } else { 1.3 } * normal(r)).exp())
+            .collect();
         for row in out.qkv.chunks_mut(st.ch) {
             for (at, head) in row[..2 * n_k * HEAD].chunks_mut(HEAD).enumerate() {
                 let query = at < n_k;
                 for (i, x) in head.iter_mut().enumerate() {
                     *x = match kind {
+                        HELD_KEYS => {
+                            let g = 1.8 * normal(r) - 3.5;
+                            sizes[at * HEAD + i] * g * sigmoid(g)
+                        }
                         "sparse" => {
                             let g = 3.0 * normal(r) - 3.0;
                             g * sigmoid(g)
@@ -3884,30 +3943,40 @@ mod gate {
                 }
             }
         }
-        out.beta = r.fill(out.beta.len(), 0.5, 1.0);
-        out.decay = r.fill(out.decay.len(), 0.99, 1.0);
+        let (beta, decay) = if held {
+            ((0.0, 0.3), (0.9998, 1.0))
+        } else {
+            ((0.5, 1.0), (0.99, 1.0))
+        };
+        out.beta = r.fill(out.beta.len(), beta.0, beta.1);
+        out.decay = r.fill(out.decay.len(), decay.0, decay.1);
         Ok(out)
     }
 
-    /// Clause 16's uneven keys: 1,024 rows of each kind on lane 2, from
-    /// `first` in every lane, against the recurrence in f64. The kinds are a
-    /// SiLU's outputs (`silu(3g − 3)`: a few channels of a row hold most of
-    /// it), a lognormal spread of sizes (`g·e^{2g'}`), and keys whose channel
-    /// 0 is a hundred times the others and which the queries do not hold: a
-    /// state column's largest value is then one `o` never reads.
+    /// Clause 16's uneven keys: rows of each kind on lane 2, from `first` in
+    /// every lane, against the recurrence in f64. The kinds are a SiLU's
+    /// outputs (`silu(3g − 3)`: a few channels of a row hold most of it), a
+    /// lognormal spread of sizes (`g·e^{2g'}`), keys whose channel 0 is a
+    /// hundred times the others and which the queries do not hold (a state
+    /// column's largest value is then one `o` never reads), and over 256 chunks
+    /// a SiLU's outputs times a size a channel keeps, which decays near one
+    /// never let go ([`HELD_KEYS`]): what a real model's last layers look like.
     ///
     /// The digits' error follows a column's and a row's largest value, so
     /// these rows lose more than [`PROMPT_BAND`]'s even ones, each kind by its
-    /// own amount. The band is [`Scan::digits`], the error [`DigitError`]
-    /// derives from the scan's values, never a launch's. In an emulation of
-    /// the kernel's body on a host, over these rows at four value heads, `o`
-    /// reads 1.5e-6, 1.9e-6 and 3.9e-6 against bands of 2.3e-6, 3.2e-6 and
-    /// 7.5e-6, and the state 7.8e-7, 9.9e-7 and 3.1e-6 against 1.4e-6, 1.9e-6
-    /// and 6.3e-6. There a state column scaled one bit short reads 3.0e-6 and
-    /// 3.7e-6 for `o` on the first two kinds, over their bands, and 7.1e-7 on
-    /// even rows, where [`PROMPT_BAND`] does not see it.
+    /// own amount. The band is [`DigitError::ROOM`] times [`Scan::digits`], the
+    /// error [`DigitError`] derives from the scan's values, never a launch's.
+    /// In an emulation of the kernel's body on a host, over these rows at four
+    /// value heads, `o` reads 7.1e-7, 8.8e-7, 3.2e-6 and 1.1e-6 against bands
+    /// of 9.4e-7, 1.2e-6, 4.7e-6 and 1.8e-6, and the state 4.5e-7, 5.6e-7,
+    /// 2.8e-6 and 1.0e-6 against 6.7e-7, 8.9e-7, 4.1e-6 and 1.8e-6.
+    ///
+    /// The last kind is the one that sees an error of one sign, or one every
+    /// cell shares: there sums cut toward `−∞` instead of rounded read 2.4e-6
+    /// for `o`, and decays multiplied with a rounding each 2.8e-6 for the
+    /// state, where the other kinds and even rows pass both. A state column
+    /// of one bit less reads 1.2e-6 and 1.5e-6 for `o` on the first two.
     fn uneven_clauses(cx: &Ctx<'_>, st: &Step, first: &[f32]) -> Result<Vec<bool>, GateError> {
-        const M: usize = 1024;
         let (len, unl) = (first.len(), cx.gpu.unlabelled_sink());
         let lanes = first.repeat(ROW_LANES);
         let (c, p0) = (2usize, 40u32);
@@ -3916,24 +3985,33 @@ mod gate {
             p0,
             each: false,
         };
-        let st = st.slice(0, M);
         let mut r = Lcg(0x756e_6576);
         let mut out = Vec::new();
-        for kind in ["sparse", "lognormal", "one channel"] {
-            let rows = uneven_rows(&st, kind, &mut r)?;
+        for (kind, m) in [
+            ("sparse", 1024),
+            ("lognormal", 1024),
+            ("one channel", 1024),
+            (HELD_KEYS, 4096),
+        ] {
+            let rows = uneven_rows(&st.slice(0, m), kind, &mut r)?;
             let scan = f64_scan(&rows, first, K1_SHAPE);
-            let work = Some(prompt_work_len(K1_SHAPE, M));
-            let (d, _) = cx.delta_lanes(unl, &rows, (&lanes, &[7, 9, p0, 11]), (call, work), M)?;
+            let work = Some(prompt_work_len(K1_SHAPE, m));
+            let (d, _) = cx.delta_lanes(unl, &rows, (&lanes, &[7, 9, p0, 11]), (call, work), m)?;
             let word = cx.gpu.take_fault()?;
             let (ro, rs) = (
                 rel_f64(&d.o, &scan.o),
                 rel_f64(&d.state[c * len..(c + 1) * len], &scan.state),
             );
-            let (bo, bs) = scan.digits;
+            let (bo, bs) = (
+                scan.digits.0 * DigitError::ROOM,
+                scan.digits.1 * DigitError::ROOM,
+            );
             let pass = ro <= bo && rs <= bs && word.is_none();
             println!(
-                "prompt m={M}, {kind} keys from the f64 scan: o rel_l2 {ro:.3e} (the digits' \
-                 derived {bo:.3e}), state rel_l2 {rs:.3e} (derived {bs:.3e}), no fault {} {}",
+                "prompt m={m}, {kind} keys from the f64 scan: o rel_l2 {ro:.3e} (band, {} times \
+                 the digits' derived: {bo:.3e}), state rel_l2 {rs:.3e} (band {bs:.3e}), no fault \
+                 {} {}",
+                DigitError::ROOM,
                 word.is_none(),
                 verdict(pass)
             );
@@ -4062,9 +4140,10 @@ mod gate {
     /// digits are derived to lose ([`DigitError`]), and each key head's
     /// spread: its largest channel maximum over its median one.
     ///
-    /// Red on a fault, and on an error over both [`PROMPT_BAND`] and the
-    /// derived one. An error over [`PROMPT_BAND`] alone is this case's
-    /// reading, not a defect of the kernel: it is what the digits cost there.
+    /// Red on a fault, and on an error over [`PROMPT_BAND`]. What the digits
+    /// are derived to cost beside it says whether a red is theirs: rows past
+    /// the band by the derivation too need a finer form, rows past it alone
+    /// have a cause the derivation does not hold.
     fn model_scan() -> Result<(), GateError> {
         const M: usize = 4096;
         let (layers, of) = delta_rows(M)?;
@@ -4136,9 +4215,8 @@ mod gate {
             let word = gpu.take_fault()?;
             let rule = run(None)?;
             let other = gpu.take_fault()?;
-            let ok = |got: f64, derived: f64| got <= PROMPT_BAND.max(derived);
-            let held = ok(staged.0, scan.digits.0)
-                && ok(staged.1, scan.digits.1)
+            let held = staged.0 <= PROMPT_BAND
+                && staged.1 <= PROMPT_BAND
                 && word.is_none()
                 && other.is_none();
             println!(
@@ -4163,6 +4241,94 @@ mod gate {
         }
         println!("gate_linear --case model_scan: {}", verdict(pass));
         if pass { Ok(()) } else { Err(checks_failed()) }
+    }
+
+    /// `--bench-prompt`: the prompt form's time a call, its three launches, over
+    /// 4,096, 2,048 and 60 rows at K1's shape: eight calls in a row on one lane
+    /// between two card events, nine rounds of it with the first dropped. Under
+    /// the lease (`just bench-gpu-delta-prompt`); it judges nothing but a fault.
+    fn prompt_bench(cx: &Ctx<'_>) -> Result<(), GateError> {
+        const MOST: usize = 4096;
+        const CALLS: usize = 8;
+        const ROUNDS: usize = 8;
+        let s = cx.stream();
+        let unl = cx.gpu.unlabelled_sink();
+        println!(
+            "prompt bench: device {}, n_k={} n_v={}",
+            cx.gpu.device_name()?,
+            K1_SHAPE.n_k,
+            K1_SHAPE.n_v
+        );
+        let l = Layer::with(0x7072_6f6d, K1_SHAPE);
+        let tk = Tokens::with(MOST, 0x7072_6f74, K1_SHAPE);
+        let zero_ring = vec![0.0f32; K1_SHAPE.ring_len()];
+        let st = Step::of(
+            &conv_host(&l, &tk, &zero_ring, &positions(0, MOST), MOST),
+            K1_SHAPE,
+        );
+        let first = Lcg(0x7072_6f6c).fill(K1_SHAPE.state_len(), -0.1, 0.1);
+        let timed = Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
+        let start = cx.gpu.context().new_event_with_flags(timed)?;
+        let end = cx.gpu.context().new_event_with_flags(timed)?;
+        for m in [MOST, 2048, 60] {
+            let rows = st.slice(0, m);
+            let qkv = DeviceBuffer::from_host(s, &rows.qkv)?;
+            let beta = DeviceBuffer::from_host(s, &rows.beta)?;
+            let decay = DeviceBuffer::from_host(s, &rows.decay)?;
+            let lane = DeviceBuffer::from_host(s, &[0u32])?;
+            let pos = (0..CALLS)
+                .map(|i| DeviceBuffer::from_host(s, &[u32::try_from(i * m)?]).map_err(Into::into))
+                .collect::<Result<Vec<_>, GateError>>()?;
+            let mut o = DeviceBuffer::zeroed(s, m * K1_SHAPE.n_v * HEAD)?;
+            let mut work = DeviceBuffer::zeroed(s, prompt_work_len(K1_SHAPE, m))?;
+            let mut us = Vec::new();
+            for round in 0..=ROUNDS {
+                let mut state = DeviceBuffer::from_host(s, &first)?;
+                let mut stamp = DeviceBuffer::from_host(s, &[0u32])?;
+                let mut carry = DeviceBuffer::zeroed(s, K1_SHAPE.carry_len())?;
+                s.synchronize()?;
+                start.record(s)?;
+                for pos in &pos {
+                    let args = DeltaLanesArgs {
+                        delta: DeltaArgs {
+                            qkv: &qkv,
+                            beta: &beta,
+                            decay: &decay,
+                            lane: &lane,
+                            lane_at: 0,
+                            lanes: 1,
+                            shape: K1_SHAPE,
+                            m,
+                            fault: unl,
+                            o: &mut o,
+                            state: &mut state,
+                        },
+                        each: false,
+                        pos,
+                        stamp: &mut stamp,
+                    };
+                    cx.k.delta
+                        .enqueue_delta_prompt(s, args, &mut carry, &mut work, false)?;
+                }
+                end.record(s)?;
+                end.synchronize()?;
+                if round > 0 {
+                    us.push(1e3 * f64::from(start.elapsed_ms(&end)?) / CALLS as f64);
+                }
+            }
+            if let Some(word) = cx.gpu.take_fault()? {
+                return Err(format!("prompt bench m={m}: fault {word:?}").into());
+            }
+            us.sort_by(f64::total_cmp);
+            println!(
+                "prompt bench m={m}: us a call mean {:.1} (least {:.1}, most {:.1}, {ROUNDS} \
+                 rounds of {CALLS})",
+                us.iter().sum::<f64>() / us.len() as f64,
+                us[0],
+                us[us.len() - 1]
+            );
+        }
+        Ok(())
     }
 
     /// Clause 16: `enqueue_delta_prompt` against the one-lane rule and an f64
