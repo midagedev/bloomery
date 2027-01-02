@@ -4,10 +4,10 @@
 
 use cuda_device::{thread, warp};
 
-/// Runs a warp holds at once.
+/// The most runs a warp holds at once.
 pub(crate) const RUNS: usize = 16;
-/// Runs [`fold`] takes at once: with all sixteen, their largest values beside their sums, a thread of the norm held 121
-/// registers, and two blocks stood on a core where the BF16 norm has three.
+/// Runs [`fold`] takes at once: with all sixteen, their largest values beside their sums, a thread of the norm took 128
+/// registers (ptxas), and two blocks stood on a core where the BF16 norm has three.
 pub(crate) const HALF: usize = RUNS / 2;
 
 /// One halving of [`fold`]: the warp's lanes pair up `2H` apart, one of a pair keeps the first `H` runs it holds and the

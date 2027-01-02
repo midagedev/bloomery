@@ -114,9 +114,14 @@ impl Twin8Sites {
                         (DevWeight::Bf16 { .. }, DevWeight::F32 { w, k: of }) if *of == k => {
                             w.rows()
                         }
-                        _ => {
+                        (DevWeight::Bf16 { .. }, _) => {
                             let need = "F32 rows of the width of the BF16 matrix above them";
                             return Err(GpuError::tensor(WHAT, low, need));
+                        }
+                        _ => {
+                            let need =
+                                "BF16 values on the card, above the rows that stand below it";
+                            return Err(GpuError::tensor(WHAT, name, need));
                         }
                     },
                 };
@@ -636,11 +641,11 @@ mod tests {
 
     /// A connection's down stands with its inject's rows below its own, both by the int8 rule on the file's values, and two
     /// downs take turns in a slot, each written as it stands and not again while it does. A unit of 127 rows reads the
-    /// weights alone. Refused by name: BF16 values as MXFP8, rows of another width below a down, rows below a low-bit
-    /// matrix, and a down whose slot was last written for the other.
+    /// weights alone. Refused, each by the name of the matrix that is not what it has to be: BF16 values as MXFP8, rows of
+    /// another width below a down, rows below a low-bit matrix; and a down whose slot was last written for the other.
     ///
     /// Mutants: the inject's rows written from row 0; its rows left out of the slot's size; a site's `held` left at the one
-    /// before it.
+    /// before it; the rows named where the matrix above them is the low-bit one.
     #[test]
     #[ignore = "needs a native FP4 card"]
     fn hw_a_connections_down_stands_with_its_inject_below_it() -> Result<(), GpuError> {
@@ -678,13 +683,16 @@ mod tests {
             below: Some(below),
         };
         let slots = [vec![of(DOWNS[0], LOW[0]), of(DOWNS[1], LOW[1])]];
-        for (form, slots) in [
-            (TwinForm::Mxfp8, slots.to_vec()),
-            (TwinForm::Int8, vec![vec![of(DOWNS[0], NARROW)]]),
-            (TwinForm::Int8, vec![vec![of(GATE, LOW[0])]]),
+        for (form, slots, named) in [
+            (TwinForm::Mxfp8, slots.to_vec(), DOWNS[0]),
+            (TwinForm::Int8, vec![vec![of(DOWNS[0], NARROW)]], NARROW),
+            (TwinForm::Int8, vec![vec![of(GATE, LOW[0])]], GATE),
         ] {
-            let got = Twin8Sites::new(gpu, &w, form, &slots);
-            assert!(got.is_err(), "{form:?} {slots:?}");
+            let got = Twin8Sites::new(gpu, &w, form, &slots).map(|_| ());
+            assert!(
+                matches!(&got, Err(GpuError::Tensor { name, .. }) if name == named),
+                "{form:?} {slots:?}: {got:?}, want {named} refused"
+            );
         }
         let mut sites = Twin8Sites::new(gpu, &w, TwinForm::Int8, &slots)?;
         let dims = (DIMS[0] + DIMS[1], K);

@@ -378,9 +378,12 @@ fn a_bulk_mixed_variant_holds_card_experts_where_its_gate_reads_them() {
 }
 
 /// The variants `gate-gpu-qwen4exp-pass-weights` runs on give the long prompts' 8-bit planes their matrices, whose fixture holds
-/// none (Q8_0): the mixers' on all three, the shared expert's gate and up on the two its recipe names `fp8-shared` for.
+/// none (Q8_0): the mixers' on all three, the shared expert's gate and up on the two its recipe names `fp8-shared` for, and on
+/// one the hyper-connections, every down and up of them BF16, which its recipe names `connections` for: with none the gate would
+/// run no int8 connection at all.
 ///
-/// Mutant: `attn_gate=q6_K` out of `q38v31` with its attention words, which leaves the gate's `int8` nothing to run on.
+/// Mutants: `attn_gate=q6_K` out of `q38v31` with its attention words, which leaves the gate's `int8` nothing to run on;
+/// `output_hc_up=bf16` out of `q38gsq`; `connections` out of the recipe.
 #[test]
 fn a_pass_weights_variant_holds_low_bit_dense_matrices() {
     use crate::placement::kernels::mxfp8_twin;
@@ -395,26 +398,62 @@ fn a_pass_weights_variant_holds_low_bit_dense_matrices() {
         "attn_output",
     ];
     const SHARED: [&str; 2] = ["ffn_gate_shexp", "ffn_up_shexp"];
+    const CONNECTIONS: [&str; 6] = [
+        "hc_attn_down",
+        "hc_attn_up",
+        "hc_ffn_down",
+        "hc_ffn_up",
+        "output_hc_down",
+        "output_hc_up",
+    ];
     let rows = parse_table(include_str!("../../../../../tools/fixture-variants.tsv"))
         .expect("the shipped table parses");
     let held = rows.iter().filter(|r| r.recipes.iter().any(|r| r == GATE));
-    let held: Vec<(&str, bool, bool)> = held
+    let held: Vec<(&str, bool, bool, bool)> = held
         .map(|row| {
             let any = |roles: &[&str]| {
                 (row.map.iter()).any(|(role, ty)| roles.contains(&role.as_str()) && mxfp8_twin(*ty))
             };
-            (row.tag.as_str(), any(&MIXER), any(&SHARED))
+            let words = |role: &str| {
+                let bf16 = (role.to_string(), GgmlType::BF16);
+                row.map.contains(&bf16)
+            };
+            let connections = CONNECTIONS.into_iter().all(words);
+            (row.tag.as_str(), any(&MIXER), any(&SHARED), connections)
         })
         .collect();
     assert_eq!(
         held,
         [
-            ("q38dense", true, true),
-            ("q38v31", true, false),
-            ("q38gsq", true, true)
+            ("q38dense", true, true, false),
+            ("q38v31", true, false, false),
+            ("q38gsq", true, true, true)
         ],
-        "the variants of {GATE}: the mixers' matrices, the shared expert's"
+        "the variants of {GATE}: the mixers' matrices, the shared expert's, the connections"
     );
+    // The recipe's own words, which the gate holds against the file it opens.
+    let recipe = include_str!("../../../../../justfile")
+        .split_once(&format!("\n{GATE}:\n"))
+        .and_then(|(_, rest)| rest.lines().next())
+        .expect("the recipe's line");
+    for (tag, _, shared, connections) in held {
+        let (_, words) = (recipe.split(";; ").chain(recipe.split("in ")))
+            .filter_map(|arm| arm.split_once(") words=\""))
+            .find(|(tags, _)| tags.split(" | ").any(|t| t == tag))
+            .unwrap_or_else(|| panic!("the recipe has no words for {tag}"));
+        let words: Vec<&str> = (words.split('"').next().expect("the words"))
+            .split(' ')
+            .collect();
+        assert_eq!(
+            (
+                words.contains(&"int8"),
+                words.contains(&"fp8-shared"),
+                words.contains(&"connections")
+            ),
+            (true, shared, connections),
+            "{GATE} on {tag}: {words:?}"
+        );
+    }
 }
 
 /// A map reaches the trunk layers' tensors of its roles in the source's order, and the NextN layer keeps its types.

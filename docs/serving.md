@@ -1924,8 +1924,9 @@ steps, shorter units, the routed experts and every other matrix read the file's 
 A connection's down multiplies its normed streams, which the norm in front of it writes as int8 with a scale for each 256
 values; the gate behind it makes a normed value again from the stream itself, so nothing else of the connection is rounded to
 int8. One value 30 times the rest of its 256 leaves the others off by 7 % of their size and the block by 3 % of its own
-(derived), and is counted in the same line. The output's connection, and a file whose connections are not BF16, read the
-file's values.
+(derived), and is counted in the same line. The output's connection reads the file's values, and so do all of them where
+the card does not hold their downs and ups as BF16 (another type in the file, or `BLOOMERY_QWEN38_HC=q8_0`) or a stream is wider
+than 2,560 values; the other matrices are copied all the same.
 
 Unset, such a load runs `int8`. It runs `file` instead, with the reason in its load line (`pass_weights_why`), on a build
 without the native FP8 and int8 products (`no-fp8-product`), with `-ub` under 128 (`short-units`), on a file with no such
@@ -1939,12 +1940,13 @@ prompts read in BF16. `file` is not at zero because the file's own products roun
 | Word | mean KLD | 99th percentile | Same first choice | mean KLD at 8,192 ids | at 39,000 ids | 9,500-id prompt | 39,000-id prompt | 130,000-id prompt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `file` | 0.00738 | 0.072 | 97.3 % | 0.0089 | 0.0064 | 1.44 s | 5.15 s | 17.10 s |
-| `int8` | 0.00871 | 0.104 | 97.0 % | 0.0100 | 0.0079 | 1.33 s | 4.31 s | 14.29 s |
+| `int8` | 0.00982 | 0.118 | 96.1 % | 0.0106 | 0.0093 | 1.33 s | 4.31 s | 14.29 s |
 | `fp8` | 0.01588 | 0.197 | 95.5 % | 0.0180 | 0.0145 | — | — | — |
 
 The three time columns are the time to the first token at the serving defaults (`--ctx-size 147456`, one slot, the DFlash draft), the mean of two
 servers a word on one build; `fp8` was not timed on it. `fp8-shared` stood at 0.0084 in an earlier sitting where `file`
-stood at 0.0075. The `int8` row was measured before the connections' downs joined the word.
+stood at 0.0075. The times of the `int8` row are from before the connections' downs joined the word, its distances from after:
+without the downs it stood at 0.00871, with the same first choice at 97.0 %.
 
 A prompt's pass writes each copy once, into room the layers take turns in. That room is the card's: about 14 MB for
 `fp8-shared`, 107 MB for `fp8` and, derived, 112 MB for `int8` at prompt units of 4,096 rows. A load that holds every routed

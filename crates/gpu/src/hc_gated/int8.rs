@@ -39,9 +39,9 @@ pub struct Int8Down<'a> {
     planes: Int8Planes<'a>,
 }
 
-/// Runs of a stream the int8 norm takes at most, one value of each a thread: Flash-Next's 2,560 values. The registers of the
-/// six more a chunk has room for leave two of its blocks on a core where three stand.
-const MOST: usize = 10;
+/// Runs of a stream the int8 norm takes at most, one value of each a thread: the plan's rule, which leaves a wider stream's
+/// connections at the file's values.
+const MOST: usize = model::placement::kernels::INT8_NORM_RUNS as usize;
 
 /// Products the int8 down cuts its rows' values into: the BF16 down's ([`down_parts`]), of whole runs, or one. They fix the
 /// down's bits, a function of the row alone.

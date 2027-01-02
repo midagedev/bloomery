@@ -1,4 +1,5 @@
-//! What a norm's warp does with the sixteen int8 runs it holds side by side, without a card:
+//! What a norm's warp does with the int8 runs it holds side by side, ten of a stream of 2,560 values and never more than
+//! [`RUNS`], eight of them at a time, without a card:
 //! `crates/gpu/src/gemm/twin/int8/turn.rs`, the file the kernel is compiled from, run on a host warp ([`warp_sim`]) in every
 //! schedule of [`warp_sim::SCHEDULES`]. Not covered: the block's barriers and its other warps, which
 //! `gate-gpu-hc-gated`'s clause 13 runs on the card.
@@ -7,6 +8,10 @@
 extern crate warp_sim as cuda_device;
 
 #[path = "../../gpu/src/gemm/twin/int8/turn.rs"]
+#[expect(
+    clippy::needless_range_loop,
+    reason = "a kernel's loop, unrolled over its index"
+)]
 mod turn;
 
 use turn::{HALF, RUNS, fold, turn};

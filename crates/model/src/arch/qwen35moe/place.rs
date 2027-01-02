@@ -902,7 +902,8 @@ impl PlanInputs {
             })
             .collect::<Vec<_>>()
         });
-        let mixes = (form.takes_values()).then(|| self.connection_twins(find));
+        let matrix = |name: &str| tensors.get(name).copied();
+        let mixes = (form.takes_values()).then(|| self.connection_twins(matrix));
         slots
             .chain(mixes.into_iter().flatten())
             .filter(|slot| !slot.is_empty())
@@ -910,36 +911,46 @@ impl PlanInputs {
     }
 
     /// The hyper-connections' downs a long unit reads as int8 planes, each with the inject's rows below its own, the
-    /// attention connections' in one slot and the feed-forward ones' in another; none unless the down and the up of
-    /// every connection, the output's too, hold BF16 values in streams of whole runs of 256, which is what the wide mix
-    /// over such planes reads (`hc_gated/int8.rs`). `find` is a tensor's type, width and rows by its name.
-    fn connection_twins(
+    /// attention connections' in one slot and the feed-forward ones' in another; none unless the card holds the down and
+    /// the up of every connection, the output's too, in BF16 words and every inject's rows in f32, with streams of whole
+    /// runs of 256 and no more of them than the int8 norm takes ([`kernels::INT8_NORM_RUNS`]), which is what the wide mix
+    /// over such planes reads (`hc_gated/int8.rs`). The card's form is asked and not the file's type, which a load can
+    /// hold otherwise ([`PlanInputs::bottlenecks_in_q8`]). `find` is a matrix of the file by its name.
+    fn connection_twins<'a>(
         &self,
-        find: impl Fn(&str) -> Option<(GgmlType, u64, u64)>,
+        find: impl Fn(&str) -> Option<&'a ModelTensor>,
     ) -> [Vec<PromptTwin>; 2] {
         use names::Sub::{Attn, Ffn};
-        let values = |name: &str| find(name).filter(|t| t.0 == GgmlType::BF16);
+        let held = |name: &str, forms: &[CardFormat]| {
+            let holds = |t: &&ModelTensor| {
+                (self.model.card_format(t)).is_some_and(|form| forms.contains(&form))
+            };
+            find(name).filter(holds).map(|t| (t.dims[0], t.dims[1]))
+        };
+        let values = |name: &str| held(name, &[CardFormat::Bf16Raw]);
+        let floats = |name: &str| held(name, &[CardFormat::F32, CardFormat::Bf16AsF32]);
         // A down and its inject's rows are two tensors of a file, or one the load splits.
         let down = |l, sub| {
-            let of = |ty: (GgmlType, u64, u64), rows| PromptTwin {
+            let of = |(k, rows), below| PromptTwin {
                 name: names::hc_down(l, sub),
                 below: Some(names::hc_inject(l, sub)),
-                rows: ty.2 + rows,
-                k: ty.1,
+                rows: rows + below,
+                k,
                 mix: true,
             };
             let apart = || {
                 let (down, low) = (
                     values(&names::hc_down(l, sub))?,
-                    find(&names::hc_inject(l, sub))?,
+                    floats(&names::hc_inject(l, sub))?,
                 );
-                (down.1 == low.1).then(|| of(down, low.2))
+                (down.0 == low.0).then(|| of(down, low.1))
             };
             (apart()).or_else(|| values(&names::hc_down_inject(l, sub)).map(|both| of(both, 0)))
         };
         let layers = 0..self.model.layers;
-        let whole = |k: u64| k.is_multiple_of(streams(&self.spec) as u64 * kernels::INT8_RUN);
-        let every = values(&names::output_hc_down()).is_some_and(|d| whole(d.1))
+        let run = streams(&self.spec) as u64 * kernels::INT8_RUN;
+        let whole = |k: u64| k.is_multiple_of(run) && k <= kernels::INT8_NORM_RUNS * run;
+        let every = values(&names::output_hc_down()).is_some_and(|d| whole(d.0))
             && values(&names::output_hc_up()).is_some()
             && (layers.clone()).all(|l| {
                 [Attn, Ffn].into_iter().all(|sub| {
@@ -2975,7 +2986,7 @@ pub const fn prompt_twin_form(word: PassWeights) -> Option<TwinForm> {
 /// unset `BLOOMERY_PASS_WEIGHTS` leaves another model of their architecture, Qwen4-35B-A3B
 /// (40 layers of 2,048) among them, at the file's values ([`PlanInputs::settle_prompt_twins`]).
 const PROMPT_TWIN_SCORED: &[(usize, usize)] = &[
-    // Qwen3.8-Flash-Next (GSQ-RCO `IQ3_XXS`, 10 documents): `file` 0.00738, `int8` 0.00871, `fp8` 0.01588.
+    // Qwen3.8-Flash-Next (GSQ-RCO `IQ3_XXS`, 10 documents): `file` 0.00738, `int8` 0.00982, `fp8` 0.01588.
     (48, 2560),
 ];
 
@@ -8351,9 +8362,19 @@ mod tests {
 
         /// `inputs` with the hyper-connections of every layer and of the output at the sizes the file gives them, the
         /// downs, the ups and the injects BF16, a layer's down and inject one tensor when `merged`.
-        fn connected(mut inputs: PlanInputs, merged: bool) -> PlanInputs {
+        fn connected(inputs: PlanInputs, merged: bool) -> PlanInputs {
+            connected_over(inputs, merged, 2560)
+        }
+
+        /// [`connected`] over streams of `d` values; the card keeps the downs' and the ups' words, as
+        /// `roles::classify` has it of a file's.
+        fn connected_over(mut inputs: PlanInputs, merged: bool, d: u64) -> PlanInputs {
             use crate::arch::qwen35moe::names::{self, Sub};
-            const WIDE: u64 = 4 * 2560;
+            inputs.model.bf16_words = |t| {
+                let ends = ["_down.weight", "_down_inject.weight", "_up.weight"];
+                t.role == Role::HyperConnection && ends.iter().any(|end| t.name.ends_with(end))
+            };
+            let wide = 4 * d;
             let mut add = |layer: Option<usize>, name: String, k: u64, rows: u64| {
                 inputs.model.tensors.push(ModelTensor {
                     name,
@@ -8369,16 +8390,16 @@ mod tests {
             for l in 0..inputs.model.layers {
                 for sub in [Sub::Attn, Sub::Ffn] {
                     if merged {
-                        add(Some(l), names::hc_down_inject(l, sub), WIDE, 324);
+                        add(Some(l), names::hc_down_inject(l, sub), wide, 324);
                     } else {
-                        add(Some(l), names::hc_down(l, sub), WIDE, 320);
-                        add(Some(l), names::hc_inject(l, sub), WIDE, 4);
+                        add(Some(l), names::hc_down(l, sub), wide, 320);
+                        add(Some(l), names::hc_inject(l, sub), wide, 4);
                     }
-                    add(Some(l), names::hc_up(l, sub), 320, WIDE);
+                    add(Some(l), names::hc_up(l, sub), 320, wide);
                 }
             }
-            add(None, names::output_hc_down(), WIDE, 320);
-            add(None, names::output_hc_up(), 320, WIDE);
+            add(None, names::output_hc_down(), wide, 320);
+            add(None, names::output_hc_up(), 320, wide);
             inputs
         }
 
@@ -8441,6 +8462,63 @@ mod tests {
                 let rows: Vec<_> = machine.cards[0].reserves.iter().collect();
                 let held = (prompt_twin_reserve(want)).map(|name| (name.to_string(), 2 * SLOT + 8));
                 assert_eq!(rows, held.iter().collect::<Vec<_>>());
+            }
+        }
+
+        /// A connection is listed by what the card holds of it, not by its type in the file: a load that asked for its
+        /// bottlenecks in Q8_0 planes ([`PlanInputs::bottlenecks_in_q8`]) lists none, whether it asked of the downs and
+        /// the ups or, where a file holds a down and its inject as one, of the ups alone, and neither does a file with an
+        /// inject that is no f32 on the card. The dense matrices beside them stay listed, so the load runs the word.
+        ///
+        /// FAIL-first: the types of the file asked in place of the card's forms list the downs of both files
+        /// that asked, whose load then refuses a down with no BF16 words.
+        #[test]
+        fn a_connection_the_card_holds_otherwise_is_not_listed() {
+            use crate::arch::qwen35moe::names::{self, Sub};
+            use bloomery_levers::PassWeights::Int8;
+            for (merged, asked) in [(false, 4), (true, 2)] {
+                let dense_alone = dense(merged).prompt_twin_slots(Int8);
+                let mut q8 = connected(dense(merged), merged);
+                assert!(q8.prompt_twin_slots(Int8).len() > dense_alone.len());
+                assert_eq!(q8.bottlenecks_in_q8(), asked * q8.model.layers);
+                assert_eq!(
+                    q8.prompt_twin_slots(Int8),
+                    dense_alone,
+                    "BLOOMERY_QWEN38_HC=q8_0, merged {merged}"
+                );
+            }
+            let mut other = connected(dense(false), false);
+            let inject = names::hc_inject(1, Sub::Attn);
+            let at = other.model.tensors.iter_mut().find(|t| t.name == inject);
+            at.expect("the tensor").ty = GgmlType::Q8_0;
+            let dense_alone = dense(false).prompt_twin_slots(Int8);
+            assert_eq!(other.prompt_twin_slots(Int8), dense_alone, "{inject}");
+        }
+
+        /// The streams the int8 norm takes are the ones the plan lists: whole runs of 256 values, and
+        /// [`kernels::INT8_NORM_RUNS`] of them at most. A wider stream's connections, and one of no whole runs, keep the file's
+        /// values from the plan on, and the dense matrices beside them stay listed.
+        ///
+        /// FAIL-first: the most runs left out of the rule lists the connections of 11 runs, which the first long
+        /// unit's mix refuses.
+        #[test]
+        fn a_stream_past_the_int8_norms_most_keeps_the_files_values() {
+            use crate::placement::kernels::{INT8_NORM_RUNS, INT8_RUN};
+            use bloomery_levers::PassWeights::Int8;
+            let most = INT8_NORM_RUNS * INT8_RUN;
+            assert!(most >= 2560, "Flash-Next's streams");
+            for merged in [false, true] {
+                let alone = dense(merged).prompt_twin_slots(Int8).len();
+                for (d, mixes) in [
+                    (INT8_RUN, 2),
+                    (most, 2),
+                    (most + INT8_RUN, 0),
+                    (most - 128, 0),
+                ] {
+                    let with = connected_over(dense(merged), merged, d);
+                    let listed = with.prompt_twin_slots(Int8).len() - alone;
+                    assert_eq!(listed, mixes, "streams of {d} values, merged {merged}");
+                }
             }
         }
 

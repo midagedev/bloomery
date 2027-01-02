@@ -2609,8 +2609,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               an RTX 5090: 444 us against `fp8`'s 471 and the file's 1,360 over 10,240 by 2,560 Q6_K values and 4,096 \
               rows, 0.0068 off the exact product against 0.0341 and 0.0038], but for a block one value stands far \
               over, which a prompt call's `stat int8` line counts. From a BF16 reading of the same 10 prompts, `file` \
-              stands at a mean KL divergence of 0.00738 nat, `int8` at 0.00871 (before the connections' downs joined \
-              it) and `fp8` at 0.01588. At units of 4,096 rows it takes about 112 MB of the card [derived]. Unset, a \
+              stands at a mean KL divergence of 0.00738 nat, `int8` at 0.00982 (0.00871 without the connections' \
+              downs) and `fp8` at 0.01588. At units of 4,096 rows it takes about 112 MB of the card [derived]. Unset, a \
               Flash-Next load that cannot run the word this row's \
               default names runs `file`, and so does one whose every routed expert is on the card only without the copies \
               (`no-room`); a load with experts on the host keeps the copies, and its load line counts the experts they keep \

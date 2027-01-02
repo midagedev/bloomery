@@ -2324,9 +2324,11 @@ gate-gpu-qwen4exp-e2e:
 # moves. The family's own fixture is Q8_0 there and has no such matrix, so the gate runs on the variants that do: GSQ-RCO's types
 # (q38gsq), Q4_K to Q6_K (q38dense) and the V3.1 files' (q38v31, whose shared expert is Q8_0 and gives `fp8-shared` nothing). The
 # recipe names each variant's words and the gate holds them against the file: a word that would run on nothing is red, and so is
-# one left out. One box command a variant; BLOOMERY_FIXTURE_VARIANT names one of them alone.
+# one left out. `connections` behind them says that the file's hyper-connections are BF16, which `int8` reads as planes too: q38gsq's
+# alone, and a q38gsq cut before they were (2027-01-02) is red there by name (`just fixture-requant qwen4exp q38gsq` makes it again,
+# once the old directory is removed). One box command a variant; BLOOMERY_FIXTURE_VARIANT names one of them alone.
 gate-gpu-qwen4exp-pass-weights:
-    for v in ${BLOOMERY_FIXTURE_VARIANT:-q38gsq q38dense q38v31}; do BLOOMERY_MODEL=qwen4exp BLOOMERY_TIER=${BLOOMERY_TIER:-fixture} BLOOMERY_FIXTURE_VARIANT=$v ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-qwen4exp-pass-weights && case "${BLOOMERY_FIXTURE_VARIANT:-}" in q38gsq | q38dense) words="fp8-shared fp8 int8" ;; q38v31) words="fp8 int8" ;; *) echo "gate-gpu-qwen4exp-pass-weights: it runs on the fixture variants q38gsq, q38dense and q38v31, got \"${BLOOMERY_FIXTURE_VARIANT:-}\" (exit 66)" >&2; exit 66 ;; esac && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_e2e && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_e2e --pass-weights $words' || exit $?; done
+    for v in ${BLOOMERY_FIXTURE_VARIANT:-q38gsq q38dense q38v31}; do BLOOMERY_MODEL=qwen4exp BLOOMERY_TIER=${BLOOMERY_TIER:-fixture} BLOOMERY_FIXTURE_VARIANT=$v ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-qwen4exp-pass-weights && case "${BLOOMERY_FIXTURE_VARIANT:-}" in q38gsq) words="fp8-shared fp8 int8 connections" ;; q38dense) words="fp8-shared fp8 int8" ;; q38v31) words="fp8 int8" ;; *) echo "gate-gpu-qwen4exp-pass-weights: it runs on the fixture variants q38gsq, q38dense and q38v31, got \"${BLOOMERY_FIXTURE_VARIANT:-}\" (exit 66)" >&2; exit 66 ;; esac && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_e2e && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_e2e --pass-weights $words' || exit $?; done
 
 # The Qwen4 family's BF16 arm (BLOOMERY_QWEN38_NARROW=bf16) on the shape it is the default for, hidden 2,048 and mixes of
 # rank 256: the tensor-core mix, its pairs held for the block's sites and the router over them, which the e2e gate's

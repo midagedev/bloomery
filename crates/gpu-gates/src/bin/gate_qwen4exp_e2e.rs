@@ -180,7 +180,9 @@
 //!   ([`pass_planes`]): a walk writes each matrix's 8-bit planes once, in one
 //!   unit or two, with the same bits; a unit of 127 rows is the file's; the
 //!   stores that move are those the word's matrices reach. A word named for a file with no
-//!   matrix of its, and one the file has matrices of and the run does not name, are red.
+//!   matrix of its, and one the file has matrices of and the run does not name, are red. So is
+//!   `connections` behind the words: q38gsq's hyper-connections are BF16, which `int8` reads as
+//!   planes too, and no other file's are.
 //! - (nwk) the narrow arm on the card plan, after (k): a verify of eight rows and one pass
 //!   of two slots' four rows each, bit for bit the steps' ([`narrow_card`]); then the same two
 //!   under the resident bonus ([`BONUS`]) on the f32 arm.
@@ -533,7 +535,7 @@ mod gate {
     use model::arch::dflash2::FeatureTap;
     use model::arch::qwen35moe::names;
     use model::arch::qwen35moe::place::{Experts, PlanInputs, PromptTwin, machine_for_experts};
-    use model::placement::{Device, PlanLevers};
+    use model::placement::{Device, ModelTensor, PlanLevers};
     use refset::arch::qwen4exp::fixture;
     use refset::arch::qwen4exp::{BATCH, D1K, D3K, IK, MODEL, STEP4, STEP4_EVERY_NODE};
     use runtime::swaprule::KeptRows;
@@ -6540,7 +6542,7 @@ mod gate {
     /// named `BLOOMERY_PASS_WEIGHTS`, on loads whose every layer keeps its host leg and so every row
     /// of its units. `file` holds no planes. Under each of `named`, on a prompt of [`PLANE_IDS`]:
     /// - the load holds the planes of the plan's list (`PlanInputs::prompt_twin_slots`), under `int8`
-    ///   the connections' downs among them where the file's are BF16;
+    ///   the downs of both connections of every layer among them where `mixes` says so, and none else;
     /// - a unit of 127 rows writes none and is `file`'s, bit for bit;
     /// - a walk of one unit writes each matrix once, and the same rows as two units
     ///   ([`SplitWalk::Every`]) write again only the matrices that take turns in a slot, each once,
@@ -6553,7 +6555,9 @@ mod gate {
     ///   attention layer's k and v, the attention connection's down), the next layer's for any other.
     ///
     /// `named` is every word the file holds a matrix of, no more and no fewer: one that would run on
-    /// nothing is red, and so is one left out. A build without the native FP8 and int8 products is a
+    /// nothing is red, and so is one left out. `mixes` is whether every down and up of the file's
+    /// connections is BF16 ([`bf16_connections`]), and a run told otherwise than the file is red too: no run is green
+    /// for connections it did not read. A build without the native FP8 and int8 products is a
     /// named error.
     ///
     /// FAIL-first: the variant `q38v31`, whose shared expert is Q8_0, run with `fp8-shared` named, or
@@ -6561,10 +6565,12 @@ mod gate {
     /// `Twin8Sites::stand` writing whatever the slot holds writes each matrix twice in
     /// two units; `Reads::of_unit` without its row count gives the 127 rows the planes, refused as
     /// not written; `wide38::mix` keeping the int8 form of the rows its buffer held before makes too
-    /// few row blocks, and so does `hc_gated::int8`'s norm enqueued past `Int8Twin::counting`;
-    /// `place::prompt_twin_roles` listing every role for `fp8-shared` moves its first
-    /// layer to 0.
-    fn pass_planes(named: &[PassWeights]) -> Result<bool, GateError> {
+    /// few row blocks; `place::prompt_twin_roles` listing every role for `fp8-shared` moves its first
+    /// layer to 0. On `q38gsq` alone, whose connections run as int8: `Int8Twin::counting` adding no
+    /// blocks leaves the norms' out of the count, which the other two files cannot show
+    /// (`gate_hc_gated`'s clause 13 does, `wide[int8:outlier]`); `connections` left out of its words,
+    /// or named for a file whose connections are Q8_0.
+    fn pass_planes((named, mixes): (&[PassWeights], bool)) -> Result<bool, GateError> {
         const WHAT: &str = "pass weights";
         if !bloomery_gpu::NATIVE_FP4 {
             return Err(
@@ -6589,6 +6595,17 @@ mod gate {
             );
             whole &= asked == holds;
         }
+        let bf16 = bf16_connections(&inputs);
+        let said = match (mixes, bf16) {
+            (true, true) => "run as int8 planes",
+            (false, false) => "NOT RUN here: not named, and the file's are not BF16",
+            (true, false) => {
+                "named, and the file's are not BF16, so it runs none as int8 planes: a variant cut before its map held them"
+            }
+            (false, true) => "not named, and every down and up of the file's is BF16",
+        };
+        println!("{WHAT} connections: {said} {}", verdict(mixes == bf16));
+        whole &= mixes == bf16;
         if !whole {
             return Ok(false);
         }
@@ -6682,20 +6699,17 @@ mod gate {
                 verdict(counted)
             );
             // A file of BF16 connections gives `int8` their downs, two a layer, and no other word any.
-            let mixes = slots.iter().flatten().filter(|m| m.mix).count();
-            let bf16 = (inputs.model.tensors.iter())
-                .filter(|t| t.name.contains(".hc_") && t.name.contains("_down"))
-                .all(|t| t.ty == GgmlType::BF16);
-            let want = if word == PassWeights::Int8 && bf16 {
+            let downs = slots.iter().flatten().filter(|m| m.mix).count();
+            let want = if word == PassWeights::Int8 && mixes {
                 2 * n_layer()
             } else {
                 0
             };
             println!(
-                "{WHAT} {name}: {mixes} connections' downs among the planes (want {want}) {}",
-                verdict(mixes == want)
+                "{WHAT} {name}: {downs} connections' downs among the planes (want {want}) {}",
+                verdict(downs == want)
             );
-            ok &= mixes == want;
+            ok &= downs == want;
             let (layers, ring) = store_diff(&one, &file);
             let reach = layers.iter().copied().eq(first..n_layer()) && !same_last(&one, &file);
             println!(
@@ -6714,6 +6728,22 @@ mod gate {
             ok &= same_run(&format!("{name}: two units vs one"), &two, &one, true);
         }
         Ok(ok)
+    }
+
+    /// Whether the file holds every down and up of its hyper-connections, the output's too, as BF16: read off its
+    /// types, not off the plan whose list the clause checks.
+    fn bf16_connections(inputs: &PlanInputs) -> bool {
+        let of = |t: &&ModelTensor| {
+            let stem = t.name.strip_prefix("output_").or_else(|| {
+                let (_, rest) = t.name.strip_prefix("blk.")?.split_once('.')?;
+                Some(rest)
+            });
+            stem.is_some_and(|s| {
+                s.starts_with("hc_") && (s.contains("_down") || s.ends_with("_up.weight"))
+            })
+        };
+        let mut types = inputs.model.tensors.iter().filter(of).map(|t| t.ty);
+        types.clone().next().is_some() && types.all(|ty| ty == GgmlType::BF16)
     }
 
     /// The first layer whose store the 8-bit planes of `slots` move: a matrix's own layer where its
@@ -8396,8 +8426,8 @@ mod gate {
     enum Alone {
         /// (bk2), on the file named.
         TwoSegments(std::path::PathBuf),
-        /// (pw), under the words named.
-        PassWeights(Vec<PassWeights>),
+        /// (pw), under the words named, and whether the run is to read the file's hyper-connections as int8 planes.
+        PassWeights(Vec<PassWeights>, bool),
     }
 
     /// The clause the arguments name for a run alone; `None` with no argument.
@@ -8407,14 +8437,19 @@ mod gate {
         let named = match args.as_slice() {
             [] => return Ok(None),
             [flag, file] if flag == "--two-segments" => Some(Alone::TwoSegments(file.into())),
-            [flag, words @ ..] if flag == "--pass-weights" && !words.is_empty() => {
+            [flag, words @ ..] if flag == "--pass-weights" => {
+                let (words, mixes) = match words {
+                    [words @ .., last] if last == "connections" => (words, true),
+                    words => (words, false),
+                };
                 let words: Option<Vec<PassWeights>> = words.iter().map(word).collect();
-                words.map(Alone::PassWeights)
+                (words.filter(|words| !words.is_empty()))
+                    .map(|words| Alone::PassWeights(words, mixes))
             }
             _ => None,
         };
-        let said = "usage: gate_qwen4exp_e2e [--two-segments FILE | --pass-weights WORD...] (fp8-shared, \
-                    fp8, int8)";
+        let said = "usage: gate_qwen4exp_e2e [--two-segments FILE | --pass-weights WORD... [connections]] \
+                    (fp8-shared, fp8, int8)";
         (named.map(Some)).ok_or_else(|| format!("{said}, not {args:?}").into())
     }
 
@@ -8425,11 +8460,11 @@ mod gate {
                 let host = bloomery_levers::at_main(&[])?.host();
                 crate::whole_layers38::two_segments(&file, host)?
             }
-            Alone::PassWeights(words) => {
+            Alone::PassWeights(words, mixes) => {
                 let ok = init()?;
                 bloomery_gpu_gates::pin_step_thread("gate_qwen4exp_e2e")?;
                 tier::sc(PLANES_CLAUSE)?;
-                pass_planes(&words)? && ok
+                pass_planes((&words, mixes))? && ok
             }
         };
         println!("{}", tier::tally_line());
