@@ -728,13 +728,21 @@ impl GpuModel<Body> {
                 ),
             ));
         }
-        GpuModel::load_blocks(gpu, &file, ctx, 0..n_layers, true, |gpu, w| {
-            let hp = Hparams::read(&file).map_err(|e| GpuError::plan(WHAT, e))?;
-            for l in (0..hp.n_layer).filter(|&l| hp.kind(l) == Kind::Kda) {
-                kda::derive((gpu.stream(), &file), w, l, hp.n_head)?;
-            }
-            Body::load(gpu, &file, w, (hp, ctx), None)
-        })
+        GpuModel::load_blocks(
+            gpu,
+            &file,
+            ctx,
+            0..n_layers,
+            true,
+            |stream, w| {
+                let hp = Hparams::read(&file).map_err(|e| GpuError::plan(WHAT, e))?;
+                for l in (0..hp.n_layer).filter(|&l| hp.kind(l) == Kind::Kda) {
+                    kda::derive((stream, &file), w, l, hp.n_head)?;
+                }
+                Ok(hp)
+            },
+            |gpu, w, hp| Body::load(gpu, &file, w, (hp, ctx), None),
+        )
     }
 
     /// Card `card` of `plan`, which `inputs` made, resident: the dense trunk and each routed

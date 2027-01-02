@@ -839,9 +839,15 @@ impl GpuModel<Body> {
             ctx,
             0..n_layers,
             true,
-            |gpu, w| {
-                let stacks = prepare_stacks(gpu.stream(), w, &hp)?;
-                Body::load(gpu, &file, w, (hp, ctx, window), (Some(stacks), None))
+            |stream, w| prepare_stacks(stream, w, &hp),
+            |gpu, w, stacks| {
+                Body::load(
+                    gpu,
+                    &file,
+                    w,
+                    (hp.clone(), ctx, window),
+                    (Some(stacks), None),
+                )
             },
         )
     }

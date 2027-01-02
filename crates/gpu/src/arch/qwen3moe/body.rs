@@ -671,19 +671,27 @@ impl GpuModel<Body> {
     pub fn open(gpu: Gpu, file: Split, opts: OpenOpts) -> Result<GpuModel<Body>, GpuError> {
         let n_layers = block_count(&file, "qwen3moe GpuModel::open")?;
         let mma = opts.flash == FlashKind::Mma;
-        GpuModel::load_blocks(gpu, &file, opts.ctx, 0..n_layers, true, |gpu, w| {
-            Body::load(
-                gpu,
-                &file,
-                w,
-                0..n_layers,
-                opts.ctx,
-                opts.ubatch,
-                mma,
-                opts.kv,
-                None,
-            )
-        })
+        GpuModel::load_blocks(
+            gpu,
+            &file,
+            opts.ctx,
+            0..n_layers,
+            true,
+            |_, _| Ok(()),
+            |gpu, w, ()| {
+                Body::load(
+                    gpu,
+                    &file,
+                    w,
+                    0..n_layers,
+                    opts.ctx,
+                    opts.ubatch,
+                    mma,
+                    opts.kv,
+                    None,
+                )
+            },
+        )
     }
 
     /// The Qwen3-30B model of `file` placed by `plan` (made by

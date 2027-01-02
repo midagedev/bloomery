@@ -521,16 +521,24 @@ impl GpuModel<Body> {
         lanes: usize,
     ) -> Result<GpuModel<Body>, GpuError> {
         let n_layers = block_count(&file, "raon1 GpuModel::open")?;
-        GpuModel::load_blocks(gpu, &file, ctx, 0..n_layers, true, |gpu, w| {
-            let hp = Hparams::read(&file).map_err(|e| GpuError::plan(WHAT, e))?;
-            for l in (0..hp.n_layer).filter(|&l| hp.kind(l) == Kind::Rda) {
-                rda::derive(gpu.stream(), w, l)?;
-            }
-            for l in (0..hp.n_layer).filter(|&l| !hp.dense(l)) {
-                down_words(gpu.stream(), &file, w, &names::ffn_down_exps(l))?;
-            }
-            Body::load(gpu, &file, w, (hp, ctx), lanes)
-        })
+        GpuModel::load_blocks(
+            gpu,
+            &file,
+            ctx,
+            0..n_layers,
+            true,
+            |stream, w| {
+                let hp = Hparams::read(&file).map_err(|e| GpuError::plan(WHAT, e))?;
+                for l in (0..hp.n_layer).filter(|&l| hp.kind(l) == Kind::Rda) {
+                    rda::derive(stream, w, l)?;
+                }
+                for l in (0..hp.n_layer).filter(|&l| !hp.dense(l)) {
+                    down_words(stream, &file, w, &names::ffn_down_exps(l))?;
+                }
+                Ok(hp)
+            },
+            |gpu, w, hp| Body::load(gpu, &file, w, (hp, ctx), lanes),
+        )
     }
 }
 
