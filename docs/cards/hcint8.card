@@ -19,3 +19,7 @@ decide-in: gate-gpu-hc-gated and the pass-weights gate run, then the KLD of the 
 decide-below: an nsys of the same run splits the four launches; between 46 and 93 the norm's rounding is read first (its launch over 218 us), under 46 the connections leave the word
   and the row goes to docs/perf-tried.md
 decide-above: the BF16 arm is read against the 650 us of the last sitting before the number is used
+# RESULT [RTX 5090, leased, 2027-01-02]: the first form missed, -20 us at 4,096 columns (606 to 626) and +46 at 2,107 (349 to 303). nsys: the down 185 to 94, the up 243 to 249, the norm 176 to 275.
+#   Its norm took 128 registers a thread where the BF16 norm takes 75 (ptxas): two blocks of 256 threads on a core for three, which shows where the values come from DRAM and not from L2.
+# With the runs folded eight at a time and ten values a thread, 66 registers and the same bits: 614 to 547 at 4,096 (67 saved, inside 46..93), 351 to 278 at 2,107, 240 to 193 at 1,536,
+#   164 to 129 at 1,024, 89.5 to 71 at 512. nsys: the norm 192 at 4,096 and 61 at 2,107. What is left at 4,096 is its 252 MB at 1.3 TB/s.
