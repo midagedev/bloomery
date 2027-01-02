@@ -1036,10 +1036,11 @@ fn slot_rows_takes_its_two_words_and_refuses_the_rest() {
     }
 }
 
-/// `BLOOMERY_PASS_WEIGHTS` names no word unset, takes its six words, and refuses any other by name with
-/// the words the row takes. The row's default names the word an unset lever runs on a Flash-Next load.
+/// `BLOOMERY_PASS_WEIGHTS` names no word unset, takes its seven words, and refuses any other by name with
+/// the words the row takes. The row's default and `docs/serving.md` name the word an unset lever runs on a
+/// Flash-Next load.
 #[test]
-fn pass_weights_takes_its_six_words_and_refuses_the_rest() {
+fn pass_weights_takes_its_seven_words_and_refuses_the_rest() {
     let word = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.pass_weights());
     assert_eq!(word(&[]).unwrap(), None);
     for w in [
@@ -1047,6 +1048,7 @@ fn pass_weights_takes_its_six_words_and_refuses_the_rest() {
         PassWeights::Fp4,
         PassWeights::Fp8,
         PassWeights::Fp8Shared,
+        PassWeights::Int8,
         PassWeights::Fp4Weights,
         PassWeights::Fp4Rows,
     ] {
@@ -1059,14 +1061,14 @@ fn pass_weights_takes_its_six_words_and_refuses_the_rest() {
         let text = e.to_string();
         assert!(
             text.contains(PASS_WEIGHTS)
-                && text.contains("one of file, fp4, fp8, fp8-shared, fp4-weights, fp4-rows"),
+                && text.contains("one of file, fp4, fp8, fp8-shared, int8, fp4-weights, fp4-rows"),
             "{text}"
         );
     }
     let unset = PassWeights::UNSET_QWEN38;
     assert!(matches!(
         unset,
-        PassWeights::File | PassWeights::Fp8 | PassWeights::Fp8Shared
+        PassWeights::File | PassWeights::Int8 | PassWeights::Fp8 | PassWeights::Fp8Shared
     ));
     let row = (REGISTRY.iter().find(|r| r.name == PASS_WEIGHTS)).expect("the row");
     let Unset::Means(said) = row.default else {
@@ -1078,6 +1080,10 @@ fn pass_weights_takes_its_six_words_and_refuses_the_rest() {
         unset != PassWeights::File,
         "{said}"
     );
+    let serving = include_str!("../../../docs/serving.md");
+    let serving = serving.split_whitespace().collect::<Vec<_>>().join(" ");
+    let said = format!("Unset, such a load runs `{}`.", unset.as_str());
+    assert!(serving.contains(&said), "docs/serving.md: {said}");
 }
 
 /// [`PassWeights::settle`]: unset is `fp4` on a load nothing holds and the file's values, with the word why, on one that is
@@ -1092,6 +1098,7 @@ fn an_unset_pass_weights_is_fp4_where_nothing_holds_the_load() {
         PassWeights::Fp4,
         PassWeights::Fp8,
         PassWeights::Fp8Shared,
+        PassWeights::Int8,
         PassWeights::Fp4Weights,
         PassWeights::Fp4Rows,
     ] {

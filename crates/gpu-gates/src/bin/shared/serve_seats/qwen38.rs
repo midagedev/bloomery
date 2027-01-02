@@ -571,8 +571,8 @@ use model::arch::models::headpick::HeadSet;
 use model::arch::models::{Mixer, ModelSpec};
 use model::arch::qwen35moe::head_list::{HeadPick, head_rows_of};
 use model::arch::qwen35moe::place::{
-    Experts, MtpInputs, PlaceError, PlanInputs, machine_for_route, serve_ctx, tier_batch,
-    widen_card_route,
+    Experts, MtpInputs, PlaceError, PlanInputs, machine_for_route, prompt_twin_cost, serve_ctx,
+    tier_batch, widen_card_route,
 };
 use model::placement::churn::ChurnPool;
 use model::placement::ctx_ask::{DEFAULT_SLOTS, Rule, card_experts_floor};
@@ -759,8 +759,8 @@ pub(crate) struct Place38 {
     /// for a load that streams nothing.
     stream: u64,
     /// `BLOOMERY_PASS_WEIGHTS`' word, `None` unset: what the load's long prompts read of a low-bit
-    /// dense matrix, whose MXFP8 planes every machine of the placement reserves on the stage card
-    /// where the load holds them (`PlanInputs::settle_prompt_fp8`).
+    /// dense matrix, whose 8-bit planes every machine of the placement reserves on the stage card
+    /// where the load holds them (`PlanInputs::settle_prompt_twins`).
     pass: Option<PassWeights>,
 }
 
@@ -864,7 +864,7 @@ impl Place38 {
     /// floor and its arena then count. The stage card carries the side model's reserve, the
     /// image encoder's when its tower sits there and, on a media load, a rotation table of `ctx`
     /// rows for every slot ([`vision_seat::TABLES_RESERVE`]), and the room of the matrices its
-    /// long prompts read as MXFP8 where the load holds them. Its card route is counted in the
+    /// long prompts read as 8-bit planes where the load holds them. Its card route is counted in the
     /// form this build holds the file's in (`PlanInputs::route_form`) and runs the whole
     /// ubatch at once when the plan under `levers` keeps every card expert by it
     /// ([`widen_card_route`]).
@@ -945,9 +945,9 @@ impl Place38 {
                 .push((POINT_ROWS_RESERVE.to_owned(), pinned(slots, bytes)));
         }
         let on = (self.pass, bloomery_gpu::NATIVE_FP4, self.spec()?.integrated);
-        inputs.settle_prompt_fp8(&mut machine, ub, on, |m| {
+        inputs.settle_prompt_twins(&mut machine, ub, on, |m| {
             let plan = inputs.plan_target(m, (ctx, ub), levers, experts, mtp, slots);
-            plan.map(drop)
+            plan.map(|p| p.host.experts)
         })?;
         if self.stream > 0 {
             let plan = inputs.plan_target(&machine, (ctx, ub), levers, experts, mtp, slots)?;
@@ -2902,7 +2902,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // A state another word's prompts wrote is another model's: a load that asks for the file's values never continues a
     // rounded one. The file's values add no word, as the files of a load with no such matrix.
     let stage = machine.cards.first().ok_or("a plan with no stage card")?;
-    let identity = match inputs.prompt_fp8_held(stage, u64::try_from(ub)?)?.0 {
+    let identity = match inputs.prompt_twin_held(stage, u64::try_from(ub)?)?.0 {
         PassWeights::File => identity,
         word => identity.with_config(&format!("pass_weights={}", word.as_str())),
     };
@@ -3497,6 +3497,14 @@ impl Q38 {
         // The wall before the loader's call, which the `load phases` record names.
         let opened: Duration;
         let elastic: Option<ElasticTerms>;
+        // The experts the long prompts' 8-bit planes keep off the cards, which the load line says.
+        let twin_cost = |machine: &Machine, mtp: Option<&MtpInputs>| {
+            prompt_twin_cost(machine, |m| {
+                let plan = inputs.plan_target(m, ctx_ub, &a.plan_levers, a.experts, mtp, a.slots);
+                plan.map(|p| p.host.experts)
+            })
+        };
+        let moved: u64;
         let mut m = match a.mtp {
             false => {
                 let machine =
@@ -3506,6 +3514,7 @@ impl Q38 {
                 let plan =
                     inputs.plan_with_slots(&machine, ctx_ub, &a.plan_levers, a.experts, a.slots)?;
                 a.plan.hold(&PlanKey::of(&plan)?)?;
+                moved = twin_cost(&machine, None)?;
                 opened = t.elapsed();
                 elastic = elastic_terms(&plan, a.elastic);
                 if a.dspark.is_some() {
@@ -3564,6 +3573,7 @@ impl Q38 {
                     a.slots,
                 )?;
                 a.plan.hold(&PlanKey::of(&plan.plan)?)?;
+                moved = twin_cost(&machine, Some(&mtp))?;
                 opened = t.elapsed();
                 elastic = elastic_terms(&plan.plan, a.elastic);
                 Body38::open_placed_mtp_elastic(
@@ -3687,7 +3697,11 @@ impl Q38 {
             "load dense={} prompt_tiles={}{}",
             if a.dense_bf16 { "bf16" } else { "f32" },
             m.body(WHAT)?.prompt_tiles(),
-            bloomery_gpu_gates::qwen_seat::pass_words(m.body(WHAT)?.pass_weights(), a.place.pass)
+            bloomery_gpu_gates::qwen_seat::pass_words(
+                m.body(WHAT)?.pass_weights(),
+                a.place.pass,
+                moved
+            )
         );
         bloomery_gpu_gates::start::stage("capture");
         let counts = m.body(WHAT)?.step_launches();
@@ -4270,7 +4284,7 @@ impl Q38 {
     /// of the boundaries since, on stderr, nothing of them without the
     /// residency; last, why a long prompt stopped reading whole layers, said
     /// once, and under [`Q38::stats`] what the call's walks of them took and
-    /// the pick of the card's experts behind it.
+    /// the pick of the card's experts behind it; before the picks, the int8 blocks its units made.
     fn print_passes(&mut self) -> Result<(), GateError> {
         self.print_host_yields()?;
         if self.warming {
@@ -4278,6 +4292,13 @@ impl Q38 {
         }
         self.print_census()?;
         self.print_room()?;
+        if self.stats {
+            let m = self.s.model();
+            let body = m.body("bloomery-serve-qwen38")?;
+            if let Some(o) = body.take_prompt_outliers(m.gpu())? {
+                record::stat_int8(&o).eprint();
+            }
+        }
         if !self.residency {
             return Ok(());
         }
@@ -4335,6 +4356,11 @@ impl Q38 {
     /// What [`Q38::print_passes`] would print, taken and dropped: the elastic warm-up's calls
     /// leave no record behind.
     fn drain_passes(&mut self) -> Result<(), GateError> {
+        if self.stats {
+            let m = self.s.model();
+            m.body("bloomery-serve-qwen38")?
+                .take_prompt_outliers(m.gpu())?;
+        }
         if !self.residency {
             return Ok(());
         }
@@ -4419,8 +4445,10 @@ impl Q38 {
 /// The cuts of a prompt call of the positions `first..end` fed by `feed`: the
 /// marks the server asks for (`marks`: an image's ends, and the message starts
 /// worth a walk, [`LEAST_RUN`]) inside the call where both runs keep at least
-/// `Prompt38::GEMM_FROM` ids, so each run is a ubatch walk and the bits are
-/// the uncut call's; under the MTP draft the draft's prompt call joins each
+/// `Prompt38::GEMM_FROM` ids, so each run is a ubatch walk. On a load whose prompts
+/// read the file's values the bits are the uncut call's; under 8-bit planes
+/// (`BLOOMERY_PASS_WEIGHTS`) a unit of fewer than 128 rows reads the file's values,
+/// so a cut that makes or moves such a unit changes its rows' rounding. Under the MTP draft the draft's prompt call joins each
 /// run where the one before left it. None under the step feed, which leaves
 /// no hole and needs none: a cut would be a prompt call of its own, which
 /// the route trace marks as a call row.

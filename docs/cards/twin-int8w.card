@@ -1,0 +1,30 @@
+# A long prompt's dense products over int8 rows made from the file's values with one f32 scale a 256 values of a row (int8w) or one a row (int8w_row), the columns
+#   the same, beside the file's tile, the MXFP8 twin and the int8 twin of the file's own scales (gate_gemm --bench-kernels --bench-arm int8w, RTX 5090).
+# The arm int8w is the one gate_gemm now names int8: the form with a scale a 256 values is the only int8 twin left.
+# Cases, 4,096 columns each: qkv 10240 x 2560 in Q6_K and IQ4_XS, out 2560 x 6144 in Q6_K and IQ3_S, and 2560 x 2560 in Q6_K with outliers, scored and not timed.
+# Basis [measured, the twin-int8 run of 2027-01-02]: qkv Q6_K file 1,351 and 1,362 us, MXFP8 466, int8 1,334 (two m16n8k16 a step, a scale a 16 values); IQ4_XS file 1,030, int8 863
+#   (one m16n8k32 a step, a scale a 32); out Q6_K file 817, MXFP8 321, int8 786; IQ3_S file 675, int8 514; int8_write 36.0 and 29.6 (qkv), 11.6 and 10.9 (out).
+# Decomposition, whole waves (qkv 2,560 tiles of 40 stages on 170 SMs as 16 rounds of a tile an SM, out 640 of 96 as 4), us of an SM a stage of 64 values: MXFP8 0.728 and 0.836, int8 1.348
+#   and 1.338 at a scale a 32, 2.084 and 2.047 at one a 16. The step from a 32 to a 16 doubles the scales AND the MMAs, so it does not price a scale alone: 0.612 is what neither doubles,
+#   and 0.736 is two scales with their FMAs plus the 32 MMAs of a warp. The MXFP8 tile stages the same bytes and runs the same 32 MMAs, so products and staging are 0.73 (qkv) and 0.84
+#   (out) if an int8 MMA costs no more than an FP8 one, and 1,024 clocks (0.35) is the tensor cores' rated time. A close a 256 values is a quarter of one a stage: 0.05 to 0.09.
+# Registers: a close wants an i32 and an f32 a cell, 128 a lane, so int8w holds one block an SM where MXFP8 and int8 hold two: nothing hides that block's barrier waits. int8w_row keeps the
+#   i32 alone and holds two; its 256-column tile has 128 of them and holds one. A scale a 256 in a 256-column tile would want 256 a lane: it does not fit.
+# Predicted [derived], us: int8w_gemm qkv 390..570, out 240..360. int8w_row_gemm 0 to 15 % less. int8w_row_c256_gemm (8 and 2 rounds) qkv 330..430: twice the MMAs over one stage's
+#   waits. int8w_write 40..60 (Q6_K qkv), int8w_row_write about twice that; int8w_columns 15..35. The term is the lower side's 1,356 over 430 to 610.
+# Predicted errors against the exact product [derived, a host model of the same rounding]: int8w 0.007 (weights alone 0.006, rows alone 0.004), int8w_row 0.014 to 0.021, MXFP8 0.035, file and
+#   int8 0.004. With outliers, over_rest near 11: int8w 0.047 (weights 0.033, rows 0.033), int8w_row 0.055, MXFP8 0.032, file 0.024, int8 0.012. So there a scale a 256 is the worse of the two.
+# Resources: the card's SMs for every launch; L2 gives a qkv launch 1.68 GB, 3.6 TB/s at 470 us against the 6.3 an FP4 product reads; no PCIe, no NVMe; the host makes the matrices before the bursts.
+# The whole run is under 30 s of card and about a minute of wall.
+kind: profile
+question: does one scale a 256 values bring an int8 product of the file's values to the MXFP8 tile's time?
+term: x_int8w_once of int8_qkv_q6k (the file's mean launch time over a write and a product of the int8w twin), 10240 x 2560 under 4,096 columns, RTX 5090
+unit: ratio
+predict: 2.2..3.2
+condition: the timing lease, no other compute process on the card, 7 bursts of 64 launches after a warm-up burst, file and file_again within 3 % of each other, and the error lines printed, which the run
+  ends without when a wide output is not its rule's bits
+decide-in: put the twin in the common owner (gemm/twin/sites.rs, a word of BLOOMERY_PASS_WEIGHTS) and score its KLD on the real files before it is any default; where its KLD is over MXFP8's the
+  activations have outliers and the rows take a scale a 32 or a 64
+decide-below: first gate-ptx-spill's registers and spill of the three products (0 B expected); then read int8w_row against int8w. 10 % or more under it, the closes still cost and a scale a row is the next form; level with it, the int8 MMA or the stage is the bound: under 1.5 the row
+  goes to docs/perf-tried.md, and between 1.5 and 2.2 only the sites where MXFP8's KLD is outside the noise take it
+decide-above: check the file arm against 1,351 us and the error line before crediting it, then build the 256-column tile if int8w_row_c256 is 15 % or more under int8w_row

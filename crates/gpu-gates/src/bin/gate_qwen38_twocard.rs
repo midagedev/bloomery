@@ -115,7 +115,7 @@
 //! child's default context and the rule's break-even and basis. The clause
 //! is file-bound (a fixture's plan puts another count on the tier), and the
 //! child takes this gate's environment less the placed levers — a run with
-//! no `--place` refuses them by name.
+//! no `--place` refuses them by name — and `BLOOMERY_PASS_WEIGHTS=file`.
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {
@@ -162,7 +162,9 @@ mod gate {
         ARMS_MAX_DLOGIT, Fnv1a64, GREEDY_MARGIN, GateError, bits_equal, checks_failed, prose_ids,
         ref_model_path, verdict,
     };
-    use bloomery_levers::{CARD_BUDGET, CARD_DONTNEED, HOST_LOCK, HOST_POPULATE, HostCfg};
+    use bloomery_levers::{
+        CARD_BUDGET, CARD_DONTNEED, HOST_LOCK, HOST_POPULATE, HostCfg, PASS_WEIGHTS,
+    };
     use gguf::Split;
     use model::arch::qwen35moe::place::{
         Experts, PlaceError, PlanInputs, Stack, machine_bp_on, tier_batch,
@@ -1149,6 +1151,8 @@ mod gate {
             .env_remove(HOST_POPULATE)
             .env_remove(HOST_LOCK)
             .env_remove(CARD_DONTNEED)
+            // The plan `BP_TIER_EXPERTS` counts sets no room aside for a long prompt's planes.
+            .env(PASS_WEIGHTS, "file")
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| format!("spawn {}: {e}", exe.display()))?;

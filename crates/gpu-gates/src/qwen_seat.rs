@@ -167,14 +167,22 @@ pub fn tile_pick(asked: Qwen35Tile, load: TileLoad) -> TilePick {
 
 /// The words a load line ends with for what the long prompts read of a low-bit matrix (`read`, as the body gives it):
 /// ` pass_weights=fp8`, and ` pass_weights_why=no-room` behind the file's values of an unset lever (`named` is its word).
+/// Behind a word whose copies keep routed experts off the cards, their count (`moved`,
+/// `model::arch::qwen35moe::place::prompt_twin_cost`): ` pass_weights_moved=55`.
 #[must_use]
 pub fn pass_words(
     (weights, why): (PassWeights, Option<&'static str>),
     named: Option<PassWeights>,
+    moved: u64,
 ) -> String {
     let why = why.filter(|_| named.is_none());
     let why = why.map_or(String::new(), |why| format!(" pass_weights_why={why}"));
-    format!(" pass_weights={}{why}", weights.as_str())
+    let moved = (moved > 0).then(|| format!(" pass_weights_moved={moved}"));
+    format!(
+        " pass_weights={}{why}{}",
+        weights.as_str(),
+        moved.unwrap_or_default()
+    )
 }
 
 /// The load line of a resident bonus on a qwen4exp file's router: `pick` over the `layers` it steers,
@@ -190,11 +198,33 @@ pub fn bonus_line(pick: BonusPick, layers: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Family, Program, TileLoad, TilePick, bonus_line, decode_mma, tile_pick};
+    use super::{
+        Family, Program, TileLoad, TilePick, bonus_line, decode_mma, pass_words, tile_pick,
+    };
     use crate::model_file::test_header;
     use bloomery_levers::BonusAsk;
+    use bloomery_levers::PassWeights::{File, Int8};
     use bloomery_levers::Qwen35Tile;
     use gguf::Value;
+
+    /// The load line says the word, why an unset lever reads the file's values, and the experts a
+    /// word's planes moved.
+    #[test]
+    fn the_load_line_names_the_word_its_why_and_its_cost() {
+        let said = [
+            pass_words((Int8, None), None, 0),
+            pass_words((Int8, None), Some(Int8), 55),
+            pass_words((File, Some("no-room")), None, 0),
+            pass_words((File, Some("no-room")), Some(File), 0),
+        ];
+        let want = [
+            " pass_weights=int8",
+            " pass_weights=int8 pass_weights_moved=55",
+            " pass_weights=file pass_weights_why=no-room",
+            " pass_weights=file",
+        ];
+        assert_eq!(said, want);
+    }
 
     /// A file of Clef's layout carries its decision type in its header, and the seat refuses it
     /// before it reads a description.

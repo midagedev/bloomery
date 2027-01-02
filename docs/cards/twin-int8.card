@@ -1,0 +1,23 @@
+# A long prompt's dense products over the file's own codes, decoded once a walk into plain int8 rows with an f32 scale a block, beside the file's tile and the
+#   MXFP8 twin (gate_gemm --bench-kernels --bench-arm int8, RTX 5090). No weight is rounded.
+# The form this card priced, the file's own scales, is gone: gate_gemm's arm int8 is now the twin of docs/cards/twin-int8w.card.
+# Cases, 4,096 columns each: int8_qkv_q6k and int8_qkv_iq4xs (10240 x 2560, 107.4 G MAC), int8_out_q6k and int8_out_iq3s (2560 x 6144, 64.4 G MAC). Three matrices in
+#   turn in every burst; the file's product first and last.
+# Basis, the u39 trace of a 38,972-id prompt, a full unit: qkv Q6_K 1,399 us (76.8 TMAC/s) and IQ4_XS 1,060 (101), out Q6_K 841 (76.6) and IQ3_S 712 (90).
+#   The twin bench: qkv Q6_K 1,374 us, IQ4_XS 1,045, MXFP8 474 to 477 (225 to 227 TMAC/s).
+# Predicted [derived]. The tile is the W8A8 one's staging (64 codes a stage, 0.789 us of an SM there, 1,024 clocks of them on the tensor cores), plus two FMAs a cell a scale:
+#   512 warp-clocks a stage for IQ4_XS and IQ3_S, 1,024 for Q6_K. IQ4_XS and IQ3_S 169 to 226 TMAC/s, Q6_K 129 to 156, and 200 if an int8 m16n8k16 costs half an m16n8k32.
+#   int8_gemm, us: qkv Q6_K 688..832, qkv IQ4_XS 475..635, out Q6_K 413..499, out IQ3_S 285..381. int8_write 25..45 and 15..30 (qkv, out): 1.25 B written a value for Q6_K and 1.13 for the others, MXFP8's 1.03.
+#   x_int8_once: qkv Q6_K 1.55..1.95, out Q6_K 1.55..1.95, qkv IQ4_XS 1.55..2.1, out IQ3_S 1.7..2.3.
+# Of the 1,339 ms of a 38,972-id prompt's dense products: 590 to 757 ms less inside the band, MXFP8 about 855 less.
+# rel_rms_int8 is the activations' rounding alone, a scale a 32 values here and a 128 in the file's tile: 0.005..0.013. Over 0.02 the arm fails by name.
+# The whole run is under 30 s of card: four cases, six bursts of 512 launches each.
+kind: profile
+question: does a dense product over the file's codes decoded once a walk run at least 1.5x the file's own tile at the largest Q6_K site?
+term: x_int8_once of int8_qkv_q6k (the file's mean launch time over a write and a product of the int8 twin), 10240 x 2560 under 4,096 columns, RTX 5090
+unit: ratio
+predict: 1.5..2.1
+condition: the timing lease, no other compute process on the card, 7 bursts of 64 launches after a warm-up burst, file and file_again within 3 % of each other
+decide-in: build the int8 twin in the common owner (gemm/twin/sites.rs, a third word of BLOOMERY_PASS_WEIGHTS), add the minimum's term for Q4_K and Q5_K, and score its KLD before it is the default
+decide-below: read the other three cases first; with IQ4_XS or IQ3_S at 1.5 or more only the types of one scale a 32 take the twin, and with none there the row goes to docs/perf-tried.md and the dense products stay at the file's tile
+decide-above: check rel_rms_int8 and the file arm against the trace's 1,399 us before crediting it, then build it as in the band and try 256 x 128 tiles, which the scale reads leave room for

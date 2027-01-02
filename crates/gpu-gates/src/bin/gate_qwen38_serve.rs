@@ -256,7 +256,12 @@
 //!   the word the unset rule picked, adaptive, with a `residency host`
 //!   record (`slots_default_residency_opens_the_rule_picked`); the requests
 //!   crossed residency boundaries, a prompt pass and a decode pass
-//!   (`slots_default_residency_passes_end_prompt_and_decode`); a request
+//!   (`slots_default_residency_passes_end_prompt_and_decode`); its load line names
+//!   what an unset `BLOOMERY_PASS_WEIGHTS` runs on the file, `int8` on
+//!   Qwen3.8-Flash-Next's trunk where the file gives a matrix its planes and the
+//!   file's values elsewhere (`slots_default_pass_weights_are_the_unset_word`), where
+//!   the recipe pins `file` for the servers whose answers are compared over calls cut
+//!   at other places; a request
 //!   alone on the server then drafts, and every boundary between two of its
 //!   windows was made under the later one's draft, ahead of its verify
 //!   (`slots_default_boundaries_run_under_the_draft`); after a
@@ -1063,15 +1068,25 @@ mod gate {
         // under the unset default `spill` reads ([`qwen38_levers::kv_default_at`]).
         let kv_default = crate::qwen38_levers::kv_default_at(&mut inputs, stage, levers)?;
         let experts = experts38(levers)?;
-        let ub = ubatch_for(CTX)?;
+        let at = (u64::try_from(CTX)?, u64::try_from(ubatch_for(CTX)?)?);
+        let (draft, levers_plan) = match mtp {
+            false => (None, PlanLevers::from_levers_with(levers, kv_default)?),
+            true => {
+                let (draft, plan) = drafted_plan_inputs(levers, &path, &split, &inputs, 1)?;
+                (Some(draft), plan)
+            }
+        };
         let machine = route_machine(
             levers,
             &inputs,
             stage,
-            (u64::try_from(ub)?, u64::try_from(CTX)?),
+            (at.1, at.0),
             experts,
             (1, mtp),
-            |_| Ok(()),
+            |m| {
+                let plan = inputs.plan_target(m, at, &levers_plan, experts, draft.as_ref(), 1);
+                plan.map(|p| p.host.experts)
+            },
         )?;
         // Under the draft the plan carries it (its granules, its store, its
         // row map and its program's arena beside the target's card terms),
@@ -1080,15 +1095,9 @@ mod gate {
         let terms = |dense: u64, experts_at: u64, host: u64, tables: u64, kv: u64, draft: u64| {
             (dense + experts_at + draft, host + tables, kv, draft)
         };
-        let (card_bytes, host_bytes, kv, draft_bytes) = match mtp {
-            false => {
-                let levers_plan = PlanLevers::from_levers_with(levers, kv_default)?;
-                let plan = inputs.plan_with(
-                    &machine,
-                    (u64::try_from(CTX)?, u64::try_from(ub)?),
-                    &levers_plan,
-                    experts,
-                )?;
+        let (card_bytes, host_bytes, kv, draft_bytes) = match &draft {
+            None => {
+                let plan = inputs.plan_with(&machine, at, &levers_plan, experts)?;
                 let c = plan.cards.first().ok_or("the gate's plan has no card")?;
                 terms(
                     c.dense_bytes,
@@ -1099,15 +1108,8 @@ mod gate {
                     0,
                 )
             }
-            true => {
-                let (mtp, levers_plan) = drafted_plan_inputs(levers, &path, &split, &inputs, 1)?;
-                let with = inputs.plan_mtp_with(
-                    &machine,
-                    (u64::try_from(CTX)?, u64::try_from(ub)?),
-                    &levers_plan,
-                    &mtp,
-                    experts,
-                )?;
+            Some(draft) => {
+                let with = inputs.plan_mtp_with(&machine, at, &levers_plan, draft, experts)?;
                 let bytes = with.draft_card_bytes() + with.arena_bytes;
                 let c = with
                     .plan
@@ -3024,6 +3026,7 @@ mod gate {
             .env_remove(bloomery_levers::MTP_HEAD_ROWS)
             .env_remove(bloomery_levers::MTP_DRAFT)
             .env_remove(bloomery_levers::MTP_WIDTH)
+            .env_remove(bloomery_levers::PASS_WEIGHTS)
             .env(bloomery_levers::STEP_STATS, "1");
         // PIN(2026-10-25): the drafting load's budget at the two slots, where this server took the
         // fixture runner's, the target's alone: the set draft's card bytes (PIN above) leave the
@@ -3051,6 +3054,7 @@ mod gate {
                 for name in [
                     "unset_place_is_the_rule",
                     "slots_default_xstream_line_is_the_unset_rules",
+                    "slots_default_pass_weights_are_the_unset_word",
                     "slots_default_residency_opens_the_rule_picked",
                     "slots_default_rounds_carry_both_slots",
                     "slots_default_rounds_of_both_run_one_pass",
@@ -3097,6 +3101,11 @@ mod gate {
             ok,
             "slots_default_xstream_line_is_the_unset_rules",
             xstream_agrees(&err_log, true)?,
+        );
+        check(
+            ok,
+            "slots_default_pass_weights_are_the_unset_word",
+            pass_weights_unset(&err_log)?,
         );
         // The residency the seat opened is the one the unset rule picked, and
         // it is the adaptive one on this placement. FAIL-first: a seat that
@@ -3292,6 +3301,38 @@ mod gate {
         );
         println!("slots-default server stopped: {}", served.stop()?);
         Ok(*ok)
+    }
+
+    /// Whether the load line in `err_log`, of a server with `BLOOMERY_PASS_WEIGHTS` unset, names
+    /// the word such a load runs: `int8` and no why on the trunk whose prompts are scored over it
+    /// ([`FLASH_NEXT`]), on a card with memory of its own and a build with the native products,
+    /// where the file gives a matrix its planes; elsewhere `file` and why. The fixture's four
+    /// layers are no scored model, so there the clause holds the second half. FAIL-first:
+    /// `PassWeights::UNSET_QWEN38` at `File`, red on a Flash-Next file.
+    fn pass_weights_unset(err_log: &Path) -> Result<bool, GateError> {
+        /// Qwen3.8-Flash-Next's trunk: its layers and its rows' width.
+        const FLASH_NEXT: (usize, u32) = (48, 2560);
+        let inputs = PlanInputs::describe(&Split::open(&ref_model_path()?)?)?;
+        let word = bloomery_levers::PassWeights::Int8;
+        let scored = (inputs.model.layers, inputs.spec.hidden) == FLASH_NEXT;
+        let card = Place::Gate.on(census()?)?.card_specs()?[0];
+        let runs = scored
+            && bloomery_gpu::NATIVE_FP4
+            && !card.integrated
+            && !inputs.prompt_twin_slots(word).is_empty();
+        let text = std::fs::read_to_string(err_log)?;
+        let line = text.lines().find(|l| l.starts_with("load dense="));
+        let of = |key: &str| {
+            line.and_then(|l| l.split_whitespace().find_map(|w| w.strip_prefix(key)))
+                .map(str::to_owned)
+        };
+        let (read, why) = (of("pass_weights="), of("pass_weights_why="));
+        println!(
+            "slots-default: pass weights {read:?} why {why:?} (want {})",
+            if runs { "int8" } else { "file, and why" }
+        );
+        let want = if runs { "int8" } else { "file" };
+        Ok(read.as_deref() == Some(want) && why.is_some() != runs)
     }
 
     /// What the unhosted-pool clause reads off its plan-only server
@@ -5116,8 +5157,8 @@ mod gate {
     /// sequences of a slot's `ctx` positions reserve (`drafted` the draft
     /// beside the target), rounded to the stage card's allocation granule as
     /// the census read it, and the room of the matrices the long prompts read
-    /// as MXFP8 under `levers`, where `plan` takes the machine with it
-    /// (`PlanInputs::settle_prompt_fp8`). The seat's checkpoint reserves and
+    /// as 8-bit planes under `levers`, `plan` the seat's count of the experts
+    /// off the cards (`PlanInputs::settle_prompt_twins`). The seat's checkpoint reserves and
     /// its route widening are its own.
     fn route_machine(
         levers: &bloomery_levers::Levers,
@@ -5126,7 +5167,7 @@ mod gate {
         (ub, ctx): (u64, u64),
         experts: Experts,
         (slots, drafted): (u64, bool),
-        plan: impl Fn(&model::placement::Machine) -> Result<(), PlaceError>,
+        plan: impl Fn(&model::placement::Machine) -> Result<u64, PlaceError>,
     ) -> Result<model::placement::Machine, GateError> {
         let mut machine = machine_for_route(
             stage,
@@ -5143,7 +5184,7 @@ mod gate {
         )?;
         let native = bloomery_gpu::NATIVE_FP4;
         let on = (levers.pass_weights(), native, stage.integrated);
-        inputs.settle_prompt_fp8(&mut machine, ub, on, plan)?;
+        inputs.settle_prompt_twins(&mut machine, ub, on, plan)?;
         Ok(machine)
     }
 
@@ -5170,15 +5211,19 @@ mod gate {
         inputs.captures = Some(server_captures());
         let kv_default = crate::qwen38_levers::kv_default_at(&mut inputs, stage, levers)?;
         let experts = experts38(levers)?;
-        let ub = u64::try_from(ubatch_for(ctx)?)?;
+        let at = (u64::try_from(ctx)?, u64::try_from(ubatch_for(ctx)?)?);
+        let plan_levers = PlanLevers::from_levers_with(levers, kv_default)?;
         let mut machine = route_machine(
             levers,
             &inputs,
             stage,
-            (ub, u64::try_from(ctx)?),
+            (at.1, at.0),
             experts,
             (u64::try_from(slots)?, false),
-            |_| Ok(()),
+            |m| {
+                let plan = inputs.plan_with_slots(m, at, &plan_levers, experts, slots);
+                plan.map(|p| p.host.experts)
+            },
         )?;
         if let Some(bytes) = held {
             machine
@@ -5186,13 +5231,7 @@ mod gate {
                 .reserves
                 .push((CHECKPOINTS_RESERVE.to_owned(), bytes));
         }
-        then(inputs.plan_with_slots(
-            &machine,
-            (u64::try_from(ctx)?, ub),
-            &PlanLevers::from_levers_with(levers, kv_default)?,
-            experts,
-            slots,
-        ))
+        then(inputs.plan_with_slots(&machine, at, &plan_levers, experts, slots))
     }
 
     /// The rounds [`room_beside_card`] moves the room by the plan's card share
@@ -6885,7 +6924,7 @@ mod gate {
             let machine =
                 route_machine(levers, &inputs, card, (ub, c), experts, (1, drafted), |m| {
                     let plan = inputs.plan_target(m, (c, ub), &plan_levers, experts, draft, 1);
-                    plan.map(drop)
+                    plan.map(|p| p.host.experts)
                 })?;
             Ok(inputs
                 .plan_target(&machine, (c, ub), &plan_levers, experts, draft, 1)

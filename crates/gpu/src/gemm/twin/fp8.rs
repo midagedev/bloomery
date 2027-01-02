@@ -423,6 +423,8 @@ mod entries {
 mod tests {
     use super::super::encode;
     use super::super::rows::{Iq4Nl, Q2_0, TwinRow};
+    #[cfg(bloomery_nvfp4_mma)]
+    use super::super::tests::TYPES8;
     use super::super::tests::{IQ4_NL_D, stack, subs};
     use super::round::{self, Round};
     use crate::gemm::wide_rows::{Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Q2k, Q3k, Q4k, Q5k, Q6k};
@@ -537,23 +539,25 @@ mod tests {
         use super::Fp8Twin;
         type HostPlanes = fn(&[u32], usize) -> (Vec<u32>, Vec<u32>);
         const N: usize = 36;
-        let types: [(GgmlType, usize, &[usize], Option<HostPlanes>); 15] = [
-            (GgmlType::Q2_K, 84, &[80, 82], Some(planes::<Q2k>)),
-            (GgmlType::Q3_K, 110, &[108], Some(planes::<Q3k>)),
-            (GgmlType::Q4_K, 144, &[0, 2], Some(planes::<Q4k>)),
-            (GgmlType::Q5_K, 176, &[0, 2], Some(planes::<Q5k>)),
-            (GgmlType::Q6_K, 210, &[208], Some(planes::<Q6k>)),
-            (GgmlType::IQ1_S, 50, &[0], None),
-            (GgmlType::IQ1_M, 56, &[54], None),
-            (GgmlType::IQ2_XXS, 66, &[0], Some(planes::<Iq2Xxs>)),
-            (GgmlType::IQ2_XS, 74, &[0], Some(planes::<Iq2Xs>)),
-            (GgmlType::IQ2_S, 82, &[0], Some(planes::<Iq2S>)),
-            (GgmlType::IQ3_XXS, 98, &[0], Some(planes::<Iq3Xxs>)),
-            (GgmlType::IQ3_S, 110, &[0], Some(planes::<Iq3S>)),
-            (GgmlType::IQ4_XS, 136, &[0], None),
-            (GgmlType::Q2_0, 72, &[0, 18, 36, 54], Some(planes::<Q2_0>)),
-            (GgmlType::IQ4_NL, 144, &IQ4_NL_D, Some(planes::<Iq4Nl>)),
-        ];
+        // The host's decoder of a type; the ones that permute bytes with `prmt` have none.
+        let host = |ty: GgmlType| -> Option<HostPlanes> {
+            Some(match ty {
+                GgmlType::Q2_K => planes::<Q2k>,
+                GgmlType::Q3_K => planes::<Q3k>,
+                GgmlType::Q4_K => planes::<Q4k>,
+                GgmlType::Q5_K => planes::<Q5k>,
+                GgmlType::Q6_K => planes::<Q6k>,
+                GgmlType::IQ2_XXS => planes::<Iq2Xxs>,
+                GgmlType::IQ2_XS => planes::<Iq2Xs>,
+                GgmlType::IQ2_S => planes::<Iq2S>,
+                GgmlType::IQ3_XXS => planes::<Iq3Xxs>,
+                GgmlType::IQ3_S => planes::<Iq3S>,
+                GgmlType::Q2_0 => planes::<Q2_0>,
+                GgmlType::IQ4_NL => planes::<Iq4Nl>,
+                GgmlType::IQ1_S | GgmlType::IQ1_M | GgmlType::IQ4_XS => return None,
+                ty => panic!("{ty:?}: a type of the list with no line here"),
+            })
+        };
         let unsigned = |q: &[u32]| -> Vec<u32> {
             q.iter()
                 .map(|&q| {
@@ -565,7 +569,7 @@ mod tests {
         let gpu = crate::Gpu::new()?;
         let stream = gpu.stream();
         let mut twin = Fp8Twin::new(&gpu, &[256 * N])?;
-        for (ty, bb, d_at, host) in types {
+        for (ty, bb, d_at) in TYPES8 {
             assert!(Fp8Twin::takes(ty), "{ty:?}");
             let (words, want) = stack(ty, bb, N, d_at);
             let w = crate::DeviceTensor::upload(stream, &words, 1, words.len())?;
@@ -576,7 +580,7 @@ mod tests {
                 p.e.buf().to_host_vec(stream)?,
             );
             holds(ty, &want, (&q, &e));
-            if let Some(host) = host {
+            if let Some(host) = host(ty) {
                 let (hq, he) = host(&words, N);
                 assert!(he == e, "{ty:?}: the scale bytes");
                 assert!(unsigned(&hq) == unsigned(&q), "{ty:?}: the codes");

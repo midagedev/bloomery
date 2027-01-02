@@ -11,13 +11,13 @@ variant's run takes the ids the base's run wrote with `--ids-out`); a sequence w
 A dump of the CUDA walk (`tools/quality.sh`, `generate_mistral5 --score-docs`) is the same text with a larger top-k and
 `nx=<logit of the next id>` before `top=`.
 
-    logits-kld.py --boot N [--skip S] [--labels LABELS] BASE.dump VARIANT.dump [VARIANT.dump ...]
+    logits-kld.py --boot N [--skip S] [--labels LABELS] [--per-doc] BASE.dump VARIANT.dump [VARIANT.dump ...]
 
 scores against a reference instead: KL(base ‖ variant), the direction llama.cpp's perplexity tool and Basalt's suite
 report, over positions S.. of each sequence, one `quality` line per variant and label: mean KLD, top-1 agreement with
 the base, PPL of both on the given next ids and the ratio, each with a bootstrap over sequences (N resamples, a fixed
 seed) as its standard error, and the base's probability mass on ids its variant's top-k missed (`mass_outside`, where the
-KLD reads low).
+KLD reads low). `--per-doc` adds a line a sequence, `label=doc<index>:<label>`, its standard errors 0.
 
 Per position a dump holds the argmax, the row's log-sum-exp and the top-k (id, logit). One `kld` line prints over every
 position (`bucket=all`), once a position bucket (0-128, 128-512, 512+), and the two again for each label of `--labels`:
@@ -255,12 +255,17 @@ def bootstrap(docs, resamples, rng):
     return std(0), std(1), std(4)
 
 
-def report(base, variant, sums, label_of, resamples):
+def report(base, variant, sums, label_of, resamples, per_doc=False):
     labels = ["all"] + (sorted({label_of[k] for k in sums}) if label_of is not None else [])
     # The long sets' labels are `<domain>-p<prompt length>`: a line per prompt length over the domains too.
     lengths = {label.rsplit("-", 1)[1] for label in labels if "-p" in label}
-    for label in labels + sorted(lengths, key=lambda v: int(v[1:])):
-        docs = [sums[k] for k in sorted(sums) if label == "all" or label_of[k] == label or label_of[k].endswith("-" + label)]
+    groups = [
+        (label, [sums[k] for k in sorted(sums) if label == "all" or label_of[k] == label or label_of[k].endswith("-" + label)])
+        for label in labels + sorted(lengths, key=lambda v: int(v[1:]))
+    ]
+    if per_doc:
+        groups += [(f"doc{k}" + (f":{label_of[k]}" if label_of is not None else ""), [sums[k]]) for k in sorted(sums)]
+    for label, docs in groups:
         kld, top1, ppl_b, ppl_v, ratio = pooled(docs)
         e_kld, e_top1, e_ratio = bootstrap(docs, resamples, random.Random(12345))
         kls = sorted(x for d in docs for x in d[0])
@@ -273,7 +278,7 @@ def report(base, variant, sums, label_of, resamples):
         )
 
 
-def score(base, variants, label_path, resamples, skip):
+def score(base, variants, label_path, resamples, skip, per_doc=False):
     top_b, b = read_dump(base)
     label_of, ranges_of = read_label_file(label_path) if label_path is not None else (None, {})
     for variant in variants:
@@ -281,7 +286,7 @@ def score(base, variants, label_path, resamples, skip):
         if top_b != top_v:
             raise Refused(f"{base} holds top={top_b}, {variant} top={top_v}")
         check_pair(base, b, variant, v, label_of, label_path)
-        report(base, variant, doc_sums(base, variant, b, v, top_b, skip, ranges_of), label_of, resamples)
+        report(base, variant, doc_sums(base, variant, b, v, top_b, skip, ranges_of), label_of, resamples, per_doc)
 
 
 def self_test():
@@ -358,6 +363,17 @@ def self_test():
                         failed.append(f"{name}/{variant}: {key}={got[key]}, expected {want}")
                 if int(got["positions"]) != n:
                     failed.append(f"{name}/{variant}: positions={got['positions']}, expected {n}")
+        # `--per-doc`: a line a sequence behind the groups', over its own positions alone.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            score(b_path, [v_path], os.path.join(d, "labels-plain"), 50, skip, True)
+        lines = [dict(w.split("=", 1) for w in line.split()[1:]) for line in out.getvalue().splitlines()]
+        docs = [line for line in lines if line["label"].startswith("doc")]
+        if [line["label"] for line in docs] != [f"doc{k}:{'a' if k < 3 else 'b'}" for k in range(n_seq)]:
+            failed.append(f"per-doc: {[line['label'] for line in docs]}")
+        kld, _, _, n = expected(var, {k: [] for k in range(1, n_seq)})
+        if abs(float(docs[0]["mean_kld"]) - kld) > 2e-6 or int(docs[0]["positions"]) != n:
+            failed.append(f"per-doc: doc0 mean_kld={docs[0]['mean_kld']}, expected {kld:.6f}")
         # A warm walk's dumps start past 0 (position 4 here, past --skip).
         b_warm, v_warm = os.path.join(d, "base-warm.dump"), os.path.join(d, "var-warm.dump")
         write(b_warm, base, 4)
@@ -379,6 +395,8 @@ def main(argv):
         return self_test()
     label_path = None
     resamples, skip = None, 0
+    per_doc = "--per-doc" in args
+    args = [a for a in args if a != "--per-doc"]
     for flag in ("--boot", "--skip"):
         if flag in args:
             i = args.index(flag)
@@ -394,20 +412,20 @@ def main(argv):
         del args[i : i + 2]
     if (
         len(args) < 2
-        or (resamples is None and (len(args) != 2 or skip))
+        or (resamples is None and (len(args) != 2 or skip or per_doc))
         or any(a.startswith("-") for a in args)
         or (label_path is not None and label_path.startswith("-"))
     ):
         print(
             "usage: logits-kld.py BASE.dump VARIANT.dump [--labels LABELS]\n"
-            "       logits-kld.py --boot N [--skip S] [--labels LABELS] BASE.dump VARIANT.dump...",
+            "       logits-kld.py --boot N [--skip S] [--labels LABELS] [--per-doc] BASE.dump VARIANT.dump...",
             file=sys.stderr,
         )
         return 64
     base, variant = args[0], args[1]
     try:
         if resamples is not None:
-            score(base, args[1:], label_path, resamples, skip)
+            score(base, args[1:], label_path, resamples, skip, per_doc)
             return 0
         top_b, b = read_dump(base)
         top_v, v = read_dump(variant)
