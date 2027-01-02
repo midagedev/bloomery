@@ -467,7 +467,7 @@ pub struct Segment {
 }
 
 impl Segment {
-    /// A segment over `room`. Load-time only.
+    /// A segment over `room`. Load-time, and V4.1's first call.
     pub fn new(ctx: &Arc<CudaContext>, room: DeviceBuffer<u32>) -> Result<Segment, GpuError> {
         Ok(Segment {
             room,
@@ -683,7 +683,7 @@ pub struct BulkLane {
 
 impl BulkLane {
     /// The lane over `source`, whose map has `layers` layers: the staging, the threads and the
-    /// copy stream. Load-time only. Refused by name: sizes of zero, a source with no layer to
+    /// copy stream. Load-time, and V4.1's first call. Refused by name: sizes of zero, a source with no layer to
     /// stream.
     pub fn new(
         ctx: &Arc<CudaContext>,
@@ -763,7 +763,7 @@ impl BulkLane {
 
     /// `stream`, not the one that reads the segments, copies between the calls' room and the host: a
     /// loan's way back waits for what a call left on it ([`BulkHost::give_back`]). Named again, it is
-    /// known already. Load-time only.
+    /// known already. Load-time, and V4.1's first call.
     pub fn beside(&mut self, stream: &Arc<CudaStream>) -> Result<(), GpuError> {
         // One that nobody else holds was a share's that is gone, which drained it at its drop.
         self.beside.retain(|(s, _)| Arc::strong_count(s) > 1);
@@ -1268,7 +1268,7 @@ pub struct Loan {
 impl Loan {
     /// A loan of `bytes` (rounded up to whole pages) of the stacks of `layers`, whose slots
     /// take `part_bytes(layer)`, every one of them backed, mapped now. `None` where the lenders
-    /// hold less past their lower halves. Load-time only: a page is one mapping call. Refused by
+    /// hold less past their lower halves. Load-time, and V4.1's first call: a page is one mapping call. Refused by
     /// name as [`Loan::up_to`].
     pub fn new<'a>(
         stream: &CudaStream,
@@ -1568,7 +1568,7 @@ pub enum LoanStep {
 }
 
 impl BulkHost {
-    /// The lane and the loan as one. Load-time only.
+    /// The lane and the loan as one. Load-time, and V4.1's first call.
     pub fn new(ctx: &Arc<CudaContext>, lane: BulkLane, loan: Loan) -> Result<BulkHost, GpuError> {
         Ok(BulkHost {
             lane,
