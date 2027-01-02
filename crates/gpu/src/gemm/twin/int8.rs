@@ -141,7 +141,7 @@ pub(crate) struct Int8Planes<'a> {
 }
 
 #[cfg(not(bloomery_nvfp4_mma))]
-const NATIVE: &str = "a build with the native tensor-core products";
+pub(super) const NATIVE: &str = "a build with the native tensor-core products";
 
 impl Int8Twin {
     /// A slot of each of `slots`, the values and the scales it has room for. Load-time only. Refused by name: a build

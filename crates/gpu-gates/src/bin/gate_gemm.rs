@@ -4242,6 +4242,7 @@ mod gate {
                     || q4k_gate_up_arm(gpu, arm)?
                     || twin_arms(gpu, arm)?
                     || int8_arms(gpu, arm)?
+                    || int8_tile_arms(gpu, arm)?
                     || gate_up_pair_arm(gpu, arm)?
                     || down_pair_arm(gpu, arm)?
                     || kq_dense_arm(gpu, arm)?
@@ -4983,6 +4984,122 @@ mod gate {
                     if let Some(fault) = gpu.take_fault()? {
                         return Err(format!("{op}: a launch raised {fault:?}").into());
                     }
+                }
+            }
+            Ok(ran)
+        }
+
+        /// The int8 tile alone at the shapes of a Flash-Next prompt: the attention's query (`q`), a delta layer's gate
+        /// (`gate`) and its projections in one (`qkv`, its store BF16), either's output (`out`), and a hyper-connection's
+        /// down with its inject's rows in eight parts (`down`), each over 4,096 columns and over 2,048. Before a width is
+        /// timed, 64 rows by 64 columns of every part, the last ones among them, are held to the product's rule bit for bit,
+        /// and a product that is not finite or mostly zero, which would hold the tile to nothing, ends the run too. Every
+        /// cell at small shapes is `gate-gpu-lib`'s. `--bench-arm int8tile` runs the five, `int8tile_<shape>` one.
+        fn int8_tile_arms(gpu: &bloomery_gpu::Gpu, arm: &str) -> Result<bool, GateError> {
+            use bloomery_gpu::gemm::{
+                GemmAct32, GemmWeight, Int8Arm, MmaForm, ProductOut, TWIN_SLOTS,
+            };
+            use bloomery_gpu_gates::rounding::bf16_round;
+            #[derive(Clone, Copy)]
+            enum Cells {
+                F32,
+                Bf16,
+                Parts(usize),
+            }
+            const COLS: usize = 4096;
+            const SIDE: usize = 64;
+            const CASES: [(&str, (usize, usize), Cells); 5] = [
+                ("q", (12288, 2560), Cells::F32),
+                ("gate", (6144, 2560), Cells::F32),
+                ("qkv", (10240, 2560), Cells::Bf16),
+                ("out", (2560, 6144), Cells::F32),
+                ("down", (324, 10240), Cells::Parts(8)),
+            ];
+            let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+            let ggml = super::GgmlType::Q6_K;
+            let ty = GemmWeight::from_ggml(ggml)?;
+            let mut ran = false;
+            for (word, (rows, k), cells) in CASES {
+                if arm != "int8tile" && arm != format!("int8tile_{word}") {
+                    continue;
+                }
+                ran = true;
+                let op = format!("int8tile_{word}");
+                let mut int8 = Int8Arm::new(gpu, (rows, k))?;
+                for at in 0..TWIN_SLOTS {
+                    let blocks = super::synthetic(ty, rows * k / 256, 0x1d8e + at as u64);
+                    let words = k / 256 * ty.block_bytes() / 4;
+                    let v = super::bytes_to_words(&blocks);
+                    let w = DeviceTensor::<u32>::upload(stream, &v, rows, words)?;
+                    int8.write(gpu, at, (ggml, &w))?;
+                }
+                let xs = DeviceBuffer::<f32>::from_host(stream, &fill_pattern_f32(COLS * k))?;
+                let mut act = GemmAct32::new(stream, COLS, k)?.with_form(stream, MmaForm::Int8)?;
+                int8.columns(stream, (&xs, COLS), &mut act, sink)?;
+                let host = int8.host(stream, 0, (&xs, COLS, &act))?;
+                let parts = if let Cells::Parts(n) = cells { n } else { 1 };
+                let wide = matches!(cells, Cells::Bf16);
+                let n = parts * COLS * rows;
+                let mut y = DeviceBuffer::<f32>::zeroed(stream, if wide { 1 } else { n })?;
+                let mut h = DeviceBuffer::<u16>::zeroed(stream, if wide { n } else { 1 })?;
+                let product = |at: usize,
+                               cols: usize,
+                               y: &mut DeviceBuffer<f32>,
+                               h: &mut DeviceBuffer<u16>| {
+                    let x = (&xs, cols, &act);
+                    match cells {
+                        Cells::F32 => int8.gemm(stream, at, x, y),
+                        Cells::Bf16 => int8.gemm(stream, at, x, ProductOut::Bf16(h)),
+                        Cells::Parts(n) => int8.gemm_parts(stream, at, x, n, y),
+                    }
+                };
+                for cols in [COLS, COLS / 2] {
+                    product(0, cols, &mut y, &mut h)?;
+                    let got: Vec<f32> = if wide {
+                        let h = h.to_host_vec(stream)?.into_iter();
+                        h.map(|v| f32::from_bits(u32::from(v) << 16)).collect()
+                    } else {
+                        y.to_host_vec(stream)?
+                    };
+                    let got = &got[..parts * cols * rows];
+                    // The `i`-th of `SIDE` of `n` lines, the first and the last among them.
+                    let line = |i: usize, n: usize| i * (n - 1) / (SIDE - 1);
+                    let mut off = 0usize;
+                    for i in 0..parts * SIDE * SIDE {
+                        let (p, c, r) = (
+                            i / (SIDE * SIDE),
+                            line(i / SIDE % SIDE, cols),
+                            line(i % SIDE, rows),
+                        );
+                        let rule = host.part(r, c, (p, parts));
+                        let want = if wide { bf16_round(rule) } else { rule };
+                        off +=
+                            usize::from(got[(p * cols + c) * rows + r].to_bits() != want.to_bits());
+                    }
+                    let finite = got.iter().all(|v| v.is_finite());
+                    let zeros = got.iter().filter(|v| **v == 0.0).count();
+                    if off > 0 || !finite || zeros > got.len() / 2 {
+                        return Err(format!(
+                            "{op}: {cols} columns: {off} of {} cells are not the rule's, {zeros} zeros of {}, all finite \
+                             {finite}",
+                            parts * SIDE * SIDE,
+                            got.len()
+                        )
+                        .into());
+                    }
+                    let mut turn = 0usize;
+                    let us = burst(stream, &mut |_| {
+                        turn += 1;
+                        product(turn % TWIN_SLOTS, cols, &mut y, &mut h)
+                    })?;
+                    let tmac = (cols * rows * k) as f64 / us.1 / 1e6;
+                    println!(
+                        "bench op={op} rows={rows} k={k} cols={cols} parts={parts} us_min={:.1} us_mean={:.1} us_max={:.1} tmac_s={tmac:.1}",
+                        us.0, us.1, us.2
+                    );
+                }
+                if let Some(fault) = gpu.take_fault()? {
+                    return Err(format!("{op}: a launch raised {fault:?}").into());
                 }
             }
             Ok(ran)
