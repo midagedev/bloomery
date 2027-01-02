@@ -853,6 +853,11 @@ impl Slots for DisjointSlice<'_, u16> {
 /// a time: value by value ([`Slots`]), or as the int8 form of the chunk's runs
 /// (`int8::Runs`).
 pub(crate) trait NormOut {
+    /// Values of a stream a thread has at most, which the launcher holds every
+    /// stream to: from [`NORM_CHUNK`] down the entry carries no second walk and
+    /// no register for a value past them.
+    const MOST: usize = usize::MAX;
+
     /// Takes `v`, value `i` of `m · 4 · hidden`, the `j`-th of the chunk.
     ///
     /// # Safety
@@ -926,7 +931,7 @@ pub(crate) unsafe fn norm_stream<R: Slots, X: NormOut>(
     // A stream of one chunk a thread keeps its values in `xv` across the
     // sum, and loads its gains into `yv` before it, instead of reading both
     // back after the sum.
-    let one = hid <= NORM_CHUNK * NORM_THREADS;
+    let one = X::MOST <= NORM_CHUNK || hid <= NORM_CHUNK * NORM_THREADS;
     let (mut xv, mut yv) = ([0.0f32; NORM_CHUNK], [0.0f32; NORM_CHUNK]);
     let mut acc = 0.0f32;
     let mut i0 = tid;
@@ -934,7 +939,7 @@ pub(crate) unsafe fn norm_stream<R: Slots, X: NormOut>(
         for j in 0..NORM_CHUNK {
             thread::__unroll_config::<0>();
             let i = i0 + j * NORM_THREADS;
-            if i < hid {
+            if j < X::MOST && i < hid {
                 // SAFETY: base + i < m * 4 * hidden values of res, this
                 // thread's own value (# Safety).
                 xv[j] = unsafe { res.load(base + i) };
@@ -948,7 +953,7 @@ pub(crate) unsafe fn norm_stream<R: Slots, X: NormOut>(
         for j in 0..NORM_CHUNK {
             thread::__unroll_config::<0>();
             let i = i0 + j * NORM_THREADS;
-            if i < hid {
+            if j < X::MOST && i < hid {
                 let x = if combine == 1 {
                     f32::mul_add(w, yv[j], xv[j])
                 } else if init == 1 {
@@ -967,13 +972,16 @@ pub(crate) unsafe fn norm_stream<R: Slots, X: NormOut>(
                 acc = f32::mul_add(x, x, acc);
             }
         }
+        if X::MOST <= NORM_CHUNK {
+            break;
+        }
         i0 += NORM_CHUNK * NORM_THREADS;
     }
     if one {
         for j in 0..NORM_CHUNK {
             thread::__unroll_config::<0>();
             let i = tid + j * NORM_THREADS;
-            if i < hid {
+            if j < X::MOST && i < hid {
                 // SAFETY: s * hidden + i < 4 * hidden <= gamma.len().
                 yv[j] = unsafe { *gamma.get_unchecked(s * hid + i) };
             }
@@ -997,7 +1005,7 @@ pub(crate) unsafe fn norm_stream<R: Slots, X: NormOut>(
             for j in 0..NORM_CHUNK {
                 thread::__unroll_config::<0>();
                 let i = i0 + j * NORM_THREADS;
-                if i < hid {
+                if j < X::MOST && i < hid {
                     // SAFETY: base + i < m * 4 * hidden values of res, this
                     // thread's own value, which it wrote or read in the
                     // first pass (# Safety).
@@ -1010,7 +1018,7 @@ pub(crate) unsafe fn norm_stream<R: Slots, X: NormOut>(
         for j in 0..NORM_CHUNK {
             thread::__unroll_config::<0>();
             let i = i0 + j * NORM_THREADS;
-            if i < hid {
+            if j < X::MOST && i < hid {
                 // SAFETY: base + i < m * 4 * hidden values of xn, this
                 // thread's own value (# Safety).
                 unsafe { xn.put(j, base + i, (xv[j] * r) * yv[j]) };
@@ -1019,6 +1027,9 @@ pub(crate) unsafe fn norm_stream<R: Slots, X: NormOut>(
         // SAFETY: `hidden` is a multiple of NORM_THREADS, so every thread of
         // the block ends the same chunk here.
         unsafe { xn.close((c, s, hid), i0 - tid, tid) };
+        if X::MOST <= NORM_CHUNK {
+            break;
+        }
         i0 += NORM_CHUNK * NORM_THREADS;
     }
     r

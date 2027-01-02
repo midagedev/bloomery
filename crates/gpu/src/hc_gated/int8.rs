@@ -39,6 +39,10 @@ pub struct Int8Down<'a> {
     planes: Int8Planes<'a>,
 }
 
+/// Runs of a stream the int8 norm takes at most, one value of each a thread: Flash-Next's 2,560 values. The registers of the
+/// six more a chunk has room for leave two of its blocks on a core where three stand.
+const MOST: usize = 10;
+
 /// Products the int8 down cuts its rows' values into: the BF16 down's ([`down_parts`]), of whole runs, or one. They fix the
 /// down's bits, a function of the row alone.
 #[must_use]
@@ -75,6 +79,16 @@ impl<'a> Int8Down<'a> {
                     "int8 planes of {:?} (rows, values) for a down and inject of {rows} rows of {wide} values in \
                      streams of whole runs of {RUN}",
                     self.planes.dims()
+                ),
+            ));
+        }
+        if geo.d() > MOST * RUN {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "a stream of {} values: the int8 norm takes {} at most",
+                    geo.d(),
+                    MOST * RUN
                 ),
             ));
         }
@@ -190,7 +204,7 @@ mod native {
         NORM_CHUNK, NORM_THREADS, NORM_WARPS, NormOut, Normed, SITE, STAGE_FLOATS, STAGES,
         norm_wide, up_mma_mix_body,
     };
-    use super::{Int8Down, Kernels, NormRule, RUN, STREAMS, UpOf, scales};
+    use super::{Int8Down, Kernels, MOST, NormRule, RUN, STREAMS, UpOf, scales};
     use crate::fault::FaultSink;
     use crate::gemm::twin::int8::RUNS;
     use crate::gemm::twin::int8::columns::{ColumnPlanes, RUNS_SHARED, put_runs};
@@ -214,6 +228,8 @@ mod native {
     }
 
     impl NormOut for Runs {
+        const MOST: usize = MOST;
+
         #[inline(always)]
         unsafe fn put(&mut self, j: usize, _: usize, v: f32) {
             self.v[j] = v;
@@ -225,7 +241,7 @@ mod native {
             let live = ((hid - at) / RUN).min(RUNS);
             // SAFETY: the block's threads end one chunk of stream `s` of column `c` together, and that stream's runs are
             // this block's alone; `sh` is its own allocation.
-            if unsafe { put_runs(self.planes, (c, b, live), &self.v, tid, self.sh) } {
+            if unsafe { put_runs::<MOST>(self.planes, (c, b, live), &self.v, tid, self.sh) } {
                 self.fault.raise(SITE);
             }
         }

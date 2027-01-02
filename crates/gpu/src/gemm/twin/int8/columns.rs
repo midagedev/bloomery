@@ -1,7 +1,7 @@
 //! The launch that writes a unit's f32 rows as the int8 columns a product reads, and what a launch that has a column's
 //! values in its registers writes of them itself ([`put_runs`]).
 
-use super::turn::{RUNS, fold, turn};
+use super::turn::{HALF, RUNS, fold, turn};
 use super::{RUN, SIDE, col_scale_at, round};
 use crate::GpuError;
 use crate::fault::{FaultSink, FaultSite, quad_finite};
@@ -69,14 +69,14 @@ pub(crate) struct ColumnPlanes {
 /// closed is not finite: that run's scale is NaN.
 ///
 /// # Safety
-/// The 256 threads `tid` of a block call converged with the same `c`, `b` and `live <= RUNS`. `o` has room for the runs, and
+/// The 256 threads `tid` of a block call converged with the same `c`, `b` and `live <= MOST <= RUNS`. `o` has room for the runs, and
 /// no other block writes them; `sh` is the block's aligned [`RUNS_SHARED`] f32s, which nothing else uses meanwhile.
 #[inline(always)]
 #[allow(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(crate) unsafe fn put_runs(
+pub(crate) unsafe fn put_runs<const MOST: usize>(
     o: ColumnPlanes,
     (c, b, live): (usize, usize, usize),
     v: &[f32; RUNS],
@@ -86,28 +86,41 @@ pub(crate) unsafe fn put_runs(
     const SQUARES: usize = RUNS * WARPS;
     const INVERSES: usize = 2 * RUNS * WARPS;
     let (wp, lane) = (tid / 32, tid % 32);
-    let (mut tops, mut squares) = ([0.0f32; RUNS], [0.0f32; RUNS]);
-    for i in 0..RUNS {
+    // Eight runs of one kind at a time: what a thread holds here is what bounds the blocks on a core ([`HALF`]).
+    for g in 0..RUNS / HALF {
         thread::__unroll_config::<0>();
-        if i < live {
-            let x = v[i];
-            // `max` drops a NaN.
-            tops[i] = if x.is_finite() {
-                x.abs()
-            } else {
-                f32::INFINITY
-            };
-            squares[i] = x * x;
+        let mut tops = [0.0f32; HALF];
+        for i in 0..HALF {
+            thread::__unroll_config::<0>();
+            if g * HALF + i < MOST && g * HALF + i < live {
+                let x = v[g * HALF + i];
+                // `max` drops a NaN.
+                tops[i] = if x.is_finite() {
+                    x.abs()
+                } else {
+                    f32::INFINITY
+                };
+            }
+        }
+        let top = fold::<false>(&mut tops, lane);
+        if lane < 2 * HALF && lane.is_multiple_of(2) {
+            // SAFETY: run `g·HALF + lane / 2`'s word of this warp, inside the block's shared words, this lane's alone.
+            unsafe { *sh.add((g * HALF + lane / 2) * WARPS + wp) = top };
         }
     }
-    let top = fold::<false>(&mut tops, lane);
-    let square = fold::<true>(&mut squares, lane);
-    if lane.is_multiple_of(2) {
-        let at = lane / 2 * WARPS + wp;
-        // SAFETY: run `lane / 2`'s word of this warp, inside the block's shared words, this lane's alone.
-        unsafe {
-            *sh.add(at) = top;
-            *sh.add(SQUARES + at) = square;
+    for g in 0..RUNS / HALF {
+        thread::__unroll_config::<0>();
+        let mut squares = [0.0f32; HALF];
+        for i in 0..HALF {
+            thread::__unroll_config::<0>();
+            if g * HALF + i < MOST && g * HALF + i < live {
+                squares[i] = v[g * HALF + i] * v[g * HALF + i];
+            }
+        }
+        let square = fold::<true>(&mut squares, lane);
+        if lane < 2 * HALF && lane.is_multiple_of(2) {
+            // SAFETY: as above, in the words of the sums.
+            unsafe { *sh.add(SQUARES + (g * HALF + lane / 2) * WARPS + wp) = square };
         }
     }
     thread::sync_threads();
@@ -139,7 +152,7 @@ pub(crate) unsafe fn put_runs(
     thread::sync_threads();
     for g in 0..RUNS / 4 {
         thread::__unroll_config::<0>();
-        if 4 * g < live {
+        if 4 * g < MOST && 4 * g < live {
             // SAFETY: four inverses of the block's sixteen, aligned, published by the barrier; those past `live` are
             // multiplied into codes that are not stored.
             let inv = unsafe { (*sh.add(INVERSES + 4 * g).cast::<F32x4>()).0 };

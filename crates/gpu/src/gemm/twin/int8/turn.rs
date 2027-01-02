@@ -1,16 +1,19 @@
-//! What a warp does with [`RUNS`] runs of values it holds side by side, value `l` of each in lane `l`: each run's
-//! largest value or sum, a run a pair of lanes, and the codes of four runs turned into the words of each. It names
+//! What a warp does with the runs of values it holds side by side, value `l` of each in lane `l`: the largest value or the
+//! sum of each of [`HALF`] runs, a run a pair of lanes of either half of the warp, and the codes of four runs turned into the words of each. It names
 //! nothing but `cuda_device`, so `crates/warp-sim` runs this file without a card.
 
 use cuda_device::{thread, warp};
 
 /// Runs a warp holds at once.
 pub(crate) const RUNS: usize = 16;
+/// Runs [`fold`] takes at once: with all sixteen, their largest values beside their sums, a thread of the norm held 121
+/// registers, and two blocks stood on a core where the BF16 norm has three.
+pub(crate) const HALF: usize = RUNS / 2;
 
 /// One halving of [`fold`]: the warp's lanes pair up `2H` apart, one of a pair keeps the first `H` runs it holds and the
 /// other the second, each with what its partner held of them.
 #[inline(always)]
-fn halve<const H: usize, const SUM: bool>(v: &mut [f32; RUNS], lane: usize) {
+fn halve<const H: usize, const SUM: bool>(v: &mut [f32; HALF], lane: usize) {
     let second = lane & (2 * H) != 0;
     for i in 0..H {
         thread::__unroll_config::<0>();
@@ -24,11 +27,15 @@ fn halve<const H: usize, const SUM: bool>(v: &mut [f32; RUNS], lane: usize) {
     }
 }
 
-/// Over the warp, the largest of run `lane / 2`'s values, or `SUM` their sum: sixteen shuffles for the sixteen runs, where
-/// one after another they take five each. `v` is spent.
+/// Over the warp, the largest of run `lane / 2 % 8`'s values, or `SUM` their sum: sixteen shuffles for the eight runs,
+/// where one after another they take five each. `v` is spent.
 #[inline(always)]
-pub(crate) fn fold<const SUM: bool>(v: &mut [f32; RUNS], lane: usize) -> f32 {
-    halve::<8, SUM>(v, lane);
+pub(crate) fn fold<const SUM: bool>(v: &mut [f32; HALF], lane: usize) -> f32 {
+    for i in 0..HALF {
+        thread::__unroll_config::<0>();
+        let got = warp::shuffle_xor_f32(v[i], 16);
+        v[i] = if SUM { v[i] + got } else { v[i].max(got) };
+    }
     halve::<4, SUM>(v, lane);
     halve::<2, SUM>(v, lane);
     halve::<1, SUM>(v, lane);

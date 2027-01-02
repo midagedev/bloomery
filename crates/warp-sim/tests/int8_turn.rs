@@ -9,7 +9,7 @@ extern crate warp_sim as cuda_device;
 #[path = "../../gpu/src/gemm/twin/int8/turn.rs"]
 mod turn;
 
-use turn::{RUNS, fold, turn};
+use turn::{HALF, RUNS, fold, turn};
 use warp_sim::{LANES, Output, SCHEDULES, warp};
 
 /// Value `l` of run `r`, small integers whose sums are exact in any order, negative ones among them.
@@ -17,15 +17,19 @@ fn value(r: usize, l: usize) -> f32 {
     ((r * 37 + l * 101 + r * l * 7) % 251) as f32 - 125.0
 }
 
-/// Each run's largest value and its sum are what its 32 lanes hold, in both lanes `2r` and `2r + 1`. Mutants: a halving by
+/// Each run's largest value and its sum are what its 32 lanes hold, in lanes `2r` and `2r + 1` of either half of the warp,
+/// for each eight of the [`RUNS`]. Mutants: a halving by
 /// `H` lanes in place of `2H`; the half a lane gives kept; the last shuffle left out.
 #[test]
-fn a_warp_folds_sixteen_runs_at_once() {
-    for schedule in SCHEDULES {
+fn a_warp_folds_eight_runs_at_once() {
+    for (schedule, first) in SCHEDULES
+        .into_iter()
+        .flat_map(|s| [(s, 0), (s, RUNS - HALF)])
+    {
         let out = Output::new(2 * LANES, f32::NAN);
         let ran = warp_sim::run(schedule, &mut [], |_| {
             let lane = warp::lane_id() as usize;
-            let held: [f32; RUNS] = std::array::from_fn(|r| value(r, lane));
+            let held: [f32; HALF] = std::array::from_fn(|r| value(first + r, lane));
             let top = fold::<false>(&mut held.clone(), lane);
             let sum = fold::<true>(&mut held.clone(), lane);
             // SAFETY: two entries a lane, its own.
@@ -37,7 +41,7 @@ fn a_warp_folds_sixteen_runs_at_once() {
         assert_eq!(ran, Ok(()), "{schedule:?}");
         let out = out.into_vec();
         for lane in 0..LANES {
-            let run = (0..LANES).map(|l| value(lane / 2, l));
+            let run = (0..LANES).map(|l| value(first + lane / 2 % HALF, l));
             let top = run.clone().fold(f32::NEG_INFINITY, f32::max);
             assert_eq!(out[lane], top, "lane {lane}, {schedule:?}");
             assert_eq!(
