@@ -1,9 +1,8 @@
-//! The elastic expert tenant's arithmetic, pure: how many withdrawn slots a
-//! layer may fill from the card's free bytes, and whether a fill may run at
-//! this boundary. The residency machine (`bloomery_gpu::host::swap`) gives
+//! The elastic expert tenant's arithmetic, pure: the bytes a fill may take of
+//! the card's free ones, and whether a fill may run at this boundary. The residency machine (`bloomery_gpu::host::swap`) gives
 //! slots back when a later allocation does not fit and fills them again when
-//! the card has room; this module decides the counts, nothing here touches a
-//! device.
+//! the card has room, and counts the slots that fit in the bytes this module
+//! offers. Nothing here touches a device.
 //!
 //! A quantum is one slot on every layer the machine holds stacks of: the
 //! smallest give-back, and the unit a fill is counted in. A fill never takes

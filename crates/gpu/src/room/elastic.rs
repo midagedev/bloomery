@@ -266,10 +266,14 @@ pub struct FilledBytes {
     pub layers: usize,
 }
 
-/// Why a settle held when the free bytes above the margin hold no quantum past the keep, or not
-/// the pages one more slot on every layer takes: the common case of a card that is full enough,
-/// which a quiet boundary does not print.
+/// Why a settle held when the free bytes above the margin hold no quantum past the keep: the
+/// common case of a card that is full enough, which a quiet boundary does not print.
 pub const HELD_NO_QUANTUM: &str = "the free bytes above the margin hold no quantum past the keep";
+
+/// Why a settle held when the bytes past the keep were offered and the machine filled nothing: the
+/// pages of one more slot on every layer take more.
+pub const HELD_NO_PAGES: &str =
+    "the free bytes past the keep do not hold the pages of a slot on every layer";
 
 /// Why a settle held when some layer has no slot left to restore.
 const HELD_NONE_WITHDRAWN: &str = "some layer holds no withdrawn slot";
@@ -518,7 +522,7 @@ pub fn settle_to_margin<B: ElasticBody>(
     match body.fill_expert_bytes(room) {
         Ok(filled) if filled.slots == 0 => report(Elastic::Held {
             site,
-            why: HELD_NO_QUANTUM.to_owned(),
+            why: HELD_NO_PAGES.to_owned(),
         }),
         Ok(filled) => {
             body.elastic_stats().filled(filled.bytes);
@@ -885,7 +889,7 @@ mod tests {
         let (b, seen) = run([304_087_040, 331_350_016], 10);
         assert!(matches!(
             seen.as_slice(),
-            [Elastic::Held { why, .. }] if why == HELD_NO_QUANTUM
+            [Elastic::Held { why, .. }] if why == HELD_NO_PAGES
         ));
         assert_eq!((b.stats.fills, b.stats.fill_bytes), (0, 0));
 

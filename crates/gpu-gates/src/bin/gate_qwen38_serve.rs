@@ -3847,14 +3847,18 @@ mod gate {
         let mut room_cap = None::<u64>;
         // A plan fills its card to the margin by design, so a card whose quantum (one slot on
         // every layer) is larger than the plan's slack above the margin never fills: a fill
-        // needs three quanta above it ([`FILL_KEEP_QUANTA`] kept, one filled). The clause's
+        // needs the pages of a slot on every layer past [`FILL_KEEP_QUANTA`] quanta. The clause's
         // premise is that room, so a server that held for it is run again on a plan of
         // `FILL_KEEP_QUANTA + 1` quanta fewer card experts: the spread takes experts from the
         // layer with the most, so that many quanta is that many slots on every layer, and their
-        // stack bytes are the three quanta the fill needs, from the plan's own count.
+        // stack bytes are room for the keep and a fill, from the plan's own count.
         if fill.is_none()
-            && record_line(&dir.join(fill_dir).join("server.err"), "elastic held")?
-                .is_some_and(|l| l.contains("no quantum past the keep"))
+            && record_line(&dir.join(fill_dir).join("server.err"), "elastic held")?.is_some_and(
+                |l| {
+                    l.contains(bloomery_gpu::HELD_NO_QUANTUM)
+                        || l.contains(bloomery_gpu::HELD_NO_PAGES)
+                },
+            )
         {
             let layers = {
                 let path = ref_model_path()?;
