@@ -165,7 +165,7 @@ impl<'a> Open38<'a> {
             self.kv_host,
         )?;
         let on = (Some(read), bloomery_gpu::NATIVE_FP4, self.card.integrated);
-        inputs.settle_prompt_twins(&mut machine, ub, on, |_| Ok(()))?;
+        inputs.settle_prompt_twins(&mut machine, ub, on, |_| Ok(0))?;
         let (machine, ()) = widen_card_route(
             machine,
             ub,

@@ -2,10 +2,11 @@
 #   GSQ-RCO IQ3_XXS, RTX 5090. Arms: file, int8, and fp8 beside them; greedy, the serving defaults otherwise.
 # Basis [measured]: first token of fp8 against file at 9,535 / 38,987 / 129,776 ids: 1.45..1.54 s of 1.63, 5.00..5.08 of 5.81..5.85, 16.56..16.70 of 19.28..19.40
 #   (two runs an arm, one sitting). Every launch the two words replace is 1,338 ms of the file's 39k prompt [nsys]. The products alone at 4,096 rows, int8 against
-#   fp8 (gate_gemm --bench-arm int8w, docs/cards/twin-int8w.card): 444 us of 471 (10,240 x 2,560) and 248 of 323 (2,560 x 6,144).
+#   fp8 (gate_gemm --bench-arm int8, docs/cards/twin-int8w.card): 444 us of 471 (10,240 x 2,560) and 248 of 323 (2,560 x 6,144).
 # Decomposition at 39k [derived]: int8's products take 40..70 ms less than fp8's; its gate projection runs the norm as a launch of its own, where fp8's tile
 #   finishes it in its store, about 30 ms more; the writes and the rows' forms are level. So int8 is 0..50 ms under fp8: 4.90..5.06 s, and at 9.5k 1.42..1.50, at
 #   130k 16.2..16.7.
+# The planes take 105 MB of the card's experts, about 55 of some 13,100 [derived]: 0.4 % of them, so decode, the same requests' tok/s, moves under 0.5 % [derived]. Read it beside the term.
 # Resources, a walk of 16,384 rows: the card's SMs are the bound of a bulk walk here; the lane's copies (PCIe) run under them, the host and NVMe only stage.
 kind: ab
 question: what does int8 take off a 39,000-id prompt's first token against the file's values?
@@ -16,6 +17,7 @@ rounds: 2
 sd: 0.6 % AGENTS.md's ruler, the default; the two runs an arm of the fp8 sitting lay within 1.6 %
 condition: the lease held with this card, no other compute process on the card; every request prints its prompt_n and cache_n 0; each arm's load line says its own
   pass_weights and the same walk_rows; the int8 arm prints a stat int8 line behind each prompt of 128 ids or more, and no fault
-decide-in: with its KL divergence from the BF16 reading at or under 1.5 times the file's (0.0075), PassWeights::UNSET_QWEN38 becomes Int8
+decide-in: int8 stays PassWeights::UNSET_QWEN38 (its KL divergence from the BF16 reading is 1.18 times the file's, inside the 1.5 asked), and
+  docs/serving.md's table takes the three times
 decide-below: check that both arms walked the whole prompt before quoting more than fp8's gain
 decide-above: an nsys trace of the int8 arm: int8_twin_gemm over 450 us at 10,240 x 2,560 or int8_columns over 70 us at 6,144 is the term that grew, else the norm's own launch

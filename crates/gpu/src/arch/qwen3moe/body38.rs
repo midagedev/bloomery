@@ -2921,7 +2921,7 @@ impl Body38 {
         Ok(body)
     }
 
-    /// What the prompts' units of 128 rows or more read of a low-bit dense matrix, its MXFP8
+    /// What the prompts' units of 128 rows or more read of a low-bit dense matrix, its MXFP8 or int8
     /// rounding or the file's values, and why an unset `BLOOMERY_PASS_WEIGHTS` is the latter here.
     #[must_use]
     pub fn pass_weights(&self) -> (PassWeights, Option<&'static str>) {
@@ -5888,7 +5888,10 @@ impl Body38 {
     ///   positions, however few ids it feeds: a ubatch row's bits are a
     ///   function of its own inputs whatever ubatch holds it, a pass row's
     ///   are a step's, and the two arms round differently, so a resumed call
-    ///   run as passes would answer other bits than the prompt sent whole;
+    ///   run as passes would answer other bits than the prompt sent whole.
+    ///   On a load that reads 8-bit planes ([`Body38::pass_weights`]) a
+    ///   ubatch's row also depends on whether the ubatch has the 128 rows
+    ///   that read them, so a resumed call of fewer can still differ there;
     /// - after a step's, a pass's or a verify's row — a request that
     ///   continues an answer — at its length: a continuation of fewer than
     ///   [`Prompt38::GEMM_FROM`] ids runs as passes, a step's bits, so it
@@ -6493,7 +6496,8 @@ impl GpuModel<Body38> {
     /// when it continues a sequence, every [`CHECKPOINT_EVERY`] positions
     /// inside it, its end), the units cut there, each on the path the whole
     /// call resolved to: a ubatch walk leaves the same bits cut there or not,
-    /// as a pass and a step do. The argmax after the last id.
+    /// as a pass and a step do, but for units under 128 rows of a load that reads
+    /// 8-bit planes ([`Body38::resolve_call`]). The argmax after the last id.
     fn feed_marked(
         &mut self,
         tokens: &[u32],
@@ -6595,7 +6599,9 @@ impl GpuModel<Body38> {
     /// Without the fold the mark cuts the call there as any mark does, and the last
     /// id is a ubatch of its own that keeps its last delta chunk out of the
     /// lanes as the fold does: the same bits, each row's a function of its
-    /// own inputs whatever ubatch holds it, and the same state after it.
+    /// own inputs whatever ubatch holds it, and the same state after it. On a
+    /// load that reads 8-bit planes ([`Body38::resolve_call`]) that one-row ubatch
+    /// reads the file's values, and the call before it is a row shorter.
     fn feed38(
         &mut self,
         tokens: &[u32],

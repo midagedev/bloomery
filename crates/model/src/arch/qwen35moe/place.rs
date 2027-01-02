@@ -340,7 +340,7 @@ pub enum PlaceError {
         u: u64,
         want: u64,
     },
-    /// The stage card's reserve for the matrices long prompts read as MXFP8
+    /// The stage card's reserve for the matrices long prompts read as 8-bit planes
     /// ([`prompt_twin_reserve`]) is not the one a load of ubatches of up to `u`
     /// positions holds ([`PlanInputs::prompt_twin_held`]).
     #[error(
@@ -887,8 +887,7 @@ impl PlanInputs {
             return Vec::new();
         };
         let slots = prompt_twin_roles(word).iter().map(|role| {
-            let of = (0..self.model.layers)
-                .flat_map(|l| role.names.iter().map(move |name| (l, name(l))));
+            let of = (0..self.model.layers).flat_map(|l| role.iter().map(move |name| (l, name(l))));
             of.filter_map(|(l, name)| {
                 let (ty, k, rows) = find(&name).or_else(|| merged(l, &name))?;
                 (form.takes(ty)).then_some(PromptTwin { name, rows, k })
@@ -900,7 +899,8 @@ impl PlanInputs {
 
     /// The card bytes a load of ubatches of up to `u` positions holds on `card`
     /// for the matrices its long prompts read as 8-bit planes under `word`: the slots of
-    /// [`PlanInputs::prompt_twin_slots`], each as large as its largest matrix, and
+    /// [`PlanInputs::prompt_twin_slots`], each as large as its largest matrix, what the
+    /// form holds once beside them ([`TwinForm::once_bytes`]), and
     /// the same form of the rows they multiply, one a row width, where `card` does not
     /// reserve it already: [`ACT_FORMS_RESERVE`] is of the MXFP8 one. 0
     /// where no unit is long enough to read one, and for a file with none.
@@ -910,9 +910,13 @@ impl PlanInputs {
             return 0;
         };
         let slots = self.prompt_twin_slots(word);
+        if slots.is_empty() {
+            return 0;
+        }
         let planes = (slots.iter())
             .map(|slot| form.slot_bytes(slot.iter().map(|m| (m.rows, m.k))))
-            .sum::<u64>();
+            .sum::<u64>()
+            + form.once_bytes();
         let held = form == TwinForm::Mxfp8 && !reserve_rows(card, ACT_FORMS_RESERVE).is_empty();
         if held {
             return planes;
@@ -928,9 +932,9 @@ impl PlanInputs {
     }
 
     /// What a load of ubatches of up to `u` positions whose stage card is `card` lacks
-    /// to read `word`'s MXFP8 matrices, one word and in words, `None` where it can: the
-    /// native FP8 product (`native`, of the build), units as long as the planes are made
-    /// for, or a matrix of `word`'s with such planes.
+    /// to read `word`'s matrices as 8-bit planes, one word and in words, `None` where it can:
+    /// the native FP8 and int8 products (`native`, of the build), units as long as the planes
+    /// are made for, or a matrix of `word`'s with such planes.
     fn prompt_twin_lacks(
         &self,
         card: &Card,
@@ -960,15 +964,15 @@ impl PlanInputs {
     /// Why an unset `BLOOMERY_PASS_WEIGHTS` does not run `word` on such a load, one
     /// word, `None` where nothing keeps it: what the load lacks
     /// ([`PlanInputs::prompt_twin_lacks`]), a card that shares the host's memory
-    /// (`integrated`), and a model whose prompts were not scored over the planes
-    /// ([`PROMPT_TWIN_SCORED`]), the last two of which a named word runs on.
+    /// (`integrated`), and a model whose prompts were not scored over the planes, one off
+    /// the list [`PROMPT_TWIN_SCORED`], the last two of which a named word runs on.
     fn prompt_twin_off(
         &self,
         card: &Card,
         u: u64,
         (word, native, integrated): (PassWeights, bool, bool),
     ) -> Option<&'static str> {
-        let scored = (self.model.layers, hidden(&self.spec)) == PROMPT_TWIN_SCORED;
+        let scored = PROMPT_TWIN_SCORED.contains(&(self.model.layers, hidden(&self.spec)));
         (self.prompt_twin_lacks(card, u, (word, native)).map(|l| l.0))
             .or(integrated.then_some("integrated-card"))
             .or((!scored).then_some("unscored-model"))
@@ -982,9 +986,11 @@ impl PlanInputs {
     /// experts and the load reads back ([`PlanInputs::prompt_twin_held`]);
     /// [`PassWeights::File`] leaves the machine as it is. Unset is
     /// [`PassWeights::UNSET_QWEN38`] unless the build, the card or the file keeps the
-    /// load from it or `plan` refuses the machine with the room set aside: no unasked
-    /// word refuses a load the card holds without it. The machine is settled with its
-    /// other reserves in place.
+    /// load from it or its planes have no room beside what the cards hold without them
+    /// ([`twins_have_room`]). A named word takes its room whatever it costs
+    /// ([`prompt_twin_cost`]). `plan` plans a machine and counts the routed experts it
+    /// leaves off the cards ([`Plan`]'s `host.experts`). The machine is settled with its other
+    /// reserves in place.
     ///
     /// # Errors
     /// A named word the load cannot run: the NVFP4 ones, whose rounding moves these
@@ -994,7 +1000,7 @@ impl PlanInputs {
         machine: &mut Machine,
         u: u64,
         (named, native, integrated): (Option<PassWeights>, bool, bool),
-        plan: impl Fn(&Machine) -> Result<(), PlaceError>,
+        plan: impl Fn(&Machine) -> Result<u64, PlaceError>,
     ) -> Result<PassWeights, PlaceError> {
         let asked = (named, PassWeights::UNSET_QWEN38);
         self.settle_prompt_word(machine, u, (asked, native, integrated), plan)
@@ -1006,7 +1012,7 @@ impl PlanInputs {
         machine: &mut Machine,
         u: u64,
         ((named, unset), native, integrated): ((Option<PassWeights>, PassWeights), bool, bool),
-        plan: impl Fn(&Machine) -> Result<(), PlaceError>,
+        plan: impl Fn(&Machine) -> Result<u64, PlaceError>,
     ) -> Result<PassWeights, PlaceError> {
         let word = named.unwrap_or(unset);
         let Some(stage) = machine
@@ -1032,7 +1038,7 @@ impl PlanInputs {
         }
         let bytes = self.prompt_twin_bytes(stage, u, word);
         stage.reserves.push((reserve.to_string(), bytes));
-        if named.is_none() && plan(machine).is_err() {
+        if named.is_none() && !twins_have_room(machine, plan) {
             machine.cards[0].reserves.pop();
             return Ok(PassWeights::File);
         }
@@ -1046,14 +1052,10 @@ impl PlanInputs {
     /// than a load of ubatches of up to `u` positions holds
     /// ([`PlanInputs::prompt_twin_bytes`]).
     pub fn prompt_twin_held(&self, card: &Card, u: u64) -> Result<(PassWeights, u64), PlaceError> {
-        let rows: Vec<(PassWeights, u64)> =
-            [PassWeights::Fp8Shared, PassWeights::Fp8, PassWeights::Int8]
-                .into_iter()
-                .filter_map(|word| prompt_twin_reserve(word).map(|name| (word, name)))
-                .flat_map(|(word, name)| {
-                    reserve_rows(card, name).into_iter().map(move |b| (word, b))
-                })
-                .collect();
+        let rows: Vec<(PassWeights, u64)> = (PROMPT_TWIN_WORDS.into_iter())
+            .filter_map(|word| prompt_twin_reserve(word).map(|name| (word, name)))
+            .flat_map(|(word, name)| reserve_rows(card, name).into_iter().map(move |b| (word, b)))
+            .collect();
         let want = |word| self.prompt_twin_bytes(card, u, word);
         match *rows.as_slice() {
             [] => Ok((PassWeights::File, 0)),
@@ -1069,8 +1071,8 @@ impl PlanInputs {
 
     /// Why an unset `BLOOMERY_PASS_WEIGHTS` is the file's values on the load planned on
     /// `card`, one word: what [`PlanInputs::settle_prompt_twins`] read, `no-room` where the
-    /// plan had none for the word. `None` where the file's values are what an unset lever
-    /// runs.
+    /// planes had none beside what the cards hold without them ([`twins_have_room`]). `None`
+    /// where the file's values are what an unset lever runs.
     #[must_use]
     pub fn prompt_file_why(
         &self,
@@ -2906,30 +2908,65 @@ pub const fn prompt_twin_form(word: PassWeights) -> Option<TwinForm> {
     }
 }
 
-/// The model whose long prompts are scored over 8-bit planes, its layers and its rows'
-/// width: Qwen3.8-Flash-Next. An unset `BLOOMERY_PASS_WEIGHTS` leaves another of its
-/// architecture, Qwen4-35B-A3B among them, at the file's values
-/// ([`PlanInputs::settle_prompt_twins`]).
-const PROMPT_TWIN_SCORED: (usize, usize) = (48, 2560);
+/// The models whose long prompts are scored over 8-bit planes, each by its layers and its
+/// rows' width, with its mean KLD from the same prompts read in BF16 (`docs/serving.md`). An
+/// unset `BLOOMERY_PASS_WEIGHTS` leaves another model of their architecture, Qwen4-35B-A3B
+/// (40 layers of 2,048) among them, at the file's values ([`PlanInputs::settle_prompt_twins`]).
+const PROMPT_TWIN_SCORED: &[(usize, usize)] = &[
+    // Qwen3.8-Flash-Next (GSQ-RCO `IQ3_XXS`, 10 documents): `file` 0.00738, `int8` 0.00871, `fp8` 0.01588.
+    (48, 2560),
+];
+
+/// Whether the 8-bit planes of a word nobody asked for have room on `machine`, whose stage card
+/// reserves it: `plan` takes the machine, and the planes move no expert off a load that holds every
+/// one on its cards without them. A load with experts off the cards already keeps the planes: a few
+/// more there cost its steps little ([`prompt_twin_cost`] counts them), where the first one costs a
+/// whole load its graph step. `plan` as in [`PlanInputs::settle_prompt_twins`].
+fn twins_have_room(machine: &Machine, plan: impl Fn(&Machine) -> Result<u64, PlaceError>) -> bool {
+    match plan(machine) {
+        Err(_) => false,
+        Ok(0) => true,
+        Ok(_) => !matches!(plan(&without_prompt_twins(machine)), Ok(0)),
+    }
+}
+
+/// `machine` with no room set aside for 8-bit planes ([`prompt_twin_reserve`]).
+fn without_prompt_twins(machine: &Machine) -> Machine {
+    let mut bare = machine.clone();
+    for card in &mut bare.cards {
+        (card.reserves).retain(|(name, _)| {
+            !PROMPT_TWIN_WORDS
+                .iter()
+                .any(|&w| prompt_twin_reserve(w) == Some(name))
+        });
+    }
+    bare
+}
+
+/// The routed experts the room of a load's 8-bit planes keeps off its cards: those `plan` leaves off
+/// them on the settled `machine`, less those it leaves off without that room
+/// ([`PlanInputs::settle_prompt_twins`]). 0 on a machine that sets none aside.
+///
+/// # Errors
+/// What `plan` refuses.
+pub fn prompt_twin_cost(
+    machine: &Machine,
+    plan: impl Fn(&Machine) -> Result<u64, PlaceError>,
+) -> Result<u64, PlaceError> {
+    let bare = without_prompt_twins(machine);
+    let rows = |m: &Machine| m.cards.iter().map(|c| c.reserves.len()).sum::<usize>();
+    if rows(&bare) == rows(machine) {
+        return Ok(0);
+    }
+    Ok(plan(machine)?.saturating_sub(plan(&bare)?))
+}
+
+/// The words that read 8-bit planes, each with a reserve of its own ([`prompt_twin_reserve`]).
+const PROMPT_TWIN_WORDS: [PassWeights; 3] =
+    [PassWeights::Fp8Shared, PassWeights::Fp8, PassWeights::Int8];
 
 /// A tensor's name by its layer.
 type NameOf = fn(usize) -> String;
-
-/// The matrices of one slot: no two of one layer.
-struct TwinRole {
-    names: &'static [NameOf],
-    /// Values one scale of their int8 form covers, in a row of them and of the rows they multiply. The card's kernels
-    /// have one tile, of [`kernels::INT8_RUN`]; a scale a whole row, 1.2 to 1.3 times faster and off by 2 to 2.5 times as much,
-    /// is a tile of its own for a role whose error does not count.
-    int8_run: u64,
-}
-
-const fn twin_role(names: &'static [NameOf]) -> TwinRole {
-    TwinRole {
-        names,
-        int8_run: kernels::INT8_RUN,
-    }
-}
 
 /// The matrices `word` reads as 8-bit planes in a long prompt, by role
 /// ([`PlanInputs::prompt_twin_slots`]): the shared expert's gate and up, and under
@@ -2937,22 +2974,15 @@ const fn twin_role(names: &'static [NameOf]) -> TwinRole {
 /// layer's four, no two of one layer in one role, the larger ones together so that
 /// a slot fits both. The shared expert's down, the delta layer's β and α, the
 /// indexer's two and the PLE pair read the file's values under every word.
-const fn prompt_twin_roles(word: PassWeights) -> &'static [TwinRole] {
-    const ROLES: &[TwinRole] = &[
-        twin_role(&[crate::arch::names::ffn_gate_shexp]),
-        twin_role(&[crate::arch::names::ffn_up_shexp]),
-        twin_role(&[names::attn_qkv, names::attn_q]),
-        twin_role(&[names::attn_gate, names::attn_output]),
-        twin_role(&[names::ssm_out, names::attn_k]),
-        twin_role(&[names::attn_v]),
+const fn prompt_twin_roles(word: PassWeights) -> &'static [&'static [NameOf]] {
+    const ROLES: &[&[NameOf]] = &[
+        &[crate::arch::names::ffn_gate_shexp],
+        &[crate::arch::names::ffn_up_shexp],
+        &[names::attn_qkv, names::attn_q],
+        &[names::attn_gate, names::attn_output],
+        &[names::ssm_out, names::attn_k],
+        &[names::attn_v],
     ];
-    const {
-        let mut i = 0;
-        while i < ROLES.len() {
-            assert!(ROLES[i].int8_run == kernels::INT8_RUN);
-            i += 1;
-        }
-    }
     match word {
         PassWeights::Fp8 | PassWeights::Int8 => ROLES,
         PassWeights::Fp8Shared => ROLES.split_at(2).0,
@@ -8125,7 +8155,7 @@ mod tests {
         /// and up, or every projection beside them, a slot a role, no two matrices of one layer in
         /// one, the merged queries and gate as the two the load makes of them, and no matrix the
         /// walk reads another way. The stage card's reserve is the largest of each slot at 33 / 32 B
-        /// a value, or 65 / 64 as int8, and the same form of each row width they read a position,
+        /// a value, or 65 / 64 and two counters as int8, and the same form of each row width they read a position,
         /// the MXFP8 one not counted again on a card that reserves its rows' forms already; a load
         /// whose units are all short reserves nothing, and a plan of the reserve gives its bytes up.
         /// The load reads the word and the row back at that ubatch or a smaller one; a short row,
@@ -8177,7 +8207,9 @@ mod tests {
                         v / 32 * 33
                     }
                 };
-                let planes: u64 = values.iter().map(plane).sum();
+                // The int8 slots' two u32 counters stand beside them once.
+                let once = if word == Int8 { 8 } else { 0 };
+                let planes: u64 = values.iter().map(plane).sum::<u64>() + once;
                 let slots = inputs.prompt_twin_slots(word);
                 let largest: Vec<u64> = (slots.iter())
                     .map(|s| s.iter().map(|m| m.rows * m.k).max().expect("a matrix"))
@@ -8210,7 +8242,7 @@ mod tests {
 
                 let mut wide = machine();
                 let named = (Some(word), true, false);
-                (inputs.settle_prompt_twins(&mut wide, 4096, named, |_| Ok(())))
+                (inputs.settle_prompt_twins(&mut wide, 4096, named, |_| Ok(0)))
                     .expect("a load that runs it");
                 let want = planes + 4096 * forms;
                 let stage = wide.cards[0].clone();
@@ -8281,7 +8313,7 @@ mod tests {
                     asked.set(true);
                     assert_eq!(m.cards[0].reserves.len(), 1, "the plan's machine");
                     let short = PlaceError::Slots { slots: 0 };
-                    if room { Ok(()) } else { Err(short) }
+                    if room { Ok(0) } else { Err(short) }
                 });
                 let rows = machine.cards[0].reserves.len();
                 (word.map_err(|e| e.to_string()), rows, asked.get())
@@ -8343,6 +8375,70 @@ mod tests {
             ] {
                 let want = (PassWeights::UNSET_QWEN38 != File).then_some(why);
                 assert_eq!(inputs.prompt_file_why(&card, u, on), want);
+            }
+        }
+
+        /// The 8-bit planes nobody asked for yield to the experts: the least card that holds every
+        /// expert beside them runs them, a byte less reads the file's values with every expert still
+        /// on it, and so does every card down to the one the experts fill alone. A byte under that one
+        /// splits the experts without them too, and runs the planes. A named word takes its room on each, and
+        /// [`prompt_twin_cost`] counts the experts that room keeps off the card under either.
+        ///
+        /// FAIL-first: a rule that asks only whether the machine plans runs `int8` a byte under the
+        /// edge and leaves an expert on the host; one that yields to any expert reads `file` on the split card.
+        #[test]
+        fn an_unasked_words_planes_move_no_expert_off_a_whole_load() {
+            use super::super::prompt_twin_cost;
+            use bloomery_levers::PassWeights::{File, Int8};
+            // The plans' file of four layers, and the same described as the scored model's 48.
+            let (planned, mut scored) = (routed_few(dense(false)), dense(false));
+            scored.model.layers = 48;
+            let (at, levers) = ((CTX, UBATCH_PLANNED), PlanLevers::default());
+            let off = |m: &Machine| {
+                let plan = planned.plan_with(m, at, &levers, Experts::Card);
+                plan.map(|p| p.host.experts)
+            };
+            let card_of = |usable: u64| {
+                let mut machine = machine();
+                machine.cards[0].usable_bytes = usable;
+                machine
+            };
+            let filled = {
+                let roomy = machine();
+                let plan = planned.plan_with(&roomy, at, &levers, Experts::Card);
+                let plan = plan.expect("the roomy plan");
+                assert_eq!(plan.host.experts, 0);
+                plan.cards[0].bytes()
+            };
+            let planes = scored.prompt_twin_bytes(&machine().cards[0], UBATCH_PLANNED, Int8);
+            // What a card leaves off: with the planes' room, what a card smaller by it does.
+            let left = |usable| off(&card_of(usable)).expect("a plan");
+            assert_eq!((left(filled), left(filled - 1)), (0, 1));
+            assert!(left(filled - planes) > 1, "{planes} B");
+            for (usable, named, want) in [
+                (filled + planes, None, Int8),
+                (filled + planes - 1, None, File),
+                (filled, None, File),
+                (filled - 1, None, Int8),
+                (filled + planes, Some(Int8), Int8),
+                (filled + planes - 1, Some(Int8), Int8),
+                (filled, Some(Int8), Int8),
+                (filled - 1, Some(File), File),
+            ] {
+                let mut card = card_of(usable);
+                let on = ((named, Int8), true, false);
+                let word = scored
+                    .settle_prompt_word(&mut card, UBATCH_PLANNED, on, off)
+                    .expect("a word the load runs");
+                let taken = if want == Int8 { planes } else { 0 };
+                let with = left(usable - taken);
+                let got = (
+                    word,
+                    off(&card).expect("a plan"),
+                    prompt_twin_cost(&card, off).expect("a plan"),
+                );
+                let said = format!("{named:?} on {usable} B, {filled} B filled");
+                assert_eq!(got, (want, with, with - left(usable)), "{said}");
             }
         }
 

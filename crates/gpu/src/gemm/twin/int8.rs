@@ -30,6 +30,7 @@ use crate::tensor::DeviceTensor;
 use crate::{Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::GgmlType;
+use model::placement::kernels::TwinForm;
 use std::cell::RefCell;
 
 /// Values a scale covers, of a weight row and of a column.
@@ -61,10 +62,10 @@ fn col_scale_at(col: usize, b: usize, blocks: usize) -> usize {
     ((col / 32 * blocks + b) * 4 + col % 8 / 2) * 8 + col % 32 / 8 * 2 + col % 2
 }
 
-/// Scales the planes of `lines` rows or columns of `k` values hold: a tile reads those of all its lines, the last one's
-/// too.
+/// Scales the planes of `lines` rows or columns of `k` values hold, as the plan counts them ([`TwinForm::scales`]): a tile
+/// reads those of all its lines, the last one's too.
 pub(crate) const fn scales(lines: usize, k: usize) -> usize {
-    lines.next_multiple_of(SIDE) * (k / RUN)
+    TwinForm::Int8.scales(lines as u64, k as u64) as usize
 }
 
 struct Slot {
@@ -156,11 +157,12 @@ impl Int8Twin {
         }
     }
 
-    /// Device bytes of the slots.
+    /// Device bytes of the slots and of the counters beside them ([`TwinForm::once_bytes`]).
     #[must_use]
     pub(crate) fn bytes(&self) -> usize {
         let slots = self.slots.iter();
-        slots.map(|s| s.q.num_bytes() + s.s.num_bytes()).sum()
+        let slots: usize = slots.map(|s| s.q.num_bytes() + s.s.num_bytes()).sum();
+        slots + self.counted.borrow().words.num_bytes()
     }
 
     /// Write the planes of the `rows × k` matrix `w` of type `ty` into slot `at`: one launch on the engine stream, no

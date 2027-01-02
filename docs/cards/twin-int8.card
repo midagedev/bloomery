@@ -1,5 +1,6 @@
 # A long prompt's dense products over the file's own codes, decoded once a walk into plain int8 rows with an f32 scale a block, beside the file's tile and the
 #   MXFP8 twin (gate_gemm --bench-kernels --bench-arm int8, RTX 5090). No weight is rounded.
+# The form this card priced, the file's own scales, is gone: gate_gemm's arm int8 is now the twin of docs/cards/twin-int8w.card.
 # Cases, 4,096 columns each: int8_qkv_q6k and int8_qkv_iq4xs (10240 x 2560, 107.4 G MAC), int8_out_q6k and int8_out_iq3s (2560 x 6144, 64.4 G MAC). Three matrices in
 #   turn in every burst; the file's product first and last.
 # Basis, the u39 trace of a 38,972-id prompt, a full unit: qkv Q6_K 1,399 us (76.8 TMAC/s) and IQ4_XS 1,060 (101), out Q6_K 841 (76.6) and IQ3_S 712 (90).

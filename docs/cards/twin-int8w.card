@@ -1,5 +1,6 @@
 # A long prompt's dense products over int8 rows made from the file's values with one f32 scale a 256 values of a row (int8w) or one a row (int8w_row), the columns
 #   the same, beside the file's tile, the MXFP8 twin and the int8 twin of the file's own scales (gate_gemm --bench-kernels --bench-arm int8w, RTX 5090).
+# The arm int8w is the one gate_gemm now names int8: the form with a scale a 256 values is the only int8 twin left.
 # Cases, 4,096 columns each: qkv 10240 x 2560 in Q6_K and IQ4_XS, out 2560 x 6144 in Q6_K and IQ3_S, and 2560 x 2560 in Q6_K with outliers, scored and not timed.
 # Basis [measured, the twin-int8 run of 2027-01-02]: qkv Q6_K file 1,351 and 1,362 us, MXFP8 466, int8 1,334 (two m16n8k16 a step, a scale a 16 values); IQ4_XS file 1,030, int8 863
 #   (one m16n8k32 a step, a scale a 32); out Q6_K file 817, MXFP8 321, int8 786; IQ3_S file 675, int8 514; int8_write 36.0 and 29.6 (qkv), 11.6 and 10.9 (out).

@@ -174,11 +174,13 @@
 //!   within its F32 sums ([`narrow38::launches_hold`]), which tells a defect from rounding; its
 //!   graph steps, eager steps, passes and verifies one program's bits; its steps within
 //!   [`narrow_band`] of the f32 arm's and not its bits; turned off, the f32 arm's bits again.
-//! - (pw) the prompt's long units under each named `BLOOMERY_PASS_WEIGHTS`
+//! - (pw) alone under `--pass-weights WORD...` (`just gate-gpu-qwen4exp-pass-weights`, on the
+//!   fixture variants with such matrices: q38gsq, q38dense and q38v31): the prompt's long units
+//!   under each named `BLOOMERY_PASS_WEIGHTS`
 //!   ([`pass_planes`]): a walk writes each matrix's 8-bit planes once, in one
 //!   unit or two, with the same bits; a unit of 127 rows is the file's; the
-//!   stores that move are those the word's matrices reach. Runs on a file with
-//!   such matrices (the fixture variants q38gsq, q38dense and q38v31).
+//!   stores that move are those the word's matrices reach. A word named for a file with no
+//!   matrix of its, and one the file has matrices of and the run does not name, are red.
 //! - (nwk) the narrow arm on the card plan, after (k): a verify of eight rows and one pass
 //!   of two slots' four rows each, bit for bit the steps' ([`narrow_card`]); then the same two
 //!   under the resident bonus ([`BONUS`]) on the f32 arm.
@@ -6503,7 +6505,7 @@ mod gate {
     }
 
     /// A walk of `ids` by ubatches, cut as `split` says, from [`fresh`]: its run, its units, and the
-    /// writes the slots of the long units' MXFP8 planes took in it.
+    /// writes the slots of the long units' 8-bit planes took in it.
     fn planes_walk(
         m: &mut Qwen38Model,
         ids: &[u32],
@@ -6533,8 +6535,7 @@ mod gate {
 
     /// (pw) What the prompt's long units read of the file's low-bit dense matrices under each
     /// named `BLOOMERY_PASS_WEIGHTS`, on loads whose every layer keeps its host leg and so every row
-    /// of its units. `file` holds no planes. Under `fp8-shared`, `fp8` and `int8`, on D3K's
-    /// prefill:
+    /// of its units. `file` holds no planes. Under each of `named`, on D3K's prefill:
     /// - the load holds the planes of the plan's list (`PlanInputs::prompt_twin_slots`);
     /// - a unit of 127 rows writes none and is `file`'s, bit for bit;
     /// - a walk of one unit writes each matrix once, and the same rows as two units
@@ -6547,29 +6548,44 @@ mod gate {
     ///   the word reaches: its own for one that feeds its layer's store (the recurrent qkv, an
     ///   attention layer's k and v), the next layer's for any other.
     ///
-    /// A file with no such matrix, and a build without the native FP8 and int8 products, print that the clause
-    /// did not run.
+    /// `named` is every word the file holds a matrix of, no more and no fewer: one that would run on
+    /// nothing is red, and so is one left out. A build without the native FP8 and int8 products is a
+    /// named error.
     ///
-    /// FAIL-first: `Twin8Sites::stand` writing whatever the slot holds writes each matrix twice in
+    /// FAIL-first: the variant `q38v31`, whose shared expert is Q8_0, run with `fp8-shared` named, or
+    /// the fixture itself with `int8`, says that no matrix of the word's sites has 8-bit planes;
+    /// `Twin8Sites::stand` writing whatever the slot holds writes each matrix twice in
     /// two units; `Reads::of_unit` without its row count gives the 127 rows the planes, refused as
     /// not written; `wide38::mix` keeping the int8 form of the rows its buffer held before makes too
     /// few row blocks; `place::prompt_twin_roles` listing every role for `fp8-shared` moves its first
     /// layer to 0.
-    fn pass_planes() -> Result<bool, GateError> {
+    fn pass_planes(named: &[PassWeights]) -> Result<bool, GateError> {
         const WHAT: &str = "pass weights";
-        let inputs = PlanInputs::describe(&open_split()?)?;
-        let words = [PassWeights::Fp8Shared, PassWeights::Fp8, PassWeights::Int8]
-            .map(|word| (word, inputs.prompt_twin_slots(word)));
-        if !bloomery_gpu::NATIVE_FP4 || words.iter().all(|(_, slots)| slots.is_empty()) {
-            println!(
-                "{WHAT}: NOT RUN: {}",
-                if bloomery_gpu::NATIVE_FP4 {
-                    "no dense matrix of this file has 8-bit planes"
-                } else {
-                    "this build has no native FP8 and int8 products"
-                }
+        if !bloomery_gpu::NATIVE_FP4 {
+            return Err(
+                format!("{WHAT}: this build has no native FP8 and int8 products to run").into(),
             );
-            return Ok(true);
+        }
+        let inputs = PlanInputs::describe(&open_split()?)?;
+        let words = PLANE_WORDS.map(|word| (word, inputs.prompt_twin_slots(word)));
+        let mut whole = true;
+        for (word, slots) in &words {
+            let (asked, holds) = (named.contains(word), !slots.is_empty());
+            let said = match (asked, holds) {
+                (true, true) => "run",
+                (false, false) => "not named, and no matrix of its sites has 8-bit planes",
+                (true, false) => "named, and no matrix of its sites has 8-bit planes",
+                (false, true) => "not named, and the file holds matrices of it",
+            };
+            println!(
+                "{WHAT} {}: {said} {}",
+                word.as_str(),
+                verdict(asked == holds)
+            );
+            whole &= asked == holds;
+        }
+        if !whole {
+            return Ok(false);
         }
         let levers = PlanLevers::default();
         let open = |read: PassWeights| -> Result<Qwen38Model, GateError> {
@@ -6605,7 +6621,6 @@ mod gate {
         for (word, slots) in words {
             let name = word.as_str();
             let Some(first) = first_store(&slots)? else {
-                println!("{WHAT} {name}: NOT RUN: no matrix of its sites has 8-bit planes");
                 continue;
             };
             let sites: usize = slots.iter().map(Vec::len).sum();
@@ -8343,24 +8358,63 @@ mod gate {
     const KV_YIELD_CLAUSE: &str =
         "(kvy) an idle slot's pages, a spilled slot's reset and a round with no capture: same bits";
 
-    /// The file `--two-segments FILE` names, for a run of clause (bk2) alone; `None` with no argument.
-    fn two_segments() -> Result<Option<std::path::PathBuf>, GateError> {
+    /// The words of `BLOOMERY_PASS_WEIGHTS` that read 8-bit planes on this family, (pw)'s.
+    const PLANE_WORDS: [PassWeights; 3] =
+        [PassWeights::Fp8Shared, PassWeights::Fp8, PassWeights::Int8];
+    /// (pw)'s clause line.
+    const PLANES_CLAUSE: &str =
+        "(pw) the long units' 8-bit planes: written once a walk, which layers they reach";
+    /// Where the whole run's (pw) went.
+    const MOVED_PW: &str = "(pw) MOVED(2027-01-02): the long units' 8-bit planes run on the fixture \
+                            variants with such matrices, by gate-gpu-qwen4exp-pass-weights";
+
+    /// A run of one clause alone.
+    enum Alone {
+        /// (bk2), on the file named.
+        TwoSegments(std::path::PathBuf),
+        /// (pw), under the words named.
+        PassWeights(Vec<PassWeights>),
+    }
+
+    /// The clause the arguments name for a run alone; `None` with no argument.
+    fn alone() -> Result<Option<Alone>, GateError> {
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-        match args.as_slice() {
-            [] => Ok(None),
-            [flag, file] if flag == "--two-segments" => Ok(Some(file.into())),
-            _ => {
-                Err(format!("usage: gate_qwen4exp_e2e [--two-segments FILE], not {args:?}").into())
+        let word = |w: &std::ffi::OsString| PLANE_WORDS.into_iter().find(|p| w == p.as_str());
+        let named = match args.as_slice() {
+            [] => return Ok(None),
+            [flag, file] if flag == "--two-segments" => Some(Alone::TwoSegments(file.into())),
+            [flag, words @ ..] if flag == "--pass-weights" && !words.is_empty() => {
+                let words: Option<Vec<PassWeights>> = words.iter().map(word).collect();
+                words.map(Alone::PassWeights)
             }
-        }
+            _ => None,
+        };
+        let said = "usage: gate_qwen4exp_e2e [--two-segments FILE | --pass-weights WORD...] (fp8-shared, \
+                    fp8, int8)";
+        (named.map(Some)).ok_or_else(|| format!("{said}, not {args:?}").into())
+    }
+
+    /// One clause alone, and the tally of it.
+    fn run_alone(clause: Alone) -> Result<(), GateError> {
+        let ok = match clause {
+            Alone::TwoSegments(file) => {
+                let host = bloomery_levers::at_main(&[])?.host();
+                crate::whole_layers38::two_segments(&file, host)?
+            }
+            Alone::PassWeights(words) => {
+                let ok = init()?;
+                bloomery_gpu_gates::pin_step_thread("gate_qwen4exp_e2e")?;
+                tier::sc(PLANES_CLAUSE)?;
+                pass_planes(&words)? && ok
+            }
+        };
+        println!("{}", tier::tally_line());
+        if ok { Ok(()) } else { Err(checks_failed()) }
     }
 
     pub fn run() -> Result<(), GateError> {
-        if let Some(file) = two_segments()? {
-            let host = bloomery_levers::at_main(&[])?.host();
-            let ok = crate::whole_layers38::two_segments(&file, host)?;
-            println!("{}", tier::tally_line());
-            return if ok { Ok(()) } else { Err(checks_failed()) };
+        if let Some(clause) = alone()? {
+            return run_alone(clause);
         }
         let mut ok = init()?;
         bloomery_gpu_gates::pin_step_thread("gate_qwen4exp_e2e")?;
@@ -8453,10 +8507,7 @@ mod gate {
         )?;
         ok &= card_leg(&toks, &eager, &man)?;
         ok &= card_whole(&toks)?;
-        tier::sc(
-            "(pw) the long units' MXFP8 planes: written once a walk, which layers they reach",
-        )?;
-        ok &= pass_planes()?;
+        println!("{MOVED_PW}");
         tier::sc(
             "(nwk) the narrow arm on the card plan, then the resident bonus: a verify of eight rows, a \
              pass of two slots",

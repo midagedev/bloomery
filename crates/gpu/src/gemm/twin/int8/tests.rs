@@ -116,7 +116,7 @@ fn an_outliers_block_is_one_int8_rounds_worse_than_mxfp8() {
 fn hw_an_int8_product_is_its_rule_at_every_width() -> Result<(), crate::GpuError> {
     use super::{Int8Host, Int8Twin, scales};
     use crate::FaultSite;
-    use crate::gemm::twin::tests::stack;
+    use crate::gemm::twin::tests::{TYPES8, stack};
     use crate::gemm::{GemmAct32, MmaForm};
     use cuda_core::DeviceBuffer;
     use gguf::GgmlType;
@@ -124,13 +124,6 @@ fn hw_an_int8_product_is_its_rule_at_every_width() -> Result<(), crate::GpuError
     const K: usize = 512;
     const COLS: usize = 300;
     const SPARE: f32 = 7.5;
-    let types: [(GgmlType, usize, &[usize]); 5] = [
-        (GgmlType::Q4_K, 144, &[0, 2]),
-        (GgmlType::Q5_K, 176, &[0, 2]),
-        (GgmlType::IQ4_XS, 136, &[0]),
-        (GgmlType::IQ3_S, 110, &[0]),
-        (GgmlType::Q6_K, 210, &[208]),
-    ];
     let gpu = crate::Gpu::new()?;
     let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
     let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -152,14 +145,15 @@ fn hw_an_int8_product_is_its_rule_at_every_width() -> Result<(), crate::GpuError
     let bad = DeviceBuffer::from_host(stream, &x)?;
     let dims = (ROWS, K);
     let mut twin = Int8Twin::new(&gpu, &[(ROWS * K, scales(ROWS, K)); 2])?;
-    assert_eq!(twin.bytes(), 2 * (ROWS * K + 4 * 256 * K / RUN));
+    // The two u32 counters beside the slots.
+    assert_eq!(twin.bytes(), 2 * (ROWS * K + 4 * 256 * K / RUN) + 8);
     let act = || GemmAct32::with_planes(stream, COLS, K, false)?.with_form(stream, MmaForm::Int8);
     let mut a = act()?;
     twin.columns(stream, &good, COLS, &mut a, sink)?;
     let counts = twin.take_outliers(stream)?.expect("blocks made");
     assert_eq!(counts.rows, [column_outliers, (COLS * K / RUN) as u64]);
     assert_eq!(counts.weights, [0, 0]);
-    for (ty, bb, d_at) in types {
+    for (ty, bb, d_at) in TYPES8 {
         let (words, want) = stack(ty, bb, ROWS * K / RUN, d_at);
         let w = crate::DeviceTensor::upload(stream, &words, 1, words.len())?;
         twin.write(&gpu, 0, (ty, &w), dims)?;
@@ -180,7 +174,7 @@ fn hw_an_int8_product_is_its_rule_at_every_width() -> Result<(), crate::GpuError
             }
         }
     }
-    let made = (types.len() * ROWS * K / RUN) as u64;
+    let made = (TYPES8.len() * ROWS * K / RUN) as u64;
     let counts = twin.take_outliers(stream)?.expect("blocks made");
     assert_eq!((counts.weights[1], counts.rows), (made, [0, 0]));
     assert_eq!(twin.take_outliers(stream)?, None);

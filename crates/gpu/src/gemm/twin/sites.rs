@@ -5,7 +5,8 @@
 //! A slot is written only when it holds another matrix than the one asked for ([`Twin8Sites::stand`]): a walk whose units
 //! follow each other within a layer, with a slot for each matrix a layer reads, writes each once whatever the units; one
 //! whose units each run every layer writes each once a unit, in a slot its sites share. The load lists the sites by slot,
-//! and the slots' bytes follow from the list alone ([`TwinForm::slot_bytes`]), which its plan counts before it.
+//! and the slots' bytes follow from the list alone ([`TwinForm::slot_bytes`], [`TwinForm::once_bytes`]), which its plan
+//! counts before it.
 
 use super::fp8::{Fp8Planes, Fp8Twin};
 use super::int8::{Int8Planes, Int8Twin, Outliers};
@@ -145,7 +146,7 @@ impl Twin8Sites {
         (self.sites.len(), self.writes)
     }
 
-    /// Device bytes of the slots.
+    /// Device bytes of the slots and of what their form holds once beside them.
     #[must_use]
     pub fn bytes(&self) -> usize {
         match &self.twin {
@@ -440,7 +441,7 @@ mod tests {
             let w = block(gpu, ty, bb, d_at)?;
             let names = [GATE, UP];
             let mut shared = Twin8Sites::new(gpu, &w, form, &[names.to_vec()])?;
-            let planned = form.slot_bytes([(ROWS as u64, K as u64); 2]);
+            let planned = form.slot_bytes([(ROWS as u64, K as u64); 2]) + form.once_bytes();
             assert_eq!(shared.bytes() as u64, planned);
             let alone = Reads::from(&w);
             let wants = site::resident_wants(alone, &names);

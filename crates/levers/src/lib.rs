@@ -863,10 +863,11 @@ pub enum PassWeights {
 }
 
 impl PassWeights {
-    /// What an unset `BLOOMERY_PASS_WEIGHTS` runs on a Flash-Next load that can run it: [`PassWeights::File`],
-    /// [`PassWeights::Int8`], [`PassWeights::Fp8Shared`] or [`PassWeights::Fp8`]. The row's default, its tests and the plan
-    /// read it.
-    pub const UNSET_QWEN38: PassWeights = PassWeights::File;
+    /// What an unset `BLOOMERY_PASS_WEIGHTS` runs on a Flash-Next load that can run it and has room for it:
+    /// [`PassWeights::File`], [`PassWeights::Int8`], [`PassWeights::Fp8Shared`] or [`PassWeights::Fp8`]. The row's default,
+    /// its tests, `docs/serving.md` and the plan read it. `int8` moves a prompt's answers about as far from a BF16 reading of
+    /// it as the file's own products do: a mean KLD of 0.00871 against 0.00738, and 0.01588 for `fp8` [RTX 5090, 10 documents].
+    pub const UNSET_QWEN38: PassWeights = PassWeights::Int8;
 
     /// The word as the row spells it.
     #[must_use]

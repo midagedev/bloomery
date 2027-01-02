@@ -1017,6 +1017,36 @@ mod tests {
     /// The bytes of a super-block's eight IQ4_NL scales.
     pub(super) const IQ4_NL_D: [usize; 8] = [0, 18, 36, 54, 72, 90, 108, 126];
 
+    /// Every type the 8-bit twins are made of (`kernels::TwinForm::takes`): the bytes of 256 values and where the float16
+    /// scales stand in them. The card tests of both forms read it.
+    pub(super) const TYPES8: [(GgmlType, usize, &[usize]); 15] = [
+        (GgmlType::Q2_K, 84, &[80, 82]),
+        (GgmlType::Q3_K, 110, &[108]),
+        (GgmlType::Q4_K, 144, &[0, 2]),
+        (GgmlType::Q5_K, 176, &[0, 2]),
+        (GgmlType::Q6_K, 210, &[208]),
+        (GgmlType::IQ1_S, 50, &[0]),
+        (GgmlType::IQ1_M, 56, &[54]),
+        (GgmlType::IQ2_XXS, 66, &[0]),
+        (GgmlType::IQ2_XS, 74, &[0]),
+        (GgmlType::IQ2_S, 82, &[0]),
+        (GgmlType::IQ3_XXS, 98, &[0]),
+        (GgmlType::IQ3_S, 110, &[0]),
+        (GgmlType::IQ4_XS, 136, &[0]),
+        (GgmlType::Q2_0, 72, &[0, 18, 36, 54]),
+        (GgmlType::IQ4_NL, 144, &IQ4_NL_D),
+    ];
+
+    /// The list names each type a load makes 8-bit planes of, and no other. Mutant: a line of it left out.
+    #[test]
+    fn the_8_bit_twins_types_are_all_listed() {
+        use model::placement::kernels::mxfp8_twin;
+        for ty in (0..256).map(GgmlType::from_u32) {
+            let listed = TYPES8.iter().filter(|(t, ..)| *t == ty).count();
+            assert_eq!(listed, usize::from(mxfp8_twin(ty)), "{ty:?}");
+        }
+    }
+
     /// Random super-blocks of a type as a file's bytes, the halfwords at `d_at` floats of exponent 8..=15.
     fn bytes_of(bb: usize, n: usize, d_at: &[usize]) -> Vec<u8> {
         let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ bb as u64;

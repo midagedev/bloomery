@@ -377,6 +377,46 @@ fn a_bulk_mixed_variant_holds_card_experts_where_its_gate_reads_them() {
     );
 }
 
+/// The variants `gate-gpu-qwen4exp-pass-weights` runs on give the long prompts' 8-bit planes their matrices, whose fixture holds
+/// none (Q8_0): the mixers' on all three, the shared expert's gate and up on the two its recipe names `fp8-shared` for.
+///
+/// Mutant: `attn_gate=q6_K` out of `q38v31` with its attention words, which leaves the gate's `int8` nothing to run on.
+#[test]
+fn a_pass_weights_variant_holds_low_bit_dense_matrices() {
+    use crate::placement::kernels::mxfp8_twin;
+    const GATE: &str = "gate-gpu-qwen4exp-pass-weights";
+    const MIXER: [&str; 7] = [
+        "attn_qkv",
+        "attn_gate",
+        "ssm_out",
+        "attn_q",
+        "attn_k",
+        "attn_v",
+        "attn_output",
+    ];
+    const SHARED: [&str; 2] = ["ffn_gate_shexp", "ffn_up_shexp"];
+    let rows = parse_table(include_str!("../../../../../tools/fixture-variants.tsv"))
+        .expect("the shipped table parses");
+    let held = rows.iter().filter(|r| r.recipes.iter().any(|r| r == GATE));
+    let held: Vec<(&str, bool, bool)> = held
+        .map(|row| {
+            let any = |roles: &[&str]| {
+                (row.map.iter()).any(|(role, ty)| roles.contains(&role.as_str()) && mxfp8_twin(*ty))
+            };
+            (row.tag.as_str(), any(&MIXER), any(&SHARED))
+        })
+        .collect();
+    assert_eq!(
+        held,
+        [
+            ("q38dense", true, true),
+            ("q38v31", true, false),
+            ("q38gsq", true, true)
+        ],
+        "the variants of {GATE}: the mixers' matrices, the shared expert's"
+    );
+}
+
 /// A map reaches the trunk layers' tensors of its roles in the source's order, and the NextN layer keeps its types.
 #[test]
 fn a_map_expands_to_the_trunk_tensors() {

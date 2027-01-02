@@ -2607,9 +2607,14 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               scale a 256 values, as are the rows they multiply: the product takes `fp8`'s time or less and its codes are \
               off by a fifth as much [measured on an RTX 5090: 444 us against `fp8`'s 471 and the file's 1,360 over 10,240 by \
               2,560 Q6_K values and 4,096 rows, 0.0068 off the exact product against 0.0341 and 0.0038], but for a block one \
-              value stands far over, which a prompt call's `stat int8` line counts. Its answers were not scored yet. At units of \
+              value stands far over, which a prompt call's `stat int8` line counts. From a BF16 reading of the same 10 prompts, \
+              `file` stands at a mean KL divergence of 0.00738 nat, `int8` at 0.00871 and `fp8` at 0.01588. At units of \
               4,096 rows it takes about 105 MB of the card [derived]. Unset, a Flash-Next load that cannot run the word this row's \
-              default names runs `file`; Qwen4-35B-A3B, which runs the same layers, was not scored under these words. On a dense \
+              default names runs `file`, and so does one whose every routed expert is on the card only without the copies \
+              (`no-room`); a load with experts on the host keeps the copies, and its load line counts the experts they keep \
+              there (`pass_weights_moved`), as it does for a named word, which always takes its room. Qwen4-35B-A3B, which \
+              runs the same layers, was not scored under these words and runs `file` unset. Under any word but `file` a \
+              prompt's answer depends on where its calls are cut too: a unit under 128 rows reads the file. On a dense \
               Qwen3.5 to Qwen3.8 load `fp8` is `fp4`, and the matrices a prompt past 16,384 ids leaves at the file's values are \
               read as MXFP8, a form not scored; it refuses `fp8-shared` and `int8`. A Glimmer load leaves none and refuses the three. \
               Unset, a Glimmer load runs `fp4` where it can and `file` elsewhere: a build with no native FP4 \

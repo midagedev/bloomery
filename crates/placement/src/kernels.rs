@@ -472,6 +472,16 @@ impl TwinForm {
         }
     }
 
+    /// Card bytes a load's slots of this form hold once beside them: the int8 form's two u32 counts of the blocks off
+    /// by more than their MXFP8 form (`gemm/twin/int8.rs`).
+    #[must_use]
+    pub const fn once_bytes(self) -> u64 {
+        match self {
+            TwinForm::Mxfp8 => 0,
+            TwinForm::Int8 => 2 * 4,
+        }
+    }
+
     /// Card bytes of `cols` rows of `k` values in this form, those a matrix in it multiplies.
     #[must_use]
     pub const fn act_bytes(self, cols: u64, k: u64) -> u64 {
@@ -2043,6 +2053,8 @@ mod tests {
             mxfp8.act_bytes(200, 2560),
             200 * native_mxfp8_col_bytes(2560)
         );
+        // The two counters of an int8 load's blocks, and none of the other form's.
+        assert_eq!((int8.once_bytes(), mxfp8.once_bytes()), (8, 0));
     }
 
     /// A type id the enum does not name has no row in any operation.
