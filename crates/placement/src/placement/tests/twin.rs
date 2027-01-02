@@ -1,7 +1,7 @@
 //! An elastic fill's static twin: the plan that holds the experts a fill
 //! leaves on the card. The fill restores the same `k` slots on every layer
-//! ([`crate::placement::elastic::fill_slots`] counts in quanta, one slot a
-//! layer), and the expert rule hands one expert at a time to the layer with
+//! ([`crate::placement::elastic::quantum`] is one slot a layer), and the
+//! expert rule hands one expert at a time to the layer with
 //! the fewest, the first on a tie ([`super::super::rule::spread`]), so a
 //! plan's per-layer prefixes are a function of its total alone.
 

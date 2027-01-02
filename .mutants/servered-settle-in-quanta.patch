@@ -1,0 +1,12 @@
+--- a/crates/gpu/src/room/elastic.rs
++++ b/crates/gpu/src/room/elastic.rs
+@@ -502,7 +502,8 @@
+         });
+         return Ok(());
+     }
+-    let room = fill_room(free, margin, layers, slot_bytes);
++    let q = layers.saturating_mul(slot_bytes).max(1);
++    let room = fill_room(free, margin, layers, slot_bytes) / q * q;
+     let why = match (room, body.withdrawn_slots()) {
+         (0, _) => Some(HELD_NO_QUANTUM),
+         (_, 0) => Some(HELD_NONE_WITHDRAWN),
