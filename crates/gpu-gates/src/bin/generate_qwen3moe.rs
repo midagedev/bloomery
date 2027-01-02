@@ -2217,7 +2217,8 @@ mod cli {
                 );
             }
         }
-        if family != Family::Qwen35 {
+        // The Qwen3.5 and Qwen3.8 planners take the word, or refuse it with their own reason.
+        if !matches!(family, Family::Qwen35 | Family::Qwen38) {
             q3place::refuse_pass_weights(&levers, family.name())?;
         }
         let (chosen, draft_off, lane) = match family {
