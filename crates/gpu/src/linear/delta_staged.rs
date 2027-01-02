@@ -224,7 +224,7 @@ fn farther(top: f32, x: f32) -> f32 {
     // SAFETY: a comparison between registers.
     unsafe {
         ptx_asm!(
-            "{ .reg .f32 m; abs.f32 m, %2; max.nan.f32 %0, %1, m; }",
+            "{ .reg .f32 m; abs.f32 m, %2; max.NaN.f32 %0, %1, m; }",
             out("=f") v,
             in("f") top,
             in("f") x,
