@@ -220,7 +220,7 @@ generate_ds41   gdn_delta_recovery                       0           0
 # PIN(2026-10-27): gdn_delta_recovery_layers, a new entry, at the sm_121a GB10 scan's 0 spill and 0 JIT local bytes.
 generate_ds41   gdn_delta_recovery_layers                0           0
 generate_ds41   gdn_delta_recovery_seqs                  0           0
-generate_ds41   gdn_delta_prepared                       0           0
+# PIN(2027-01-02): gdn_delta_prepared removed; every prompt's walk is gdn_delta_staged.
 # PIN(2027-01-02): gdn_delta_staged (crates/gpu/src/linear/delta_staged.rs), the prompt form's walk with its staging warps: unmeasured on this arch/capability; strict 0/0 pins until a scan reads it, not a measured no-spill claim.
 generate_ds41   gdn_delta_staged                         0           0
 # PIN(2026-11-02): gdn_delta_seqs removed; every sequence caller uses a stamped store.

@@ -252,12 +252,7 @@ generate_ds41 gdn_delta_recovery 0 0
 # PIN(2026-10-27): gdn_delta_recovery_layers, a new entry: 0 spill and 0 JIT local bytes (sm_121a ptxas 13.3.73, cc 12.1 JIT on GB10 driver 595.84, gate-ptx-spill).
 generate_ds41 gdn_delta_recovery_layers 0 0
 generate_ds41 gdn_delta_recovery_seqs 0 0
-# PIN(2026-10-29): spill 0 -> 172 B, JIT local 0 -> 72 B (sm_121a ptxas 13.3.73, cc 12.1 JIT on GB10 driver 595.84,
-# gate-ptx-spill): gdn_delta_prepared keeps its state transposed in registers, beside the next chunk's prefetched rows.
-# PIN(2026-11-03): spill 172 -> 0 B (sm_121a ptxas 13.3.73 scan), JIT local 72 -> 0 B, the cc 12.0 JIT's on the RTX 5090,
-# not measured on cc 12.1 until a GB10 scan runs: each eight keys' state parts are built once and live alone through
-# that block's products.
-generate_ds41 gdn_delta_prepared 0 0
+# PIN(2027-01-02): gdn_delta_prepared removed; every prompt's walk is gdn_delta_staged.
 # PIN(2027-01-02): gdn_delta_staged (crates/gpu/src/linear/delta_staged.rs), the prompt form's walk with its staging warps: unmeasured on this arch/capability; strict 0/0 pins until a scan reads it, not a measured no-spill claim.
 generate_ds41 gdn_delta_staged 0 0
 # PIN(2026-11-02): gdn_delta_seqs removed; every sequence caller uses a stamped store.

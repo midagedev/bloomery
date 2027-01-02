@@ -8,6 +8,9 @@
 # The prompt [derived]: 300 to 350 ms less of 471 at 38,972 ids.
 # The values: an emulation of the kernel's body on a host, 256 threads a block, reads 7.0e-7 for o and 6.3e-7 for the state over 512 rows of keys near one direction. Band 2e-6.
 # The run: 3 row counts, 2 walks, 9 rounds of 8 calls: under 1 s of card time; the f64 scans and the uploads, under a minute.
+# Result (2027-01-02, one lease, 8 rounds of 8 calls): 709.7 us a call of 4,096 rows, 1,454.3 by parts against 744.5 (x1.953); 352.3 of 730.3 at 2,048, 13.0 of 33.3 at 60. Under the band and
+#   over 490, so the walk goes in by decide-below. From the f64 scan o reads 1.13e-6 and the state 6.5e-7 on the keys near one direction (1.03e-6 and 4.9e-7 by parts). gate-gpu-linear: 225 clauses,
+#   0 failed, both walks. The walk by parts and this bench left the tree with it.
 kind: profile
 question: does the walk with staging warps take under half of today's walk?
 term: `parts - staged` in `walk bench m=4096`, RTX 5090 (just bench-gpu-delta-walks): the two walks' difference, the call's other two launches being the same

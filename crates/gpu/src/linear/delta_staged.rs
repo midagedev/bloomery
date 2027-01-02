@@ -1,15 +1,22 @@
-//! The prompt form's walk with its staging beside it (`gdn_delta_staged`):
-//! what `gdn_delta_prepared` computes ([`super::delta`], module doc), from
-//! the same records, with the state's three products — `Sᵀk`, `Sᵀq` and the
-//! update — on the tensor cores' int8 form, whose sums are exact.
+//! The prompt form's walk (`gdn_delta_staged`; [`super::delta`], module
+//! doc), its staging beside it: the chunks' rows and records in, the outputs
+//! and the state out, with the state's three products — `Sᵀk`, `Sᵀq` and
+//! the update — on the tensor cores' int8 form, whose sums are exact.
 //!
 //! Two roles. A block is eight warps over 64 value columns. Warps 0–3 walk:
 //! each holds sixteen columns of the state in registers and takes the chunks
 //! in order. Warps 4–7 stage: while the walkers are in chunk `c` they read
 //! chunk `c + 1`'s rows and records and lay out its tiles in the other of the
-//! block's two tile sets. A chunk has one barrier, after which each set
-//! changes hands, and a walker's only global reads are its own values, issued
-//! half a chunk ahead.
+//! block's two tile sets. A walker's only global reads are its own values,
+//! issued half a chunk ahead.
+//!
+//! One block barrier a chunk, at its top, orders the two. Chunk `c`'s tiles
+//! are in set `c mod 2`: the stagers wrote them before barrier `c` (chunk 0's
+//! before the loop), the walkers read them between barriers `c` and `c + 1`,
+//! and the stagers write that set again, with chunk `c + 2`'s, only after
+//! barrier `c + 1`. So no word of a set is read and written between two
+//! barriers. In the last chunk the stagers write nothing. The state is never
+//! shared: a walker reads its cells before the walk and writes them after it.
 //!
 //! A product `A·B` takes each operand as an integer of three 8-bit digits,
 //! `x·s = d₂·2¹⁶ + d₁·2⁸ + d₀` rounded to nearest:
@@ -30,13 +37,14 @@
 //! The update's K is sixteen rows, half an MMA's depth: one MMA takes two
 //! digit products of one weight, each in its own half.
 //!
-//! The solved rows `u` and the outputs `o` keep `gdn_delta_prepared`'s
-//! products of BF16 parts ([`parts_mma`]): their left operand grows a row at
-//! a time, and a column's scale would make a row's bits depend on the chunk's
-//! later rows, which a call that ends inside the chunk does not have. The
-//! state is whole before a chunk reads it, and a chunk updates it only when
-//! all its rows are there, so its scales are the same however a prompt is
-//! cut (module doc of [`super::delta`], "Carry").
+//! The solved rows `u` and the outputs `o` are products of BF16 parts
+//! ([`parts_mma`]): their left operand grows a row at a time, and a column's
+//! scale would make a row's bits depend on the chunk's later rows, which a
+//! call that ends inside the chunk does not have. Those rows are zeros in
+//! every tile, and their outputs are not stored. The state is whole before a
+//! chunk reads it, and a chunk updates it only when all its rows are there,
+//! so its scales are the same however a prompt is cut (module doc of
+//! [`super::delta`], "Carry").
 //!
 //! No silent failure: a row or column with a value that is not finite, or a
 //! column with one past `1.96·2¹²⁷`, takes a scale back that is not finite, so
@@ -44,9 +52,7 @@
 //! every column's largest value into one word that turns to a NaN and stays
 //! one, and raises [`FaultSite::LinearDelta`] on it after the walk.
 
-use super::delta::{
-    CHUNK_WORDS, CallRows, PLANES, PREPARED_COLUMNS, SPLIT_TERMS, chunk_plane, frag_parts, ld1,
-};
+use super::delta::{CHUNK_WORDS, CallRows, PLANES, SPLIT_TERMS, chunk_plane, frag_parts, ld1};
 use super::{CHUNK_ROWS as CHUNK, HEAD};
 use crate::cores::global_addr;
 use crate::fault::{FaultSink, FaultSite};
@@ -60,6 +66,8 @@ use cuda_host::cuda_module;
 
 /// Threads of a `gdn_delta_staged` block: four walking warps, four staging.
 pub(super) const STAGED_BLOCK: u32 = 256;
+/// Value columns of a block: four walking warps of two eight-column tiles.
+pub(super) const WALK_COLUMNS: usize = 64;
 /// Threads of one role.
 const ROLE: usize = STAGED_BLOCK as usize / 2;
 
@@ -523,9 +531,10 @@ unsafe fn values(walk: StagedWalk, chunk: usize, col: usize, q: usize) -> [[f32;
     v
 }
 
-/// [`split_mma`](super::delta)'s product over rows already read: the terms
-/// of [`SPLIT_TERMS`] below the high parts' from a zero accumulator, then `c`
-/// in one f32 rounding, then the high parts' term.
+/// A warp's 16 × 8 step `A·B + c` over 16 values of three BF16 parts each:
+/// the terms of [`SPLIT_TERMS`] below the high parts' from a zero
+/// accumulator, then `c` in one f32 rounding, then the high parts' term, so
+/// only that term's sum aligns to `c`.
 ///
 /// # Safety
 ///
@@ -582,9 +591,9 @@ unsafe fn staged_body(
     let col = walk.col0 + tid % ROLE / 32 * 16 + g;
     let (all, lead) = (walk.all, walk.rows.lead);
     let chunks = all.div_ceil(CHUNK);
-    // The warp's sixteen columns' state, transposed, as `gdn_delta_prepared`
-    // holds it: tile `kt` the accumulator fragment of its columns by keys
-    // `8·kt ..`. `bad` turns to a NaN with the first value that is not finite.
+    // The warp's sixteen columns' state, transposed: tile `kt` the accumulator
+    // fragment of its columns by keys `8·kt ..`. `bad` turns to a NaN with the
+    // first value that is not finite.
     let mut st = [[0.0f32; 4]; 16];
     let mut top = [0.0f32; 2];
     let mut next = [[0.0f32; 4]; 2];
@@ -725,7 +734,7 @@ unsafe fn staged_body(
             }
         }
         // A chunk the call leaves incomplete, or keeps, stays out of the
-        // state (`gdn_delta_prepared`); it is the call's last.
+        // state (`super::delta`'s module doc, "Carry"); it is the call's last.
         if start + CHUNK > all || walk.keep && start + CHUNK == all {
             continue;
         }
@@ -810,9 +819,12 @@ unsafe fn staged_body(
 pub(super) mod staged_kernels {
     use super::*;
 
-    /// `gdn_delta_prepared` by walking and staging warps (module doc): the same
-    /// launch of two blocks a value head, each twice the threads, its lane,
-    /// stamp, carry and `keep` rules too.
+    /// The prompt form's second launch (module doc): block `b` walks value
+    /// head `b / 2`'s columns `64·(b mod 2) ..` over the carried rows and the
+    /// call's. The lane is `lane[lane_at]`, its stamp is checked against
+    /// `pos[0]` and written as the position after the call, as
+    /// `gdn_delta_lanes` does; with `keep` a last chunk the call completes
+    /// stays out of the state.
     #[allow(
         clippy::too_many_arguments,
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -856,7 +868,7 @@ pub(super) mod staged_kernels {
     ) {
         static mut TWO_CHUNKS: SharedArray<u64, TWO_SETS> = SharedArray::UNINIT;
         let block = thread::blockIdx_x() as usize;
-        let h = block / (HEAD / PREPARED_COLUMNS);
+        let h = block / (HEAD / WALK_COLUMNS);
         let (nk, nv, m) = (n_k as usize, n_v as usize, m as usize);
         // SAFETY: the lead word, inside work by the contract.
         let lead = unsafe { *work.get_unchecked(chunks as usize * nv * CHUNK_WORDS) } as usize;
@@ -892,7 +904,7 @@ pub(super) mod staged_kernels {
             keep: keep != 0,
             h,
             kh: if grouped != 0 { h / (nv / nk) } else { h % nk },
-            col0: block % (HEAD / PREPARED_COLUMNS) * PREPARED_COLUMNS,
+            col0: block % (HEAD / WALK_COLUMNS) * WALK_COLUMNS,
         };
         // SAFETY: TWO_CHUNKS is this block's own shared allocation, 8-byte aligned; the launch
         // contract holds the lengths, slot < lanes and h < n_v the state's head, the
