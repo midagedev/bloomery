@@ -220,15 +220,34 @@ impl RawMap {
         crate::graph::cu(rc, "cuMemMap")?;
         Ok(RawMap { va, bytes })
     }
-}
 
-impl Drop for RawMap {
-    fn drop(&mut self) {
+    /// The mapping undone now, for a caller whose next step counts on it; a
+    /// drop then does nothing. Behind an error the mapping is taken to
+    /// stand, and the next call, or the drop, asks the driver again.
+    pub(crate) fn unmap(&mut self) -> Result<(), GpuError> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
         // SAFETY: `[va, va + bytes)` is exactly the range this mapping
         // filled, and the reservation it lies in outlives it (a room drops
         // its pages before its range).
         let rc = unsafe { sys::cuMemUnmap(self.va, self.bytes) };
-        if let Err(e) = crate::graph::cu(rc, "cuMemUnmap") {
+        crate::graph::cu(rc, "cuMemUnmap")?;
+        self.bytes = 0;
+        Ok(())
+    }
+
+    /// A test's planted failure: the mapping counts as `bytes` long, and the
+    /// driver unmaps no part of one. The length before.
+    #[cfg(test)]
+    pub(crate) fn plant_bytes(&mut self, bytes: usize) -> usize {
+        std::mem::replace(&mut self.bytes, bytes)
+    }
+}
+
+impl Drop for RawMap {
+    fn drop(&mut self) {
+        if let Err(e) = self.unmap() {
             eprintln!("room: a page's unmap failed on drop: {e}");
         }
     }

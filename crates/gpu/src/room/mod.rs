@@ -1756,7 +1756,7 @@ impl StackRoom {
     /// mapping of the stack's pages ([`StackRoom::lend`]) first, which would
     /// keep their memory; its other pages stay mapped. Refused by name,
     /// nothing freed, while a prompt call uses that mapping, whichever pages
-    /// it covers.
+    /// it covers, and where the driver does not take a page out of it.
     pub fn release_from(&self, byte: usize) -> Result<u64, GpuError> {
         let going = self.with(|r| Ok(r.tail_handles(byte)))?;
         if !going.is_empty() {

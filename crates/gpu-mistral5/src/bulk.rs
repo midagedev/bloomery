@@ -1013,12 +1013,12 @@ impl Body {
         )
     }
 
-    /// What the bulk prompts copied and the host shared since the last reading; `None` with no
-    /// buffers made.
+    /// What the bulk prompts copied, what fitting the lent span cost, and what the host shared since the
+    /// last reading; `None` with no buffers made.
     pub fn take_bulk_stats(&mut self) -> Option<(BulkStats, ShareStats)> {
         let share = self.bulk.as_mut()?.share.take_stats();
         let b = self.placed.as_mut()?.bulk.as_mut()?;
-        Some((b.lane.take_stats(), share))
+        Some((b.take_stats(), share))
     }
 
     /// Wait until the slots the last bulk prompt borrowed hold their experts again

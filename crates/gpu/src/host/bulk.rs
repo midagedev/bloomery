@@ -43,6 +43,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -53,7 +54,7 @@ use std::time::{Duration, Instant};
 use cuda_core::vmm::PhysicalAllocation;
 use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, DeviceCopy, sys};
 use runtime::loan::{Owed, Unsettled};
-use runtime::span::{PartOf, Places, TailPage, past_pages, tail_bytes, tail_pages, tail_room};
+use runtime::span::{PartOf, Places, TailPage, tail_bytes, tail_pages, tail_room};
 
 use super::nvtier::DirectScratch;
 use super::page_hint::{self, HintCounts, Hinter};
@@ -623,7 +624,7 @@ pub struct BulkStats {
     pub asleep_us: u64,
     /// What the read-ahead asked the drive for and what it found resident.
     pub ahead: HintCounts,
-    /// What fitting the lent span cost, which its owner adds ([`Loan::take_maps`]); 0 from the lane.
+    /// What fitting the lent span cost ([`BulkHost::take_stats`]); 0 from the lane.
     pub maps: LoanMaps,
 }
 
@@ -1206,12 +1207,12 @@ pub struct LoanMaps {
 /// the same slots, so the slot map and the residency machine never see the loan.
 ///
 /// **Slots that come and go.** A K/V that grows takes pages of the stacks, and a reset gives them
-/// back. A page leaves the span before its stack frees it ([`StackRoom::release_from`]), and every
-/// other page keeps its place and its mapping: the next call starts behind the pages that left and
-/// maps what it needs past the span's end ([`Loan::fit_for`]), and the pages that come back take their
-/// places again. Mapping a page costs the driver tens of microseconds however many a call grants, so a
-/// span made anew for thousands of pages is a fifth of a second the card waits; it is made anew only
-/// where the layers no longer lend the same count of slots. Nothing grows inside a call: a prompt call backs
+/// back. The span is laid out once a load, a place for every page of the stacks. A page leaves it before
+/// its stack frees it ([`StackRoom::release_from`]), and the next call starts behind the pages that left,
+/// maps what it needs past those it finds, and fills a place inside them whose page no slot lends now with
+/// another that one does ([`Places::fit`], [`Loan::fit`]). Every other page keeps its place and its
+/// mapping, whatever counts of slots the layers lost: a mapping costs the driver tens of microseconds a page
+/// however many a call grants, and the card waits meanwhile. Nothing grows inside a call: a prompt call backs
 /// the K/V of all its positions before it borrows. From a call's open until its way back is settled
 /// ([`BulkHost::settle`], which a caller may leave to the next residency boundary) a stack's release
 /// is refused by name: the slots' experts are still on their way into the pages it would free.
@@ -1219,6 +1220,9 @@ pub struct Loan {
     /// The span's mapping; `None` before the first [`Loan::fit`].
     lease: Option<Arc<Lease>>,
     places: Places,
+    /// The places the last fit found for a call, each with its page mapped then; none behind a fit that
+    /// failed.
+    run: Range<usize>,
     page: usize,
     /// The most a call borrows: the bytes the span maps where the slots hold them.
     want: usize,
@@ -1311,15 +1315,24 @@ impl Loan {
                 cap: slots,
             });
         }
-        Ok(Loan {
+        Ok(Loan::over(lenders, page, bytes))
+    }
+
+    /// A loan of up to `want` bytes of `lenders`, whose stacks' pages are `page` bytes each.
+    fn over(lenders: Vec<Lender>, page: usize, want: usize) -> Loan {
+        let mut loan = Loan {
             lease: None,
             places: Places::default(),
+            run: 0..0,
             page,
-            want: bytes,
+            want,
             lent: lenders.iter().map(|_| Vec::new()).collect(),
             lenders,
             maps: LoanMaps::default(),
-        })
+        };
+        let slots: Vec<u32> = loan.lenders.iter().map(|l| l.slots).collect();
+        loan.places = Places::over(loan.parts(&slots), page);
+        loan
     }
 
     /// Bytes [`Loan::fit`] would map with `slots(layer)` slots a layer, mapping none.
@@ -1334,21 +1347,12 @@ impl Loan {
         room.min(self.want.next_multiple_of(self.page))
     }
 
-    /// Bytes a call can borrow now, `slots(layer)` the slots each layer's stacks hold: at most
-    /// what the loan was made for, less where their upper halves hold less, 0 where they hold no
-    /// page. [`Loan::fit_for`] of all of it.
+    /// Bytes a call that asks for `ask` (rounded up to whole pages) can borrow now, `slots(layer)` the slots
+    /// each layer's stacks hold: at most what the loan was made for, less where their upper halves hold less, 0
+    /// where they hold no page. The pages of the span that hold `ask` are mapped where they are not, and no
+    /// mapping call is made where they are; the bytes are more than `ask` where the fit before found more.
+    /// Refused by name while a call borrows. After an error the next fit finds what it can use of the span.
     pub fn fit(
-        &mut self,
-        stream: &CudaStream,
-        slots: impl Fn(usize) -> usize,
-    ) -> Result<usize, GpuError> {
-        self.fit_for(stream, slots, self.want)
-    }
-
-    /// [`Loan::fit`] of no more than `ask` bytes (rounded up to whole pages): the pages of the span that
-    /// hold them mapped where they are not, and no mapping call where they are. Refused by name while a
-    /// call borrows. After an error the next fit finds what it can use of the span.
-    pub fn fit_for(
         &mut self,
         stream: &CudaStream,
         slots: impl Fn(usize) -> usize,
@@ -1366,7 +1370,7 @@ impl Loan {
         self.fit_slots(stream, &now, ask)
     }
 
-    /// Every part, for [`tail_pages`] and [`past_pages`], with `slots` slots a lender.
+    /// Every part, for [`tail_pages`] and [`Places::over`], with `slots` slots a lender.
     fn parts<'a>(&'a self, slots: &'a [u32]) -> impl Iterator<Item = PartOf> + 'a {
         let each = self.lenders.iter().zip(slots).enumerate();
         each.flat_map(|(lender, (l, &slots))| {
@@ -1386,7 +1390,7 @@ impl Loan {
     }
 
     /// The span's run over `ask` bytes of the tails of `slots` slots a lender, every page of it mapped, and
-    /// its bytes.
+    /// its bytes. Refused by name while a call uses the span ([`Lease::hold`]).
     fn fit_slots(
         &mut self,
         stream: &CudaStream,
@@ -1394,58 +1398,39 @@ impl Loan {
         ask: usize,
     ) -> Result<usize, GpuError> {
         let t0 = Instant::now();
-        let mapped = self.maps.pages;
-        // Refused, the span stands as it was.
-        if self.lease.as_ref().is_some_and(|l| l.used()) {
-            return Err(GpuError::state(
-                "Loan::fit",
-                "the settle of the prompt call that borrowed the slots",
-            ));
-        }
         let moved = !(self.lenders.iter().map(|l| l.slots)).eq(slots.iter().copied());
-        let want = self.want.div_ceil(self.page);
-        let mut tails = tail_pages(self.parts(slots), self.page);
-        let ask = ask.min(self.want).div_ceil(self.page).min(tails.len());
-        if self.lease.is_none() || !self.places.fit(&tails, ask) {
-            tails.truncate(want);
-            self.places = Places::over(past_pages(self.parts(slots), self.page), &tails, ask);
-            // The span before goes first: its range and its hold on the pages.
-            if let Some(before) = self.lease.take() {
-                self.maps.gone += before.take_gone() as u64;
+        let tails = tail_pages(self.parts(slots), self.page);
+        let ask = ask.min(self.want).div_ceil(self.page);
+        // Nothing to borrow until every page of it lies at its place.
+        self.run = 0..0;
+        let run = self.places.fit(&tails, ask);
+        if self.lease.is_none() && !run.is_empty() {
+            let lease = Arc::new(Lease::new(Alias::new(stream, self.places.count())?));
+            for p in self.lenders.iter().flat_map(|l| &l.parts) {
+                p.room.lend(&lease);
             }
-            if ask > 0 {
-                // A place for every page a later fit may ask: addresses alone.
-                let whole = (self.lenders.iter())
-                    .flat_map(|l| l.parts.iter().map(|p| l.cap as usize * p.bytes))
-                    .map(|bytes| bytes.div_ceil(self.page))
-                    .sum();
-                let lease = Arc::new(Lease::new(Alias::new(stream, whole)?));
-                for p in self.lenders.iter().flat_map(|l| &l.parts) {
-                    p.room.lend(&lease);
-                }
-                self.lease = Some(lease);
-            }
+            self.lease = Some(lease);
         }
+        let mut mapped = 0;
         if let Some(lease) = &self.lease {
-            for hole in lease.empty(self.places.run()) {
-                let memory = (self.places.pages(hole.clone()).iter())
-                    .map(|&p| self.memory(p))
-                    .collect::<Result<Vec<_>, _>>()?;
-                lease.lay(hole.start, memory)?;
-                self.maps.pages += hole.len() as u64;
-            }
+            let memory = (self.places.pages(run.clone()).iter())
+                .map(|&p| self.memory(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped = lease.hold(run.start, &memory)?;
         }
+        self.run = run;
         for (l, &n) in self.lenders.iter_mut().zip(slots) {
             (l.first, l.slots) = (n, n);
         }
-        self.maps.fits += u64::from(moved || self.maps.pages > mapped);
+        self.maps.fits += u64::from(moved || mapped > 0);
+        self.maps.pages += mapped as u64;
         self.maps.us += t0.elapsed().as_micros() as u64;
         Ok(self.bytes())
     }
 
     /// The lender and the first lent slot of every page under the run's first `bytes`.
     fn borrowed(&self, bytes: usize) -> Vec<(usize, u32)> {
-        let run = self.places.pages(self.places.run());
+        let run = self.places.pages(self.run.clone());
         (run.iter().take(bytes.div_ceil(self.page)))
             .map(|&p| (p.lender, self.first_slot(p)))
             .collect()
@@ -1463,9 +1448,8 @@ impl Loan {
     /// Bytes the last fit found for a call: 0 where nothing is mapped, or a stack took a page of them.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        let run = self.places.run();
         match &self.lease {
-            Some(l) if l.stands(run.clone()) => run.len() * self.page,
+            Some(l) if l.stands(self.run.clone()) => self.run.len() * self.page,
             _ => 0,
         }
     }
@@ -1562,15 +1546,10 @@ impl BulkHost {
         })
     }
 
-    /// Bytes a call can borrow now of the slots `machine` holds ([`Loan::fit`]): the span mapped
-    /// for the next [`BulkHost::open`], behind the way back of the call before
+    /// Bytes a call that asks for `ask` can borrow now of the slots `machine` holds ([`Loan::fit`]): the
+    /// span mapped for the next [`BulkHost::open`], behind the way back of the call before
     /// ([`BulkHost::settle`]).
-    pub fn fit(&mut self, machine: &SwapMachine, stream: &CudaStream) -> Result<usize, GpuError> {
-        self.fit_for(machine, stream, self.loan.want)
-    }
-
-    /// [`BulkHost::fit`] of no more than `ask` bytes ([`Loan::fit_for`]).
-    pub fn fit_for(
+    pub fn fit(
         &mut self,
         machine: &SwapMachine,
         stream: &CudaStream,
@@ -1580,7 +1559,15 @@ impl BulkHost {
         if let Some(at) = self.planted(LoanStep::Fit) {
             return Err(planted("BulkHost::fit", at));
         }
-        (self.loan).fit_for(stream, |l| machine.standing_slots(l), ask)
+        (self.loan).fit(stream, |l| machine.standing_slots(l), ask)
+    }
+
+    /// What the lane did since the last reading, and what fitting the lent span cost.
+    pub fn take_stats(&mut self) -> BulkStats {
+        BulkStats {
+            maps: self.loan.take_maps(),
+            ..self.lane.take_stats()
+        }
     }
 
     /// A gate's FAIL-first: the next `step` fails at the loan's lender `at` (0 the first), once.
@@ -1606,7 +1593,7 @@ impl BulkHost {
         bytes: usize,
     ) -> Result<Rooms, GpuError> {
         const WHAT: &str = "BulkHost::open";
-        let holds = self.fit_for(machine, stream, bytes)?;
+        let holds = self.fit(machine, stream, bytes)?;
         if bytes > holds {
             return Err(GpuError::shape(
                 WHAT,
@@ -1617,7 +1604,7 @@ impl BulkHost {
         let pages = self.loan.borrowed(bytes);
         let Loan {
             lease: Some(lease),
-            places,
+            run,
             lenders,
             lent,
             ..
@@ -1627,7 +1614,7 @@ impl BulkHost {
         };
         // SAFETY: the caller drops the views before it gives the loan back, and nothing but the
         // call uses the lent slots meanwhile (the machine makes no boundary inside a pass).
-        let span = unsafe { lease.begin(places.run())? };
+        let span = unsafe { lease.begin(run.clone())? };
         let mut asked = 0;
         let lending = borrow_tails(lenders, lent, &pages, |layer, first| {
             let at = asked;
@@ -1929,7 +1916,6 @@ impl<'a> Cells<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
 
     use super::*;
     use crate::fault::{Fault, FaultSite};
@@ -2120,6 +2106,11 @@ mod tests {
         (lender as u32 + 1) << 24 | (part as u32 + 1) << 16 | slot
     }
 
+    /// What a call writes over page `i` of its span: no slot's word.
+    fn scratch(i: usize) -> u32 {
+        u32::MAX - i as u32
+    }
+
     impl Stacks {
         fn new(stream: &Arc<CudaStream>) -> Stacks {
             let page = crate::allocation_granularity(stream.context().ordinal()).expect("the page");
@@ -2149,24 +2140,16 @@ mod tests {
             let mut made = Stacks {
                 stream: Arc::clone(stream),
                 bufs,
-                loan: Loan {
-                    lease: None,
-                    places: Places::default(),
-                    page,
-                    want: usize::MAX / 2,
-                    lent: vec![Vec::new(); lenders.len()],
-                    lenders,
-                    maps: LoanMaps::default(),
-                },
+                loan: Loan::over(lenders, page, usize::MAX / 2),
             };
-            made.fill(0..SLOTS);
+            made.fill(|_| 0..SLOTS);
             made
         }
 
-        fn fill(&mut self, slots: Range<u32>) {
+        fn fill(&mut self, slots: impl Fn(usize) -> Range<u32>) {
             for (l, bufs) in self.bufs.iter_mut().enumerate() {
                 for (p, buf) in bufs.iter_mut().enumerate() {
-                    for s in slots.clone() {
+                    for s in slots(l) {
                         let words = vec![word(l, p, s); PER[p] / size_of::<u32>()];
                         WindowMut::<u32>::of_mut(buf, s as usize * PER[p], words.len())
                             .expect("a slot")
@@ -2195,78 +2178,98 @@ mod tests {
             }
         }
 
-        fn fit(&mut self, slots: u32, ask: usize) -> (usize, LoanMaps) {
+        fn fit(&mut self, slots: [u32; 2], ask: usize) -> (usize, LoanMaps) {
             let stream = Arc::clone(&self.stream);
             let held = (self.loan)
-                .fit_for(&stream, |_| slots as usize, ask)
+                .fit(&stream, |l| slots[l] as usize, ask)
                 .expect("a span");
             let maps = self.loan.take_maps();
             (held, LoanMaps { us: 0, ..maps })
         }
 
-        /// A call that borrows `bytes` of a fitted span and writes the first `wrote` of them, up to its way
-        /// back; the slots it left alone hold.
+        /// A call that borrows `bytes` of a fitted span and writes the first `wrote` of them, whole pages, up to
+        /// its way back: each page of them is its stack's own, and the slots it left alone hold.
         fn borrow(&mut self, bytes: usize, wrote: usize) {
             let pages = self.loan.borrowed(bytes);
             let Loan {
                 lease,
-                places,
+                run,
                 lenders,
                 lent,
+                page,
                 ..
             } = &mut self.loan;
-            let lease = lease.as_ref().expect("a span");
+            let (lease, page) = (lease.as_ref().expect("a span"), *page);
             // SAFETY: dropped below, ahead of the rest, and nothing else uses the pages.
-            let mut span = unsafe { lease.begin(places.run()) }.expect("a call's use");
+            let mut span = unsafe { lease.begin(run.clone()) }.expect("a call's use");
             borrow_tails(lenders, lent, &pages, |_, first| Ok(vec![(first, 0)])).expect("lent");
-            WindowMut::<u32>::of_mut(&mut span, 0, wrote / size_of::<u32>())
+            let words: Vec<u32> = (0..wrote / size_of::<u32>())
+                .map(|w| scratch(w * size_of::<u32>() / page))
+                .collect();
+            WindowMut::<u32>::of_mut(&mut span, 0, words.len())
                 .expect("the scratch")
-                .copy_from_host(&self.stream, &vec![u32::MAX; wrote / size_of::<u32>()])
+                .copy_from_host(&self.stream, &words)
                 .expect("the call's writes");
             self.stream.synchronize().expect("the call");
             drop(span);
             let firsts: Vec<u32> = lenders.iter().map(|l| l.first).collect();
             assert!(firsts.iter().all(|&f| f >= SLOTS / 4), "{firsts:?}");
             self.hold(|l| firsts[l], "beside an open loan");
-            // The span is the stacks' own memory: the topmost page lent reads what the call wrote.
-            let top = self.loan.places.pages(self.loan.places.run())[0];
-            let page = self.loan.page;
-            let read = Window::<u32>::of(
-                &self.bufs[top.lender][top.part],
-                top.page * page,
-                page.min(SLOTS as usize * PER[top.part] - top.page * page) / size_of::<u32>(),
-            )
-            .expect("the page")
-            .to_host_vec(&self.stream)
-            .expect("a read");
-            assert!(read.iter().all(|&w| w == u32::MAX), "{top:?}");
+            // The span is the stacks' own memory: every page lent reads what the call wrote at its place.
+            let run = self.loan.places.pages(self.loan.run.clone());
+            for (i, at) in run.iter().take(wrote / page).enumerate() {
+                let read = Window::<u32>::of(
+                    &self.bufs[at.lender][at.part],
+                    at.page * page,
+                    page.min(SLOTS as usize * PER[at.part] - at.page * page) / size_of::<u32>(),
+                )
+                .expect("the page")
+                .to_host_vec(&self.stream)
+                .expect("a read");
+                assert!(read.iter().all(|&w| w == scratch(i)), "{at:?} at {i}");
+            }
         }
 
         /// The borrowed slots hold their words again, up to `slots`.
-        fn give_back(&mut self, slots: u32) {
-            let first = self.loan.lenders.iter().map(|l| l.first).min();
-            self.fill(first.expect("a lender")..slots);
+        fn give_back(&mut self, slots: [u32; 2]) {
+            let firsts: Vec<u32> = self.loan.lenders.iter().map(|l| l.first).collect();
+            self.fill(|l| firsts[l]..slots[l]);
             for (l, held) in self.loan.lenders.iter_mut().zip(&mut self.loan.lent) {
                 l.first = l.slots;
                 held.clear();
             }
             self.loan.lease.as_ref().expect("a span").rest();
-            self.hold(|_| slots, "behind the way back");
+            self.hold(|l| slots[l], "behind the way back");
         }
 
-        /// A K/V takes the slots from `from` on: how many pages went, all of whose memory is freed.
-        fn take(&self, from: u32) -> Result<usize, GpuError> {
+        /// A K/V takes the slots from `from` on of those the last fit found: how many pages went, all of
+        /// whose memory is freed.
+        fn take(&self, from: [u32; 2]) -> Result<usize, GpuError> {
             let mut gone = 0;
-            for p in self.loan.lenders.iter().flat_map(|l| &l.parts) {
-                let at = from as usize * p.bytes;
-                let memory = p.room.tail_memory(at, SLOTS as usize * p.bytes)?;
-                let weak: Vec<_> = memory.iter().map(Arc::downgrade).collect();
-                drop(memory);
-                p.room.release_from(at)?;
-                assert!(weak.iter().all(|w| w.upgrade().is_none()), "memory kept");
-                gone += weak.len();
+            for (l, from) in self.loan.lenders.iter().zip(from) {
+                for p in &l.parts {
+                    let at = from as usize * p.bytes;
+                    let memory = p.room.tail_memory(at, l.slots as usize * p.bytes)?;
+                    let weak: Vec<_> = memory.iter().map(Arc::downgrade).collect();
+                    drop(memory);
+                    p.room.release_from(at)?;
+                    assert!(weak.iter().all(|w| w.upgrade().is_none()), "memory kept");
+                    gone += weak.len();
+                }
             }
             Ok(gone)
+        }
+
+        /// A reset gives back the slots from `from` on, each with its expert.
+        fn reset(&mut self, from: [u32; 2]) {
+            for (l, from) in self.loan.lenders.iter().zip(from) {
+                for p in &l.parts {
+                    p.room
+                        .restore_from(from as usize * p.bytes, &self.stream)
+                        .expect("a restore");
+                }
+            }
+            self.fill(|l| from[l]..SLOTS);
         }
     }
 
@@ -2287,16 +2290,17 @@ mod tests {
     fn hw_a_loans_span_stands_while_a_cache_takes_slots_and_gives_them_back() {
         let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
         let mut on = Stacks::new(&stream);
-        let (all, maps) = on.fit(SLOTS, usize::MAX / 2);
+        const ALL: [u32; 2] = [SLOTS; 2];
+        let (all, maps) = on.fit(ALL, usize::MAX / 2);
         let pages = all / on.loan.page;
         assert_eq!((maps.fits, maps.pages, maps.gone), (1, pages as u64, 0));
         for _ in 0..2 {
             on.borrow(all, all);
-            on.give_back(SLOTS);
-            assert_eq!(on.fit(SLOTS, usize::MAX / 2), (all, LoanMaps::default()));
+            on.give_back(ALL);
+            assert_eq!(on.fit(ALL, usize::MAX / 2), (all, LoanMaps::default()));
         }
 
-        const LEFT: u32 = SLOTS - 6;
+        const LEFT: [u32; 2] = [SLOTS - 6; 2];
         let gone = on.take(LEFT).expect("no call uses the span");
         assert!(0 < gone && gone < pages, "{gone} of {pages}");
         assert_eq!(on.loan.bytes(), 0, "its first pages are gone");
@@ -2312,20 +2316,48 @@ mod tests {
         on.borrow(held, held);
         on.give_back(LEFT);
 
-        for p in on.loan.lenders.iter().flat_map(|l| &l.parts) {
-            p.room
-                .restore_from(LEFT as usize * p.bytes, &stream)
-                .expect("a restore");
-        }
-        on.fill(LEFT..SLOTS);
-        let (held, maps) = on.fit(SLOTS, usize::MAX / 2);
+        on.reset(LEFT);
+        let (held, maps) = on.fit(ALL, usize::MAX / 2);
         assert_eq!(
             (held, maps.pages),
             (all, gone as u64),
             "what came back alone"
         );
         on.borrow(all, all);
-        on.give_back(SLOTS);
+        on.give_back(ALL);
+    }
+
+    /// Layers that lost different counts of slots, as a release that failed part way leaves them, then the
+    /// same count, deeper, then none: each time pages leave holes in the run, over nothing, over a page that
+    /// stays mapped there and over one mapped elsewhere. Every call finds its stacks' own pages at the places
+    /// it borrows, every slot holds its bits behind it, what a K/V takes next is freed, and behind the reset
+    /// the pages that came back are mapped and no other. FAIL-first: stacks that know of no span to take their
+    /// pages out of, a hole filled over the page that lies there, and one filled with a page that stays mapped
+    /// where it lay.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_layers_that_lost_different_counts_of_slots_fill_the_holes_of_one_span() {
+        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let mut on = Stacks::new(&stream);
+        let (all, _) = on.fit([SLOTS; 2], usize::MAX / 2);
+        let mut gone = 0;
+        for left in [[SLOTS - 6, SLOTS - 2], [SLOTS - 10, SLOTS - 10]] {
+            let went = on.take(left).expect("no call uses the span");
+            let (held, maps) = on.fit(left, usize::MAX / 2);
+            assert_eq!((maps.fits, maps.gone), (1, went as u64));
+            let run = (held / on.loan.page) as u64;
+            assert!(0 < maps.pages && maps.pages < run, "{maps:?} of {run}");
+            on.borrow(held, held);
+            on.give_back(left);
+            gone += went;
+        }
+        on.reset([SLOTS - 10; 2]);
+        let (held, maps) = on.fit([SLOTS; 2], usize::MAX / 2);
+        assert_eq!((held, maps.pages), (all, gone as u64), "what came back");
+        on.borrow(all, all);
+        on.give_back([SLOTS; 2]);
+        assert!(on.take([SLOTS - 2, SLOTS - 6]).expect("no call uses it") > 0);
+        on.hold(|l| [SLOTS - 2, SLOTS - 6][l], "behind the K/V's growth");
     }
 
     /// A loan cut short behind part of its writes: until its slots are back the span is the call's, a K/V
@@ -2337,23 +2369,23 @@ mod tests {
     fn hw_a_loan_cut_short_keeps_its_pages_until_its_slots_are_back() {
         let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
         let mut on = Stacks::new(&stream);
-        let (all, _) = on.fit(SLOTS, usize::MAX / 2);
+        let (all, _) = on.fit([SLOTS; 2], usize::MAX / 2);
         on.borrow(all, on.loan.page);
         let refused = on
-            .take(SLOTS - 6)
+            .take([SLOTS - 6; 2])
             .expect_err("a call uses the span")
             .to_string();
         assert!(refused.contains("the settle of a prompt call"), "{refused}");
         assert!(
-            on.loan.fit(&stream, |_| SLOTS as usize).is_err(),
+            on.loan.fit(&stream, |_| SLOTS as usize, all).is_err(),
             "an open loan"
         );
         let lease = on.loan.lease.as_ref().expect("a span");
         // SAFETY: refused.
-        let second = unsafe { lease.begin(on.loan.places.run()) };
+        let second = unsafe { lease.begin(on.loan.run.clone()) };
         assert!(second.is_err(), "one call at a time");
-        on.give_back(SLOTS);
-        assert!(on.take(SLOTS - 6).expect("no call uses it") > 0);
+        on.give_back([SLOTS; 2]);
+        assert!(on.take([SLOTS - 6; 2]).expect("no call uses it") > 0);
         on.hold(|_| SLOTS - 6, "behind the K/V's growth");
     }
 }

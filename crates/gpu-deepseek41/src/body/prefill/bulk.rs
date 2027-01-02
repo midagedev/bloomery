@@ -1031,17 +1031,17 @@ impl Bulk {
         n: usize,
     ) -> Result<Option<(usize, bool)>, GpuError> {
         let size = self.size_now(hybrid, n)?;
-        if size.is_none() {
+        let Some((at, _)) = size else {
             return Ok(None);
-        }
-        let stream = gpu.stream();
+        };
+        let (stream, need) = (gpu.stream(), self.sizes[at].need);
         match &mut self.room {
             Room::Made(Span::Lent(h)) => {
-                h.fit(hybrid.swap().ok_or(NO_MACHINE)?, stream)?;
+                h.fit(hybrid.swap().ok_or(NO_MACHINE)?, stream, need)?;
             }
             Room::Waiting(loan) => {
                 let machine = hybrid.swap().ok_or(NO_MACHINE)?;
-                loan.fit(stream, |l| machine.standing_slots(l))?;
+                loan.fit(stream, |l| machine.standing_slots(l), need)?;
             }
             Room::Made(Span::Own { .. }) | Room::Gone => {}
         }
@@ -2313,8 +2313,8 @@ pub struct LoanStats {
     pub tapped: u64,
     pub crowded: u64,
     /// Times a call's room was fitted to the slots and how long the fits took
-    /// ([`LoanMaps::fits`]): the first call's, and the first behind a K/V that
-    /// took slots or gave them back.
+    /// ([`LoanMaps::fits`]): the first call's, the first of a larger size, and
+    /// the first behind a K/V that took slots or gave them back.
     pub maps: u64,
     pub map_us: u64,
     /// The pinned memory's making: nearly nothing but for a load's own lever, or

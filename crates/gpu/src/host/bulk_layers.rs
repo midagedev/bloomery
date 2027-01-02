@@ -35,8 +35,8 @@ use cuda_core::{CudaContext, CudaStream, DeviceBuffer, sys};
 use runtime::span::tail_room;
 
 use super::bulk::{
-    BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, LoanMaps, LoanStep, Ring,
-    Rooms, Segment,
+    BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, LoanStep, Ring, Rooms,
+    Segment,
 };
 use super::bulk_share::{BulkShare, Copier};
 use super::place_rows::PlaceRows;
@@ -519,7 +519,7 @@ impl BulkLayers {
             )));
         }
         h.settle()?;
-        Ok(match h.fit_for(machine, stream, need) {
+        Ok(match h.fit(machine, stream, need) {
             Ok(_) => None,
             Err(e) => Some(format!(
                 "the card's expert slots map into no span to lend: {e}"
@@ -574,13 +574,9 @@ impl BulkLayers {
 
     /// What the lane did since the last reading, and what fitting the lent span cost.
     pub fn take_stats(&mut self) -> BulkStats {
-        let maps = match &mut self.room {
-            Room::Lent(h) => h.loan.take_maps(),
-            Room::Own { .. } => LoanMaps::default(),
-        };
-        BulkStats {
-            maps,
-            ..self.room.lane_mut().take_stats()
+        match &mut self.room {
+            Room::Lent(h) => h.take_stats(),
+            Room::Own { .. } => self.room.lane_mut().take_stats(),
         }
     }
 
@@ -824,8 +820,9 @@ impl BulkLayers {
         (l, turn): (usize, Turn),
     ) -> Result<RingLayer, GpuError> {
         let seg = call.ring.front()?;
-        // No layer is launched behind a copy known to have failed. Of the copies on their way nothing is
-        // known: the card waits for them, not this thread ([`BulkLayers::ran`]).
+        // Nothing that reads the layer's experts is launched behind a copy known to have failed; what reads
+        // none of them may run already. Of the copies on their way nothing is known: the card waits for them,
+        // not this thread ([`BulkLayers::ran`]).
         self.room.lane().check()?;
         self.room.lane().wait(seg, stream)?;
         let n = call.ahead_of(call.read, l)?.len() + call.sent;
