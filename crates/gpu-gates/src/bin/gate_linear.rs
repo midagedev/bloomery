@@ -3601,11 +3601,12 @@ mod gate {
 
     /// The prompt clause's band on `‖ours − rule‖ / ‖rule‖` for `o` and the
     /// state, the rule the one-lane recurrence in f32 or its f64 scan. The
-    /// sums of the products with the state are exact, so what is left is their
-    /// operands' rounding to three 8-bit digits, the digit products of least
-    /// weight, which those sums leave out, and the f32 sum order of the
-    /// chunk's own products, whose operands are three BF16 parts holding all
-    /// of an f32's bits.
+    /// products with the state are summed in integers, each sum rounded to
+    /// nearest as it is scaled to one i32 and again as it becomes an f32. What
+    /// is left is that, their operands' rounding to three 8-bit digits, the
+    /// digit products of least weight, which those sums leave out, and the f32
+    /// sum order of the chunk's own products, whose operands are three BF16
+    /// parts holding all of an f32's bits.
     // PIN(2026-11-03): 2e-6, when all products took BF16 parts: 1.1e-6 was the
     // worst measured on the RTX 5090 (4,096, keys near one direction). All six
     // terms on the `D·S` seed read 3.2e-6 (RTX 5090) and 4.2e-6 (RTX 3090)
@@ -3693,7 +3694,8 @@ mod gate {
         /// two scales (a row's, a column's) whose product with the scale back
         /// is one to within an ulp, an ulp²/3 each.
         const OWN: f64 = Self::ULP * 4.0 / 3.0;
-        /// What a band leaves over the derived error, an rms.
+        /// What a band leaves over the derived error, an rms: a quarter,
+        /// chosen, not derived.
         const ROOM: f64 = 1.25;
         /// The integer a vector's largest value takes.
         const TOP: f64 = 8_323_072.0;
@@ -3960,7 +3962,8 @@ mod gate {
     /// hundred times the others and which the queries do not hold (a state
     /// column's largest value is then one `o` never reads), and over 256 chunks
     /// a SiLU's outputs times a size a channel keeps, which decays near one
-    /// never let go ([`HELD_KEYS`]): what a real model's last layers look like.
+    /// never let go ([`HELD_KEYS`]). A real model's own rows are
+    /// `just lab-gpu-delta-scan`'s; its layer 38 reads more than these do.
     ///
     /// The digits' error follows a column's and a row's largest value, so
     /// these rows lose more than [`PROMPT_BAND`]'s even ones, each kind by its

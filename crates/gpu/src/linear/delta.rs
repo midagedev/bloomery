@@ -108,7 +108,7 @@
 //! while the other half of its warps stage the chunk ahead. The products
 //! with the state take each operand as three 8-bit digits and leave out the
 //! digit products of least weight; the rest are summed in integers, each sum
-//! rounded once to an f32. What the digits lose follows the largest value of
+//! rounded to nearest as it is scaled to one i32 and as it becomes an f32. What the digits lose follows the largest value of
 //! a state column and of a row, not each value's own size
 //! ([`super::delta_staged`], "Error"). The records'
 //! products take each F32 operand as three BF16 parts, its high part and the
